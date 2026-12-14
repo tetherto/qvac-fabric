@@ -498,6 +498,8 @@ void process_shaders() {
         }
     }
     string_to_spv("mul_mat_vecq_id_q45_k", "mul_mat_vecq_id_q45_k.comp", {});
+    string_to_spv("mmvq_q4_k_pack", "mmvq_q4_k_pack.comp", {});
+    string_to_spv("mmvq_q4_k_tile", "mmvq_q4_k_tile.comp", {}, true, true);
     string_to_spv("hc_down_quant", "hc_down_quant.comp", {});
     for (bool subgroup : {false, true}) {
         const std::string suffix = subgroup ? "_subgroup" : "";
