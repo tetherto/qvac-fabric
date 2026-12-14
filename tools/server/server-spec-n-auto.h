@@ -67,9 +67,10 @@ struct server_spec_n_auto {
         n_hit_seq    .assign((size_t) n_seq * n_max, 0.0);
     }
 
-    void init(int32_t n_seq_, const common_speculative * spec, int32_t n_min_) {
+    // n_extra: draft nodes past the drafter's n_max (the server's prompt-lookup chain in tree steps)
+    void init(int32_t n_seq_, const common_speculative * spec, int32_t n_min_, int32_t n_extra = 0) {
         const int32_t model_max = common_speculative_n_max_mixed_model(spec);
-        init(n_seq_, model_max >= 0 ? model_max : common_speculative_n_max(spec, false), n_min_);
+        init(n_seq_, (model_max >= 0 ? model_max : common_speculative_n_max(spec, false)) + n_extra, n_min_);
         model_only = model_max >= 0;
     }
 
