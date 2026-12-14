@@ -497,6 +497,8 @@ void process_shaders() {
             matmul_shaders(true, matmul_id_type, false, true, true);
         }
     }
+    string_to_spv("hc_up_pack", "hc_up_pack.comp", {});
+    string_to_spv("hc_up_gate", "hc_up_gate.comp", {});
     string_to_spv("mul_mat_vecq_id_q45_k", "mul_mat_vecq_id_q45_k.comp", {});
     string_to_spv("draft_head_pack", "draft_head_pack.comp", {});
     string_to_spv("draft_head_act", "draft_head_act.comp", {});
