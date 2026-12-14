@@ -497,6 +497,7 @@ void process_shaders() {
             matmul_shaders(true, matmul_id_type, false, true, true);
         }
     }
+    string_to_spv("mul_mat_vecq_id_q45_k", "mul_mat_vecq_id_q45_k.comp", {});
     string_to_spv("hc_down_quant", "hc_down_quant.comp", {});
     for (bool subgroup : {false, true}) {
         const std::string suffix = subgroup ? "_subgroup" : "";
