@@ -499,6 +499,7 @@ void process_shaders() {
     }
     string_to_spv("hc_up_pack", "hc_up_pack.comp", {});
     string_to_spv("hc_up_gate", "hc_up_gate.comp", {});
+    string_to_spv("mmvq_q8_0_8", "mmvq_q8_0_8.comp", {});
     string_to_spv("mul_mat_vecq_id_q45_k", "mul_mat_vecq_id_q45_k.comp", {});
     string_to_spv("draft_head_pack", "draft_head_pack.comp", {});
     string_to_spv("draft_head_act", "draft_head_act.comp", {});
