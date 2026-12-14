@@ -145,6 +145,9 @@ LLAMA_API bool llama_memory_rs_replay(const llama_memory_t mem);
 // whether the recurrent states keep rollback snapshots (rollback enabled, neither rs_replay nor the deferred commit)
 LLAMA_API bool llama_memory_rs_snapshots(const llama_memory_t mem);
 
+// whether the target can verify unequal recurrent sequences in one batch
+LLAMA_API bool llama_memory_gdn_packed(const llama_memory_t mem);
+
 // a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
 LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,
         std::vector<uint8_t> & meta, std::vector<float> & values);
