@@ -650,6 +650,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* coreml_ffn_cache  */ nullptr,
         /* audio_code_predictor_coreml_model */ nullptr,
         /* audio_code_predictor_coreml_required */ false,
+        /* audio_speaker_coreml_model */ nullptr,
     };
     return params;
 }
@@ -1045,6 +1046,13 @@ struct mtmd_context {
             sctx_params.warmup          = ctx_params.warmup;
             if (!no_alloc) {
                 sctx_params.mmproj_path = mmproj_fname;
+                const char * speaker = ctx_params.audio_speaker_coreml_model;
+                if (!speaker) {
+                    speaker = std::getenv("MTMD_QWEN3TTS_COREML_SPEAKER");
+                }
+                if (speaker) {
+                    sctx_params.audio_speaker_coreml_model = speaker;
+                }
                 const char * coreml_path = ctx_params.audio_code_predictor_coreml_model;
                 if (!coreml_path) {
                     coreml_path = std::getenv("MTMD_QWEN3TTS_COREML_MODEL");
@@ -3660,6 +3668,10 @@ int32_t mtmd_gen_audio_g2p(const mtmd_context * ctx, const char * word, char * b
     }
     memcpy(buf, out.c_str(), out.size() + 1);
     return (int32_t) out.size();
+}
+
+bool mtmd_audio_speaker_used_coreml(const mtmd_context * ctx) {
+    return ctx && ctx->ctx_a && ctx->ctx_a->speaker_used_coreml.load();
 }
 
 enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx) {
