@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 // mono pcm at rate resampled to target as torchaudio.functional.resample does, see mtmd_helper_init_opt::audio_resample_sinc
@@ -45,3 +46,11 @@ MTMD_API size_t mtmd_qwen3tts_reference_frames(const mtmd_context * ctx, const m
 MTMD_API bool mtmd_qwen3tts_encode_reference(mtmd_context * ctx, const mtmd_input_chunk * chunk,
                                              std::vector<float> & embeddings, std::vector<int32_t> & codes,
                                              const std::function<bool()> & should_abort = {});
+
+// Internal streaming interface. The worker receives owned features, never the GGML scheduler or gen state.
+using mtmd_qwen3tts_dac_fn = std::function<bool(const std::vector<float> &, std::vector<float> &,
+                                                std::vector<float> &, std::string &)>;
+MTMD_API mtmd_qwen3tts_dac_fn mtmd_qwen3tts_get_decoder(mtmd_context * ctx);
+MTMD_API bool mtmd_qwen3tts_decode_features(mtmd_context * ctx, mtmd_gen_state * state,
+                                           std::vector<int32_t> & codes, std::vector<float> & features);
+MTMD_API void mtmd_qwen3tts_set_decoder_used(mtmd_context * ctx, bool active);

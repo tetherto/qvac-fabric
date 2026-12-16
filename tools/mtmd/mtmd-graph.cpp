@@ -1278,7 +1278,8 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 // the warmup has no codes and reserves the largest batch
                 const int64_t wav_frames = gen_process != MTMD_SUBCTX_GEN_PROCESS_GEN_WAV ? 1 :
                     params->codes ? (int64_t) params->codes->size() / n_codes : ctx->model.hparams.wav_tfm_swa;
-                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, temp, wav_frames, compute_meta);
+                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, temp, wav_frames,
+                                                                  params && params->split_dac, compute_meta);
             } break;
         case PROJECTOR_TYPE_SOPRANO:
             {
