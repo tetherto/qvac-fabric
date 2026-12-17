@@ -134,6 +134,10 @@ if (GGML_VULKAN_RUN_TESTS)
     target_link_libraries(ggml-vulkan PRIVATE ggml-cpu)
 endif()
 
+if (GGML_VULKAN_TEST_HOOKS)
+    target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_TEST_HOOKS)
+endif()
+
 # Set up toolchain for host compilation whether cross-compiling or not
 if (CMAKE_CROSSCOMPILING)
     if (GGML_VULKAN_SHADERS_GEN_TOOLCHAIN)
