@@ -27497,7 +27497,7 @@ static constexpr int64_t ssm_conv_direct_min_tokens = 8;
 static bool ggml_vk_ssm_conv_direct_reject(const char * why, int node) {
     static const bool dbg = getenv("GGML_VK_FUSION_DEBUG") != nullptr;
     if (dbg) {
-        fprintf(stderr, "ggml_vulkan: direct ssm conv not matched at node %d: %s\n", node, why);
+        GGML_LOG_DEBUG("ggml_vulkan: direct ssm conv not matched at node %d: %s\n", node, why);
     }
     return false;
 }
@@ -28031,8 +28031,11 @@ static bool ggml_vk_gdn_l2_packed(ggml_backend_vk_context * ctx, const ggml_cgra
                     [](uint8_t b) { return b != 0; })) {
         return false;
     }
+    if (!ggml_vk_rms_norm_small_ok(ctx, g->nodes[i + L2_Q_VIEW], g->nodes[i + L2_Q_SCALE])) {
+        return false;
+    }
     const char * sw = getenv("GGML_VK_FUSE_GDN_L2");
-    if ((sw && strcmp(sw, "0") == 0) || !ggml_vk_rms_norm_small_ok(ctx, g->nodes[i + L2_Q_VIEW], g->nodes[i + L2_Q_SCALE])) {
+    if (sw && strcmp(sw, "0") == 0) {
         return false;
     }
     for (int gi = i + L2_K_SCALE + 1; gi < g->n_nodes; ++gi) {
