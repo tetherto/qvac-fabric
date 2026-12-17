@@ -3,6 +3,7 @@
 #include "ggml-vulkan-q8-wmma.h"
 #include "ggml-vulkan-mmid-routed.h"
 #include "ggml-vulkan-cover-check.h"
+#include "ggml-vulkan-host-memory.h"
 #include "ggml-vulkan-irq-keeper.h"
 
 #define GGML_COMMON_DECL_CPP
@@ -7608,8 +7609,6 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->architecture = get_device_architecture(device->physical_device);
 
-        const char* GGML_VK_PREFER_HOST_MEMORY = getenv("GGML_VK_PREFER_HOST_MEMORY");
-        device->prefer_host_memory = GGML_VK_PREFER_HOST_MEMORY != nullptr;
 
         const char* GGML_VK_DISABLE_GRAPH_OPTIMIZE = getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
         device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
@@ -7835,6 +7834,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->tiling_threshold = descriptor_buffer_props.descriptorBufferAddressSpaceSize;
         }
         device->uma = device->properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+        device->prefer_host_memory = ggml_vk_prefer_host_memory_wanted(getenv("GGML_VK_PREFER_HOST_MEMORY"), ggml_vk_is_gfx1151(device) && device->uma);
         device->rebar = ggml_vk_has_rebar(device->physical_device);
         if (sm_builtins) {
             device->shader_core_count = sm_props.shaderSMCount;
