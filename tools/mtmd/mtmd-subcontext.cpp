@@ -3717,6 +3717,24 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // for audio gen models
     //
 
+    if (params->alignment) {
+        const auto * ctc = ggml_graph_get_tensor(gf, "alignment_ctc");
+        const auto * boundaries = ggml_graph_get_tensor(gf, "alignment_boundaries");
+        if (!ctc || !boundaries || ctc->type != GGML_TYPE_F32 ||
+                boundaries->type != GGML_TYPE_F32 || boundaries->ne[0] != 2 ||
+                !ggml_is_contiguous(ctc) || !ggml_is_contiguous(boundaries)) {
+            return false;
+        }
+        auto & output = *params->alignment;
+        output.ctc_classes = ctc->ne[0];
+        output.ctc_frames = ctc->ne[1];
+        output.mel_frames = boundaries->ne[1];
+        output.ctc.resize(ggml_nelements(ctc));
+        output.boundaries.resize(ggml_nelements(boundaries));
+        ggml_backend_tensor_get(ctc, output.ctc.data(), 0, ggml_nbytes(ctc));
+        ggml_backend_tensor_get(boundaries, output.boundaries.data(), 0, ggml_nbytes(boundaries));
+    }
+
     // reference clip codes, one out_ref_code_<g> tensor per codebook, read back frame-major (the layout of GEN_WAV's input)
     auto read_ref_codes = [&gf](std::vector<int32_t> & out) -> size_t {
         std::vector<std::vector<int32_t>> groups;
