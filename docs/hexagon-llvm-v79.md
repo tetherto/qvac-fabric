@@ -135,14 +135,20 @@ elementwise math and conversions. In `htp/flash-attn-ops.c`, the v79 LLVM
 path keeps the HVX softmax exponential out of line to avoid incorrect
 results when inlined.
 
+| Source in `ggml/src/ggml-hexagon/htp/` | Implementation |
+| --- | --- |
+| `gated-delta-net-ops.c` | Use identity scaling for the matrix products. Keep gate prefixes in FP32 and finish up to four tokens per 64-token chunk with the FP32 HVX recurrence to preserve the outgoing state. |
+| `ssm-scan-ops.c`, `ssm-scan-ops.h` | Use identity scaling. Store high and residual halves of C, B transpose and state transpose in VTCM. HMX accumulates both first-order correction terms before storing the two C products. |
+
 ### Recurrent operators
 
-The original FP16 HMX paths for Gated Delta Net and SSM Scan exceeded
-the CPU comparison limits on v79. In the LLVM build,
-`ggml-hexagon.cpp` caps `GGML_HEXAGON_GDN_SELECT` and
-`GGML_HEXAGON_SSM_SELECT` at 1. This keeps both operations on HVX even
-when HMX is enabled for other operations. A value of 0 still disables
-offload. The Qualcomm SDK build retains its existing selection policy.
+The HMX paths use FP16 identity scaling.
+Gated Delta Net keeps nearby gate prefixes distinct before subtraction
+and finishes the final state updates in FP32. SSM Scan keeps the error
+from rounding each operand to FP16 and adds the two first-order products
+before rounding the result. The additional tiles count toward the VTCM
+limit. These precision changes apply to the shared kernels, including
+the SDK build. The LLVM host allows HMX again for eligible shapes.
 
 ### Device checks
 
@@ -150,7 +156,7 @@ offload. The Qualcomm SDK build retains its existing selection policy.
 recurrent state, with a separate ggml CPU graph on the phone. For each of
 the seven cases, check the verbose HTP0 dispatch before timing. With
 `GGML_HEXAGON_NHMX=1` the expected paths in order are
-`hvx-recurrent-scalar`, `hvx-prefill`, `hmx-pipe`, `hmx-pipe`, `hmx-win`, `tiled` and
+`hmx-chunked-scalar`, `hmx`, `hmx-pipe`, `hmx-pipe`, `hmx-win`, `tiled` and
 `hmx`. With HMX disabled, direct Conv2D is unavailable. The HVX graph
 uses im2col, matmul and layout conversion for the same convolution and
 is checked against direct CPU Conv2D. Both graph timings include dispatch
