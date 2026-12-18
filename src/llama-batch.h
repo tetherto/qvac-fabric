@@ -95,6 +95,7 @@ struct llama_ubatch {
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;
         std::vector<int32_t>        seq_off;
+        std::vector<int32_t>        tree_parent;
 
         std::vector<llama_seq_id> seq_id_data;
     };
@@ -102,6 +103,14 @@ struct llama_ubatch {
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     // exception: the embd of a split ubatch points into its llama_batch_allocr, valid until the allocator's next split_reset()
     std::shared_ptr<data_t> data;
+
+    // tree verify (see llama_batch_ext_set_tree_parent): the ubatch index of the parent of each token, -1 for a token
+    // whose parent is the last token before the ubatch. NULL for a plain batch, whose tokens of a sequence follow each other
+    int32_t * tree_parent = nullptr; // [n_tokens]
+
+    bool is_tree() const {
+        return tree_parent != nullptr;
+    }
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -152,6 +161,7 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        int32_t      tree_parent = -2;   // see llama_batch_ext_set_tree_parent(), -2: not a tree entry
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
@@ -189,6 +199,7 @@ struct llama_batch_ext {
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);
     bool set_attn_scope(int32_t idx, int32_t scope);
+    bool set_tree_parent(int32_t idx, int32_t parent);
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -197,12 +208,17 @@ public:
     llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
+    // tree_ok: entries may have tree parents (the context verifies trees, llama_tree_verify_supported)
     bool init(
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
-            bool output_all);
+            bool output_all,
+            bool tree_ok = false);
 
     const llama_batch & get_batch() const;
+
+    // the batch has tree parents (llama_batch_ext_set_tree_parent)
+    bool is_tree() const { return !tree_parent.empty(); }
 
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
@@ -288,6 +304,7 @@ private:
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
+    std::vector<int32_t>        tree_parent;    // batch index of the parent of each entry, empty if no entry has one
 
     // embeddings of the ubatches split from the batch, kept across batches so that large rows do not page-fault fresh memory
     std::vector<float> ubatch_embd;

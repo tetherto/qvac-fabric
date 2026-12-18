@@ -11628,13 +11628,19 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+    // tree windows (ggml_ssm_conv_tree): lag columns of token i2 from src2, else the sliding window
+    const ggml_tensor * win = dst->src[2];
+
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
             // sliding window
-            const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
+            const float * s0 = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i3*(src0->nb[2]));
+            const float * s  = s0 + i2; // {d_conv, d_inner, n_s}
             const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
             float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
+
+            const int32_t * w = win ? (const int32_t *) ((const char *) win->data + i2*win->nb[1]) : nullptr;
 
             // TODO: transpose the output for smaller strides for big batches?
             // d_inner
@@ -11644,8 +11650,15 @@ static void ggml_compute_forward_ssm_conv_f32(
                 float sumf = 0.0f;
 
                 // d_conv
-                for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                if (w) {
+                    for (int i0 = 0; i0 < nc - 1; ++i0) {
+                        sumf += s0[w[i0] + i1*ncs] * c[i0 + i1*nc];
+                    }
+                    sumf += s0[ncs - n_t + i2 + i1*ncs] * c[nc - 1 + i1*nc];
+                } else {
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    }
                 }
                 x[i1] = sumf;
             }
@@ -12980,8 +12993,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // per-seq stride in floats (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
 
+    const bool tree = dst->src[6] != nullptr && dst->src[7] == nullptr;
+
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
-    const ggml_tensor * src_pk    = dst->src[6];
+    const ggml_tensor * src_pk    = tree ? nullptr : dst->src[6];
     const ggml_tensor * src_pv    = dst->src[7];
     const ggml_tensor * src_pgb   = dst->src[8];
     const ggml_tensor * src_n_rep = dst->src[9];
@@ -13006,6 +13021,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
     const float * state_in_base = (const float *)src_state->data;
+
+    const int32_t * parents = tree ? (const int32_t *) dst->src[6]->data : nullptr;
+    GGML_ASSERT(!parents || (n_seqs == 1 && n_tokens <= K));
 
   //const int64_t rq1 = nev1 / neq1;
   //const int64_t rk1 = nev1 / nek1;
@@ -13081,6 +13099,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
         for (int64_t t = 0; t < n_tokens; t++) {
+            // tree (ggml_gated_delta_net_tree): continue the state after the parent, which every token snapshots
+            if (parents && t > 0 && parents[t] != t - 1) {
+                const int32_t p = parents[t];
+                const float * src = p < 0 ? s_in :
+                    state_out_base + (n_tokens - 1 - p) * state_size_per_snap + (iv3 * H + iv1) * S_v * S_v;
+                memcpy(s_out, src, S_v * S_v * sizeof(float));
+            }
+
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);

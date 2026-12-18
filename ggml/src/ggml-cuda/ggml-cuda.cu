@@ -5728,8 +5728,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
+            // assumes d_inner % threads == 0; no tree windows (ggml_ssm_conv_tree) yet
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0 && op->src[2] == nullptr;
         }
         case GGML_OP_SSM_CONV_BACK_SX:
         case GGML_OP_SSM_CONV_BACK_C:
@@ -5838,6 +5838,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
             return true;
         case GGML_OP_GATED_DELTA_NET:
+            if (op->src[6] != nullptr && op->src[7] == nullptr) {
+                return false; // no trees (ggml_gated_delta_net_tree) yet
+            }
             return ggml_are_same_stride(op->src[0], op->src[1]);
         case GGML_OP_GATED_DELTA_NET_DEFERRED: {
 #ifdef GGML_USE_MUSA

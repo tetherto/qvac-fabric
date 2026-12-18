@@ -49,7 +49,8 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
 bool llama_batch_allocr::init(
         const llama_batch_ext & batch_inp,
         const llama_vocab & vocab,
-        bool output_all) {
+        bool output_all,
+        bool tree_ok) {
     clear();
 
     this->vocab        = &vocab;
@@ -276,6 +277,20 @@ bool llama_batch_allocr::init(
 
     // kept empty if no entry has one
     for (int32_t i = 0; i < n_tok; ++i) {
+        if (batch_inp.tokens[i].tree_parent != -2) {
+            if (!tree_ok) {
+                LLAMA_LOG_ERROR("%s: entry %d has a tree parent, but the model or its memory does not verify trees "
+                        "(llama_tree_verify_supported)\n", __func__, i);
+                return false;
+            }
+            tree_parent.resize(n_tok, -1);
+            const int32_t p = batch_inp.tokens[i].tree_parent;
+            if (p >= i) {
+                LLAMA_LOG_ERROR("%s: the tree parent %d of entry %d does not come before it\n", __func__, p, i);
+                return false;
+            }
+            tree_parent[i] = p;
+        }
         const auto & tok = batch_inp.tokens[i];
         if (tok.span != 0) {
             span.resize(n_tok, 0);
@@ -289,6 +304,29 @@ bool llama_batch_allocr::init(
         if (tok.attn_scope != 0) {
             attn_scope.resize(n_tok, 0);
             attn_scope[i] = tok.attn_scope;
+        }
+    }
+
+    // a tree is one sequence, verified in one ubatch (llama_context::decode checks the size): every entry has a parent
+    // (-1 for a root, which follows the last token of the sequence), the entries share one sequence, the roots share a
+    // position and a child is one position after its parent
+    if (!tree_parent.empty()) {
+        for (int32_t i = 0; i < n_tok; ++i) {
+            if (batch_inp.tokens[i].tree_parent == -2) {
+                LLAMA_LOG_ERROR("%s: entry %d has no tree parent, but other entries do: a tree batch holds only the tree\n", __func__, i);
+                return false;
+            }
+            if (n_seq_id[i] != 1 || seq_id[i][0] != seq_id[0][0]) {
+                LLAMA_LOG_ERROR("%s: entry %d of a tree batch is not of the one sequence %d of the tree\n", __func__, i, seq_id[0][0]);
+                return false;
+            }
+            const int32_t   p    = tree_parent[i];
+            const llama_pos want = p >= 0 ? pos[p] + 1 : pos[0];
+            if (pos[i] != want) {
+                LLAMA_LOG_ERROR("%s: entry %d of a tree batch has position %d, expected %d (%s)\n", __func__, i, pos[i], want,
+                        p >= 0 ? "its parent's + 1" : "the roots share the position of entry 0");
+                return false;
+            }
         }
     }
 
@@ -793,6 +831,42 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    // with n_keep_tail (speculative rollback), sequences of different lengths would expand to the shortest one and
+    // leave the others a remainder shorter than the tail, which the rule below then emits one sequence per ubatch
+    // (a verify step where one draft is cut short ran as one ubatch per sequence). take the sequences of the most
+    // common remaining length together instead and leave the others to the next ubatches
+    if (n_keep_tail > 0 && !sequential && n_seqs > 1) {
+        std::vector<uint32_t> n_rem(n_seqs);
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            n_rem[s] = (uint32_t) seq_set_map[cur_seq_set[s]].size() - cur_idx[s];
+        }
+
+        // the most common length, the first sequence's on a tie
+        uint32_t len_best = n_rem[0];
+        uint32_t cnt_best = 0;
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            const uint32_t cnt = (uint32_t) std::count(n_rem.begin(), n_rem.end(), n_rem[s]);
+            if (cnt > cnt_best) {
+                cnt_best = cnt;
+                len_best = n_rem[s];
+            }
+        }
+
+        if (cnt_best < n_seqs) {
+            uint32_t n_keep = 0;
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                if (n_rem[s] == len_best) {
+                    cur_seq_set[n_keep] = cur_seq_set[s];
+                    cur_idx    [n_keep] = cur_idx[s];
+                    n_keep++;
+                }
+            }
+            n_seqs = n_keep;
+            cur_seq_set.resize(n_seqs);
+            cur_idx.resize(n_seqs);
+        }
+    }
+
     // the list of batch indices for each sequence set
     // at the end we will concat these to get the final ubatch
     std::vector<idx_vec_t> idxs_per_seq(n_seqs);
@@ -1037,6 +1111,7 @@ void llama_batch_allocr::clear() {
     n_spans = 0;
     span_type   .clear();
     attn_scope  .clear();
+    tree_parent .clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -1101,6 +1176,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->span      .resize(span.empty() ? 0 : n_tokens);
     udata->span_type .resize(span.empty() ? 0 : n_tokens);
     udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
+    udata->tree_parent.resize(tree_parent.empty() ? 0 : n_tokens);
 
     udata->batch_idxs = idxs;
 
@@ -1158,6 +1234,20 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->attn_scope[i] = attn_scope[idxs[i]];
         }
 
+        if (!tree_parent.empty()) {
+            // the parent's index in this ubatch, -1 for a root
+            const int32_t p = tree_parent[idxs[i]];
+            int32_t local = -1;
+            for (size_t j = 0; p >= 0 && j < i; ++j) {
+                if (idxs[j] == p) {
+                    local = (int32_t) j;
+                    break;
+                }
+            }
+            GGML_ASSERT((p < 0 || local >= 0) && "a tree batch was split across ubatches (llama_context::decode keeps it in one)");
+            udata->tree_parent[i] = local;
+        }
+
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
 
@@ -1206,7 +1296,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.seq_off      =*/ seq_lens ? udata->seq_off.data() : nullptr,
-        /*.data         =*/ std::move(udata),
+        /*.data         =*/ udata,
+        /*.tree_parent  =*/ udata->tree_parent.empty() ? nullptr : udata->tree_parent.data(),
     };
 
     if (debug > 0) {
@@ -1603,6 +1694,14 @@ bool llama_batch_ext::set_output(int32_t idx, bool output_last) {
     return true;
 }
 
+bool llama_batch_ext::set_tree_parent(int32_t idx, int32_t parent) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || parent < -1 || parent >= idx) {
+        return false;
+    }
+    tokens[idx].tree_parent = parent;
+    return true;
+}
+
 bool llama_batch_ext::set_span(int32_t idx, int32_t span) {
     if (idx < 0 || idx >= (int32_t) tokens.size() || span < 0) {
         return false;
@@ -1716,6 +1815,10 @@ bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, l
 
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
     return batch->set_attn_scope(idx, scope);
+}
+
+bool llama_batch_ext_set_tree_parent(llama_batch_ext * batch, int32_t idx, int32_t parent) {
+    return batch->set_tree_parent(idx, parent);
 }
 
 // llama_batch_compat

@@ -445,6 +445,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        a) {
     GGML_ASSERT(dt == nullptr || inp->rec_idx != nullptr);
 
+    GGML_ASSERT(!ubatch.is_tree() && "tree verify needs rollback snapshots, not the deferred commit or rs_replay");
+
     if (inp->rec_idx) {
         const auto * mctx_cur   = inp->mctx;
         const auto   kv_head    = mctx_cur->get_head();

@@ -2991,6 +2991,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                 return {false, "GATED_DELTA_NET replay requires the dynamic stateless GPU cache-bank translation"};
             }
         }
+        if (op->src[6] != nullptr && op->src[7] == nullptr) {
+            return {false, "GATED_DELTA_NET trees (ggml_gated_delta_net_tree) are not supported"};
+        }
         break;
     }
     case GGML_OP_SSM_SCAN: {
