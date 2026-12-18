@@ -144,10 +144,11 @@ namespace DFlowNative {
             const bool guided    = std::abs(scale - 1.f) > 1e-6f;
             {
                 const auto rotations = position_matrices(width, height, length);
-                const size_t total = tokens + length, padded = (total + 31) / 32 * 32;
-                std::vector<ggml_fp16_t> register_mask(guided ? total * padded : 0, ggml_fp32_to_fp16(0.f));
+                const size_t total = tokens + length;
+                const size_t rows  = sd_backend_is(backend, "MTL") ? 1 : (total + 31) / 32 * 32;
+                std::vector<ggml_fp16_t> register_mask(guided ? total * rows : 0, ggml_fp32_to_fp16(0.f));
                 if (guided)
-                    for (size_t q = 0; q < padded; ++q)
+                    for (size_t q = 0; q < rows; ++q)
                         for (size_t k = total - register_tokens; k < total; ++k)
                             register_mask[q * total + k] = ggml_fp32_to_fp16(register_bias);
                 denoiser.set_conditioning(conditioning, rotations, register_mask);

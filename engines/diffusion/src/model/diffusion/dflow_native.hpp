@@ -67,13 +67,14 @@ namespace DFlowNative {
             const int64_t total = rotations.size() / (64 * 4), padded = (total + 31) / 32 * 32;
             image_tokens_ = total - length;
             require(image_tokens_ > 0 && image_tokens_ <= max_image_tokens, "invalid image token count");
-            require(mask.empty() || mask.size() == size_t(total * padded), "invalid register mask");
+            const int64_t rows = mask.size() == size_t(total) ? 1 : padded;
+            require(mask.empty() || mask.size() == size_t(total * rows), "invalid register mask");
             input_context_ = ggml_init({ggml_tensor_overhead() * 3, nullptr, true});
             require(input_context_, "conditioning context allocation failed");
             text_      = ggml_new_tensor_2d(input_context_, GGML_TYPE_F32, model_width, length);
             rotations_ = ggml_new_tensor_4d(input_context_, GGML_TYPE_F32, 2, 2, 64, total);
             if (!mask.empty())
-                mask_ = ggml_new_tensor_2d(input_context_, GGML_TYPE_F16, total, padded);
+                mask_ = ggml_new_tensor_2d(input_context_, GGML_TYPE_F16, total, rows);
             input_buffer_ = ggml_backend_alloc_ctx_tensors(input_context_, weights_.backend);
             require(input_buffer_, "conditioning buffer allocation failed");
             ggml_backend_tensor_set(text_, text.data(), 0, ggml_nbytes(text_));
@@ -96,8 +97,13 @@ namespace DFlowNative {
             auto c    = graph.c;
             auto x    = graph.input({latent_channels, image_tokens_}, latent.data());
             auto t    = graph.input({256, 1}, features.data());
+            auto mask = register_mask ? mask_ : nullptr;
+            if (mask && mask->ne[1] == 1) {
+                const int64_t padded = (mask->ne[0] + 31) / 32 * 32;
+                mask = ggml_repeat_4d(c, mask, mask->ne[0], padded, 1, 1);
+            }
             auto out  = model_->forward(c, x, text_, t, rotations_, drop ? DFlow::Path::Drop : DFlow::Path::Full,
-                                        query_scale, nullptr, register_mask ? mask_ : nullptr);
+                                        query_scale, nullptr, mask);
             return graph.compute(weights_.backend, out);
         }
     };
