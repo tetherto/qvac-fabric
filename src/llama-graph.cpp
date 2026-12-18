@@ -4447,7 +4447,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->s_copy_base_main  = ggml_view_1d(ctx0, inp->s_copy_base, n_seqs, 0);
         inp->s_copy_base_extra = ggml_view_1d(ctx0, inp->s_copy_base, n_rs - n_seqs, n_seqs * inp->s_copy_base->nb[0]);
 
-        inp->rec_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 3, n_seqs);
+        // {pending, read_row, write_row} per seq, with tree verify on the replay also the path and the parents
+        inp->rec_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, mctx_cur->get_gdn_n_idx(), n_seqs);
         ggml_set_input(inp->rec_idx);
     }
 
@@ -4572,8 +4573,9 @@ ggml_tensor * llm_graph_context::build_rs(
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
 
-    // the snapshot rows of s_copy and s_snap_dst address the planes of the cache states
-    GGML_ASSERT(!inp->s_snap_dst || s->ne[1] == (int64_t) kv_state->get_size() * kv_state->get_n_planes());
+    // the snapshot rows of s_copy and s_snap_dst address the planes of the cache states. with the deferred gdn commit the
+    // gdn states have one plane while the PLE conv history (qwen4exp) keeps its rollback planes
+    GGML_ASSERT(!inp->s_snap_dst || s->ne[1] == (int64_t) kv_state->get_size() * kv_state->get_n_snap_planes());
 
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),

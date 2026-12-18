@@ -657,7 +657,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_RMS_NORM_BACK:
-        case GGML_OP_SSM_CONV:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:
@@ -669,6 +668,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
+        case GGML_OP_SSM_CONV:
+            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && (!op->src[2] || op->src[2]->type == GGML_TYPE_I32);
         case GGML_OP_GATED_DELTA_NET_DEFERRED:
             return ggml_backend_dev_supports_inplace_src(dev, op->src[6]);
         case GGML_OP_GDN_CONV_DEFERRED:
