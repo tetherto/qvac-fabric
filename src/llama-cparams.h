@@ -7,6 +7,16 @@
 
 #define LLAMA_MAX_SEQ 256
 
+// qwen4exp's QSA row lists without fused_kv_rows_grp (Metal): a ubatch of at most LLAMA_QSA_LISTS_SEQ_TOKENS tokens a
+// sequence and LLAMA_QSA_LISTS_MAX_TOKENS in all (decode, drafts, verify blocks) gives each token its own list, the
+// others take the dense mask. the two are graphs of different topologies, which the compute buffers plan per kind
+#define LLAMA_QSA_LISTS_SEQ_TOKENS 8
+#define LLAMA_QSA_LISTS_MAX_TOKENS 64
+
+static inline bool llama_qsa_lists_shape(uint32_t n_tokens, uint32_t n_seqs_unq) {
+    return n_tokens <= LLAMA_QSA_LISTS_SEQ_TOKENS*n_seqs_unq && n_tokens <= LLAMA_QSA_LISTS_MAX_TOKENS;
+}
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -52,6 +62,10 @@ struct llama_cparams {
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
+    bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of 8 tokens for prompt-size ubatches, else
+                             // those take the dense mask (Metal: its vec kernel is compute-bound at 8 queries a list)
+    int8_t qsa_lists_reserve; // -1, else a graph reserve forces the kind of the lists (1) or of the dense mask (0)
+                              // whatever its shape (see llama_qsa_lists_shape, llama_context::graph_reserve)
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;
