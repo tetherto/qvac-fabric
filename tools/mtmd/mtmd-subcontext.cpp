@@ -115,6 +115,9 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
     sched = create_scheduler(max_nodes);
+    if (!sched) {
+        throw std::runtime_error("failed to create the scheduler (out of host memory)");
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
         if (!backend_ids_changed && !graph_size_changed) {
             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;

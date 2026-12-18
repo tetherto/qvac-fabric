@@ -3873,6 +3873,7 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GDN_CONV_DEFERRED:
         case GGML_OP_ROPE_FLUX:
         case GGML_OP_FARTHEST_POINT_SAMPLE:
+        case GGML_OP_SPEC_ACCEPT:
         // no CUDA, HIP or SYCL kernel
         case GGML_OP_AFFINE_PRELU:
         case GGML_OP_BIAS_GELU:
