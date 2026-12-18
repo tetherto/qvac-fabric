@@ -31,7 +31,10 @@ namespace DFlowNative {
         return false;
     }
     Pipeline::Pipeline(const sd_ctx_params_t& p)
-        : model_path_(denoiser_path(p)), encoder_path_(text(p.llm_path)), vae_path_(text(p.vae_path)) {
+        : model_path_(denoiser_path(p)), encoder_path_(text(p.llm_path)), vae_path_(text(p.vae_path)), coreml_path_(text(p.coreml_diffusion_path)) {
+#ifndef SD_USE_COREML
+        require(coreml_path_.empty(), "Core ML prefix models require an SD_COREML build");
+#endif
         TokenizerConfig tokenizer(p.tokenizer);
         tokenizer_path_ = tokenizer.path(TokenizerConfig::MAIN);
         tokenizer.validate_usage();
@@ -153,6 +156,11 @@ namespace DFlowNative {
                             register_mask[q * total + k] = ggml_fp32_to_fp16(register_bias);
                 denoiser.set_conditioning(conditioning, rotations, register_mask);
             }
+#ifdef SD_USE_COREML
+            if (!coreml_path_.empty())
+                denoiser.enable_coreml(coreml_path_, tokens + length);
+#endif
+
             const int register_stop      = int(std::floor(register_window * double(s.sample_steps - 1) + .5));
             const float main_query_scale = query_scale(p.width, p.height);
             pretty_progress(0, s.sample_steps, 0.f);

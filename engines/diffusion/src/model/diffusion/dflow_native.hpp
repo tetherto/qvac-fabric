@@ -2,6 +2,9 @@
 #define __SD_MODEL_DIFFUSION_DFLOW_NATIVE_HPP__
 #include "model/common/dflow_native.hpp"
 #include "model/diffusion/dflow.hpp"
+#ifdef SD_USE_COREML
+#include "dflow_coreml.h"
+#endif
 
 namespace DFlowNative {
     inline std::vector<float> position_matrices(int width, int height, int text_length) {
@@ -36,6 +39,9 @@ namespace DFlowNative {
         ggml_backend_buffer_t input_buffer_ = nullptr;
         ggml_tensor *text_ = nullptr, *rotations_ = nullptr, *mask_ = nullptr;
         int64_t image_tokens_ = 0;
+#ifdef SD_USE_COREML
+        std::shared_ptr<CoreMLPrefix> prefix_;
+#endif
 
     public:
         Denoiser(ggml_backend_t backend, const std::string& path) : weights_(backend) {
@@ -50,6 +56,11 @@ namespace DFlowNative {
             if (input_context_)
                 ggml_free(input_context_);
         }
+#ifdef SD_USE_COREML
+        void enable_coreml(const std::string& path, int64_t tokens) {
+            prefix_ = load_prefix(path, weights_.backend, tokens);
+        }
+#endif
         std::vector<float> prepare(const std::vector<float>& text) {
             require(text.size() % model_width == 0 && !text.empty() && text.size() / model_width < rotary_text_limit, "invalid conditioning dimensions");
             const int64_t length = text.size() / model_width;
@@ -102,9 +113,17 @@ namespace DFlowNative {
                 const int64_t padded = (mask->ne[0] + mask_row_alignment - 1) / mask_row_alignment * mask_row_alignment;
                 mask = ggml_repeat_4d(c, mask, mask->ne[0], padded, 1, 1);
             }
-            auto out  = model_->forward(c, x, text_, t, rotations_, drop ? DFlow::Path::Drop : DFlow::Path::Full,
-                                        query_scale, nullptr, mask);
-            return graph.compute(weights_.backend, out);
+            const auto path = drop ? DFlow::Path::Drop : DFlow::Path::Full;
+#ifdef SD_USE_COREML
+            if (prefix_) {
+                std::vector<ggml_tensor*> mlps;
+                auto out = model_->forward(c, x, text_, t, rotations_, path, query_scale, nullptr, mask, &mlps);
+                return graph.compute(weights_.backend, out, [&](ggml_cgraph* g) {
+                    compute_prefix(*prefix_, weights_.backend, g, mlps);
+                });
+            }
+#endif
+            return graph.compute(weights_.backend, model_->forward(c, x, text_, t, rotations_, path, query_scale, nullptr, mask));
         }
     };
 }

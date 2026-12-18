@@ -259,6 +259,7 @@ if(SD_COREML)
     endif()
     enable_language(OBJC OBJCXX)
     list(APPEND SD_LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/flux_coreml.mm"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/src/dflow_coreml.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_unet.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_image_decoder.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_image_coreml.mm"
@@ -401,6 +402,8 @@ if(SD_COREML)
     target_compile_definitions(${SD_LIB} PRIVATE SD_USE_COREML)
     set_source_files_properties(src/flux_coreml.mm src/coreml_unet.mm src/coreml_image_decoder.mm src/qwen_image_coreml.mm src/coreml_te.mm src/coreml_fit.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(${SD_LIB} PRIVATE "-framework CoreML" "-framework Foundation" "-framework Accelerate")
+
+    set_source_files_properties(src/dflow_coreml.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 endif()
 
 # GGML's logical-buffer capacity query is append-only, but this branch also
