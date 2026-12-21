@@ -16,7 +16,7 @@ void llama_cross::allocate_cohere_kv(const llama_model & model, uint32_t frames)
     }
     const auto reg = ggml_backend_dev_backend_reg(device);
     const std::string_view backend = reg ? ggml_backend_reg_name(reg) : "";
-    if (backend != "CUDA" && backend != "Vulkan") {
+    if (backend != "CUDA" && backend != "Vulkan" && backend != "MTL") {
         return;
     }
 
