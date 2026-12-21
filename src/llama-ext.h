@@ -114,6 +114,9 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// whether n_gpu_layers places every repeating layer and the output layer on the model's devices
+LLAMA_API bool llama_model_all_layers_on_devices(const struct llama_model * model);
+
 // The weight ranges a load that maps the model file wraps in buffers of this type, one buffer per range,
 // as a load with no_alloc records them: it maps nothing itself. Weights such a load holds on the CPU are
 // recorded under the CPU's buffer type, whatever host buffer type the no_alloc load gave them.
