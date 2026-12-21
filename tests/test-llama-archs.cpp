@@ -4241,7 +4241,8 @@ static void check_cohere_encode_retry(llama_context * ctx, llama_batch_ext * bat
 }
 #endif
 
-static void check_cross_attention_reuse(llm_arch arch, ggml_backend_dev_t device = nullptr) {
+static void check_cross_attention_reuse(llm_arch arch, ggml_backend_dev_t device = nullptr,
+                                        llama_flash_attn_type flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO) {
     init_normal_pool(42, 0.1f);
     auto metadata = get_gguf_ctx(arch, false);
     std::vector<ggml_backend_dev_t> devices;
@@ -4254,6 +4255,7 @@ static void check_cross_attention_reuse(llm_arch arch, ggml_backend_dev_t device
     const auto decode = [&](bool reuse, bool retry = false) {
         set_env_var("LLAMA_GRAPH_REUSE_DISABLE", reuse ? "0" : "1");
         auto params = llama_context_default_params();
+        params.flash_attn_type = flash_attn;
         params.n_threads = params.n_threads_batch = 2;
         params.no_perf = false;
         if (device && !reuse) {
@@ -4669,6 +4671,9 @@ int main(int argc, char ** argv) {
         for (const char * name : {"CUDA0", "Vulkan0", "MTL0"}) {
             if (auto device = ggml_backend_dev_by_name(name)) {
                 check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2, device);
+                if (strcmp(name, "MTL0") == 0) {
+                    check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2, device, LLAMA_FLASH_ATTN_TYPE_DISABLED);
+                }
             }
         }
         return 0;
