@@ -35,13 +35,28 @@
 #include <TargetConditionals.h>
 #endif
 
-// iOS, iPadOS, tvOS, watchOS and visionOS (not macOS, Mac Catalyst included)
-static bool llama_mobile_apple_target() {
-#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
+// Android, iOS, iPadOS, tvOS, watchOS and visionOS (not macOS, Mac Catalyst included)
+static bool llama_mobile_target() {
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST)
     return true;
 #else
     return false;
 #endif
+}
+
+static bool llama_has_graph_cache_layer(const llama_model & model) {
+    for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            continue;
+        }
+        const char * name = ggml_backend_reg_name(reg);
+        if (strcmp(name, "MTL") == 0 || strcmp(name, "Vulkan") == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 //
@@ -498,17 +513,12 @@ llama_context::llama_context(
         if (LLAMA_GRAPH_CACHE_TOKENS) {
             graph_cache_tokens = (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE_TOKENS));
         } else {
-            // on by default with Metal layers on macOS, where it was measured: tree drafts and --spec-draft-n-auto change the
-            // verify size from step to step, and each change rebuilt the graph (2.3-2.9 ms for Qwen4-35B-A3B on an M5 Ultra)
-            // not on iOS and the other mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's
-            // node budget, which there can exhaust the memory of the process
-            for (int32_t il = 0; il < (int32_t) model.hparams.n_layer() && !llama_mobile_apple_target(); ++il) {
-                ggml_backend_dev_t dev = model.dev_layer(il);
-                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
-                    graph_cache_tokens = graph_cache_tokens_metal;
-                    break;
-                }
+            // on by default on desktops with layers on a backend where it was measured: drafts change the verify size from step
+            // to step, and each change rebuilt the graph
+            // not on mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's node budget, which
+            // there can exhaust the memory of the process
+            if (!llama_mobile_target() && llama_has_graph_cache_layer(model)) {
+                graph_cache_tokens = graph_cache_tokens_default;
             }
         }
         if (LLAMA_GRAPH_CACHE_N) {

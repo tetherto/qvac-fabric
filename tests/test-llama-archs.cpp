@@ -1749,7 +1749,7 @@ static int test_qsa_dense_eval_cb(size_t seed, float stdev) {
     auto gguf_sparse = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     gguf_set_val_u32(gguf_sparse.get(), "qwen4exp.attention.indexer.top_k", 8);
 
-    // the graph cache (on by default with Metal layers), whose schedulers alone take dense steps
+    // the graph cache (on by default with Metal or Vulkan layers), whose schedulers alone take dense steps
     const char * prev = getenv("LLAMA_GRAPH_CACHE_TOKENS");
     const std::string prev_value = prev ? prev : "";
     set_env_var("LLAMA_GRAPH_CACHE_TOKENS", "64");

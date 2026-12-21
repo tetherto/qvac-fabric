@@ -647,7 +647,7 @@ private:
     // which shares the compute buffers of the main one (one graph of the context runs at a time), so ubatches of
     // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
     // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
-    // Metal layers, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    // Metal or Vulkan layers on desktops, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
     // the shape that selects an entry; its graph is reused only if res->can_reuse() agrees
     struct graph_cache_key {
         uint32_t n_tokens   = 0;
@@ -663,11 +663,11 @@ private:
         }
     };
 
-    // defaults: with Metal layers, ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
+    // defaults: ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
     // sizes n-auto picks there), 16 shapes (the decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near
     // a round's end)
-    static constexpr uint32_t graph_cache_tokens_metal = 64;
-    static constexpr uint32_t graph_cache_n_default    = 16;
+    static constexpr uint32_t graph_cache_tokens_default = 64;
+    static constexpr uint32_t graph_cache_n_default      = 16;
 
     struct graph_cache_entry {
         graph_cache_key        key;
