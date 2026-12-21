@@ -260,6 +260,18 @@ static uint32_t fa_scan_active_blocks(
     return n_active;
 }
 
+// LLVM 24 on v79 gives incorrect softmax weights when this qfloat
+// polynomial is inlined into the HVX attention loop. Keep the FP16
+// argument and result at a function boundary on that target.
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+static __attribute__((noinline))
+#else
+static inline
+#endif
+HVX_Vector hvx_fa_exp2_f16(HVX_Vector x) {
+    return hvx_vec_exp2_f16(x);
+}
+
 static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_fa_context * factx = (struct htp_fa_context *) data;
     const struct htp_ops_context * octx = factx->octx;
@@ -545,7 +557,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
 
                     HVX_Vector diff_f16   = hvx_vec_f32_to_f16(diff_vec, diff_vec);
                     HVX_Vector diff_base2 = hvx_vec_mul_f16_f16(diff_f16, v_log2e);
-                    HVX_Vector ms_f16     = hvx_vec_exp2_f16(diff_base2);
+                    HVX_Vector ms_f16     = hvx_fa_exp2_f16(diff_base2);
                     HVX_Vector ms_vec     = Q6_V_lo_W(hvx_vec_f16_to_f32(ms_f16));
 
                     M_vec[g] = M_new_vec;
@@ -554,7 +566,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                     HVX_Vector v_s_minus_m = Q6_Vqf16_vsub_VhfVhf(scores_f16, v_m_vec_f16);
                     HVX_Vector v_s_minus_m_base2 = hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m), v_log2e);
 
-                    HVX_Vector P = hvx_vec_exp2_f16(v_s_minus_m_base2);
+                    HVX_Vector P = hvx_fa_exp2_f16(v_s_minus_m_base2);
                     P = Q6_V_vmux_QVV(q_tail_keep, P, Q6_V_vzero());
 
                     HVX_VectorPair P_pair = hvx_vec_f16_to_f32(P);
@@ -1212,6 +1224,16 @@ typedef struct {
     struct fastdiv_values     thread_div;
 } fa_softmax_args_t;
 
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+// Keep the HMX softmax accumulator in qfloat through the five reduction
+// stages. Only the rotated operand passes through IEEE single precision.
+// Rounding the running sum at each step can change the stored half.
+static inline HVX_Vector fa_rowsum_v79(HVX_Vector sum) {
+    sum = Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_reduce_sum_qf32(sum), Q6_V_vzero());
+    return hvx_dup_qf32_to_f16_v79(sum);
+}
+#endif
+
 static inline void fa_softmax_impl(
     const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
     const bool has_mask,
@@ -1531,12 +1553,16 @@ static inline void fa_softmax_impl(
                 v_p_rowsum1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p1), Q6_V_hi_W(vp_p1)));
             }
 
-            HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
-            HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
             {
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+                HVX_Vector rv0_v = fa_rowsum_v79(v_p_rowsum0);
+                HVX_Vector rv1_v = fa_rowsum_v79(v_p_rowsum1);
+#else
+                HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
+                HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
                 HVX_Vector rv0_v = hvx_vec_f32_to_f16(rowsum0_sf, rowsum0_sf);
                 HVX_Vector rv1_v = hvx_vec_f32_to_f16(rowsum1_sf, rowsum1_sf);
-
+#endif
                 HVX_VectorPred p_start = Q6_Q_vsetq_R(r_vec_off * 2);
                 HVX_VectorPred p_mid   = Q6_Q_vsetq_R((r_vec_off + 1) * 2);
                 HVX_VectorPred p_end   = Q6_Q_vsetq2_R((r_vec_off + 2) * 2);
@@ -2204,7 +2230,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     }
 
     // ======== Initialize HMX output scales ========
-    hmx_init_column_scales(factx.vtcm_hmx_scales_id, Q6_V_vsplat_R(0x3c00)); // 1.0
+    hmx_init_identity_scales(factx.vtcm_hmx_scales_id);
     {
         union { __fp16 f; uint16_t u; } sc = { .f = factx.scale };
         hmx_init_column_scales(factx.vtcm_hmx_scales_qk, Q6_V_vsplat_R(sc.u));
