@@ -67,6 +67,7 @@ struct ggml_cuda_device_info {
         int     nsm;                            // number of streaming multiprocessors
         size_t  smpb;                           // max. shared memory per block
         size_t  smpbo;                          // max. shared memory per block (with opt-in)
+        size_t  l2_cache_size;                  // L2 cache size in bytes
         bool    integrated;                     // Device is integrated as opposed to discrete
         enum ggml_backend_dev_type type;        // GPU or IGPU, from cudaDeviceProp::integrated
         bool    vmm;                            // virtual memory support
