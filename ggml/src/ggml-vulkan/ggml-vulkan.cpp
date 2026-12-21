@@ -31846,6 +31846,10 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
         ggml_vk_order_ssm_qkvz(graph, is_src_of);
     }
 
+    if (ggml_vk_moe_hc_enabled(ctx)) {
+        ggml_vk_order_shared_expert(graph, is_src_of);
+    }
+
     if (!ctx->device->disable_fusion && params && params->add_alloc_dep && ggml_vk_glu_matvec_enabled(ctx->device)) {
         ggml_vk_glu_matvec_alloc_deps(graph, params);
     }

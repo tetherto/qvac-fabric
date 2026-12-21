@@ -589,14 +589,16 @@ int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module
             "4-byte binding alignment, 1 GiB chunks; no GPU execution: %s\n",
             n_tokens, c.plain, c.post, c.moe, qualified, c.producer_veto, c.side_veto, c.up_veto,
             c.joint_veto, int(c.overlap_control), pass ? "PASS" : "FAIL");
-    // The shared expert is built after the routed MoE, so it sits between the routed ADD chain and the shared ADD: no
-    // pair matches the post-defer or shared-gate fold. The synthetic fold cases prove the fusions where the pattern exists.
+    // graph_optimize runs the shared expert before the routed MoE, so all wide pairs but one fold their attention post, and
+    // their shared gate where the device has a binding for it.
+    constexpr int folded_pairs = 38;
     bool pairs_ok = true;
     for (const int bindings : {13, 12}) {
         const auto & p = bindings == 13 ? c.bindings13 : c.bindings12;
+        const int folded_gates = bindings == 13 ? folded_pairs : 0;
         const bool ok = p.wide_pairs == 39 && p.cropped_pairs == 1 && p.gate_adjacent == 39 && p.split_add_chains == 0 &&
-                        p.defer_post == 0 && p.shared_gate == 0 && p.both == 0 && p.bare_both == 0 && p.gate_fallback == 0 &&
-                        p.q8 == 0;
+                        p.defer_post == folded_pairs && p.shared_gate == folded_gates && p.both == folded_gates &&
+                        p.bare_both == 0 && p.gate_fallback == folded_pairs - folded_gates && p.q8 == folded_pairs;
         std::fprintf(stderr, "N=%d layout=%d DEFER_POST=%d SHARED_GATE=%d joint=%d (bare=%d), declined gates=%d "
                 "Q8 G2=%d; wide pairs=%d adjacent gates=%d interrupted ADD chains=%d cropped=%d: %s\n",
                 n_tokens, bindings, p.defer_post, p.shared_gate, p.both, p.bare_both, p.gate_fallback, p.q8,
