@@ -99,7 +99,7 @@ namespace DFlowNative {
             auto t    = graph.input({256, 1}, features.data());
             auto mask = register_mask ? mask_ : nullptr;
             if (mask && mask->ne[1] == 1) {
-                const int64_t padded = (mask->ne[0] + 31) / 32 * 32;
+                const int64_t padded = (mask->ne[0] + mask_row_alignment - 1) / mask_row_alignment * mask_row_alignment;
                 mask = ggml_repeat_4d(c, mask, mask->ne[0], padded, 1, 1);
             }
             auto out  = model_->forward(c, x, text_, t, rotations_, drop ? DFlow::Path::Drop : DFlow::Path::Full,
