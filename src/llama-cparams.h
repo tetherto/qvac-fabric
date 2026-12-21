@@ -61,6 +61,7 @@ struct llama_cparams {
     bool auto_ftkm;
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
+    bool qsa_output_rows;   // a QSA last layer attends for the output rows only
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of kv_rows_grp_n tokens for prompt-size
                              // ubatches, else those take the dense mask (Metal's vec kernel is compute-bound there)

@@ -398,8 +398,9 @@ llama_context::llama_context(
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
-    cparams.fused_top_k_mask = true;
-    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+    cparams.fused_top_k_mask = !getenv("LLAMA_TOP_K_MASK_DISABLE");
+    cparams.auto_ftkm        = cparams.fused_top_k_mask && hparams.indexer_top_k > 0;
+    cparams.qsa_output_rows  = !getenv("LLAMA_QSA_OUTPUT_ROWS_DISABLE");
 
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
@@ -409,6 +410,13 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    // split_equal must be able to leave the latest token and its rollback history together in a later ubatch.
+    const uint32_t n_rs_seq_cap = cparams.n_ubatch > 1 ? cparams.n_ubatch - 2 : 0u;
+    if (cparams.n_rs_seq > n_rs_seq_cap) {
+        LLAMA_LOG_WARN("%s: n_rs_seq lowered from %u to %u by n_ubatch = %u; rollbacks beyond it replay\n",
+                       __func__, cparams.n_rs_seq, n_rs_seq_cap, cparams.n_ubatch);
+    }
+    cparams.n_rs_seq = std::min(cparams.n_rs_seq, n_rs_seq_cap);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -1064,7 +1072,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens = n_tokens_reserve();
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1333,6 +1341,12 @@ void llama_context::synchronize() {
     }
     sync_pending = false;
 
+    // the read event went to our synchronized backend, so the source need not wait for it on the device
+    if (layer_inp_read_pending) {
+        cparams.ctx_other->ev_layer_inp_read_recorded = false;
+        layer_inp_read_pending = false;
+    }
+
     // nothing evaluated since the last synchronization: no stats to add
     if (n_queued_tokens == 0) {
         return;
@@ -1457,7 +1471,7 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = n_tokens_reserve();
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -3659,6 +3673,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (inject_backend) {
             ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
             inject_src->ev_layer_inp_read_recorded = true;
+            layer_inp_read_pending = true;
         } else {
             synchronize();
         }
@@ -3965,7 +3980,7 @@ static void swap_output_rows(const buffer_view<T> & view, uint64_t row_size, uin
 }
 
 void llama_context::output_reorder() {
-    if (output_swaps.empty()) {
+    if (output_swaps.empty() && embd_batch_idxs.empty()) {
         return;
     }
 
@@ -4045,6 +4060,16 @@ void llama_context::output_reorder() {
 //
 // graph
 //
+
+uint32_t llama_context::n_tokens_reserve() const {
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    // a block drafter decodes at most one noise block of dflash_block_size tokens per sequence;
+    // context injections are reserved separately
+    if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other && model.hparams.dflash_block_size > 0) {
+        return llama_block_reserve_tokens(n_tokens, cparams.n_seq_max, model.hparams.dflash_block_size);
+    }
+    return n_tokens;
+}
 
 uint32_t llama_context::graph_max_nodes() const {
     // Note: inference mode would only need (1024u, 8u*n_tensors), but these values
@@ -4401,7 +4426,8 @@ ggml_cgraph * llama_context::graph_reserve(
         bool ragged, bool keep_cache) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for %subatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__,
             ragged ? "ragged " : "", n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    // a graph without outputs is only planned for inspection: the buffers are reserved for one output per sequence
+    GGML_ASSERT(n_outputs >= 1 || split_only);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -4822,7 +4848,7 @@ public:
         size_written += size;
     }
 
-    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t size) override {
+    void write_tensor(ggml_tensor *, size_t, size_t size, size_t) override {
         if (skip_tensors) {
             return;
         }
@@ -4860,13 +4886,17 @@ public:
         data_offsets.reserve(winfos.size());
 
         for (const auto & winfo : winfos) {
+            if (winfo.packed_row) {
+                get_tensor_data(winfo.tensor, base_ptr + winfo.data_offset, winfo.offset, winfo.size, winfo.packed_row);
+                continue;
+            }
             tensors.push_back(winfo.tensor);
             offsets.push_back(winfo.offset);
             sizes.push_back(winfo.size);
             data_offsets.push_back(winfo.data_offset);
         }
 
-        ggml_backend_tensor_get_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+        ggml_backend_tensor_get_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
     }
 
     void write(const void * src, size_t size) override {
@@ -4879,13 +4909,13 @@ public:
         buf_size -= size;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
 
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, packed_row});
 
         ptr += size;
         size_written += size;
@@ -4907,6 +4937,7 @@ private:
         size_t data_offset;
         size_t size;
         size_t offset;
+        size_t packed_row;
     };
     std::vector<write_info> winfos;
 };
@@ -4930,13 +4961,17 @@ public:
         data_offsets.reserve(rinfos.size());
 
         for (const auto & rinfo : rinfos) {
+            if (rinfo.packed_row) {
+                set_tensor_data(rinfo.tensor, base_ptr + rinfo.data_offset, rinfo.offset, rinfo.size, rinfo.packed_row);
+                continue;
+            }
             tensors.push_back(rinfo.tensor);
             offsets.push_back(rinfo.offset);
             sizes.push_back(rinfo.size);
             data_offsets.push_back(rinfo.data_offset);
         }
 
-        ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
     }
 
     const uint8_t * read(size_t size) override {
@@ -4954,13 +4989,13 @@ public:
         memcpy(dst, read(size), size);
     }
 
-    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
 
         // save for later during destruction
-        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, packed_row});
 
         ptr += size;
         size_read += size;
@@ -4986,6 +5021,7 @@ private:
         size_t data_offset;
         size_t size;
         size_t offset;
+        size_t packed_row;
     };
     std::vector<read_info> rinfos;
 };
@@ -4999,9 +5035,9 @@ public:
         size_written += size;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
         temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+        get_tensor_data(tensor, temp_buffer.data(), offset, size, packed_row);
         write(temp_buffer.data(), temp_buffer.size());
     }
 
@@ -5148,9 +5184,10 @@ public:
         buf_size -= size;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        // save the write for later during destruction; ggml_view_1d() needs a mutable tensor
-        winfos.push_back({const_cast<ggml_tensor *>(tensor), ptr, size, offset});
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
+        // Device snapshots belong to this context; copy its native rows, including the zero padding.
+        const size_t native_size = packed_row ? size / packed_row * tensor->nb[1] : size;
+        winfos.push_back({tensor, ptr, native_size, offset});
     }
 
     size_t n_bytes() override {
@@ -5332,9 +5369,9 @@ public:
         memcpy(dst, read(size), size);
     }
 
-    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        // save for later during destruction
-        rinfos.push_back({tensor, ptr, size, offset});
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
+        const size_t native_size = packed_row ? size / packed_row * tensor->nb[1] : size;
+        rinfos.push_back({tensor, ptr, native_size, offset});
     }
 
     void discard() override {

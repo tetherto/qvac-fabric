@@ -128,7 +128,7 @@ struct llama_memory_tensors_writer : public llama_io_write_i {
         size += n;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t, size_t n) override {
+    void write_tensor(ggml_tensor * tensor, size_t, size_t n, size_t) override {
         tensors.insert(tensor);
         size += n;
     }
@@ -229,7 +229,7 @@ struct llama_memory_state_split_writer : public llama_io_write_i {
         size += n;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t n) override {
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t n, size_t packed_row) override {
         const size_t type_size = ggml_type_size(tensor->type);
         if (offset % type_size != 0 || n % type_size != 0) {
             throw std::runtime_error("tensor rows that split a block");
@@ -239,7 +239,7 @@ struct llama_memory_state_split_writer : public llama_io_write_i {
         }
 
         std::vector<uint8_t> raw(n);
-        ggml_backend_tensor_get(tensor, raw.data(), offset, n);
+        get_tensor_data(tensor, raw.data(), offset, n, packed_row);
         llama_memory_append_f32(tensor->type, raw, values);
         size += n;
     }
