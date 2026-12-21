@@ -94,6 +94,21 @@ namespace DFlowNative {
                 ggml_backend_tensor_set(mask_, mask.data(), 0, ggml_nbytes(mask_));
         }
         std::vector<float> forward(const std::vector<float>& latent, float time, bool drop, float query_scale, bool register_mask = false) {
+#ifdef SD_USE_COREML
+            if (prefix_) {
+                try {
+                    return forward_once(latent, time, drop, query_scale, register_mask);
+                } catch (const std::overflow_error& e) {
+                    LOG_WARN("%s. Retrying this pass and keeping the rest of the generation on Metal.", e.what());
+                    prefix_.reset();
+                }
+            }
+#endif
+            return forward_once(latent, time, drop, query_scale, register_mask);
+        }
+
+    private:
+        std::vector<float> forward_once(const std::vector<float>& latent, float time, bool drop, float query_scale, bool register_mask) {
             require(input_buffer_ && latent.size() == size_t(image_tokens_) * latent_channels, "invalid denoiser input dimensions");
             require(std::isfinite(time) && std::isfinite(query_scale), "invalid denoiser input");
             require(!register_mask || mask_, "missing register mask");

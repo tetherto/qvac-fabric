@@ -205,7 +205,8 @@ namespace DFlowNative {
             std::vector<float> result(ggml_nelements(out));
             ggml_backend_tensor_get(out, result.data(), 0, result.size() * sizeof(float));
             for (float value : result)
-                require(std::isfinite(value), "non-finite output");
+                if (!std::isfinite(value))
+                    throw std::overflow_error("DFlow: non-finite output");
             return result;
         }
     };

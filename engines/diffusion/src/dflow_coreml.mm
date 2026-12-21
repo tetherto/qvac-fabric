@@ -5,6 +5,7 @@
 #include "dflow_coreml.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <mutex>
 #include <stdexcept>
 #include "coreml_utils.h"
@@ -93,7 +94,10 @@ namespace DFlowNative {
                 if (!y || y.dataType != MLMultiArrayDataTypeFloat32 || ![y.shape isEqual:input.shape] ||
                     y.strides[1].longLongValue != kWidth || y.strides[2].longLongValue != 1)
                     throw std::runtime_error("DFlow: invalid Core ML prefix output");
-                ggml_backend_tensor_set(out, y.dataPointer, offset, bytes);
+                const auto* values = static_cast<const float*>(y.dataPointer);
+                if (!std::all_of(values, values + rows * kWidth, [](float value) { return std::isfinite(value); }))
+                    throw std::overflow_error("DFlow: non-finite Core ML prefix output");
+                ggml_backend_tensor_set(out, values, offset, bytes);
             }
         }
     }
