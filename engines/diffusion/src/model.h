@@ -71,6 +71,7 @@ enum SDVersion {
     VERSION_MOSS_IMAGE,
     VERSION_FIBO2,
     VERSION_CHROMA,
+    VERSION_DFLOW,
     VERSION_COUNT,
 };
 
@@ -264,6 +265,10 @@ static inline bool sd_version_is_minit2i(SDVersion version) {
         return true;
     }
     return false;
+}
+
+static inline bool sd_version_is_dflow(SDVersion version) {
+    return version == VERSION_DFLOW;
 }
 
 static inline bool sd_version_is_pid(SDVersion version) {

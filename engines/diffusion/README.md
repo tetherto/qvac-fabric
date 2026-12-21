@@ -54,6 +54,7 @@ API and command-line option may change frequently.***
     - [Chroma1-Radiance](./docs/chroma_radiance.md)
     - [Qwen Image](./docs/qwen_image.md)
     - [Qwen Image 2.1](./docs/qwen_image_2.1.md)
+    - [DFlow 2B v0.7](./docs/dflow.md)
     - [PiD](./docs/pid.md)
     - [LongCat Image](./docs/longcat_image.md)
     - [Z-Image](./docs/z_image.md)
