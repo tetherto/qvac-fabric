@@ -43,6 +43,11 @@ TokenizerConfig::TokenizerConfig(const char* config) {
     }
 }
 
+const std::string& TokenizerConfig::path(Slot slot) const {
+    used_[slot] = has(slot);
+    return paths_[slot];
+}
+
 bool TokenizerConfig::has(Slot slot) const {
     return !paths_[slot].empty();
 }
