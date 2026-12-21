@@ -1,3 +1,7 @@
+#if !__has_feature(objc_arc)
+#error "dflow_coreml.mm requires Objective-C ARC"
+#endif
+
 #include "dflow_coreml.h"
 #include <array>
 #include <stdexcept>

@@ -32,6 +32,8 @@ namespace DFlowNative {
     }
     Pipeline::Pipeline(const sd_ctx_params_t& p)
         : model_path_(denoiser_path(p)), encoder_path_(text(p.llm_path)), vae_path_(text(p.vae_path)), coreml_path_(text(p.coreml_diffusion_path)) {
+        if (coreml_path_.empty())
+            coreml_path_ = text(p.coreml_unet_path);
 #ifndef SD_USE_COREML
         require(coreml_path_.empty(), "Core ML prefix models require an SD_COREML build");
 #endif
