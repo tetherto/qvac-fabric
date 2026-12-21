@@ -60,7 +60,7 @@ static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
     return ggml_row_size(type, ne0);
 }
 
-void htp_repack_tensor_tiled(struct ggml_tensor * t, const void * data, size_t size);
-void htp_unpack_tensor_tiled(void * data, const struct ggml_tensor * t, size_t offset, size_t size);
+void htp_repack_tensor_tiled(struct ggml_tensor * t, const void * data, size_t size, uint8_t * q4_k_headers = nullptr);
+void htp_unpack_tensor_tiled(void * data, const struct ggml_tensor * t, size_t offset, size_t size, const uint8_t * q4_k_headers);
 
 #endif // HTP_REPACK_H
