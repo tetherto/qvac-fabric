@@ -15772,15 +15772,26 @@ struct test_small_k_matvec : test_case {
     double max_nmse_err() override { return 5e-4; } // CPU quantizes B to Q8_K.
     backend_dispatch_counter small_k {"ggml_backend_vk_small_k_matvec_count"};
 
-    // the mat-vec path takes up to 8 tokens; tokens * used * 2 <= experts is the reuse bound of ggml_vk_small_k_id_selected
-    static constexpr int max_mat_vec_tokens = 8;
-    bool selected() const { return n <= max_mat_vec_tokens && (int64_t) n * used * 2 <= experts; }
+    // the mat-vec takes up to mmid_vec_max_tokens (16 on RADV RDNA3), but past 8 Q6_K takes the wide q8_1 mat-vec, which has no
+    // small-K variant, unless GGML_VK_DISABLE_MMVQ or GGML_VK_MMVQ_WIDE=0 turns it off
+    static constexpr int64_t max_float_mat_vec_tokens = 8;
+    int64_t max_tokens = max_float_mat_vec_tokens; // set from the backend in fusion_count
+    static bool wide_mmvq_off() {
+        const char * wide = getenv("GGML_VK_MMVQ_WIDE");
+        return getenv("GGML_VK_DISABLE_MMVQ") != nullptr || (wide != nullptr && atoi(wide) == 0);
+    }
+    // tokens * used * 2 <= experts is the reuse bound of ggml_vk_small_k_id_selected
+    bool selected() const { return n <= max_tokens && (int64_t) n * used * 2 <= experts; }
     // GGML_TEST_VK_REQUIRE_SMALL_K=1 makes the route mandatory where its bound holds, so a device or build without it turns red
     static bool route_required() {
         const char * require = getenv("GGML_TEST_VK_REQUIRE_SMALL_K");
         return require != nullptr && atoi(require) != 0;
     }
-    uint64_t fusion_count(ggml_backend_t backend) override { return small_k.read ? small_k.read(backend) : 0; }
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t vec_tokens = mmid_vec_max_tokens(backend);
+        max_tokens = wide_mmvq_off() ? vec_tokens : std::min(vec_tokens, max_float_mat_vec_tokens);
+        return small_k.read ? small_k.read(backend) : 0;
+    }
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         small_k.sample(backend);
         return fusion_count(backend);
