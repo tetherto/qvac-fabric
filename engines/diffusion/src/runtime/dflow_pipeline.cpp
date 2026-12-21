@@ -159,8 +159,10 @@ namespace DFlowNative {
                 denoiser.set_conditioning(conditioning, rotations, register_mask);
             }
 #ifdef SD_USE_COREML
-            if (!coreml_path_.empty())
-                denoiser.enable_coreml(coreml_path_, tokens + length);
+            if (!coreml_path_.empty()) {
+                std::call_once(prefix_once_, [&] { prefix_ = load_prefix(coreml_path_, backend); });
+                denoiser.enable_coreml(prefix_);
+            }
 #endif
 
             const int register_stop      = int(std::floor(register_window * double(s.sample_steps - 1) + .5));

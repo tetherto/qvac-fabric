@@ -1,8 +1,7 @@
 """Export six DFlow 2B prefix MLPs for --coreml-diffusion with SD_COREML enabled.
 
-Use the same denoiser GGUF at export and inference. Set --tokens to the sum
-of the latent and prepared text lengths. The output directory holds compiled
-models for this machine and this sequence length.
+Use the same denoiser GGUF at export and inference. Each model processes
+--tokens rows per call. Other lengths use multiple calls or a padded tail.
 """
 
 import argparse
@@ -20,6 +19,14 @@ from coremltools.models.utils import compile_model
 # Core ML registers MIL operations on the builder at runtime.
 mb: Any = Builder
 
+WIDTH = 2304
+PREFIX_DEPTH = 6
+BRANCHES = 4
+HIDDEN = WIDTH * BRANCHES
+# DFlow accepts 1..8192 latent rows and 4..8190 prepared text rows.
+MIN_ROWS = 1 + 4
+MAX_ROWS = 8192 + 8190
+
 
 def export_layer(tensors, layer, tokens, output):
     stem = f"prefix_layers.{layer}"
@@ -30,18 +37,18 @@ def export_layer(tensors, layer, tokens, output):
             raise ValueError(f"Unexpected shape for {tensor.name}")
         return gguf.dequantize(tensor.data, tensor.tensor_type).astype(np.float16)
 
-    up = read("up.weight", (9216, 2304))
-    down = read("down.weight", (2304, 9216))
-    up_bias = read("up.bias", (9216,))
-    down_bias = read("down.bias", (2304,))
+    up = read("up.weight", (HIDDEN, WIDTH))
+    down = read("down.weight", (WIDTH, HIDDEN))
+    up_bias = read("up.bias", (HIDDEN,))
+    down_bias = read("down.bias", (WIDTH,))
 
-    @mb.program(input_specs=[mb.TensorSpec(shape=(1, tokens, 2304), dtype=types.fp32)], opset_version=ct.target.macOS15)
+    @mb.program(input_specs=[mb.TensorSpec(shape=(1, tokens, WIDTH), dtype=types.fp32)], opset_version=ct.target.macOS15)
     def mlp(x):
         x = mb.cast(x=x, dtype="fp16")
         x = mb.expand_dims(x=mb.transpose(x=x, perm=[0, 2, 1]), axes=[2])
         parts = []
-        for i in range(4):
-            channels = slice(i * 2304, (i + 1) * 2304)
+        for i in range(BRANCHES):
+            channels = slice(i * WIDTH, (i + 1) * WIDTH)
             hidden = mb.conv(x=x, weight=up[channels, :, None, None].copy(), bias=up_bias[channels])
             hidden = mb.gelu(x=hidden, mode="EXACT")
             # Sum the four partial projections with a single output bias.
@@ -68,14 +75,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gguf", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--tokens", required=True, type=int, help="latent tokens + prepared text tokens")
+    parser.add_argument("--tokens", required=True, type=int, help="rows per Core ML call, independent of the prompt length")
     args = parser.parse_args()
-    if not 4 < args.tokens < 16383:
+    if not MIN_ROWS <= args.tokens <= MAX_ROWS:
         parser.error("invalid DFlow sequence length")
     reader = gguf.GGUFReader(args.gguf)
     tensors = {t.name: t for t in reader.tensors}
     args.output.mkdir(parents=True, exist_ok=False)
-    for layer in range(6):
+    for layer in range(PREFIX_DEPTH):
         export_layer(tensors, layer, args.tokens, args.output)
 
 

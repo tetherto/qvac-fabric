@@ -8,7 +8,7 @@
 
 namespace DFlowNative {
     struct CoreMLPrefix;
-    std::shared_ptr<CoreMLPrefix> load_prefix(const std::string& path, ggml_backend_t backend, int64_t tokens);
+    std::shared_ptr<CoreMLPrefix> load_prefix(const std::string& path, ggml_backend_t backend);
     void compute_prefix(CoreMLPrefix& prefix, ggml_backend_t backend, ggml_cgraph* graph, const std::vector<ggml_tensor*>& mlps);
 }
 #endif

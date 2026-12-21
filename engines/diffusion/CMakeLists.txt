@@ -404,6 +404,15 @@ if(SD_COREML)
     target_link_libraries(${SD_LIB} PRIVATE "-framework CoreML" "-framework Foundation" "-framework Accelerate")
 
     set_source_files_properties(src/dflow_coreml.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    # The shared-buffer query must be built into the Metal backend as well as declared here.
+    if(TARGET ggml-metal AND NOT SD_USE_SYSTEM_GGML AND EXISTS "${sd_ggml_public_include}/ggml-metal.h")
+        file(STRINGS "${sd_ggml_public_include}/ggml-metal.h" SD_METAL_SHARED_QUERY REGEX "ggml_backend_metal_tensor_is_shared")
+        get_target_property(SD_METAL_IMPORTED ggml-metal IMPORTED)
+        if(SD_METAL_SHARED_QUERY AND NOT SD_METAL_IMPORTED)
+            target_compile_definitions(ggml-metal PRIVATE GGML_METAL_CUSTOM_OPS)
+            set_property(SOURCE src/dflow_coreml.mm APPEND PROPERTY COMPILE_DEFINITIONS GGML_METAL_CUSTOM_OPS)
+        endif()
+    endif()
 endif()
 
 # GGML's logical-buffer capacity query is append-only, but this branch also

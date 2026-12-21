@@ -57,8 +57,8 @@ namespace DFlowNative {
                 ggml_free(input_context_);
         }
 #ifdef SD_USE_COREML
-        void enable_coreml(const std::string& path, int64_t tokens) {
-            prefix_ = load_prefix(path, weights_.backend, tokens);
+        void enable_coreml(const std::shared_ptr<CoreMLPrefix>& prefix) {
+            prefix_ = prefix;
         }
 #endif
         std::vector<float> prepare(const std::vector<float>& text) {

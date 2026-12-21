@@ -3,7 +3,9 @@
 #endif
 
 #include "dflow_coreml.h"
+#include <algorithm>
 #include <array>
+#include <mutex>
 #include <stdexcept>
 #include "coreml_utils.h"
 #include "ggml-cpp.h"
@@ -12,13 +14,20 @@
 #endif
 
 namespace DFlowNative {
+    constexpr int64_t kWidth      = 2304;
+    constexpr size_t kPrefixDepth = 6;
+    // DFlow accepts 1..8192 latent rows and 4..8190 prepared text rows.
+    constexpr int64_t kMinRows = 1 + 4;
+    constexpr int64_t kMaxRows = 8192 + 8190;
+
     struct CoreMLPrefix {
-        std::array<MLModel*, 6> models{};
+        std::mutex mutex;
+        std::array<MLModel*, kPrefixDepth> models{};
         std::vector<int64_t> shape;
         std::vector<float> staging;
     };
 
-    std::shared_ptr<CoreMLPrefix> load_prefix(const std::string& path, ggml_backend_t backend, int64_t tokens) {
+    std::shared_ptr<CoreMLPrefix> load_prefix(const std::string& path, ggml_backend_t backend) {
 #ifdef GGML_USE_METAL
         if (!ggml_backend_is_metal(backend))
             throw std::runtime_error("DFlow Core ML prefix requires Metal");
@@ -39,48 +48,53 @@ namespace DFlowNative {
                 auto input  = model.modelDescription.inputDescriptionsByName[@"x"];
                 auto output = model.modelDescription.outputDescriptionsByName[@"y"];
                 auto shape  = sd_coreml::declared_shape(input);
-                if (shape.size() != 3 || shape[0] != 1 || shape[1] <= 4 || shape[1] >= 16383 || shape[2] != 2304 ||
+                if (shape.size() != 3 || shape[0] != 1 || shape[1] < kMinRows || shape[1] > kMaxRows || shape[2] != kWidth ||
                     (i && shape != prefix->shape) || sd_coreml::declared_shape(output) != shape ||
                     sd_coreml::declared_type(input) != MLMultiArrayDataTypeFloat32 ||
                     sd_coreml::declared_type(output) != MLMultiArrayDataTypeFloat32)
                     throw std::runtime_error("DFlow: incompatible prefix model " + file);
-                if (shape[1] != tokens) {
-                    LOG_WARN("DFlow: Core ML prefix expects %lld tokens, got %lld. Using Metal.", (long long)shape[1], (long long)tokens);
-                    return {};
-                }
                 prefix->shape     = shape;
                 prefix->models[i] = model;
             }
-            LOG_INFO("DFlow: six Core ML prefix MLPs, %lld tokens, %s", (long long)prefix->shape[1], sd_coreml::compute_units_name(units));
+            LOG_INFO("DFlow: six Core ML prefix MLPs, %lld tokens per chunk, %s", (long long)prefix->shape[1], sd_coreml::compute_units_name(units));
         }
         return prefix;
     }
 
     static void predict(CoreMLPrefix& prefix, size_t layer, ggml_tensor* out) {
         auto x = out->src[0];
-        if (!x || x->type != GGML_TYPE_F32 || x->ne[0] != 2304 || x->ne[1] != prefix.shape[1] ||
+        if (!x || x->type != GGML_TYPE_F32 || x->ne[0] != kWidth || x->ne[1] < kMinRows || x->ne[1] > kMaxRows ||
             !ggml_is_matrix(x) || !ggml_is_contiguous(x) || out->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, out) || !ggml_is_contiguous(out))
             throw std::runtime_error("DFlow: unexpected prefix activation");
-        @autoreleasepool {
-            const float* data = nullptr;
+        // An MLP processes each token independently. Only the last chunk needs padding.
+        const int64_t chunk = prefix.shape[1];
+        std::lock_guard<std::mutex> lock(prefix.mutex);
+        for (int64_t start = 0; start < x->ne[1]; start += chunk) {
+            @autoreleasepool {
+                const auto rows     = std::min(chunk, x->ne[1] - start);
+                const size_t offset = start * kWidth * sizeof(float);
+                const size_t bytes  = rows * kWidth * sizeof(float);
+                const float* data   = nullptr;
 #if defined(GGML_USE_METAL) && defined(GGML_METAL_CUSTOM_OPS)
-            if (ggml_backend_metal_tensor_is_shared(x))
-                data = static_cast<const float*>(x->data);
+                if (rows == chunk && ggml_backend_metal_tensor_is_shared(x))
+                    data = static_cast<const float*>(x->data) + start * kWidth;
 #endif
-            if (!data) {
-                prefix.staging.resize(ggml_nelements(x));
-                ggml_backend_tensor_get(x, prefix.staging.data(), 0, ggml_nbytes(x));
-                data = prefix.staging.data();
+                if (!data) {
+                    prefix.staging.resize(chunk * kWidth);
+                    ggml_backend_tensor_get(x, prefix.staging.data(), offset, bytes);
+                    std::fill(prefix.staging.begin() + rows * kWidth, prefix.staging.end(), 0.f);
+                    data = prefix.staging.data();
+                }
+                NSError* error = nil;
+                auto input     = sd_coreml::wrap(data, prefix.shape, &error);
+                auto feed      = input ? [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x" : input} error:&error] : nil;
+                auto result    = feed ? [prefix.models[layer] predictionFromFeatures:feed error:&error] : nil;
+                auto y         = [result featureValueForName:@"y"].multiArrayValue;
+                if (!y || y.dataType != MLMultiArrayDataTypeFloat32 || ![y.shape isEqual:input.shape] ||
+                    y.strides[1].longLongValue != kWidth || y.strides[2].longLongValue != 1)
+                    throw std::runtime_error("DFlow: invalid Core ML prefix output");
+                ggml_backend_tensor_set(out, y.dataPointer, offset, bytes);
             }
-            NSError* error = nil;
-            auto input     = sd_coreml::wrap(data, prefix.shape, &error);
-            auto feed      = input ? [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x" : input} error:&error] : nil;
-            auto result    = feed ? [prefix.models[layer] predictionFromFeatures:feed error:&error] : nil;
-            auto y         = [result featureValueForName:@"y"].multiArrayValue;
-            if (!y || y.dataType != MLMultiArrayDataTypeFloat32 || ![y.shape isEqual:input.shape] ||
-                y.strides[1].longLongValue != 2304 || y.strides[2].longLongValue != 1)
-                throw std::runtime_error("DFlow: invalid Core ML prefix output");
-            ggml_backend_tensor_set(out, y.dataPointer, 0, ggml_nbytes(out));
         }
     }
 
