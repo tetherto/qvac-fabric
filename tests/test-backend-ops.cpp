@@ -36956,6 +36956,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // overflow: n_tokens > K — only the last K snapshots kept.
     test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 32,   8, 1, 1, false, false, /*K=*/3));
     test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 64,  16, 2, 1, false, false, /*K=*/4));
+    // token chunks in the CUDA backward: several chunks with a ragged tail, GQA, two column waves,
+    // small head sizes, K larger than a chunk, and a shape whose per-v-head scratch exceeds the tail
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 16, 128, 33, 1, 3));
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 64,  40, 1));
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 64,  40, 1, 1, false, true));
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 32,  45, 1));
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 16,  37, 1));
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 128, 33, 1, 1, false, false, /*K=*/10));
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 8, 32,   4, 2, 2));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
@@ -38204,6 +38213,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // does not tell you how the op scales
     test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 32, 64, 512, 1));  // d64 PP-512
     test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 32, 32, 512, 1));  // d32 PP-512
+    // training shapes at ctx 512: Qwen3.5-0.8B (16 heads) and Qwen3.8-27B (16 q/k heads, 48 v heads)
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 16, 128, 512, 1));
+    test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 16, 128, 512, 1, 3));
 
     // lightning_indexer
     for (int kv : { 256, 4096, 65536 }) {
