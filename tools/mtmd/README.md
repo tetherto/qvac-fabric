@@ -38,6 +38,10 @@ selection with either mode. To run both model components on CPU, pass
 `-ngl 0 --no-mmproj-offload`. The CLI returns text from each audio chunk.
 The decoder and encoder graphs are based on [llama.cpp #34034](https://github.com/ggml-org/llama.cpp/pull/34034).
 
+### FP16 encoder weights on Metal
+
+Set `MTMD_COHERE_METAL_F16=1` before loading the Cohere audio projector to convert its BF16 weights to FP16 in memory. This can reduce encoder time on Apple Silicon, but may change transcription results. The GGUF files and decoder weights stay unchanged. Unset the variable to use the default precision for the device.
+
 ### Word timestamps and forced alignment
 
 Reconvert the audio encoder GGUF to include the two alignment heads. Use
