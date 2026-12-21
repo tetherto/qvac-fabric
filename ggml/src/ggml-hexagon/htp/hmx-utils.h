@@ -22,6 +22,10 @@ static inline void hmx_init_column_scales(void *out_scales, HVX_Vector v_scale) 
     pv[1] = Q6_V_vzero();
 }
 
+static inline void hmx_init_identity_scales(void * scales) {
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00)); // FP16 1.0
+}
+
 // --- Shared scatter offsets and interleave helper ---
 
 // vscatter offsets for fused dequant+transpose: write K-values directly to [K][N] tile.
