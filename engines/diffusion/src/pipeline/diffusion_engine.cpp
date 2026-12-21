@@ -51,6 +51,7 @@
 #include "model/vae/ltx_vae.hpp"
 #include "model/vae/vae.hpp"
 #include "runtime/audio_processing.h"
+#include "runtime/dflow_pipeline.h"
 #include "runtime/denoiser.hpp"
 #include "runtime/guidance.h"
 #include "runtime/preview_interval.h"
@@ -214,6 +215,9 @@ bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
 }
 
 bool StableDiffusionGGML::refresh_model_sources() {
+    if (dflow) {
+        return true;
+    }
     bool changed;
     if (!model_manager->loader().files_changed(changed, false)) {
         return false;
@@ -1082,6 +1086,28 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
     }
 
     ggml_log_set(sd_ggml_log_callback, nullptr);
+
+    if (DFlowNative::Pipeline::matches(*sd_ctx_params)) {
+        if (fit_dry_run) {
+            LOG_ERROR("DFlow does not support fit-params measurement");
+            return false;
+        }
+        for (auto module : {SDBackendModule::TE, SDBackendModule::DIFFUSION, SDBackendModule::VAE}) {
+            if (flash_attn_assignment.get(module) == "off") {
+                LOG_ERROR("DFlow requires flash attention for %s", sd_backend_module_name(module));
+                return false;
+            }
+        }
+        auto native = std::make_shared<DFlowNative::Pipeline>(*sd_ctx_params);
+        if (!init_backend()) {
+            return false;
+        }
+        version = VERSION_DFLOW;
+        config_ = std::move(configuration);
+        dflow = std::move(native);
+        LOG_INFO("Version: DFlow-2B-v0.7 (native staged text-to-image)");
+        return true;
+    }
 
     model_manager = std::make_shared<ModelManager>();
     model_manager->set_n_threads(n_threads);
@@ -3207,6 +3233,9 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
 }
 
 int StableDiffusionGGML::get_vae_scale_factor() {
+    if (sd_version_is_dflow(version)) {
+        return find_model_definition(version)->geometry.diffusion_down_factor;
+    }
     if (sd_version_is_pid(version)) {
         return 1;
     }
