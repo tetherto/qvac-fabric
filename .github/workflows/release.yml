@@ -98,12 +98,20 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
-          ssh-key: ${{ secrets.DEPLOY_KEY_RELEASE }}
+          persist-credentials: false
 
       - name: Determine tag name
         if: ${{ steps.check.outputs.should_release == 'true' }}
         id: tag
         uses: ./.github/actions/get-tag-name
+
+      # the release key is only loaded on publishing runs, just for the tag push
+      - name: Clone with release key
+        if: ${{ steps.check.outputs.publish == 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.DEPLOY_KEY_RELEASE }}
 
       - name: Create and push git tag
         if: ${{ steps.check.outputs.publish == 'true' }}

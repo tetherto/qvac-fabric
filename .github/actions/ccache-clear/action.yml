@@ -52,10 +52,13 @@ runs:
 
     - name: Clear caches
       shell: bash
+      env:
+        KEY: ${{ inputs.key }}
+        OLDER: ${{ inputs.older }}
+        MIN: ${{ inputs.min }}
+        REF: ${{ inputs.ref }}
+        DRY_RUN: ${{ inputs.dry-run }}
       run: |
-        bash scripts/ccache-clear.sh \
-          --key "${{ inputs.key }}" \
-          --older "${{ inputs.older }}" \
-          --min "${{ inputs.min }}" \
-          --ref "${{ inputs.ref }}" \
-          ${{ inputs.dry-run == 'true' && '--dry-run' || '' }}
+        args=(--key "$KEY" --older "$OLDER" --min "$MIN" --ref "$REF")
+        if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+        bash scripts/ccache-clear.sh "${args[@]}"

@@ -205,4 +205,21 @@ jobs:
           else
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$TAG" --notes-file release-notes.md
           fi
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber release/*.zip release/*.tar.gz
+          # never replace a published asset: skip ones already uploaded with the same sha256, fail on a mismatch
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" -q '.assets[] | [.name, .state, (.digest // "")] | @tsv')"
+          for f in release/*.zip release/*.tar.gz; do
+            name="$(basename "$f")"
+            row="$(awk -F'\t' -v n="$name" '$1 == n' <<< "$existing")"
+            if [ -z "$row" ]; then
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$f"
+              continue
+            fi
+            IFS=$'\t' read -r _ state digest <<< "$row"
+            want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            if [ "$state" = "uploaded" ] && [ "$digest" = "$want" ]; then
+              echo "$name already uploaded and matches, skipping"
+            else
+              echo "::error::$name already exists in $TAG (state $state, $digest) and does not match $want"
+              exit 1
+            fi
+          done
