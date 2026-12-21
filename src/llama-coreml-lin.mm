@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <map>
@@ -251,7 +252,7 @@ std::string weight_digest(const llama_model & model, const std::string & tag, in
 }
 
 // manifest.txt: "rows R", then tag layer K N n_programs sha256 {program first_channel end_channel}...
-std::unique_ptr<lin_runtime> load(const std::string & root, const llama_model & model, int rows) {
+std::unique_ptr<lin_runtime> load(const std::string & root, const llama_model & model, int rows, bool shared_only) {
     auto rt = std::make_unique<lin_runtime>();
     std::ifstream manifest(root + "/manifest.txt");
     require(bool(manifest), "no manifest.txt in " + root);
@@ -298,6 +299,7 @@ std::unique_ptr<lin_runtime> load(const std::string & root, const llama_model & 
     MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
     cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
     for (const auto & proj : projections) {
+        if (shared_only && proj.tag != "shexp") { continue; }
         std::istringstream in(proj.packages);
         auto e = std::make_unique<lin_entry>();
         e->K = proj.k;
@@ -326,6 +328,7 @@ std::unique_ptr<lin_runtime> load(const std::string & root, const llama_model & 
         require(next == e->N, "programs do not cover the projection: " + proj.packages);
         require(rt->entries.emplace(std::make_pair(proj.tag, proj.il), std::move(e)).second, "duplicate projection");
     }
+    require(!rt->entries.empty(), "no shared expert programs");
     return rt;
 }
 
@@ -335,6 +338,7 @@ size_t registered_contexts = 0;
 
 struct llama_coreml_lin {
     const llama_model & model;
+    bool shared_only;
     int fixed_rows;
     std::map<int, std::string> dirs;
     std::unique_ptr<lin_runtime> runtime;
@@ -344,13 +348,14 @@ llama_coreml_lin * llama_coreml_lin_init(const llama_model & model, ggml_backend
     for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
         if (model.dev_layer(il) != dev) { return nullptr; }
     }
+    const bool shared_only = llama_coreml_lin_use_shared_only(ggml_backend_dev_description(dev), getenv("GGML_METAL_TENSOR_DISABLE") != nullptr);
     const std::string root(dir);
     std::ifstream manifest(root + "/manifest.txt");
     if (manifest) {
         std::string word;
         int rows;
         if (manifest >> word >> rows && word == "rows" && rows > 0) {
-            return new llama_coreml_lin{model, rows, {{rows, root}}, nullptr};
+            return new llama_coreml_lin{model, shared_only, rows, {{rows, root}}, nullptr};
         }
     } else {
         std::map<int, std::string> dirs;
@@ -361,7 +366,7 @@ llama_coreml_lin * llama_coreml_lin_init(const llama_model & model, ggml_backend
             }
         }
         if (!dirs.empty()) {
-            return new llama_coreml_lin{model, 0, std::move(dirs), nullptr};
+            return new llama_coreml_lin{model, shared_only, 0, std::move(dirs), nullptr};
         }
     }
     LLAMA_LOG_ERROR("Core ML linear: missing or invalid manifest in %s\n", dir);
@@ -392,21 +397,28 @@ bool llama_coreml_lin_check(llama_coreml_lin * lin) {
     return ok;
 }
 
+bool llama_coreml_lin_shared_only(const llama_coreml_lin * lin) {
+    return lin->shared_only;
+}
+
 bool llama_coreml_lin_select(llama_coreml_lin * lin, int64_t n_tokens) {
-    const int rows = llama_coreml_lin_rows(n_tokens, lin->fixed_rows, lin->runtime ? lin->runtime->rows : 0);
+    const bool prefer_2048 = lin->shared_only && lin->dirs.count(2048);
+    const int rows = llama_coreml_lin_rows(n_tokens, lin->fixed_rows, lin->runtime ? lin->runtime->rows : 0, prefer_2048);
     if (!rows) { return false; }
+
+    auto it = lin->dirs.upper_bound(rows);
+    if (it == lin->dirs.begin()) { return false; }
+    --it;
+    if (lin->shared_only && !llama_coreml_lin_shared_fits(n_tokens, it->first)) { return false; }
 
     // Keep one set resident. A second set can exceed the ANE program limit and trigger recompilation.
     if (!lin->runtime) {
-        auto it = lin->dirs.upper_bound(rows);
-        if (it == lin->dirs.begin()) { return false; }
-        --it;
         try {
             @autoreleasepool {
                 const auto t0 = std::chrono::steady_clock::now();
-                auto rt = load(it->second, lin->model, it->first);
-                LLAMA_LOG_INFO("Core ML linear: %zu projections, %d rows, loaded in %.1f s\n", rt->entries.size(), rt->rows,
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                auto rt = load(it->second, lin->model, it->first, lin->shared_only);
+                LLAMA_LOG_INFO("Core ML linear: %zu projections, %d rows, loaded in %.1f s%s\n", rt->entries.size(), rt->rows,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), lin->shared_only ? " (shared experts only)" : "");
                 std::lock_guard<std::mutex> lock(registry_mutex);
                 if (registered_contexts == 0) { ggml_backend_metal_set_custom_serial(lin_op_cpu, execute); }
                 ++registered_contexts;

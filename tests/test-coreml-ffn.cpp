@@ -109,6 +109,21 @@ static void check_context_lifecycle() {
 }
 
 static void check_linear_routing() {
+    check(llama_coreml_lin_use_shared_only("Apple M5 Ultra", false), "M5 Ultra full batch");
+    check(!llama_coreml_lin_use_shared_only("Apple M5 Ultra", true), "disabled Metal tensor kernels");
+    check(!llama_coreml_lin_use_shared_only("Apple M3 Ultra", false), "M3 Ultra split batch");
+    check(!llama_coreml_lin_use_shared_only("Apple M5 Max", false), "other M5 devices");
+    check(llama_coreml_lin_rows(8192, 0, 0, true) == 2048, "four shared expert tiles");
+    check(llama_coreml_lin_rows(4416, 0, 0, true) == 2048, "partial shared expert tile");
+    check(llama_coreml_lin_rows(2048, 0, 0, true) == 2048, "one shared expert tile");
+    check(llama_coreml_lin_rows(8192, 0, 1024, true) == 1024, "keep resident shared expert size");
+    check(llama_coreml_lin_rows(8192, 4096, 0, true) == 4096, "keep fixed shared expert size");
+    check(llama_coreml_lin_rows(1791, 0, 0, true) == 0, "skip short shared expert prompts");
+    check(!llama_coreml_lin_shared_fits(2049, 2048), "avoid a nearly empty second tile");
+    check(!llama_coreml_lin_shared_fits(4416, 2048), "avoid excess padding");
+    check(llama_coreml_lin_shared_fits(3072, 2048), "shared expert fill threshold");
+    check(llama_coreml_lin_shared_fits(8191, 2048), "allow a nearly full odd batch");
+
     for (const auto & t : {std::make_pair(1791, 0), {1792, 1024}, {2048, 1024}, {2049, 2048},
                            {4096, 2048}, {4097, 4096}, {8192, 4096}, {8193, 0}}) {
         check(llama_coreml_lin_rows(t.first, 0, 0) == t.second, "adaptive program size");

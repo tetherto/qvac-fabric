@@ -528,7 +528,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    const int il_begin = params.coreml_lin && build_layers_ane_halves(params.coreml_lin, inp, mctx_hyb, inp_kpool, ple_emb, inp_pos, res_hc) ? n_layer - 1 : 0;
+    int il_begin = 0;
+    llama_coreml_lin * shared_lin = nullptr;
+#ifdef LLAMA_USE_COREML_FFN
+    auto * lin = params.coreml_lin;
+    if (lin && n_layer >= 2 && n_tokens >= 512 && (!loras || loras->empty()) &&
+            ubatch.n_seqs == 1 && ubatch.equal_seqs() && !ubatch.is_tree() && !ubatch.is_ragged()) {
+        if (llama_coreml_lin_shared_only(lin)) {
+            // Keep the full Metal batch and overlap the shared expert with the routed experts.
+            shared_lin = llama_coreml_lin_select(lin, n_tokens) ? lin : nullptr;
+        } else if (build_layers_ane_halves(lin, inp, mctx_hyb, inp_kpool, ple_emb, inp_pos, res_hc)) {
+            il_begin = n_layer - 1;
+        }
+    }
+#endif
 
     for (int il = il_begin; il < n_layer; ++il) {
         // a layer's input for DFlash drafts: the mean of the streams entering it, or with embeddings_layer_inp_mix the
@@ -591,7 +604,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         cur = ffn_mix.cur;
 
-        cur = build_layer_ffn(cur, il);
+        cur = build_layer_ffn(cur, il, shared_lin);
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
@@ -738,13 +751,9 @@ bool llama_model_qwen4exp::graph::build_layers_ane_halves(
 #else
     const int64_t n_a = n_tokens/2;
     const int64_t n_b = n_tokens - n_a;
-    if (n_layer < 2 || n_a < 256 || (loras && !loras->empty()) ||
-            ubatch.n_seqs != 1 || !ubatch.equal_seqs()) {
-        return false;
-    }
     auto * inp_rs = inp->get_recr();
     const bool deferred = inp_rs->rec_idx != nullptr;
-    if (ubatch.is_tree() || ubatch.is_ragged() || (cparams.n_rs_seq && !deferred) || cparams.embeddings_layer_inp.back()) {
+    if ((cparams.n_rs_seq && !deferred) || cparams.embeddings_layer_inp.back()) {
         return false;
     }
     // Only split linear prompts with one recurrent cell. Every recurrent layer must use both record slots.
@@ -797,16 +806,10 @@ bool llama_model_qwen4exp::graph::build_layers_ane_halves(
         GGML_ASSERT(pd.start);
         return pd;
     };
-    // with a program, the shared expert runs on the ANE while the GPU runs the routed experts of the same half
     auto ffn_part = [&](ggml_tensor * r, int il) {
         const auto & L = model.layers[il];
         hc_mix m = build_hc_mix(r, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, L.hc_ffn_down_inject, il);
-        ggml_tensor * shexp = nullptr;
-        if (L.ffn_gate_inp && L.ffn_up_shexp && !L.ffn_up_shexp_s && !L.ffn_gate_shexp_s && !L.ffn_down_shexp_s &&
-                llama_coreml_lin_has(lin, "shexp", il, n_embd, n_embd)) {
-            shexp = llama_coreml_lin_finish(ctx0, start(m.cur, "shexp", il));
-        }
-        r = build_hc_combine(r, build_layer_ffn(m.cur, il, shexp), m.inject, il);
+        r = build_hc_combine(r, build_layer_ffn(m.cur, il, lin), m.inject, il);
         ggml_build_forward_expand(gf, r);
         return r;
     };
@@ -1996,7 +1999,7 @@ public:
     std::vector<int32_t> data;
 };
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * shexp) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, llama_coreml_lin * lin) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
@@ -2009,6 +2012,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 
     const auto & layer = model.layers[il];
+
+    ggml_tensor * shexp = nullptr;
+#ifdef LLAMA_USE_COREML_FFN
+    // Start before routing. The add below waits for the gated shared expert.
+    if (lin && il < n_layer - 1 && layer.ffn_up_shexp && !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s &&
+            !layer.ffn_down_shexp_s && hparams.swiglu_clamp_shexp[il] <= 1e-6f &&
+            llama_coreml_lin_has(lin, "shexp", il, n_embd, n_embd)) {
+        auto pd = llama_coreml_lin_start(lin, ctx0, gf, cur, "shexp", il);
+        if (pd.start) {
+            shexp = llama_coreml_lin_finish(ctx0, pd);
+        }
+    }
+#else
+    GGML_UNUSED(lin);
+#endif
 
     // the shared expert as one more selected expert of every token (Splash runs it the same way): it is the last expert
     // slot of the routed weights (load_shexp_slots), so the routed passes compute it and no shared expert mat-muls run.
