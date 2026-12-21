@@ -15089,18 +15089,19 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 }
 
+// 256 experts with 8 per token reach the routed GEMM's one row per expert at 32 tokens; the plain GEMM below that is slower
+static constexpr uint32_t mul_mat_vec_id_max_tokens_strix_halo = 31;
+static constexpr int mul_mat_vec_id_max_tokens_limit = 32;
+
 // The most tokens at which MUL_MAT_ID runs the per-token mat-vec. On RADV RDNA3 it beats the GEMM's one-row-per-expert
-// tiles up to 16 tokens (Qwen4-35B-A3B experts at a speculative verify).
+// tiles up to 16 tokens, on Strix Halo up to 31 (Qwen4-35B-A3B experts at a speculative verify).
 static uint32_t ggml_vk_mul_mat_vec_id_max_tokens(const vk_device & device) {
-    // Packed verification often just crosses the usual 16-token cutoff.
-    // On Strix Halo the per-token kernel is faster there. This changes
-    // rounding vs GEMM, so keep the wider range opt-in.
     static const uint32_t strix_max = [] {
         const char * env = getenv("GGML_VK_MMID_VEC_MAX");
-        return env ? uint32_t(std::clamp(atoi(env), int(mul_mat_vec_id_max_tokens_radv_rdna3), 32)) :
-                     mul_mat_vec_id_max_tokens_radv_rdna3;
+        return env ? uint32_t(std::clamp(atoi(env), int(mul_mat_vec_id_max_tokens_radv_rdna3), mul_mat_vec_id_max_tokens_limit)) :
+                     mul_mat_vec_id_max_tokens_strix_halo;
     }();
-    if (strix_max > mul_mat_vec_id_max_tokens_radv_rdna3 && ggml_vk_is_gfx1151(device)) {
+    if (ggml_vk_is_gfx1151(device)) {
         return strix_max;
     }
     return ggml_vk_is_radv_rdna3(device) ? mul_mat_vec_id_max_tokens_radv_rdna3 : mul_mat_vec_id_max_tokens;
