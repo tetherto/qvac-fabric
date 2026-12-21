@@ -636,7 +636,7 @@ These routes run on RADV gfx1151 only; other devices keep their routes and ignor
 | `GGML_VK_SSM_IN_CONV_PACK` | on | packed SSM input convolution |
 | `GGML_VK_GDN_WINDOW` | on | 8-token gated delta net windows |
 | `GGML_VK_GDN_DEFERRED_PREFIX` | on | prefix kernel of the deferred gated delta net |
-| `GGML_VK_MMID_VEC_MAX` | off | raises the token limit of the `MUL_MAT_ID` mat-vec route to N, at most 32 |
+| `GGML_VK_MMID_VEC_MAX` | 31 | token limit of the `MUL_MAT_ID` mat-vec route, from 16 to 32 |
 | `GGML_VK_MMID_GROUPS` | off | grouped `MUL_MAT_ID` expert tiles |
 | `GGML_VK_MMVQ_Q8_0_PACK` | off | packed Q8_0 tiles for the mat-vec |
 | `GGML_VK_MMVQ_Q4_K_PACK` | off | packed Q4_K tiles for the mat-vec |
