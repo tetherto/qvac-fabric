@@ -6028,6 +6028,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_NVFP4],   "get_rows_nvfp4",   get_rows_nvfp4_len,   get_rows_nvfp4_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_I32],     "get_rows_i32",     get_rows_i32_len,     get_rows_i32_data,     "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_get_rows_short[GGML_TYPE_F32], "get_rows_f32_f32_short", get_rows_f32_f32_len, get_rows_f32_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {0, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_get_rows_short[GGML_TYPE_F16], "get_rows_f16_f32_short", get_rows_f16_f32_len, get_rows_f16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {0, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_get_rows_short[GGML_TYPE_BF16], "get_rows_bf16_f32_short", get_rows_bf16_f32_len, get_rows_bf16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {0, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_get_rows_short[GGML_TYPE_I32], "get_rows_i32_short", get_rows_i32_len, get_rows_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {0, 1}, 1);
+
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F32 ], "get_rows_f32_f32",  get_rows_f32_f32_len,  get_rows_f32_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F16 ], "get_rows_f16_f32",  get_rows_f16_f32_len,  get_rows_f16_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_BF16], "get_rows_bf16_f32", get_rows_bf16_f32_len, get_rows_bf16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
@@ -16775,10 +16780,33 @@ static bool ggml_vk_concat_is_transposed(const vk_device & device, const ggml_te
 // rows wider than this take the wide argmax workgroup
 static constexpr int64_t GGML_VK_ARGMAX_WIDE_MIN_COLS = 1024;
 
+// rows up to this width would leave most of a 512-wide GET_ROWS workgroup idle
+static constexpr int64_t GGML_VK_GET_ROWS_SHORT_MAX_COLS = 64;
+
+static bool ggml_vk_get_rows_is_short(const vk_device & device, const ggml_tensor * src0, const ggml_tensor * dst) {
+    const ggml_type out_type = src0->type == GGML_TYPE_I32 ? GGML_TYPE_I32 : GGML_TYPE_F32;
+    return dst->ne[0] <= GGML_VK_GET_ROWS_SHORT_MAX_COLS && dst->type == out_type &&
+           device->pipeline_get_rows_short[src0->type] != nullptr;
+}
+
+// one invocation per element for a shader with a 512-wide workgroup that reads get_idx()
+static std::array<uint32_t, 3> ggml_vk_flat_elements(uint32_t ne) {
+    if (ne > 262144) {
+        return { 512, 512, CEIL_DIV(ne, 262144) };
+    }
+    if (ne > 512) {
+        return { 512, CEIL_DIV(ne, 512), 1 };
+    }
+    return { ne, 1, 1 };
+}
+
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
         GGML_ASSERT(src1->type == GGML_TYPE_I32);
+        if (ggml_vk_get_rows_is_short(ctx->device, src0, dst)) {
+            return ctx->device->pipeline_get_rows_short[src0->type];
+        }
         if (src0->type == GGML_TYPE_I32) {
             // i32 src only supports i32 result
             GGML_ASSERT(dst->type == GGML_TYPE_I32);
@@ -17906,6 +17934,10 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
 
         } break;
     case GGML_OP_GET_ROWS:
+        if (ggml_vk_get_rows_is_short(ctx->device, src0, dst)) {
+            elements = ggml_vk_flat_elements(ggml_nelements(dst));
+            break;
+        }
         elements = { (uint32_t)ne00, (uint32_t)ne10, (uint32_t)(ne11 * ne12) };
         elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
         elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);

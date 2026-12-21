@@ -28971,6 +28971,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_BF16, 31, 5, 4, 1, 1, false));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32,  5, 6, 70, 3, 1, false));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 8, 5, 4, 1, true));
+    // short rows with more than 512*512 output elements, and the widths around the short-row limit of Vulkan
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  1, 120, 528, 512, 2, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 64, 9, 33, 2, 3, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 65, 9, 33, 2, 3, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  3, 8, 5, 4, 2, false, true, 3));
     // per-expert scales: 128 experts, 8 used, decode to prefill; and wider rows
     for (int64_t tokens : {1, 7, 512}) {
         test_cases.emplace_back(new test_get_rows_repeat(1, 128, 8, tokens));
