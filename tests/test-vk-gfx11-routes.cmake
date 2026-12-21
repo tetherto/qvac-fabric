@@ -16,8 +16,12 @@ elseif(NOT status STREQUAL "0")
 endif()
 message(STATUS "${device}")
 
-# The small-K route has no device probe, so its cases must be told that it is mandatory here.
+# Each route is mandatory here: without these, a case whose device probe says no passes (BF16) or skips (routed pair, MoE combine),
+# and the small-K route has no device probe at all.
 set(ENV{GGML_TEST_VK_REQUIRE_SMALL_K} 1)
+set(ENV{GGML_TEST_VK_REQUIRE_BF16_F16_MM} 1)
+set(ENV{GGML_TEST_VK_REQUIRE_MMID_ROUTED_PAIR} 1)
+set(ENV{GGML_TEST_VK_REQUIRE_MOE_HC_COMBINE} 1)
 
 # Each case asserts its own dispatch counter, so a case that ran to OK proves its route fired; a skipped case prints no OK line.
 function(check_route name op filter minimum)

@@ -15885,9 +15885,16 @@ struct test_mmid_routed_pair : public test_case {
     double max_nmse_err() override { return 5e-4; } // CPU reference uses Q8_K activations, Vulkan uses f16
     uint64_t op_flops(ggml_tensor *) override { return 6ULL * k * m * used * n; }
 
+    // GGML_TEST_VK_REQUIRE_MMID_ROUTED_PAIR=1 makes the route mandatory on Vulkan, so a type without it turns red, not skipped
+    static bool route_required(ggml_backend_t backend) {
+        const char * require = getenv("GGML_TEST_VK_REQUIRE_MMID_ROUTED_PAIR");
+        return require != nullptr && atoi(require) != 0 &&
+               strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
+    }
+
     bool skip_backend(ggml_backend_t backend) override {
         return ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-               !mmid_routed_takes(backend, type, experts, int64_t(used) * n);
+               !mmid_routed_takes(backend, type, experts, int64_t(used) * n) && !route_required(backend);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -15992,7 +15999,8 @@ struct test_mmid_routed_pair : public test_case {
 
     std::string check_outputs(ggml_backend_t backend) override {
         if (!mmid_routed_takes(backend, type, experts, int64_t(used) * n)) {
-            return {}; // CPU/reference only
+            // the CPU reference, or a Vulkan run that GGML_TEST_VK_REQUIRE_MMID_ROUTED_PAIR kept from skipping
+            return route_required(backend) ? "the routed route is required, but the backend does not take it" : "";
         }
         const char * key = "GGML_VK_MMID_ROUTED_PAIR";
         const char * old = getenv(key);
@@ -16452,12 +16460,18 @@ struct test_moe_hc_combine : public test_case {
     bool use_host_reference() override { return experts == 256; }
 
     using supported_fn = bool (*)(ggml_backend_t, ggml_type);
+    // GGML_TEST_VK_REQUIRE_MOE_HC_COMBINE=1 makes the combine mandatory on Vulkan, so a type without it turns red, not skipped
+    static bool combine_required() {
+        const char * require = getenv("GGML_TEST_VK_REQUIRE_MOE_HC_COMBINE");
+        return require != nullptr && atoi(require) != 0;
+    }
     bool skip_backend(ggml_backend_t backend) override {
         const auto dev = ggml_backend_get_device(backend);
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { return false; }
         if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") != 0) { return true; }
         const auto support = backend_proc<supported_fn>(backend, "ggml_backend_vk_moe_hc_combine_supported");
-        return support && !support(backend, type); // missing procs are test failures, not unsupported hardware
+        // missing procs are test failures, not unsupported hardware
+        return support && !support(backend, type) && !combine_required();
     }
 
     ggml_tensor * build_up_pre(ggml_context * ctx, ggml_tensor * flat, ggml_tensor * lo,
@@ -16722,8 +16736,12 @@ struct test_moe_hc_combine : public test_case {
         const bool had_value = old != nullptr;
         const std::string original = old ? old : "";
         const bool enabled = original != "0";
-        if (vulkan && !backend_proc<supported_fn>(backend, "ggml_backend_vk_moe_hc_combine_supported")) {
+        const auto support = backend_proc<supported_fn>(backend, "ggml_backend_vk_moe_hc_combine_supported");
+        if (vulkan && !support) {
             return "missing ggml_backend_vk_moe_hc_combine_supported";
+        }
+        if (vulkan && combine_required() && !support(backend, type)) {
+            return std::string("the MoE HC combine is required, but the backend does not support ") + ggml_type_name(type);
         }
         const bool eligible = vulkan && !extra && tokens > mmid_vec_max_tokens(backend) &&
                               mmid_routed_takes(backend, type, experts, int64_t(tokens)*used);
@@ -26691,6 +26709,9 @@ struct test_mul_mat_bf16_f16 : public test_mul_mat {
     // the comparison holds infinite outputs to the CPU's; this makes sure the infinite weight produced some
     std::string check_outputs(ggml_backend_t backend) override {
         GGML_UNUSED(backend);
+        if (route_required() && !has_counter) {
+            return "missing BF16-as-F16 GEMM hooks";
+        }
         return values != bf16_f16_values::inf || has_inf(ggml_graph_get_tensor(gf, "out")) ? "" : "no infinite output";
     }
 
@@ -26703,7 +26724,13 @@ struct test_mul_mat_bf16_f16 : public test_mul_mat {
         return in_buffer && src1_prec != GGML_PREC_F32 && src1_prec != GGML_PREC_BF16 && !b_f16_opted_out();
     }
 
-    bool expect_fusion() override { return has_counter && supported && takes_route(); }
+    // GGML_TEST_VK_REQUIRE_BF16_F16_MM=1 makes the route mandatory, so a device or build without it turns red
+    static bool route_required() {
+        const char * require = getenv("GGML_TEST_VK_REQUIRE_BF16_F16_MM");
+        return require != nullptr && atoi(require) != 0;
+    }
+
+    bool expect_fusion() override { return has_counter && (supported || route_required()) && takes_route(); }
 
     bool expect_no_fusion() override { return has_counter && supported && !takes_route(); }
 };
