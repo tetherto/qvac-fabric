@@ -1184,6 +1184,30 @@ For build instructions and usage examples, refer to [OPENVINO.md](backend/OPENVI
 
 Check [README.md](./backend/snapdragon/README.md) for target specific build and run info.
 
+`GGML_HEXAGON_OPFUSION` controls operation fusion. The default value `1` enables all
+fusions; `0` disables them. Other positive values select the decimal bitmask below
+(add the desired bits). For example, `65536` enables only exact F32 -> BF16 -> F32
+round-trip fusion, and `65534` enables all listed fusions except that round trip.
+
+| Bit | Fusion |
+| ---: | --- |
+| 2 | ALLREDUCE_ADD |
+| 4 | RMS_NORM_MUL |
+| 8 | MUL_MAT_ADD |
+| 16 | MUL_MAT_NX |
+| 32 | MUL_MAT_ID_NX |
+| 64 | GDN_CPY |
+| 128 | REPEAT_GET_ROWS |
+| 256 | UNARY_MUL_GLU |
+| 512 | MUL_MUL_SCALAR |
+| 1024 | BINARY_NX |
+| 2048 | RMS_NORM_SCALE |
+| 4096 | SSM_CONV_SILU |
+| 8192 | RMS_NORM_MUL_ADD |
+| 16384 | NORM_AFFINE |
+| 32768 | F16_EDGES |
+| 65536 | ROUND_BF16 |
+
 ---
 ## Notes about GPU-accelerated backends
 
