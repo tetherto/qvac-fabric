@@ -7706,7 +7706,8 @@ static bool ggml_metal_op_flash_attn_ext_vec_eligible(const ggml_tensor * op) {
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
-    return (ne01 < 20) && (ne00 % 32 == 0);
+    // Only the tiled F16 kernel supports 160-wide heads.
+    return (ne01 < 20) && (ne00 % 32 == 0) && ne00 != 160;
 }
 
 bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
