@@ -61,15 +61,17 @@ def read_completion(stream, capture, output, started_ns, requested):
             raise ValueError(f"Server rejected completion: {event['error']}")
         if final is not None:
             raise ValueError("Received a completion event after the final event")
+        new_tokens = event.get("tokens", [])
+        if not isinstance(new_tokens, list):
+            raise ValueError("Invalid token IDs in the completion stream")
         if event.get("stop") is True:
             final = event
             finished_ns = received_ns
             continue
 
-        new_tokens = event.get("tokens", [])
         if not new_tokens or "prompt_progress" in event:
             continue
-        if not isinstance(new_tokens, list) or not all(map(is_token_id, new_tokens)):
+        if not all(map(is_token_id, new_tokens)):
             raise ValueError("Invalid token IDs in the completion stream")
         count = event.get("tokens_predicted")
         if type(count) is not int or not len(tokens) + len(new_tokens) <= count <= requested:
@@ -91,17 +93,25 @@ def read_completion(stream, capture, output, started_ns, requested):
     return final, tokens, first_ns, finished_ns
 
 
+def count_matches(value, expected):
+    return type(value) is int and value == expected
+
+
 def validate_final(event, prompt_count, requested):
     if event is None:
         raise ValueError("Completion stream ended before the final event")
     if event.get("truncated") is not False or event.get("stop_type") != "limit":
         raise ValueError("Completion was truncated or did not reach the token limit")
     timings = event.get("timings")
-    if not isinstance(timings, dict) or type(timings.get("cache_n")) is not int or timings["cache_n"] != 0:
+    if not isinstance(timings, dict) or not count_matches(timings.get("cache_n"), 0):
         raise ValueError("Completion reused prompt cache or omitted cache accounting")
-    if event.get("tokens_evaluated") != prompt_count or timings.get("prompt_n") != prompt_count:
+    if not count_matches(event.get("tokens_evaluated"), prompt_count) or not count_matches(
+        timings.get("prompt_n"), prompt_count
+    ):
         raise ValueError("Server did not process every input token")
-    if event.get("tokens_predicted") != requested or timings.get("predicted_n") != requested:
+    if not count_matches(event.get("tokens_predicted"), requested) or not count_matches(
+        timings.get("predicted_n"), requested
+    ):
         raise ValueError("Server did not emit the requested number of tokens")
     decode = timings.get("predicted_per_second")
     if type(decode) not in (int, float) or not math.isfinite(decode) or decode < 0 or (requested > 1 and decode == 0):
