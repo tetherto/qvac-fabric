@@ -234,6 +234,7 @@ static void usage(char ** argv) {
     LOG("  --idx-row-pad            Check indexer row pitch and session compatibility (CPU only)\n");
 #endif
     LOG("  --rs-seq-cap             Run only the n_rs_seq ubatch cap test (CPU only)\n");
+    LOG("  --qwen4-packed           Compare Qwen4 packed and equal splits after speculative rollback\n");
     LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
@@ -1630,6 +1631,26 @@ static void set_env_var(const char * name, const char * value) {
 #endif
 }
 
+// sets a variable for the lifetime of the object and restores the previous value, or unsets it, afterwards
+struct scoped_env_var {
+    std::string name;
+    bool        had_value = false;
+    std::string previous;
+
+    scoped_env_var(const char * var, const char * value) : name(var) {
+        const char * current = std::getenv(var);
+        had_value = current != nullptr;
+        if (had_value) {
+            previous = current;
+        }
+        set_env_var(var, value);
+    }
+
+    ~scoped_env_var() {
+        set_env_var(name.c_str(), had_value ? previous.c_str() : nullptr);
+    }
+};
+
 // A one-sequence cache in a non-unified context takes the QSA row lists by default: they must give the logits of the
 // mask path (LLAMA_KV_ROWS_DISABLE), for a prompt and for single-token decode steps. A qwen4exp model without QSA
 // layers keeps the dense mask. CPU only, so the result does not depend on which backends support the row lists.
@@ -1950,6 +1971,106 @@ static void append_log_text(ggml_log_level, const char * text, void * user_data)
 }
 
 // a ubatch below n_rs_seq + 2 lowers the rollback budget and says so
+// Compare unequal verification widths against equal splits, including a partial
+// prefill and a different rollback length for each active sequence. The next
+// step checks the histories and the deferred base states of returning sequences.
+static int test_qwen4_packed(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+    const uint32_t vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(512, vocab_size, seed);
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 1024;
+    cp.n_batch = cp.n_ubatch = 64;
+    cp.n_seq_max = 4;
+    cp.n_rs_seq = 7;
+    cp.kv_unified = true;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    // the reserve graph does not size the recurrent and PLE state gathers for the cells moved between ubatches
+    // (build_rs_inp_impl): the plan grows on the first steps
+    auto allow_plan_growth = std::make_unique<scoped_env_var>("GGML_SCHED_DEBUG_REALLOC", "0");
+    set_env_var("LLAMA_GDN_DEFERRED", "1");
+    set_env_var("LLAMA_RS_RAGGED", "1");
+    llama_context_ptr packed(llama_init_from_model(model.get(), cp));
+    set_env_var("LLAMA_RS_RAGGED", "0");
+    llama_context_ptr plain(llama_init_from_model(model.get(), cp));
+    allow_plan_growth.reset();
+    set_env_var("LLAMA_RS_RAGGED", nullptr);
+    set_env_var("LLAMA_GDN_DEFERRED", nullptr);
+    GGML_ASSERT(packed && plain);
+    GGML_ASSERT(llama_get_memory(packed.get())->get_ragged());
+    GGML_ASSERT(!llama_get_memory(plain.get())->get_ragged());
+
+    struct request {
+        llama_seq_id seq;
+        int count;
+        int rollback;
+    };
+
+    common_batch batch(packed.get()), reference(plain.get());
+    llama_pos pos[4] = {};
+    int generation = 0;
+    int compared = 0;
+    double worst = 0;
+    auto step = [&](std::initializer_list<request> requests) {
+        batch.clear();
+        reference.clear();
+        std::vector<int> outputs;
+        int index = 0;
+        for (const auto & req : requests) {
+            const int seq = req.seq;
+            for (int j = 0; j < req.count; ++j, ++index) {
+                const bool output = req.count <= 8 || j == req.count - 1;
+                const auto token = tokens[(pos[seq] + 61*seq + 29*generation) % tokens.size()];
+                batch.add(token, pos[seq], seq, output);
+                reference.add(token, pos[seq], seq, output);
+                ++pos[seq];
+                if (output) {
+                    outputs.push_back(index);
+                }
+            }
+        }
+        GGML_ASSERT(llama_process(packed.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        GGML_ASSERT(llama_process(plain.get(), LLAMA_PROCESS_TYPE_DECODE, reference.get()) == 0);
+        for (int i : outputs) {
+            const auto * a = llama_get_logits_ith(packed.get(), i);
+            const auto * b = llama_get_logits_ith(plain.get(), i);
+            GGML_ASSERT(a && b);
+            const double nmse = ::nmse(std::vector<float>(a, a + vocab_size), std::vector<float>(b, b + vocab_size));
+            GGML_ASSERT(nmse <= 1e-6);
+            worst = std::max(worst, nmse);
+            ++compared;
+        }
+        for (const auto & req : requests) {
+            if (req.rollback) {
+                pos[req.seq] -= req.rollback;
+                const llama_pos start = pos[req.seq];
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(packed.get()), req.seq, start, -1));
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(plain.get()), req.seq, start, -1));
+            }
+        }
+        ++generation;
+    };
+
+    step({ {0, 21, 0}, {1, 16, 0}, {2, 12, 0}, {3, 14, 0} });
+    step({ {1, 1, 0}, {2, 5, 2}, {3, 7, 5} });
+    step({ {0, 3, 1}, {2, 13, 0}, {1, 8, 7} });
+    for (int i = 0; i < 4; ++i) {
+        // Equal total token count, different internal offsets and lengths.
+        step({ {3, 2, 1}, {0, 4, 1}, {1, 7, 5}, {2, 6, 1} });
+        step({ {3, 8, 7}, {0, 2, 1}, {1, 6, 3}, {2, 3, 2} });
+        step({ {3, 5, 3}, {1, 5, 2} });
+    }
+    step({ {3, 1, 0}, {2, 1, 0}, {1, 1, 0}, {0, 1, 0} });
+    printf("Qwen4 packed rollback compared %d rows with worst NMSE %g\n", compared, worst);
+    return 0;
+}
+
 static int test_rs_seq_cap(size_t seed, float stdev) {
     constexpr uint32_t n_rs_seq_requested = 7;
     constexpr uint32_t rs_seq_ubatch_margin = 2;
@@ -5698,6 +5819,84 @@ static int test_qwen4_indexer_graphs(const char * module) {
 }
 #endif
 
+static constexpr int32_t every_layer = -1; // n_gpu_layers that offloads every layer, the output included
+
+// a dummy LLAMA model on devs with n_gpu_layers layers offloaded
+static llama_model_ptr load_offload_model(std::vector<ggml_backend_dev_t> devs, int32_t n_gpu_layers) {
+    auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    devs.push_back(nullptr);
+    mp.devices = devs.data();
+    mp.n_gpu_layers = n_gpu_layers;
+    tensor_data_params tensor_params = { 1234, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+    return model;
+}
+
+struct offload_case {
+    std::string what;
+    std::vector<ggml_backend_dev_t> devs;
+    int32_t n_gpu_layers;
+    bool all_layers;
+    bool radv_gfx1151;
+};
+
+static int check_offload_case(const offload_case & c) {
+    const auto model = load_offload_model(c.devs, c.n_gpu_layers);
+    const bool all_layers = llama_model_all_layers_on_devices(model.get());
+    const bool radv_gfx1151 = common_model_is_radv_gfx1151(model.get());
+    printf("%s: all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), all_layers, radv_gfx1151);
+    if (all_layers != c.all_layers || radv_gfx1151 != c.radv_gfx1151) {
+        fprintf(stderr, "FAIL: %s: expected all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), c.all_layers,
+                c.radv_gfx1151);
+        return 1;
+    }
+    return 0;
+}
+
+static int check_offload_cases(const std::vector<offload_case> & cases) {
+    int failures = 0;
+    for (const auto & c : cases) {
+        failures += check_offload_case(c);
+    }
+    return failures;
+}
+
+// two cases on each RADV gfx1151 device: -ngl 0 runs the target on the CPU, every layer offloaded runs it on the device
+static void add_radv_gfx1151_offload_cases(std::vector<offload_case> & cases) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (common_device_is_radv_gfx1151(dev)) {
+            cases.push_back({std::string(ggml_backend_dev_name(dev)) + ", ngl 0", {dev}, 0, false, false});
+            cases.push_back({std::string(ggml_backend_dev_name(dev)) + ", every layer", {dev}, every_layer, true, true});
+        }
+    }
+}
+
+// common_model_is_radv_gfx1151 needs every layer on the devices: the device list alone ignores -ngl
+static int test_radv_gfx1151_offload() {
+    ggml_backend_load_all();
+    init_normal_pool(1234, 0.1f);
+    // a CPU device that reports itself as a GPU, so that the model offloads layers to it
+    static ggml_backend_device gpu = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    gpu.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    const int32_t n_layer = llama_model_n_layer(load_offload_model({&gpu}, every_layer).get());
+    std::vector<offload_case> cases = {
+        {"no devices",                   {},     every_layer, false, false},
+        {"GPU, ngl 0",                   {&gpu}, 0,           false, false},
+        {"GPU, output layer on the CPU", {&gpu}, n_layer,     false, false},
+        {"GPU, every layer",             {&gpu}, every_layer, true,  false},
+    };
+    const size_t n_cpu_cases = cases.size();
+    add_radv_gfx1151_offload_cases(cases);
+    if (cases.size() == n_cpu_cases) {
+        printf("no RADV gfx1151 device: only the GPU-less and fake GPU cases ran\n");
+    }
+    return check_offload_cases(cases) == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -5745,6 +5944,9 @@ int main(int argc, char ** argv) {
         printf("MTP shared compute: skipped, it needs llama internals this build does not export\n");
         return 0;
 #endif
+    }
+    if (argc == 2 && strcmp(argv[1], "--radv-gfx1151-offload") == 0) {
+        return test_radv_gfx1151_offload();
     }
     if (argc == 2 && strcmp(argv[1], "--cohere-cross-attention-reuse") == 0) {
         check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2);
@@ -5823,6 +6025,7 @@ int main(int argc, char ** argv) {
     bool qsa_one_seq_rows     = false;
     bool qsa_dense_eval_cb    = false;
     bool rs_seq_cap           = false;
+    bool qwen4_packed         = false;
     bool qsa_output_rows      = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -5839,6 +6042,8 @@ int main(int argc, char ** argv) {
             qsa_dense_eval_cb = true;
         } else if (strcmp(argv[i], "--rs-seq-cap") == 0) {
             rs_seq_cap = true;
+        } else if (strcmp(argv[i], "--qwen4-packed") == 0) {
+            qwen4_packed = true;
         } else if (strcmp(argv[i], "--qsa-output-rows") == 0) {
             qsa_output_rows = true;
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -5929,6 +6134,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_output_rows) {
             return test_qsa_output_rows(seed, stdev);
+        }
+        if (qwen4_packed) {
+            return test_qwen4_packed(seed, stdev);
         }
         if (rs_seq_cap) {
             return test_rs_seq_cap(seed, stdev);
