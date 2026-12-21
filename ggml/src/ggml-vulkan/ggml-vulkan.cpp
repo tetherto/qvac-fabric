@@ -7020,6 +7020,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tree_f32,      "ssm_conv_tree_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0, 3}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tree_silu_f32, "ssm_conv_tree_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1, 3}, 1);
     // direct conv: 64 channels x 4 token groups of 8 tokens per workgroup; tail: 256 (channel, column) pairs
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_direct_silu_f32, "ssm_conv_direct_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {64, 32, 1}, {64, 4, 0, 1, 1, 8}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tail_f32,        "ssm_conv_tail_f32",        ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1}, {256, 1, 0, 0, 2, 1}, 1);
@@ -17458,6 +17460,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_SSM_CONV:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            if (src2->type == GGML_TYPE_I32) {
+                return ctx->num_additional_fused_ops == 0 ? ctx->device->pipeline_ssm_conv_tree_f32 : ctx->device->pipeline_ssm_conv_tree_silu_f32;
+            }
             switch (ctx->num_additional_fused_ops) {
                 case 0:  return ctx->device->pipeline_ssm_conv_f32;
                 case 1:  return ctx->device->pipeline_ssm_conv_silu_f32;
@@ -20303,8 +20308,8 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         dst = cgraph->nodes[node_idx + 2]; // silu
     }
 
-    // The shader always declares 4 bindings; bind src0 as a dummy when bias isn't fused.
-    const ggml_tensor * src2 = bias ? bias : src0;
+    // The shader always declares 4 bindings: the bias, the tree windows, or src0 as a dummy.
+    const ggml_tensor * src2 = bias ? bias : conv->src[2] ? conv->src[2] : src0;
 
     ggml_vk_op_f32<vk_op_ssm_conv_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_SSM_CONV, {
         (uint32_t)src0->nb[1], (uint32_t)src0->nb[2],
@@ -25484,7 +25489,7 @@ static bool ggml_vk_fuse_short_conv_enabled() {
 
 // shapes and types of short_conv_pattern at node_idx; graph_optimize calls it before the tensors are allocated
 static bool ggml_vk_short_conv_shape_ok(const struct ggml_cgraph * cgraph, int node_idx) {
-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, short_conv_pattern, { node_idx + 3 }) ||
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, short_conv_pattern, { node_idx + 3 }) || cgraph->nodes[node_idx]->src[2] ||
         !ggml_check_edges(cgraph, node_idx, short_conv_edges)) {
         return false;
     }
@@ -26599,7 +26604,7 @@ static bool ggml_vk_can_fuse_loop_ctrl(const ggml_backend_vk_context * ctx, cons
 bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                       int node_idx, int num_extra) {
     const ggml_tensor * conv = cgraph->nodes[node_idx];
-    if (conv->op != GGML_OP_SSM_CONV) {
+    if (conv->op != GGML_OP_SSM_CONV || (conv->src[2] && num_extra != 1)) {
         return false;
     }
 
@@ -27178,6 +27183,9 @@ static int ggml_vk_ssm_conv_silu_state_block(const ggml_cgraph * graph, int i, i
         return 0;
     }
     const ggml_tensor * cv = graph->nodes[i + 1];
+    if (cv->src[2]) {
+        return 0;
+    }
     const ggml_tensor * cp = graph->nodes[i + end];
     const int tail = graph->nodes[tail_start] == cp->src[0] ? tail_start : tail_start + 1;
     if (graph->nodes[tail] != cp->src[0] || !cp->src[1] || cp->src[0]->src[0] != cc ||
@@ -27373,7 +27381,7 @@ static bool ggml_vk_ssm_conv_direct_check(const ggml_backend_vk_context * ctx, c
     int conv = -1;
     for (int n = next_reader(cc, i + 1); n < cgraph->n_nodes; n = next_reader(cc, n + 1)) {
         const ggml_tensor * t = cgraph->nodes[n];
-        if (t->op == GGML_OP_SSM_CONV && ggml_vk_conv_whole(t->src[0], cc)) {
+        if (t->op == GGML_OP_SSM_CONV && !t->src[2] && ggml_vk_conv_whole(t->src[0], cc)) {
             if (conv >= 0) {
                 return ggml_vk_ssm_conv_direct_reject("two convs read the concat", n);
             }
@@ -27604,7 +27612,7 @@ static bool ggml_vk_ssm_in_conv_nodes_ok(const ggml_cgraph * g, const vk_ssm_in_
         tr->src[0] != q || tr->view_src != mm || tr->view_offs || tr->type != GGML_TYPE_F32 || !ggml_is_matrix(tr) ||
         tr->ne[0] != n || tr->ne[1] != c || tr->nb[0] != mm->nb[1] || tr->nb[1] != sizeof(float) ||
         cc->src[1] != tr || cc->view_src || (cc->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_get_op_params_i32(cc, 0) != 0 ||
-        cv->src[0] != cc || cv->view_src || su->src[0] != cv || su->view_src || ggml_get_unary_op(su) != GGML_UNARY_OP_SILU ||
+        cv->src[0] != cc || cv->src[2] || cv->view_src || su->src[0] != cv || su->view_src || ggml_get_unary_op(su) != GGML_UNARY_OP_SILU ||
         st->ne[0] != 3 || st->ne[1] != c || taps->ne[0] != 4 || taps->ne[1] != c ||
         cc->ne[0] != n + 3 || cc->ne[1] != c || cv->ne[0] != c || cv->ne[1] != n || !ggml_are_same_shape(cv, su)) {
         return false;
@@ -28376,7 +28384,7 @@ static bool ggml_vk_short_conv_dyn_check(const ggml_backend_vk_context * ctx, co
     const int end = std::min(i + SHORT_CONV_DYN_REACH, cgraph->n_nodes);
     int conv = -1;
     for (int n = i + 1; n < end && conv < 0; ++n) {
-        conv = cgraph->nodes[n]->op == GGML_OP_SSM_CONV && cgraph->nodes[n]->src[0] == cc ? n : -1;
+        conv = cgraph->nodes[n]->op == GGML_OP_SSM_CONV && !cgraph->nodes[n]->src[2] && cgraph->nodes[n]->src[0] == cc ? n : -1;
     }
     if (conv < 0) {
         return false;
@@ -33166,7 +33174,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 return true;
             }
         case GGML_OP_SSM_CONV:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[2] == nullptr; // no tree windows yet
+            return op->src[0]->type == GGML_TYPE_F32 && (op->src[2] == nullptr || ggml_vk_op_views_aligned(device, op));
         case GGML_OP_GRU:
             return ggml_vk_op_views_aligned(device, op) &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&

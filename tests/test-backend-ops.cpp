@@ -34161,6 +34161,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             {-1, 0, 0, 1, 1, 2, 3, 5, 6, 8}, {-1, 0, 1, 2, 3, 4, 5, 6}, {-1, 0, 0, 0, 0, 0}, {-1, 0, 1, 1, 3, 2, 2, 6, 7, 4, 9, 10, 11, 0, 13, 5}}) {
         test_cases.emplace_back(new test_ssm_conv_tree(8192, 4, 1, par, true));
         test_cases.emplace_back(new test_ssm_conv_tree(256,  4, 3, par, false));
+        test_cases.emplace_back(new test_ssm_conv_tree(8192, 4, 3, par, true));
         // a tree per sequence (tree verify of several requests)
         test_cases.emplace_back(new test_ssm_conv_tree(8192, 4, 1, par, true,  2));
         test_cases.emplace_back(new test_ssm_conv_tree(256,  4, 3, par, false, 3));
