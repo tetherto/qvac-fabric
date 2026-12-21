@@ -817,6 +817,7 @@ int htp_fusion_max(const struct ggml_cgraph * graph, int idx) {
     return f;
 }
 
+// The cast's src[1] self-reference plus the single BF16 -> F32 reader.
 static constexpr int32_t HTP_CAST_USES_WITH_ONE_READER = 2;
 
 static bool htp_is_bf16_cast_with_one_reader(const struct ggml_cgraph * graph, int idx) {

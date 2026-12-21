@@ -336,8 +336,6 @@ static inline void hvx_copy_f32_i32_uu(uint8_t * restrict dst, const uint8_t * r
 #define HVX_F32_MAGNITUDE_BITS  0x7fffffff
 #define HVX_F32_INFINITY_BITS   0x7f800000
 #define HVX_BF16_SHIFT          16
-#define HVX_F32_PER_VECTOR      32
-#define HVX_BF16_PER_VECTOR     64
 
 static inline HVX_Vector hvx_vec_f32_round_to_bf16_words(HVX_Vector v) {
     const HVX_Vector     tie_to_even = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v, HVX_BF16_SHIFT), Q6_V_vsplat_R(1));
@@ -368,8 +366,8 @@ static inline void hvx_copy_bf16_f32_aa(uint8_t * restrict dst, const uint8_t * 
     HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
 
-    const uint32_t nvec = n / HVX_BF16_PER_VECTOR;
-    const uint32_t nloe = n % HVX_BF16_PER_VECTOR;
+    const uint32_t nvec = n / VLEN_FP16;
+    const uint32_t nloe = n % VLEN_FP16;
 
     uint32_t i = 0;
     #pragma unroll(4)
@@ -388,8 +386,8 @@ static inline void hvx_copy_f32_bf16_aa(uint8_t * restrict dst, const uint8_t * 
     HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
 
-    const uint32_t nvec = n / HVX_BF16_PER_VECTOR;
-    const uint32_t nloe = n % HVX_BF16_PER_VECTOR;
+    const uint32_t nvec = n / VLEN_FP16;
+    const uint32_t nloe = n % VLEN_FP16;
 
     uint32_t i = 0;
     #pragma unroll(4)
@@ -400,10 +398,10 @@ static inline void hvx_copy_f32_bf16_aa(uint8_t * restrict dst, const uint8_t * 
     }
     if (nloe) {
         const HVX_VectorPair p        = hvx_vec_bf16_to_f32(vsrc[i]);
-        const uint32_t       lo_elems = nloe < HVX_F32_PER_VECTOR ? nloe : HVX_F32_PER_VECTOR;
+        const uint32_t       lo_elems = nloe < VLEN_FP32 ? nloe : VLEN_FP32;
         hvx_vec_store_a(&vdst[i * 2], lo_elems * sizeof(float), Q6_V_lo_W(p));
-        if (nloe > HVX_F32_PER_VECTOR) {
-            hvx_vec_store_a(&vdst[i * 2 + 1], (nloe - HVX_F32_PER_VECTOR) * sizeof(float), Q6_V_hi_W(p));
+        if (nloe > VLEN_FP32) {
+            hvx_vec_store_a(&vdst[i * 2 + 1], (nloe - VLEN_FP32) * sizeof(float), Q6_V_hi_W(p));
         }
     }
 }
@@ -415,8 +413,8 @@ static inline void hvx_round_bf16_f32_aa(uint8_t * restrict dst, const uint8_t *
     HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
 
-    const uint32_t nvec = n / HVX_F32_PER_VECTOR;
-    const uint32_t nloe = n % HVX_F32_PER_VECTOR;
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
 
     uint32_t i = 0;
     #pragma unroll(4)

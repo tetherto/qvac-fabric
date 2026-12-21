@@ -4227,6 +4227,9 @@ static bool htp_kparams_solve_rope_flux(
     const uint32_t has_pe   = pe ? 1 : 0;
 
     const uint32_t max_hvx        = (std::min)(htp_session_n_hvx(sess), n_tokens);
+    if (max_hvx == 0) {
+        return false;
+    }
     const uint32_t tokens_per_hvx = (n_tokens + max_hvx - 1) / max_hvx;
     const uint32_t n_hvx          = (n_tokens + tokens_per_hvx - 1) / tokens_per_hvx;
 

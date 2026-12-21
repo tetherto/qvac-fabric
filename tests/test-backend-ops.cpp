@@ -14212,6 +14212,25 @@ struct test_round_bf16 : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    bool bytewise_reference() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        // Even/odd ties, signed zeros, infinities, NaN payloads, overflow and subnormals.
+        const uint32_t edges[] = {
+            0x3f808000u, 0x3f818000u, 0xbf808000u, 0xbf818000u,
+            0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u,
+            0x7f800001u, 0xff800001u, 0x7fc12345u, 0x7fffffffu,
+            0x7f7fffffu, 0xff7fffffu, 0x00000001u, 0x80000001u,
+            0x00008000u, 0x00018000u, 0x007fffffu, 0x00800000u,
+        };
+        std::vector<uint32_t> values(ggml_nelements(a));
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = edges[i % (sizeof(edges) / sizeof(edges[0]))];
+        }
+        ggml_backend_tensor_set(a, values.data(), 0, ggml_nbytes(a));
+    }
 
     test_round_bf16(std::array<int64_t, 4> ne = {2304, 67, 1, 1}, bool permute_source = false, bool permute_stored = false)
         : ne(ne), permute_source(permute_source), permute_stored(permute_stored) {}

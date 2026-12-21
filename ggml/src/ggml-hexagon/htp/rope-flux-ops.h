@@ -6,9 +6,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Two 128-byte HVX vectors hold 64 F32 elements, or 32 rotary pairs.
 #define HTP_ROPE_FLUX_BLOCK_ELEMS    64
-#define HTP_ROPE_FLUX_BLOCK_PAIRS    32
+#define HTP_ROPE_FLUX_BLOCK_PAIRS    (HTP_ROPE_FLUX_BLOCK_ELEMS / 2)
 #define HTP_ROPE_FLUX_MATRIX_ELEMS   4
+// Cap each input DMA buffer at 64 KiB; the solver reduces chunks further to fit VTCM.
 #define HTP_ROPE_FLUX_IN_BUF_BUDGET  (64 * 1024)
 
 struct htp_rope_flux_vtcm_layout {
