@@ -23,6 +23,11 @@
 #include "src/coreml_tae.h"
 #include "src/coreml_unet.h"
 #include "src/flux_coreml.h"
+#ifdef GGML_USE_METAL
+#include "ggml-cpp.h"
+#include "ggml-metal.h"
+#include "src/dflow_coreml.h"
+#endif
 #include "src/qwen_image_coreml.h"
 #include "stable-diffusion.h"
 
@@ -85,6 +90,49 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     }
     return m;
 }
+
+#ifdef GGML_USE_METAL
+void test_dflow_prefix(const std::string& dir) {
+    // Match the DFlow fixture in make_fixtures.py.
+    constexpr int chunk_rows = 8, width = 2304, prefix_layers = 6;
+    constexpr int min_rows = 5;
+    ggml_backend_ptr backend(ggml_backend_metal_init());
+    CHECK(backend != nullptr);
+    if (!backend)
+        return;
+    auto prefix = DFlowNative::load_prefix(dir + "/dflow", backend.get());
+    for (int rows : {chunk_rows, 2 * chunk_rows + 3, min_rows}) {
+        ggml_context_ptr ctx(ggml_init({ggml_graph_overhead() + 32 * ggml_tensor_overhead(), nullptr, true}));
+        auto x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, rows);
+        auto y = x;
+        std::vector<ggml_tensor*> mlps;
+        for (int layer = 0; layer < prefix_layers; ++layer) {
+            y = ggml_dup(ctx.get(), ggml_scale(ctx.get(), y, 2.f));
+            mlps.push_back(y);
+        }
+        y = ggml_scale(ctx.get(), y, 0.5f);
+        auto graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        CHECK(buffer != nullptr);
+        if (!buffer)
+            return;
+
+        std::vector<float> expected(ggml_nelements(x)), actual(expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = float(i % 17);
+        ggml_backend_tensor_set(x, expected.data(), 0, ggml_nbytes(x));
+        DFlowNative::compute_prefix(*prefix, backend.get(), graph, mlps);
+        ggml_backend_tensor_get(y, actual.data(), 0, ggml_nbytes(y));
+        for (float& v : expected) {
+            for (int layer = 0; layer < prefix_layers; ++layer)
+                v = 2.f * v + float(layer + 1);
+            v *= 0.5f;
+        }
+        CHECK(actual == expected);
+    }
+}
+#endif
 
 void test_unet_variants(const std::string& dir) {
     const int64_t x_shape[4]   = {1, C, H, W};
@@ -812,6 +860,9 @@ int main(int argc, char** argv) {
     sd_set_log_callback(log_cb, nullptr);
     const std::string dir = argv[1];
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+#ifdef GGML_USE_METAL
+        {"dflow prefix", [&] { test_dflow_prefix(dir); }},
+#endif
         {"unet variants", [&] { test_unet_variants(dir); }},
         {"unet shape rejection", [&] { test_unet_shape_rejection(dir); }},
         {"prediction metadata", [&] { test_prediction_metadata(dir); }},
