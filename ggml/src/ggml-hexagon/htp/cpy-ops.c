@@ -414,6 +414,9 @@ DEFINE_CPY_CONVERT_BLOCK(f16_f32, hvx_copy_f16_f32_aa)
 DEFINE_CPY_CONVERT_BLOCK(f32_f16, hvx_copy_f32_f16_aa)
 DEFINE_CPY_CONVERT_BLOCK(i32_f32, hvx_copy_i32_f32_aa)
 DEFINE_CPY_CONVERT_BLOCK(f32_i32, hvx_copy_f32_i32_aa)
+DEFINE_CPY_CONVERT_BLOCK(bf16_f32, hvx_copy_bf16_f32_aa)
+DEFINE_CPY_CONVERT_BLOCK(f32_bf16, hvx_copy_f32_bf16_aa)
+DEFINE_CPY_CONVERT_BLOCK(round_bf16, hvx_round_bf16_f32_aa)
 
 struct cpy_convert_pipe_state {
     dma_addr_t             src0_data;
@@ -587,6 +590,10 @@ static int cpy_scalar(struct htp_ops_context * octx, const struct htp_copy_kerne
         v_dst = hvx_vec_f32_to_f16(v_src, v_src);
     } else if (src0->type == HTP_TYPE_F16 && dst->type == HTP_TYPE_F32) {
         v_dst = Q6_V_lo_W(hvx_vec_f16_to_f32_ieee(v_src));
+    } else if (src0->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_BF16) {
+        v_dst = hvx_vec_f32_to_bf16(v_src, v_src);
+    } else if (src0->type == HTP_TYPE_BF16 && dst->type == HTP_TYPE_F32) {
+        v_dst = Q6_V_lo_W(hvx_vec_bf16_to_f32(v_src));
     } else {
         return HTP_STATUS_NO_SUPPORT;
     }
@@ -647,9 +654,35 @@ static int cpy_sameshape_sametype(struct htp_ops_context * octx, const struct ht
     return HTP_STATUS_OK;
 }
 
-static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
+static cpy_convert_block_fn_t cpy_sameshape_convert_block(uint32_t src_type, uint32_t dst_type) {
+    if (dst_type == HTP_TYPE_F16 && src_type == HTP_TYPE_F32) {
+        return cpy_convert_block_f16_f32;
+    }
+    if (dst_type == HTP_TYPE_F32 && src_type == HTP_TYPE_F16) {
+        return cpy_convert_block_f32_f16;
+    }
+    if (dst_type == HTP_TYPE_I32 && src_type == HTP_TYPE_F32) {
+        return cpy_convert_block_i32_f32;
+    }
+    if (dst_type == HTP_TYPE_F32 && src_type == HTP_TYPE_I32) {
+        return cpy_convert_block_f32_i32;
+    }
+    if (dst_type == HTP_TYPE_BF16 && src_type == HTP_TYPE_F32) {
+        return cpy_convert_block_bf16_f32;
+    }
+    if (dst_type == HTP_TYPE_F32 && src_type == HTP_TYPE_BF16) {
+        return cpy_convert_block_f32_bf16;
+    }
+    return NULL;
+}
+
+static int cpy_sameshape_staged(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams, cpy_convert_block_fn_t convert_block) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
+
+    if (!convert_block) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
@@ -689,20 +722,21 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     ct.vtcm_src0 = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, ct.layout.off_src0);
     ct.vtcm_dst  = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, ct.layout.off_dst);
 
-    if (dst->type == HTP_TYPE_F16 && src0->type == HTP_TYPE_F32) {
-        ct.convert_block = cpy_convert_block_f16_f32;
-    } else if (dst->type == HTP_TYPE_F32 && src0->type == HTP_TYPE_F16) {
-        ct.convert_block = cpy_convert_block_f32_f16;
-    } else if (dst->type == HTP_TYPE_I32 && src0->type == HTP_TYPE_F32) {
-        ct.convert_block = cpy_convert_block_i32_f32;
-    } else if (dst->type == HTP_TYPE_F32 && src0->type == HTP_TYPE_I32) {
-        ct.convert_block = cpy_convert_block_f32_i32;
-    } else {
-        return HTP_STATUS_NO_SUPPORT;
-    }
+    ct.convert_block = convert_block;
 
     work_queue_run(octx->ctx->hvx_queue, cpy_thread_convert_sameshape, &ct, n_hvx);
     return HTP_STATUS_OK;
+}
+
+static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
+    return cpy_sameshape_staged(octx, kparams, cpy_sameshape_convert_block(octx->src[0]->type, octx->dst->type));
+}
+
+static int cpy_round_bf16(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
+    if (octx->src[0]->type != HTP_TYPE_F32 || octx->dst->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    return cpy_sameshape_staged(octx, kparams, cpy_convert_block_round_bf16);
 }
 
 static int cpy_strided_convert(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
@@ -865,6 +899,9 @@ int op_cpy(struct htp_ops_context * octx) {
             break;
         case HTP_COPY_KERNEL_TRANSPOSE:
             status = cpy_transpose(octx, kparams);
+            break;
+        case HTP_COPY_KERNEL_ROUND_BF16:
+            status = cpy_round_bf16(octx, kparams);
             break;
         case HTP_COPY_KERNEL_STRIDED_CONVERT:
             status = cpy_strided_convert(octx, kparams);

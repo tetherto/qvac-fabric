@@ -46,6 +46,7 @@ add_library(${HTP_LIB} SHARED
     top-k-mask-ops.c
     fill-ops.c
     timestep-ops.c
+    rope-flux-ops.c
     concat-ops.c
     diag-ops.c
     solve-tri-ops.c
