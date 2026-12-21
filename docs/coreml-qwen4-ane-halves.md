@@ -1,10 +1,31 @@
-# Qwen4exp prefill: ANE projections in token halves (experimental)
+# Qwen4exp prefill with Core ML (experimental)
 
-Experimental Core ML path for Qwen4exp (Qwen4-35B-A3B) prompt processing on Apple Silicon: the Neural Engine computes the
-dense projections of the gated delta-net (GDN) layers and the shared experts while Metal runs the rest of the graph. It is off unless
-`LLAMA_COREML_LIN_DIR` points to exported programs, and it only exists in builds with `-DLLAMA_COREML=ON`.
+For Qwen4exp (Qwen4-35B-A3B) prompt processing on Apple Silicon, the Neural Engine can run the shared experts while Metal runs the routed experts.
+The split path also moves dense projections of the gated delta-net (GDN) layers to the Neural Engine.
+Build with `-DLLAMA_COREML=ON` and point `LLAMA_COREML_LIN_DIR` to exported programs to enable this path.
 
-## Usage
+## M5 Ultra
+
+On Apple M5 Ultra with the default Metal tensor kernels, Metal runs the GDN projections on the full microbatch.
+Core ML runs only the gated shared experts. The standard exports below work unchanged.
+The runtime verifies all manifest entries and loads only the shared expert programs.
+A manifest without shared experts leaves the batch on Metal.
+
+For an M5 Ultra only setup, export just the shared experts into a fresh adaptive directory.
+
+```sh
+python scripts/coreml-lin-export.py "$G" lin-m5/2048 --tag shexp --tensor shexp --rows 2048 --programs 1 --layers "$(jot -s, 38 1)"
+LLAMA_COREML_LIN_DIR=lin-m5 llama-server -m "$G" -ngl 99 -fa on -np 1 -c 12288 -b 8192 -ub 8192
+```
+
+The first eligible adaptive microbatch of at least 2048 tokens prefers the 2048-row export when available.
+An 8192-token microbatch runs four calls per shared expert. The selected size stays resident for the life of the context.
+If more than a quarter of the rows would be padding, the whole microbatch stays on Metal.
+For example, a 2049-token batch needs two 2048-row calls and runs on Metal.
+A single manifest still uses its fixed row count and token limits.
+Setting `GGML_METAL_TENSOR_DISABLE` selects the split path described below.
+
+## Split path and cross-device exports
 
 Export the programs once per model (coremltools 9, macOS 15 or later). `--rows` is half of the ubatch:
 

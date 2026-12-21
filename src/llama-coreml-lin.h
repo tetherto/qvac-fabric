@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 
 #include <cstdint>
+#include <cstring>
 
 struct llama_model;
 struct llama_coreml_lin;
@@ -24,8 +25,15 @@ struct llama_coreml_lin_pending {
     void *        entry = nullptr;
 };
 
+// The full-batch path was measured on this device with Metal tensor kernels enabled.
+inline bool llama_coreml_lin_use_shared_only(const char * device, bool tensor_disabled) {
+    return !tensor_disabled && std::strcmp(device, "Apple M5 Ultra") == 0;
+}
+
+bool llama_coreml_lin_shared_only(const llama_coreml_lin * lin);
+
 // A positive fixed_rows denotes the original single-manifest layout.
-inline int llama_coreml_lin_rows(int64_t n_tokens, int fixed_rows, int resident_rows) {
+inline int llama_coreml_lin_rows(int64_t n_tokens, int fixed_rows, int resident_rows, bool prefer_2048 = false) {
     if (fixed_rows > 0) {
         if (n_tokens < 512 || n_tokens > 2LL*fixed_rows) { return 0; }
         if (fixed_rows == 1024 ? n_tokens < 1792 : n_tokens % 2 != 0) { return 0; }
@@ -35,9 +43,17 @@ inline int llama_coreml_lin_rows(int64_t n_tokens, int fixed_rows, int resident_
     // Each half runs at full program size even for a short tail.
     if (n_tokens < 1792 || n_tokens > 8192 || n_tokens < resident_rows) { return 0; }
     if (resident_rows) { return resident_rows; }
+    // Full-batch shared experts reuse 2048 rows to limit padding on partial tiles.
+    if (prefer_2048 && n_tokens >= 2048) { return 2048; }
     if (n_tokens <= 2048) { return 1024; }
     if (n_tokens <= 4096) { return 2048; }
     return 4096;
+}
+
+// A partial tile costs a full prediction. Keep at least three quarters of the shared expert rows busy.
+inline bool llama_coreml_lin_shared_fits(int64_t n_tokens, int rows) {
+    const int64_t tiles = (n_tokens + rows - 1) / rows;
+    return 4*n_tokens >= 3*tiles*rows;
 }
 
 bool llama_coreml_lin_select(llama_coreml_lin * lin, int64_t n_tokens);
