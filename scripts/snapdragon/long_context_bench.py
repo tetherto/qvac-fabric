@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 
@@ -159,6 +160,8 @@ def measure(args, prompt):
         started_ns = time.monotonic_ns()
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as process:
             try:
+                if process.stdin is None or process.stdout is None:
+                    raise ValueError("curl did not open the request and response pipes")
                 with process.stdin:
                     process.stdin.write(body)
                 final, tokens, first_ns, finished_ns = read_completion(
@@ -214,7 +217,7 @@ def main():
         result = measure(args, prompt)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
-    print(json.dumps({key: value for key, value in result.items() if key != "generated_tokens"}))
+    sys.stdout.write(json.dumps({key: value for key, value in result.items() if key != "generated_tokens"}) + "\n")
 
 
 if __name__ == "__main__":
