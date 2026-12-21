@@ -1239,6 +1239,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_repeat_i32, pipeline_repeat_back_f32;
     vk_pipeline pipeline_repeat_i16;
     vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_8, pipeline_cpy_f8_e4m3_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
+    vk_pipeline pipeline_round_bf16_f32;
     vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_8, pipeline_contig_cpy_f8_e4m3_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_quant_f32[GGML_TYPE_COUNT];
@@ -2201,6 +2202,7 @@ struct ggml_backend_vk_context {
     // Skipped producers (a REPEAT read by its GET_ROWS) are not dispatched: their only reader reads their inputs. The
     // matchers refuse a skip when a node before the reader writes an input.
     std::vector<const ggml_tensor *> skipped_nodes;
+    bool fused_round_bf16 {};
     bool fused_skip_node {};                   // the current node is one of them
     const ggml_tensor * fused_get_rows_bcast {};  // the current GET_ROWS reads this skipped REPEAT's source
     // per node index of this graph: not dispatched, a later fused pass writes what it would have

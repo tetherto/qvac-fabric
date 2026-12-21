@@ -782,6 +782,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSE_NORM_EXTRA` | 0: disable the RMS_NORM+MUL+MUL and RMS_NORM+SCALE fusions on the short-row kernel; default on |
 | `GGML_VK_FUSE_NORM_IMROPE` | 0: do not fuse RMS_NORM+MUL+IMROPE; default on |
 | `GGML_VK_FUSE_PLE_TAP` | 0: disable the PLE tap fusion; default on |
+| `GGML_VK_FUSE_ROUND_BF16` | 0: run F32 -> BF16 -> F32 casts separately; default on |
 | `GGML_VK_FUSE_SELECT_MASK` | 0: disable the select-mask fusion; default on |
 | `GGML_VK_FUSE_SHORT_CONV` | 0: disable the short-conv fusion; default on |
 | `GGML_VK_FUSE_SHORT_CONV_DYN` | 0: run the dynamic-tap short convs as separate passes; default on |

@@ -2888,6 +2888,35 @@ static bool ggml_metal_fusion_check_mul_mv_id_mul(
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), outputs, 1);
 }
 
+static bool ggml_metal_fuse_round_bf16_enabled() {
+    static const bool enabled = getenv("GGML_METAL_FUSION_ROUND_BF16_DISABLE") == nullptr;
+    return enabled;
+}
+
+static bool ggml_metal_fusion_check_round_bf16(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * cast = nodes[0];
+    const ggml_tensor * out  = nodes[1];
+    const ggml_tensor * src  = cast->src[0];
+    // The cast counts its own destination as a use; only the second cast may also read it.
+    return ggml_metal_fuse_round_bf16_enabled() && src && src->type == GGML_TYPE_F32 && cast->type == GGML_TYPE_BF16 &&
+           out->type == GGML_TYPE_F32 && out->src[0] == cast && cast->src[1] == cast && out->src[1] == out &&
+           !cast->view_src && !out->view_src && ggml_are_same_shape(src, cast) && ggml_are_same_shape(cast, out) &&
+           (cast->flags & GGML_TENSOR_FLAG_COMPUTE) && (out->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+           !(cast->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(gf, node_idxs[idx]) == 2 &&
+           ggml_is_contiguous(src) && ggml_is_contiguous(cast) && ggml_is_contiguous(out);
+}
+
+static const std::vector<ggml_op> ops_round_bf16 = { GGML_OP_CPY, GGML_OP_CPY };
+
 static const std::vector<ggml_op> ops_unary_mul = { GGML_OP_UNARY, GGML_OP_MUL };
 
 // UNARY (silu/sigmoid/softplus) + MUL: the fused kernel writes unary(src0) * other
@@ -3598,6 +3627,7 @@ static bool ggml_metal_fusion_check_dflash2_conv(
 }
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+    { GGML_METAL_FUSION_ROUND_BF16,   ops_round_bf16,       {}, true,  ggml_metal_fusion_check_round_bf16 },
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },
@@ -4207,7 +4237,8 @@ void ggml_metal_fusion_add_alloc_deps(
                 continue;
             }
             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
-                if (fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV || fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV_GLU) {
+                if (fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV ||
+                    fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV_GLU || fusion.id == GGML_METAL_FUSION_ROUND_BF16) {
                     const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
                     int idxs[GGML_METAL_FUSION_MAX];
                     for (int j = 0; j < (int) fusion.ops.size(); ++j) {
@@ -4393,6 +4424,13 @@ static bool ggml_metal_fusion_check_memory_ranges(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
         int                            node_count) {
+    if (fusion->id == GGML_METAL_FUSION_ROUND_BF16) {
+        const ggml_tensor * src = nodes[0]->src[0];
+        const ggml_tensor * dst = nodes[1];
+        return !ggml_metal_fusion_overlap(src, dst) ||
+               (src->data == dst->data && ggml_are_same_layout(src, dst));
+    }
+
     // some fused kernels write through a tensor that also appears as a source (e.g. the gdn
     // cache cpy): the output and the source are views of one tensor at the same offset, or one
     // is a view of the other. Only that structural identity makes the source a non-external
