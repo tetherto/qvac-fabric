@@ -6130,6 +6130,84 @@ static int test_qwen4_indexer_graphs(const char * module) {
 }
 #endif
 
+static constexpr int32_t every_layer = -1; // n_gpu_layers that offloads every layer, the output included
+
+// a dummy LLAMA model on devs with n_gpu_layers layers offloaded
+static llama_model_ptr load_offload_model(std::vector<ggml_backend_dev_t> devs, int32_t n_gpu_layers) {
+    auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    devs.push_back(nullptr);
+    mp.devices = devs.data();
+    mp.n_gpu_layers = n_gpu_layers;
+    tensor_data_params tensor_params = { 1234, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+    return model;
+}
+
+struct offload_case {
+    std::string what;
+    std::vector<ggml_backend_dev_t> devs;
+    int32_t n_gpu_layers;
+    bool all_layers;
+    bool radv_gfx1151;
+};
+
+static int check_offload_case(const offload_case & c) {
+    const auto model = load_offload_model(c.devs, c.n_gpu_layers);
+    const bool all_layers = llama_model_all_layers_on_devices(model.get());
+    const bool radv_gfx1151 = common_model_is_radv_gfx1151(model.get());
+    printf("%s: all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), all_layers, radv_gfx1151);
+    if (all_layers != c.all_layers || radv_gfx1151 != c.radv_gfx1151) {
+        fprintf(stderr, "FAIL: %s: expected all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), c.all_layers,
+                c.radv_gfx1151);
+        return 1;
+    }
+    return 0;
+}
+
+static int check_offload_cases(const std::vector<offload_case> & cases) {
+    int failures = 0;
+    for (const auto & c : cases) {
+        failures += check_offload_case(c);
+    }
+    return failures;
+}
+
+// two cases on each RADV gfx1151 device: -ngl 0 runs the target on the CPU, every layer offloaded runs it on the device
+static void add_radv_gfx1151_offload_cases(std::vector<offload_case> & cases) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (common_device_is_radv_gfx1151(dev)) {
+            cases.push_back({std::string(ggml_backend_dev_name(dev)) + ", ngl 0", {dev}, 0, false, false});
+            cases.push_back({std::string(ggml_backend_dev_name(dev)) + ", every layer", {dev}, every_layer, true, true});
+        }
+    }
+}
+
+// common_model_is_radv_gfx1151 needs every layer on the devices: the device list alone ignores -ngl
+static int test_radv_gfx1151_offload() {
+    ggml_backend_load_all();
+    init_normal_pool(1234, 0.1f);
+    // a CPU device that reports itself as a GPU, so that the model offloads layers to it
+    static ggml_backend_device gpu = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    gpu.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    const int32_t n_layer = llama_model_n_layer(load_offload_model({&gpu}, every_layer).get());
+    std::vector<offload_case> cases = {
+        {"no devices",                   {},     every_layer, false, false},
+        {"GPU, ngl 0",                   {&gpu}, 0,           false, false},
+        {"GPU, output layer on the CPU", {&gpu}, n_layer,     false, false},
+        {"GPU, every layer",             {&gpu}, every_layer, true,  false},
+    };
+    const size_t n_cpu_cases = cases.size();
+    add_radv_gfx1151_offload_cases(cases);
+    if (cases.size() == n_cpu_cases) {
+        printf("no RADV gfx1151 device: only the GPU-less and fake GPU cases ran\n");
+    }
+    return check_offload_cases(cases) == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -6177,6 +6255,9 @@ int main(int argc, char ** argv) {
         printf("MTP shared compute: skipped, it needs llama internals this build does not export\n");
         return 0;
 #endif
+    }
+    if (argc == 2 && strcmp(argv[1], "--radv-gfx1151-offload") == 0) {
+        return test_radv_gfx1151_offload();
     }
     if (argc == 2 && strcmp(argv[1], "--cohere-cross-attention-reuse") == 0) {
         check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2);

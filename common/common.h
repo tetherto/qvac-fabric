@@ -1145,7 +1145,7 @@ std::string common_get_model_endpoint();
 // true when the backend device is a RADV gfx1151 (Strix Halo) Vulkan device
 bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev);
 
-// true when the model has devices and all of them are RADV gfx1151 Vulkan devices
+// true when the model has devices, all of them RADV gfx1151 Vulkan devices, and every layer is offloaded to them
 bool common_model_is_radv_gfx1151(const struct llama_model * model);
 
 // for testing purposes

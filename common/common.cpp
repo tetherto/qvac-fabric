@@ -1814,7 +1814,7 @@ static bool common_model_devices_are_radv_gfx1151(const llama_model * model, int
 
 bool common_model_is_radv_gfx1151(const llama_model * model) {
     const int32_t n_devices = model != nullptr ? llama_model_n_devices(model) : 0;
-    return n_devices > 0 && common_model_devices_are_radv_gfx1151(model, n_devices);
+    return n_devices > 0 && llama_model_all_layers_on_devices(model) && common_model_devices_are_radv_gfx1151(model, n_devices);
 }
 
 char * common_get_model_or_exit(int argc, char * argv[]) {
