@@ -1282,6 +1282,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_masked_f32, pipeline_cross_entropy_loss_masked_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_ple_tap;
+    vk_pipeline pipeline_dw_conv_f32;
+    vk_pipeline pipeline_dw_conv_silu_f32;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     vk_pipeline pipeline_mul_mat_convrot_f32, pipeline_mul_mat_convrot_f16;
@@ -2159,6 +2161,7 @@ struct ggml_backend_vk_context {
     int fused_short_conv_dyn {-1};  // current SCALE runs a dynamic-tap conv (index into short_conv_dyn_matches)
     bool fused_fwht_signed {};
     bool fused_ple_tap {};
+    bool fused_dw_conv {};
     // GLU whose result the next MUL_MAT writes as its B straight from the GLU inputs (GLU_MUL_MAT: q8_1, or f16 for XL)
     ggml_tensor * fused_glu_q8_1 {};
     bool fused_glu_matvec {};
@@ -2201,6 +2204,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> moe_gate_add_count {};
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> ple_tap_count {};
+    std::atomic<uint64_t> dw_conv_count {};
     std::atomic<uint64_t> ple_tap_add_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> glu_matvec_fusion_count {};

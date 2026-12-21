@@ -18521,6 +18521,7 @@ struct test_dsv4_bit_exact : public test_case {
 static size_t count_bit_differences(const float * a, const float * b, size_t n);
 
 #include "test-backend-ops-attn-gate-pack.hpp"
+#include "test-backend-ops-dw-conv.hpp"
 
 // Split a scaled projection into low SiLU rows and inject sigmoid*2 rows. Compare each output to
 // CPU, then on Vulkan replay the two branches in separate graphs (the HC fusion cannot match).
@@ -28694,6 +28695,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                        attn_gate_pack_probe::split_tail, attn_gate_pack_probe::unary_branch, attn_gate_pack_probe::unary_overwrite}) {
         test_cases.emplace_back(new test_attn_gate_pack(13, 5, 11, probe));
     }
+    test_cases.emplace_back(new test_dw_conv(8192, 520, 1, 4, 3)); // the Qwen4-35B-A3B per-layer embedding conv
+    test_cases.emplace_back(new test_dw_conv(37, 21, 3, 4, 3));
+    test_cases.emplace_back(new test_dw_conv(64, 1, 2, 3, 1));
+    test_cases.emplace_back(new test_dw_conv(33, 17, 2, 5, 2, dw_conv_probe::plain));
+    test_cases.emplace_back(new test_dw_conv(37, 21, 3, 4, 3, dw_conv_probe::read_product));
+    test_cases.emplace_back(new test_dw_conv(37, 21, 3, 4, 3, dw_conv_probe::strided));
 
     // hc combine + the next grouped norm (Qwen4-35B-A3B n_embd 2048, Qwen4-Exp 2560): decode, ragged and prompt batches
     for (int64_t n_tokens : {1, 7, 512}) {

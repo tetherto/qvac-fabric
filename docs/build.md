@@ -755,6 +755,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSE_ATTN_GATE_PACK` | 0: disable the attention gate pack fusion; default on |
 | `GGML_VK_FUSE_CONTROL_MIX` | 0: run the controller mix as separate passes; default on |
 | `GGML_VK_FUSE_DEPTH_MIX` | 0: run the depth mix as separate passes; default on |
+| `GGML_VK_FUSE_DW_CONV` | 0: run a depthwise 1D conv as im2col and mat-mul passes; default on |
 | `GGML_VK_FUSE_GDN_CACHE` | 0: keep the gated-delta-net and its state copy into the cache as two passes; default on |
 | `GGML_VK_FUSE_GDN_L2` | 0: disable the SSM input conv fusion that includes the L2 norm of Q and K; default on |
 | `GGML_VK_FUSE_GLU_MATVEC` | 0: do not fuse the GLU into the mat-vec; default on, RADV RDNA3 only |

@@ -7027,6 +7027,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tree_f32,      "ssm_conv_tree_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0, 3}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tree_silu_f32, "ssm_conv_tree_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1, 3}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dw_conv_f32,            "dw_conv_f32",            ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0, 4}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dw_conv_silu_f32,       "dw_conv_silu_f32",       ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1, 4}, 1);
     // direct conv: 64 channels x 4 token groups of 8 tokens per workgroup; tail: 256 (channel, column) pairs
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_direct_silu_f32, "ssm_conv_direct_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {64, 32, 1}, {64, 4, 0, 1, 1, 8}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tail_f32,        "ssm_conv_tail_f32",        ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1}, {256, 1, 0, 0, 2, 1}, 1);
@@ -13529,6 +13531,7 @@ static std::array<uint32_t, 3> ggml_vk_elementwise_dispatch(uint32_t ne) {
 }
 
 static void ggml_vk_attn_gate_pack(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i);
+static void ggml_vk_dw_conv(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i);
 
 static bool ggml_vk_hc_act_enabled() {
     static const bool enabled = [] {
@@ -23490,6 +23493,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_IM2COL:
+        if (ctx->fused_dw_conv) {
+            ggml_vk_dw_conv(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         ggml_vk_im2col(ctx, compute_ctx, src0, src1, node);
 
         break;
@@ -27121,6 +27128,7 @@ static bool ggml_vk_fusion_overwrites(ggml_tensor * const * nodes, int n_nodes, 
 }
 
 #include "ggml-vulkan-ple-tap.hpp"
+#include "ggml-vulkan-dw-conv.hpp"
 
 static bool ggml_vk_can_fuse_fwht_signed(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { node_idx + 2 })) {
@@ -29432,6 +29440,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_fwht_signed = false;
         ctx->fused_ple_tap = false;
+        ctx->fused_dw_conv = false;
         ctx->fused_glu_q8_1 = nullptr;
         ctx->fused_glu_matvec = false;
         ctx->routed_pair_output = GGML_TYPE_COUNT;
@@ -29806,6 +29815,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = false;
+            } else if (int conv_nodes = ggml_vk_dw_conv_span(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = conv_nodes - 1;
+                ctx->fused_dw_conv = true;
+                fusion_string = conv_nodes == dw_conv_silu_nodes ? "DW_CONV_SILU" : "DW_CONV";
+                std::fill_n(op_srcs_fused_elementwise, conv_nodes, false);
             } else if (int span = ggml_vk_ple_tap_span(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = span - 1;
                 ctx->fused_ple_tap = true;
@@ -29956,6 +29970,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = nullptr;
                 ctx->fused_fwht_signed = false;
                 ctx->fused_ple_tap = false;
+                ctx->fused_dw_conv = false;
                 ctx->fused_glu_q8_1 = nullptr;
                 ctx->fused_glu_matvec = false;
                 ctx->routed_pair_output = GGML_TYPE_COUNT;
@@ -31849,6 +31864,9 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
     if (ggml_vk_moe_hc_enabled(ctx)) {
         ggml_vk_order_shared_expert(graph, is_src_of);
     }
+    if (ggml_vk_glue_fusions_enabled(ctx->device)) {
+        ggml_vk_order_dw_conv(graph, params, is_src_of);
+    }
 
     if (!ctx->device->disable_fusion && params && params->add_alloc_dep && ggml_vk_glu_matvec_enabled(ctx->device)) {
         ggml_vk_glu_matvec_alloc_deps(graph, params);
@@ -33569,6 +33587,11 @@ static uint64_t ggml_backend_vk_ssm_conv_silu_state_fusion_count(ggml_backend_t 
     return ((ggml_backend_vk_context *) backend->context)->ssm_conv_silu_state_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_dw_conv_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->dw_conv_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_ple_tap_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->ple_tap_count.load(std::memory_order_relaxed);
@@ -34620,6 +34643,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_gdn_l2_reference_width") == 0) {
         return (void *) ggml_backend_vk_gdn_l2_reference_width;
+    }
+    if (strcmp(name, "ggml_backend_vk_dw_conv_count") == 0) {
+        return (void *) ggml_backend_vk_dw_conv_count;
     }
     if (strcmp(name, "ggml_backend_vk_ple_tap_count") == 0) {
         return (void *) ggml_backend_vk_ple_tap_count;
