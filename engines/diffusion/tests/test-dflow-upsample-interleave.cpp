@@ -60,6 +60,37 @@ static int count_misplaced(const std::vector<float>& upsampled) {
     return misplaced;
 }
 
+static bool compare_upsample_paths(ggml_backend_t backend, int64_t channels, int64_t width, int64_t height) {
+    std::vector<float> input(channels * width * height), bias(channels);
+    std::vector<ggml_fp16_t> kernel(16 * channels * channels);
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = float(int(i % 23) - 11) / 16.f;
+    for (size_t i = 0; i < bias.size(); ++i)
+        bias[i] = float(int(i) - 2) / 32.f;
+    for (size_t i = 0; i < kernel.size(); ++i)
+        kernel[i] = ggml_fp32_to_fp16(float(int(i % 19) - 9) / 32.f);
+
+    auto compute = [&](bool channel_last) {
+        DFlowNative::Graph graph;
+        auto x = graph.input({channels, width, height}, input.data());
+        auto w = graph.input({4, 4, channels, channels}, kernel.data(), GGML_TYPE_F16);
+        auto b = graph.input({channels}, bias.data());
+        return graph.compute(backend, DFlowNative::upsample_phases(graph.c, x, w, b, channel_last));
+    };
+    const auto reference = compute(false);
+    const auto actual    = compute(true);
+    if (reference.size() != size_t(4 * channels * width * height) || actual.size() != reference.size())
+        return false;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (std::abs(reference[i] - actual[i]) > 1e-6f) {
+            std::fprintf(stderr, "upsample mismatch channels=%lld width=%lld height=%lld index=%zu: %g != %g\n",
+                         (long long)channels, (long long)width, (long long)height, i, actual[i], reference[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
     const auto upsampled = interleave_on_cpu(all_phase_values());
     const size_t expected_size = size_t(kChannels * kPhasesPerAxis * kPhaseWidth * kPhasesPerAxis * kPhaseHeight);
@@ -72,6 +103,15 @@ int main() {
         std::fprintf(stderr, "%d misplaced elements\n", misplaced);
         return 1;
     }
-    std::printf("dflow upsample interleave ok\n");
+    auto backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    DFlowNative::require(backend, "CPU backend initialization failed");
+    bool ok = true;
+    for (int64_t channels : {1, 3, 5})
+        for (const auto& size : {std::array<int64_t, 2>{1, 1}, {1, 4}, {3, 1}, {3, 4}, {4, 3}})
+            ok = compare_upsample_paths(backend, channels, size[0], size[1]) && ok;
+    ggml_backend_free(backend);
+    if (!ok)
+        return 1;
+    std::printf("dflow upsample interleave and 15 convolution path comparisons ok\n");
     return 0;
 }
