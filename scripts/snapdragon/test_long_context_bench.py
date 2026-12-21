@@ -59,7 +59,10 @@ class LongContextBenchTests(unittest.TestCase):
                 result = bench.measure(self.args, prompt)
 
                 command = self.popen.call_args.args[0]
-                self.assertEqual(command[-1], "http://localhost:8080/completion")
+                self.assertEqual(command[1], "-q")
+                self.assertIn("--globoff", command)
+                self.assertEqual(command[command.index("--proto") + 1], "=http,https")
+                self.assertEqual(command[-2:], ["--url", "http://localhost:8080/completion"])
                 self.assertIn("-N", command)
                 self.assertEqual(command[command.index("--data-binary") + 1], "@-")
                 body = self.process.stdin.write.call_args.args[0]
@@ -87,7 +90,7 @@ class LongContextBenchTests(unittest.TestCase):
             yield from io.BytesIO(partial(0))
             marker = self.args.output / "first-token.json"
             self.assertFalse(marker.exists())
-            yield from io.BytesIO(b'data:{"tokens": [0],\r\ndata: "tokens_predicted": 1}\r\n\r\n')
+            yield from io.BytesIO(b'data:{"stop": false, "tokens": [0],\r\ndata: "tokens_predicted": 1}\r\n\r\n')
             self.assertEqual(json.loads(marker.read_text()), {
                 "ttft_seconds": 1.5, "first_token_monotonic_ns": 2_500_000_000,
             })
@@ -117,12 +120,19 @@ class LongContextBenchTests(unittest.TestCase):
             "no first token": end,
             "missing final": first + b"data: [DONE]\n\n",
             "incomplete final": first + end.rstrip(),
+            "incomplete trailing event": first + end + b'data: {"stop":false}',
+            "early end marker": first + b"data: [DONE]\n\n" + end,
+            "duplicate end marker": first + end + b"data: [DONE]\n\ndata: [DONE]\n\n",
             "invalid JSON": first + b"data: {\n\n" + end,
             "not an object": sse([]) + end,
             "server error": first + sse({"error": {"message": "aborted"}}) + end,
             "duplicate final": first + end + end,
             "bad ID": first + partial(2, True) + end,
-            "bad token list": first + sse({"tokens": False, "tokens_predicted": 2}) + end,
+            "bad token list": first + sse({"stop": False, "tokens": False, "tokens_predicted": 2}) + end,
+            "missing token list": first + sse({"stop": False, "tokens_predicted": 2}) + end,
+            "missing partial token count": first + sse({"stop": False, "tokens": [7]}) + end,
+            "missing stop flag": first + sse({"tokens": [7], "tokens_predicted": 2}) + end,
+            "empty partial with increased count": first + partial(2) + end,
             "overlapping IDs": first + partial(2, 7, 8) + end,
             "excess count": first + partial(5, 7) + end,
         }

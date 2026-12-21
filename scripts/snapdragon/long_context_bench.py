@@ -44,6 +44,8 @@ def sse_events(stream, capture):
         elif line.startswith(b"data:"):
             value = line[5:]
             data.append(value[1:] if value.startswith(b" ") else value)
+    if data:
+        raise ValueError("Completion stream ended inside an event")
 
 
 def read_completion(stream, capture, output, started_ns, requested):
@@ -51,8 +53,12 @@ def read_completion(stream, capture, output, started_ns, requested):
     first_ns = None
     final = None
     finished_ns = None
+    done = False
     for data, received_ns in sse_events(stream, capture):
         if data == b"[DONE]":
+            if final is None or done:
+                raise ValueError("Unexpected end marker in the completion stream")
+            done = True
             continue
         event = json.loads(data)
         if not isinstance(event, dict):
@@ -61,24 +67,27 @@ def read_completion(stream, capture, output, started_ns, requested):
             raise ValueError(f"Server rejected completion: {event['error']}")
         if final is not None:
             raise ValueError("Received a completion event after the final event")
-        new_tokens = event.get("tokens", [])
-        if not isinstance(new_tokens, list):
-            raise ValueError("Invalid token IDs in the completion stream")
         if event.get("stop") is True:
             final = event
             finished_ns = received_ns
             continue
-
-        if not new_tokens or "prompt_progress" in event:
+        if "prompt_progress" in event:
             continue
-        if not all(map(is_token_id, new_tokens)):
+        if event.get("stop") is not False:
+            raise ValueError("Missing stop flag in the completion stream")
+        new_tokens = event.get("tokens")
+        if not isinstance(new_tokens, list) or not all(map(is_token_id, new_tokens)):
             raise ValueError("Invalid token IDs in the completion stream")
         count = event.get("tokens_predicted")
-        if type(count) is not int or not len(tokens) + len(new_tokens) <= count <= requested:
+        expected = len(tokens) + len(new_tokens)
+        if (type(count) is not int or not expected <= count <= requested
+                or (not new_tokens and count != expected)):
             raise ValueError("Unexpected generated token position in the completion stream")
+        if not new_tokens:
+            continue
 
         # The server can withhold a partial event while a UTF-8 character is incomplete.
-        tokens.extend([None] * (count - len(tokens) - len(new_tokens)))
+        tokens.extend([None] * (count - expected))
         tokens.extend(new_tokens)
         if first_ns is None:
             first_ns = received_ns
@@ -141,9 +150,10 @@ def measure(args, prompt):
         record.write(body + b"\n")
 
     command = [
-        args.curl, "--noproxy", "*", "-N", "-sS", "--max-time", str(args.timeout),
+        args.curl, "-q", "--globoff", "--proto", "=http,https",
+        "--noproxy", "*", "-N", "-sS", "--max-time", str(args.timeout),
         "-H", "Content-Type: application/json", "--data-binary", "@-",
-        args.url.rstrip("/") + "/completion",
+        "--url", args.url.rstrip("/") + "/completion",
     ]
     with (output / "stream.sse").open("wb") as capture, (output / "curl.stderr").open("wb") as stderr:
         started_ns = time.monotonic_ns()
