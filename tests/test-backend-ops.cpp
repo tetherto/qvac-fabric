@@ -31772,15 +31772,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // the few-token expert FFN on k-quant tiles (Metal kernel_moe_sp) at shapes off its usual path: 22 of 128 experts at 12
     // tokens (more 16-pair tiles than 32-pair ones: the tile list sized for the former), 13 of 257 experts at 5 tokens (no
-    // sort kernel for 13 ids a token: not kernel_moe_sp), b a view at an offset not 16-byte aligned (not kernel_moe_sp), ids
-    // of a graph input repeating an expert in a token (tiles of up to 16 pairs at 8 or fewer tokens); the sorted GLU rows
-    // go after the GLU output at 5 and 8 tokens and in it at 12 (22 used)
+    // sort kernel for 13 ids a token: not kernel_moe_sp), ids of a graph input repeating an expert in a token (tiles of up
+    // to 16 pairs at 8 or fewer tokens); the sorted GLU rows go after the GLU output at 5 and 8 tokens and in it at 12 (22
+    // used). 8 of 257 experts with argsort ids at 5 and 8 tokens: with b_offs = 0 the default Qwen4 path (tiles of at most
+    // 8 pairs on the 8-row matmuls, kernel_moe_sp_*_8_{1,2,4}), with b a view at an offset not 16-byte aligned (b_offs = 1)
+    // the fallback (not kernel_moe_sp)
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(128, 22, true, 256, 12, 2048, mmid_repack_variant::glu_split_down, false, false, t));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 13, true, 256, 5,  512,  mmid_repack_variant::glu_split_down, false, false, t));
-        for (int64_t n : { 5, 8 }) {
-            test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 8, true, 256, n, 1024, mmid_repack_variant::glu_split_down,
-                false, false, t, 1));
+        for (int64_t b_offs : { 0, 1 }) {
+            for (int64_t n : { 5, 8 }) {
+                test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 8, true, 256, n, 1024, mmid_repack_variant::glu_split_down,
+                    false, false, t, b_offs));
+            }
         }
         for (int64_t n : { 5, 8, 12 }) {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 8, true, 256, n, 1024, mmid_repack_variant::glu_split_down_dup,
