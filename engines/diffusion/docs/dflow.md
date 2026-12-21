@@ -45,9 +45,27 @@ The GGUF must contain the original `denoiser.*` tensors and seven `text_adapter.
 
 The tokenizer accepts either a bare path or `main=FILE`. DFlow requires flash attention for the text encoder, denoiser and VAE; explicit `off` assignments for these modules fail initialization. `sd_fit_params` returns `SD_FIT_FAILURE` before loading stages or generating an image. Video generation returns an error. Cancellation through either `SD_CANCEL_ALL` or `sd_set_abort_callback` stops at a stage/pass boundary; `SD_CANCEL_NEW_LATENTS` finishes and returns the single current image.
 
+## Core ML prefix on Metal
+
+On Apple silicon with macOS 15 or later, build with `-DSD_COREML=ON -DSD_METAL=ON -DGGML_METAL=ON`. Keep the original GGUF and supply a directory containing `prefix_layers.0.mlmodelc` through `prefix_layers.5.mlmodelc`. Only the six prefix MLPs run through Core ML. Attention, the rest of the denoiser and the original GGUF weights stay on Metal.
+
+From the Fabric root, export on the target Mac using the same GGUF you will load at runtime. Use a new output directory. Python and coremltools are only needed for export.
+
+```sh
+python3 -m pip install ./gguf-py coremltools==9.0
+python3 engines/diffusion/script/coreml/export_dflow_prefix.py \
+  dflow-2b-v0.7-Q4_K.gguf dflow-prefix --tokens 1024
+```
+
+Use the generation command above with `--backend metal --coreml-diffusion dflow-prefix`. In the C API, set `sd_ctx_params_t.coreml_diffusion_path` to the directory. The deprecated `coreml_unet_path` is used only when the primary path is empty. Omit both paths for the native implementation.
+
+`--tokens` specifies rows per Core ML call (5 to 16382). For example, 1069 rows use a full 1024-row call and a second call with 45 valid rows. The MLP operates independently on each token, so the runtime pads only the final MLP input and discards the extra output rows. Attention sees the original sequence. One export works across prompts and resolutions. The pipeline reuses its six models across generations in the same context.
+
+Core ML defaults to CPU and Neural Engine (`SD_COREML_COMPUTE_UNITS=cpu_ne`). FP16 math can change pixel values. If the hybrid pass produces non-finite values, DFlow retries that pass on Metal and keeps the rest of that generation on Metal.
+
 ## Execution and memory
 
-Text encoding, denoising and decoding load sequentially on their assigned compute backends. Weights and graph buffers from each stage are released before the next stage loads. The encoder reads only the needed embedding rows from disk instead of keeping the full vocabulary embedding table in host or GPU memory. Parameters stream one tensor at a time; a second complete CPU copy is not retained. Each parameter file stays open during stage loading and shares a reusable staging buffer. Prepared text, rotary matrices and the F16 register mask are uploaded once per generation and remain on the device across denoising calls. Metal caches a single bias row and expands it on the device only for passes that use the mask. The mask is created directly as F16, with no F32 host/device copies or per-step conversion, and is omitted when guidance is 1. Each denoiser call has one graph allocation, and the convolutional VAE head uses 24x24 latent tiles with a nine-token halo and decodes each distinct clipped input patch only once. The VAE transformer still attends over the entire latent grid.
+Text encoding, denoising and decoding load sequentially on their assigned compute backends. Native stage weights and graph buffers are released before the next stage loads. The optional Core ML prefix stays loaded with the pipeline. The encoder reads only the needed embedding rows from disk instead of keeping the full vocabulary embedding table in host or GPU memory. Parameters stream one tensor at a time; a second complete CPU copy is not retained. Each parameter file stays open during stage loading and shares a reusable staging buffer. Prepared text, rotary matrices and the F16 register mask are uploaded once per generation and remain on the device across denoising calls. Metal caches a single bias row and expands it on the device only for passes that use the mask. The mask is created directly as F16, with no F32 host/device copies or per-step conversion, and is omitted when guidance is 1. Each denoiser call has one graph allocation, and the convolutional VAE head uses 24x24 latent tiles with a nine-token halo and decodes each distinct clipped input patch only once. The VAE transformer still attends over the entire latent grid.
 
 Matrix, attention and convolution graphs execute on the selected backend. Unsupported operators fail explicitly; there is no automatic CPU fallback. Tokenization, embedding row reads, noise, guidance and solver state updates use C++. Noise follows the engine RNG selection (use `--rng cpu` for the release MT19937 seed convention). Initial and ancestral noise intentionally use separate generators seeded with the same seed, matching the release's `dflow/inference.py` (`_initial_noise` and the `solve` call) and `comfyui/sampling.py`. With matching RNG types, the first ancestral draw repeats the initial noise; this is the v0.7 reference contract. Noise and scalar/vector sampling run on CPU, and stage inputs/outputs pass through host memory. Backend workspaces and driver allocations can remain resident after graph buffers are freed.
 
@@ -55,7 +73,7 @@ The native path supports one text-to-image result, dimensions divisible by 16, u
 
 ## Numerical contract
 
-The model preserves stored parameter types, including 120 compressed Q4_K projection tensors. Arithmetic and accumulation use F32 with explicit rounding at BF16 storage boundaries. Q4_K describes the compressed weights, not entirely 4-bit arithmetic. K/V use the existing F16 flash-attention interface. This does not substitute a full BF16 denoiser or enable the experimental BF16 cuBLAS computation override.
+The native path preserves stored parameter types, including 120 compressed Q4_K projection tensors. Arithmetic and accumulation use F32 with explicit rounding at BF16 storage boundaries. Q4_K describes the compressed weights, not entirely 4-bit arithmetic. K/V use the existing F16 flash-attention interface. This does not substitute a full BF16 denoiser or enable the experimental BF16 cuBLAS computation override.
 
 The denoiser/refiner graph is in `src/model/diffusion/dflow.hpp`; native orchestration is in `src/runtime/dflow_pipeline.cpp`. GGML dimensions list the contiguous axis first:
 
