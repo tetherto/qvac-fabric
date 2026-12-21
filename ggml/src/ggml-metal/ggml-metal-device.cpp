@@ -4008,20 +4008,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col(ggml_meta
     const int64_t KH = is_2D ? ne01 : 1;
     const int64_t KW = ne00;
 
-    char base[256];
     char name[256];
-
-    if (KH*KW <= 1024) {
-        snprintf(base, 256, "kernel_im2col_%s", ggml_type_name(op->type));
-    } else {
-        snprintf(base, 256, "kernel_im2col_ext_%s", ggml_type_name(op->type));
+    snprintf(name, sizeof(name), "kernel_im2col_%s", ggml_type_name(op->type));
+    auto res = ggml_metal_library_get_or_compile(lib, name);
+    // Select the kernel and dispatch layout together using the compiled pipeline's limit.
+    const bool use_ext = KH*KW > ggml_metal_pipeline_max_theads_per_threadgroup(res);
+    if (use_ext) {
+        snprintf(name, sizeof(name), "kernel_im2col_ext_%s", ggml_type_name(op->type));
+        res = ggml_metal_library_get_or_compile(lib, name);
     }
-    snprintf(name, 256, "%s", base);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
-    }
+    res.im2col_ext = use_ext;
 
     return res;
 }

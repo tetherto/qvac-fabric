@@ -58,6 +58,7 @@ struct ggml_metal_pipeline_with_params {
     bool cnt;
     bool gdn_c8;
     bool gdn_scan;
+    bool im2col_ext;
 
     int nth;
 };

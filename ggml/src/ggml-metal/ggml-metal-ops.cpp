@@ -11100,7 +11100,7 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_im2col(lib, op);
 
-    if (KH*KW <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+    if (!pipeline.im2col_ext) {
         const uint64_t ntptg0 = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/(KH*KW), N);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -11108,11 +11108,12 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-        // Pack adjacent channels into one threadgroup for small single-image convolutions.
-        const int nc = 16;
-        if (is_2D && N == 1 && IC % nc == 0 && (KW == 2 || KW == 3) && KH == KW &&
-                nc*KH*KW <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
-            ggml_metal_encoder_dispatch_threadgroups(enc, IC/nc, OH, OW, KW, KH, nc);
+        // Pack 16 channels per threadgroup for DFlow's 2x2/3x3 single-image convolutions.
+        // Larger kernels retain the general layout; their packing has not been tuned.
+        const int channels_per_threadgroup = 16;
+        if (is_2D && N == 1 && IC % channels_per_threadgroup == 0 && (KW == 2 || KW == 3) && KH == KW &&
+                channels_per_threadgroup*KH*KW <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+            ggml_metal_encoder_dispatch_threadgroups(enc, IC/channels_per_threadgroup, OH, OW, KW, KH, channels_per_threadgroup);
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, IC, OH, OW, ntptg0, KH, KW);
         }

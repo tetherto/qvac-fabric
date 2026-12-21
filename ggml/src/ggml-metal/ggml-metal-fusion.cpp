@@ -2980,6 +2980,10 @@ static bool ggml_metal_fusion_check_round_gelu_erf(
         const int                    * node_idxs,
               int                      idx,
               ggml_metal_fusion_mode   mode) {
+    static const bool enabled = getenv("GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE") == nullptr;
+    if (!enabled) {
+        return false;
+    }
     const ggml_tensor * up   = nodes[0];
     const ggml_tensor * src  = up->src[0];
     const ggml_tensor * gelu = nodes[1];
