@@ -419,7 +419,7 @@ void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
         const size_t allocated = ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(buffer), overwrite);
         if (type == GGML_TYPE_Q4_K) {
             const char * opt = std::getenv("GGML_HEXAGON_COMPACT_Q4_K");
-            const bool compact = opt && std::strcmp(opt, "1") == 0;
+            const bool compact = !opt || std::strcmp(opt, "0") != 0;
             // 32 complete blocks, each with 160 bytes of tiles and a header or full copy.
             check(allocated == 32 * (160 + (compact ? 16 : 144)), "Unexpected Q4_K storage size");
         } else {

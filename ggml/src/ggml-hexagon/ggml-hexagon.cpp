@@ -155,7 +155,7 @@ int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = 0;    // polling for batch completions
 int    opt_opfusion  = 1;    // enable/disable op fusion
 int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
-static bool opt_compact_q4_k = false;
+static bool opt_compact_q4_k = true;
 
 static std::regex* opt_opfilter = NULL; // regex of ops to not claim
 
@@ -4031,7 +4031,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : opt_oppoll;
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
-    opt_compact_q4_k = str_compact_q4_k && strcmp(str_compact_q4_k, "1") == 0;
+    opt_compact_q4_k = !str_compact_q4_k || strcmp(str_compact_q4_k, "0") != 0;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
     if (str_power_mode) {
