@@ -23812,8 +23812,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         ctx->keepalive_stop.set_value();
         ctx->keepalive_thread.join();
     }
-    // discard any unsubmitted command buffers
+    // discard any unsubmitted command buffers, and host copies whose destination may be gone
     ctx->compute_ctx.reset();
+    ctx->pending_host_reads.clear();
     // wait for any pending command buffers to finish
     ggml_vk_synchronize(ctx);
 
@@ -24493,6 +24494,24 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     return false;
 }
 
+// a submitted context is dropped before its fence: the backend keeps the host copies of its asynchronous reads
+static void ggml_vk_keep_host_reads(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    ctx->pending_host_reads.insert(ctx->pending_host_reads.end(), subctx->out_memcpys.begin(), subctx->out_memcpys.end());
+    subctx->out_memcpys.clear();
+}
+
+static void ggml_vk_finish_host_reads(ggml_backend_vk_context * ctx) {
+    for (const auto & cpy : ctx->pending_host_reads) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    ctx->pending_host_reads.clear();
+}
+
+static bool ggml_vk_has_host_reads(const ggml_backend_vk_context * ctx) {
+    const vk_context compute_ctx = ctx->compute_ctx.lock();
+    return !ctx->pending_host_reads.empty() || (compute_ctx && !compute_ctx->out_memcpys.empty());
+}
+
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
@@ -24557,11 +24576,10 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     }
 
     if (do_transfer) {
-        for (auto& cpy : compute_ctx->out_memcpys) {
-            memcpy(cpy.dst, cpy.src, cpy.n);
-        }
+        ggml_vk_keep_host_reads(ctx, compute_ctx);
         ctx->compute_ctx.reset();
     }
+    ggml_vk_finish_host_reads(ctx);
     ctx->bf16_pending_writes.clear();
 }
 
@@ -29145,6 +29163,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    // the graph may overwrite the tensors of reads that are not copied to the host yet
+    if (ggml_vk_has_host_reads(ctx)) {
+        ggml_vk_synchronize(ctx);
+    }
+
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;
@@ -31874,6 +31897,7 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     ctx->submit_pending = true;
     vkev->cmd_buffer = cmd_buf;
     vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
+    ggml_vk_keep_host_reads(ctx, compute_ctx);
     ctx->compute_ctx.reset();
 }
 

@@ -518,7 +518,7 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
             return false;
         }
         const ggml_backend_vk_context * ctx = comm->devs[i].ctx;
-        if (!ctx->compute_ctx.expired() && !ctx->compute_ctx.lock()->out_memcpys.empty()) {
+        if (!ctx->pending_host_reads.empty() || (!ctx->compute_ctx.expired() && !ctx->compute_ctx.lock()->out_memcpys.empty())) {
             return false;
         }
     }
