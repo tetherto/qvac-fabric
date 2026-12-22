@@ -33,6 +33,8 @@ namespace DFlowNative {
     constexpr int max_image_tokens  = 8192;
     constexpr int max_text_tokens   = 6144;
     constexpr int rotary_text_limit = 8191;
+    // Query rows in the flash-attention register mask are padded to this boundary.
+    constexpr int mask_row_alignment = 32;
     // Fixed v0.7 denoiser inventory, including the text refiner.
     constexpr size_t denoiser_tensor_count = 461;
 
