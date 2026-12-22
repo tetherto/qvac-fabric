@@ -4,6 +4,7 @@
 // again on every round, and the results are read after synchronizing the consumer or its event. A wait that does not
 // order the consumer after the producer shows up as values of the previous round (Metal: the backends of a device share
 // one command queue, and a wait for an event signaled on it encodes nothing).
+// A second test reads and writes plain host memory asynchronously around an event and around a later graph.
 // Every device that supports events and async is tested; the others are skipped.
 
 #include "ggml.h"
@@ -166,6 +167,56 @@ static bool test_device(ggml_backend_dev_t dev) {
     return ok;
 }
 
+static bool run_scale(ggml_backend_t backend, ggml_cgraph * gf) {
+    return ggml_backend_graph_compute_async(backend, gf) == GGML_STATUS_SUCCESS;
+}
+
+// asynchronous transfers of plain host memory: an event or a later graph that overwrites the tensor must not lose them
+static bool test_host_transfers(ggml_backend_dev_t dev) {
+    ggml_backend_t       backend = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_event_t event   = ggml_backend_event_new(dev);
+
+    graph_ctx g;
+    g.ctx = new_ctx(8);
+    g.gf  = ggml_new_graph(g.ctx);
+    ggml_tensor * x = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, N_ELEM);
+    ggml_build_forward_expand(g.gf, ggml_scale_inplace(g.ctx, x, 2.0f));
+    ggml_backend_buffer_t buf = backend ? ggml_backend_alloc_ctx_tensors(g.ctx, backend) : nullptr;
+
+    bool ok = backend && event && buf;
+    if (ok) {
+        const std::vector<float> in(N_ELEM, 3.0f);
+        std::vector<float> out(N_ELEM, 0.0f);
+
+        ggml_backend_tensor_set_async(backend, x, in.data(), 0, ggml_nbytes(x));
+        ggml_backend_event_record(event, backend);
+        ok = ok && run_scale(backend, g.gf);
+        ggml_backend_tensor_get_async(backend, x, out.data(), 0, ggml_nbytes(x));
+        ggml_backend_event_record(event, backend);
+        ggml_backend_synchronize(backend);
+        ok = check(out, 6.0f, "read before an event", 0) && ok;
+
+        std::fill(out.begin(), out.end(), 0.0f);
+        ggml_backend_tensor_get_async(backend, x, out.data(), 0, ggml_nbytes(x));
+        ok = run_scale(backend, g.gf) && ok;
+        ggml_backend_synchronize(backend);
+        ok = check(out, 6.0f, "read before a graph", 0) && ok;
+
+        std::fill(out.begin(), out.end(), 0.0f);
+        ggml_backend_tensor_get_async(backend, x, out.data(), 0, ggml_nbytes(x));
+        ggml_backend_event_record(event, backend);
+        ok = run_scale(backend, g.gf) && ok;
+        ggml_backend_synchronize(backend);
+        ok = check(out, 12.0f, "read before an event and a graph", 0) && ok;
+    }
+
+    ggml_backend_event_free(event);
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(backend);
+
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -181,7 +232,9 @@ int main() {
             continue;
         }
 
-        const bool ok = test_device(dev);
+        const bool ok_order     = test_device(dev);
+        const bool ok_transfers = test_host_transfers(dev);
+        const bool ok           = ok_order && ok_transfers;
         printf("%s: %s\n", ggml_backend_dev_name(dev), ok ? "OK" : "FAIL");
         n_tested++;
         n_failed += ok ? 0 : 1;
