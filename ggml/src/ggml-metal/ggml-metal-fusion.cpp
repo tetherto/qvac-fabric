@@ -2548,7 +2548,8 @@ static bool ggml_metal_fusion_check_rms_norm_rope(
         return false;
     }
 
-    if (w->type != GGML_TYPE_F32 || w->ne[0] != ne0 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
+    // the kernel reads the weight from memory: it cannot be the norm, whose output the fused kernel does not write
+    if (w == norm || w->type != GGML_TYPE_F32 || w->ne[0] != ne0 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
         return false;
     }
 
