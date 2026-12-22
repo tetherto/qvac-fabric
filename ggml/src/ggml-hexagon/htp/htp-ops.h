@@ -137,8 +137,8 @@ enum htp_op_code {
     HTP_OP_INVALID
 };
 
-// ABI 3 adds separate token input and history output for direct SSM prefill.
-#define HTP_OPS_ABI_VERSION    3
+// ABI 4 adds the paired HMX SwiGLU output to the direct SSM prefill ABI.
+#define HTP_OPS_ABI_VERSION    4
 
 #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
 #define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS

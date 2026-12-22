@@ -13435,6 +13435,28 @@ struct test_mul_mat_fp8_bf16_shared : public test_case {
 };
 
 // Several quantized matmuls on one src1, as the projections of a transformer layer: MMQ can quantize src1 once for all.
+// Q4_K gate/up projections with shared activations and an optional second gate consumer.
+struct test_mul_mat_swiglu : public test_case {
+    const int64_t m, n, k;
+    const bool extra_reader;
+
+    test_mul_mat_swiglu(int64_t m, int64_t n, int64_t k, bool extra_reader = false)
+        : m(m), n(n), k(k), extra_reader(extra_reader) {}
+
+    std::string vars() override { return VARS_TO_STR4(m, n, k, extra_reader); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SWIGLU"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, m), x);
+        ggml_tensor * up   = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, m), x);
+        ggml_tensor * out  = ggml_swiglu_split(ctx, gate, up);
+        return extra_reader ? ggml_concat(ctx, out, gate, 0) : out;
+    }
+};
+
 struct test_mul_mat_shared_src1 : public test_case {
     const std::array<ggml_type, 3> type_a;
     const std::array<int64_t, 3>   m;
@@ -33938,6 +33960,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 1,   false, false, false, true, 2048));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 9,   false, false, false, true, 2048));
     test_cases.emplace_back(new test_moe_reduce(64,   3, 5,   false, false, false, true, 256));
+
+    for (int64_t n : { 32, 64, 79, 128, 512 }) {
+        test_cases.emplace_back(new test_mul_mat_swiglu(1056, n, 2560));
+    }
+    test_cases.emplace_back(new test_mul_mat_swiglu(1056, 64, 2560, true));
 
     // Adjacent state update and convolution, as in single-sequence Qwen3.5 prefill.
     // Verify both outputs, including tails, an extra reader and a padded input.
