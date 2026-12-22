@@ -7696,6 +7696,52 @@ struct test_router_bf16_pair : public test_case {
     }
 };
 
+// A product of n columns against the same columns in even blocks of at most 8. The mat-vec sums a column the same way at every
+// width from 2, so the bits agree where the wide mat-vec runs; `passes` is the number of its dispatches past 8 columns.
+struct test_float_mmv_wide : public test_case {
+    const ggml_type type;
+    const int64_t m, n;
+    const int passes;
+    ggml_tensor * whole = nullptr, * blocks = nullptr;
+    bool has_counter = false, supported = false;
+
+    test_float_mmv_wide(ggml_type type, int64_t m, int64_t n, int passes) : type(type), m(m), n(n), passes(passes) {}
+
+    std::string op_desc(ggml_tensor *) override { return "FLOAT_MMV_WIDE"; }
+    std::string vars() override { return VARS_TO_STR4(type, m, n, passes); }
+    bool serial_test() override { return true; }
+    bool run_whole_graph() override { return true; }
+    bool exact() const { return supported && passes > 0; }
+    double max_nmse_err() override { return exact() ? 0.0 : 5e-4; }
+    double err(const float * a, const float * b, size_t count) override {
+        return exact() ? (double) test_loop_ctrl::count_bit_differences(a, b, count) : nmse(a, b, count);
+    }
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return { whole, blocks }; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_float_mmv_wide_count", "ggml_backend_vk_float_mmv_wide_supported",
+                                    has_counter, supported);
+    }
+    bool expect_fusion() override { return has_counter && exact(); }
+    bool expect_no_fusion() override { return has_counter && !exact(); }
+    int expected_fusion_delta() override { return exact() ? passes : -1; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t k = 2048, max_block = 8;
+        const int64_t n_blocks = (n + max_block - 1)/max_block, block = (n + n_blocks - 1)/n_blocks;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        whole = ggml_mul_mat(ctx, w, x);
+        for (int64_t n0 = 0; n0 < n; n0 += block) {
+            ggml_tensor * part = ggml_mul_mat(ctx, w, ggml_view_2d(ctx, x, k, std::min(block, n - n0), x->nb[1], n0*x->nb[1]));
+            blocks = n0 == 0 ? part : ggml_concat(ctx, blocks, part, 1);
+        }
+        ggml_tensor * out = ggml_concat(ctx, whole, blocks, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the buffer weight and its twin are rewritten after a first compute: the copy of the old values must not be read again
 struct test_router_bf16_rewrite : public test_router_bf16_pair {
     ggml_backend_t backend = nullptr;
@@ -28701,6 +28747,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mmvq_id_swiglu(type, 1, true));
         test_cases.emplace_back(new test_mmvq_id_swiglu(type, 1, false, true));
+    }
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        for (int64_t m : { 1, 128, 256, 2048 }) {
+            for (int64_t n : { 9, 16, 17, 27, 32, 33 }) {
+                const bool two_passes = type == GGML_TYPE_F32 || m >= 2048;
+                const int passes = m < 128 || n > 32 ? 0 : n <= 16 ? 1 : two_passes ? 2 : 0;
+                // 17 columns are a pass of 9 and one of 8, which is not a wide one
+                test_cases.emplace_back(new test_float_mmv_wide(type, m, n, n == 17 && passes == 2 ? 1 : passes));
+            }
+        }
     }
     test_cases.emplace_back(new test_ffn_router(1, 256, false, false));
     test_cases.emplace_back(new test_ffn_router(1, 256, false, true));
