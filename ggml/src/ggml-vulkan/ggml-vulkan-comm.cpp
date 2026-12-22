@@ -153,7 +153,7 @@ static void ggml_vk_comm_submit(ggml_backend_vk_context * ctx, vk_context & c, v
         c->seqs.back().back().signal_semaphores.push_back({ signal, value });
     }
     ggml_vk_submit(c, {});
-    ctx->submit_pending = true;
+    ggml_vk_note_submit(ctx);
     ctx->compute_ctx.reset();
 }
 

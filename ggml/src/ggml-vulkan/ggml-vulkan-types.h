@@ -1539,12 +1539,14 @@ struct vk_semaphore {
 struct vk_event {
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
+    std::vector<vk::Event> events_retired; // Events that a command buffer may still wait for: never reused
     vk::Event event;
     bool has_event;
 
     vk_semaphore tl_semaphore;
     vk_command_buffer* cmd_buffer = nullptr;
     uint64_t cmd_buffer_use_counter = 0;
+    std::vector<std::weak_ptr<struct vk_context_struct>> waiters; // contexts that recorded a wait for `event`
 };
 
 struct vk_submission {
@@ -2023,6 +2025,13 @@ struct ggml_backend_vk_context {
     bool fa_prep_fuse_enabled = true;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // signalled by the last submission of ggml_backend_vk_event_record; while record_covers_all is set, the context has
+    // submitted nothing after it, and its value tells when the work of this context alone is done
+    vk_semaphore record_semaphore {};
+    bool record_covers_all {};
+    std::atomic<uint64_t> queue_wait_count { 0 }; // synchronizes that waited for all work on the queue
+    // the open compute context holds event waits and no work
+    bool compute_ctx_waits_only {};
     // host copies of submitted asynchronous reads, done after the next fence wait
     std::vector<vk_staging_memcpy> pending_host_reads;
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it

@@ -442,7 +442,8 @@ static void ggml_vk_start_irq_keeper(vk_device & device) {
 }
 #endif
 
-void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+// waits until status() is eSuccess, asleep while most of the graph runs and spinning at its end
+template <typename F> static void ggml_vk_wait_until(ggml_backend_vk_context * ctx, const char * what, const F & status) {
     vk_irq_keeper_wait keeper_wait(ctx->device->irq_keeper);
 
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
@@ -458,10 +459,10 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
     vk::Result result;
     for (;;) {
         try {
-            result = ctx->device->device.getFenceStatus(ctx->fence);
+            result = status();
         } catch (vk::DeviceLostError &) {
             ggml_vk_print_device_lost_info(ctx->device);
-            GGML_LOG_ERROR("ggml_vulkan: getFenceStatus at %s:%d\n", __FILE__, __LINE__);
+            GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n", what, __FILE__, __LINE__);
             throw;
         }
         if (result == vk::Result::eSuccess) {
@@ -469,7 +470,7 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         }
         if (result != vk::Result::eNotReady) {
             GGML_LOG_ERROR("ggml_vulkan: error %s at %s:%d\n", to_string(result).c_str(), __FILE__, __LINE__);
-            throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
+            throw vk::SystemError(vk::make_error_code(result), std::string("ggml_vulkan: ") + what);
         }
         for (uint32_t i = 0; i < 100; ++i) {
             YIELD();
@@ -484,7 +485,24 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
             YIELD();
         }
     }
+}
+
+void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+    ggml_vk_wait_until(ctx, "getFenceStatus", [&] { return ctx->device->device.getFenceStatus(ctx->fence); });
     ctx->device->device.resetFences({ ctx->fence });
+}
+
+// the work of this context only: a fence also waits for what other contexts submitted to the queue before it
+static void ggml_vk_wait_for_record(ggml_backend_vk_context * ctx) {
+    const vk_semaphore & sem = ctx->record_semaphore;
+    ggml_vk_wait_until(ctx, "getSemaphoreCounterValue", [&] {
+        return ctx->device->device.getSemaphoreCounterValue(sem.s) >= sem.value ? vk::Result::eSuccess : vk::Result::eNotReady;
+    });
+}
+
+void ggml_vk_note_submit(ggml_backend_vk_context * ctx) {
+    ctx->submit_pending    = true;
+    ctx->record_covers_all = false;
 }
 
 static bool ggml_vk_strip_decode_vector(const uint32_t * code, size_t word_count, std::vector<uint32_t> & out) {
@@ -1556,6 +1574,12 @@ vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const vk_buff
     return { buf, offset, ggml_vk_get_max_buffer_range(ctx, buf, offset) };
 }
 
+// every access a command on the queue of the context can make
+static vk::AccessFlags ggml_vk_queue_access(const vk_context & subctx) {
+    const vk::AccessFlags transfer = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+    return subctx->p->q->transfer_only ? transfer : transfer | vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+}
+
 void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
     VK_LOG_DEBUG("ggml_vk_sync_buffers()");
 
@@ -1569,14 +1593,12 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
         }
     }
 
+    const vk::AccessFlags access = ggml_vk_queue_access(subctx);
     subctx->s->buffer->buf.pipelineBarrier(
         subctx->p->q->stage_flags,
         subctx->p->q->stage_flags,
         {},
-        { {
-          { !transfer_queue ? (vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite) : (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite) },
-          { !transfer_queue ? (vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite) : (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite) }
-        } },
+        vk::MemoryBarrier(access, access),
         {},
         {}
     );
@@ -1606,11 +1628,13 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events) {
         return;
     }
 
+    // the commands after the wait read what another context wrote before the event
+    const vk::AccessFlags access = ggml_vk_queue_access(ctx);
     ctx->s->buffer->buf.waitEvents(
         events,
         ctx->p->q->stage_flags,
         ctx->p->q->stage_flags,
-        {},
+        vk::MemoryBarrier(access, access),
         {},
         {}
     );
@@ -9206,6 +9230,10 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
 
     ctx->fence = ctx->device->device.createFence({});
     ctx->almost_ready_fence = ctx->device->device.createFence({});
+    vk::SemaphoreTypeCreateInfo record_type{ vk::SemaphoreType::eTimeline, 0 };
+    vk::SemaphoreCreateInfo record_info{};
+    record_info.setPNext(&record_type);
+    ctx->record_semaphore = { ctx->device->device.createSemaphore(record_info), 0 };
 
     ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
 #ifndef GGML_VULKAN_CHECK_RESULTS
@@ -9669,7 +9697,7 @@ static void ggml_vk_dispatch_rows_chunked(ggml_backend_vk_context* ctx,
             wait_for_submission();
         } else {
             ggml_vk_submit(subctx, {});
-            ctx->submit_pending = true;
+            ggml_vk_note_submit(ctx);
         }
         ggml_vk_ctx_begin(ctx->device, subctx);
     };
@@ -9685,6 +9713,8 @@ static void ggml_vk_dispatch_rows_chunked(ggml_backend_vk_context* ctx,
 }
 
 vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
+    ctx->compute_ctx_waits_only = false;
+
     vk_context result;
     if (!ctx->compute_ctx.expired()) {
         result = ctx->compute_ctx.lock();
@@ -23165,7 +23195,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
         // Submit and wait for any pending work before reallocating the buffers
         ggml_vk_ctx_end(subctx);
         ggml_vk_submit(subctx, {});
-        ctx->submit_pending = true;
+        ggml_vk_note_submit(ctx);
         ggml_vk_synchronize(ctx);
         GGML_ASSERT(ctx->compute_ctx.expired());
         ggml_vk_ctx_begin(ctx->device, subctx);
@@ -24148,7 +24178,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
         } else {
             ggml_vk_submit(subctx, {});
         }
-        ctx->submit_pending = true;
+        ggml_vk_note_submit(ctx);
 
 #ifdef GGML_VULKAN_CHECK_RESULTS
         ggml_vk_synchronize(ctx);
@@ -24273,6 +24303,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->device->device.destroyFence(ctx->fence);
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
+    ctx->device->device.destroySemaphore(ctx->record_semaphore.s);
 
     for (auto& pool : ctx->descriptor_pools) {
         ctx->device->device.destroyDescriptorPool(pool);
@@ -24912,10 +24943,11 @@ static bool ggml_vk_has_host_reads(const ggml_backend_vk_context * ctx) {
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
-    bool do_transfer = !ctx->compute_ctx.expired();
+    // event waits alone are no work to wait for: they stay recorded ahead of the next commands
+    bool do_transfer = !ctx->compute_ctx.expired() && !ctx->compute_ctx_waits_only;
 
     if (ggml_vk_submit_transfer_ctx(ctx)) {
-        ctx->submit_pending = true;
+        ggml_vk_note_submit(ctx);
     }
 
     vk_context compute_ctx;
@@ -24939,12 +24971,15 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         } else {
             ggml_vk_submit(compute_ctx, {});
         }
-        ctx->submit_pending = true;
+        ggml_vk_note_submit(ctx);
     }
 
     if (ctx->submit_pending) {
+        const bool record_covers_all = ctx->record_covers_all && !ctx->device->serialize_submissions;
         if (ctx->device->serialize_submissions) {
             ctx->submit_pending = false;
+        } else if (record_covers_all) {
+            ggml_vk_wait_for_record(ctx);
         } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
             vk::TimelineSemaphoreSubmitInfo tl_info{
                 1, &ctx->transfer_semaphore.value,
@@ -24962,7 +24997,8 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         } else {
             ctx->device->compute_queue->handle->submit({}, ctx->fence);
         }
-        if (!ctx->device->serialize_submissions) {
+        if (!ctx->device->serialize_submissions && !record_covers_all) {
+            ctx->queue_wait_count.fetch_add(1, std::memory_order_relaxed);
             ggml_vk_wait_for_fence(ctx);
         }
         ctx->submit_pending = false;
@@ -24986,7 +25022,10 @@ static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
 
     ggml_vk_synchronize(ctx);
 
-    ggml_vk_graph_cleanup(ctx);
+    // the cleanup would drop recorded event waits
+    if (ctx->compute_ctx.expired()) {
+        ggml_vk_graph_cleanup(ctx);
+    }
 }
 
 bool ggml_vk_is_empty(ggml_tensor * node) {
@@ -32286,6 +32325,24 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph, ggml_ba
     ggml_vk_plan_graph_flops(static_cast<ggml_backend_vk_context *>(backend->context), graph);
 }
 
+// a command buffer that waits for the current event is recorded but not submitted
+static bool ggml_vk_has_open_waiter(const vk_event * vkev) {
+    return std::any_of(vkev->waiters.begin(), vkev->waiters.end(), [](const vk_context_ref & waiter) {
+        const vk_context c = waiter.lock();
+        return c && c->s != nullptr;
+    });
+}
+
+// Reset the submitted events and make them available for reuse. To be called when the last recording is done: the commands
+// that wait for an earlier one were submitted to the queue before it, so they are done too
+static void ggml_vk_recycle_events(vk_device & device, vk_event * vkev) {
+    for (auto & event : vkev->events_submitted) {
+        device->device.resetEvent(event);
+    }
+    vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
+    vkev->events_submitted.clear();
+}
+
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_event_record(backend=" << backend << ", event=" << event << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -32297,8 +32354,14 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
     if (vkev->has_event) {
+        // an event that is only waited for on the device never gets to event_synchronize
+        if (!vkev->events_submitted.empty() &&
+            ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s) >= vkev->tl_semaphore.value) {
+            ggml_vk_recycle_events(ctx->device, vkev);
+        }
         // Move existing event into submitted
-        vkev->events_submitted.push_back(vkev->event);
+        (ggml_vk_has_open_waiter(vkev) ? vkev->events_retired : vkev->events_submitted).push_back(vkev->event);
+        vkev->waiters.clear();
     }
 
     // Grab the next event and record it, create one if necessary
@@ -32315,10 +32378,13 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
 
     vkev->tl_semaphore.value++;
     compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
+    ctx->record_semaphore.value++;
+    compute_ctx->s->signal_semaphores.push_back(ctx->record_semaphore);
     ggml_vk_ctx_end(compute_ctx);
 
     ggml_vk_submit(compute_ctx, {});
-    ctx->submit_pending = true;
+    ggml_vk_note_submit(ctx);
+    ctx->record_covers_all = true;
     vkev->cmd_buffer = cmd_buf;
     vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
     ggml_vk_keep_host_reads(ctx, compute_ctx);
@@ -32330,11 +32396,14 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_event *vkev = (vk_event *)event->context;
 
+    const bool waits_only = ctx->compute_ctx.expired() || ctx->compute_ctx_waits_only;
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    ctx->compute_ctx_waits_only = waits_only;
 
     if (vkev->has_event) {
         // Wait for latest event
         ggml_vk_wait_events(compute_ctx, { vkev->event });
+        vkev->waiters.push_back(compute_ctx);
 
         if (ctx->device->async_use_transfer_queue) {
             vk_context transfer_ctx = ggml_vk_get_transfer_ctx(ctx);
@@ -33762,6 +33831,9 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
     for (auto& event : vkev->events_submitted) {
         device->device.destroyEvent(event);
     }
+    for (auto& event : vkev->events_retired) {
+        device->device.destroyEvent(event);
+    }
     if (vkev->has_event) {
         device->device.destroyEvent(vkev->event);
     }
@@ -33786,11 +33858,7 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         }
 
         // Reset and move submitted events
-        for (auto& event : vkev->events_submitted) {
-            device->device.resetEvent(event);
-        }
-        vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
-        vkev->events_submitted.clear();
+        ggml_vk_recycle_events(device, vkev);
 
         // Finished using current command buffer so we flag for reuse
         if (vkev->cmd_buffer) {
@@ -34583,6 +34651,17 @@ static bool ggml_backend_vk_mmid_routed_takes(ggml_backend_t backend, ggml_type 
     return ggml_vk_mmid_routed_width(ctx->device, type, (uint64_t) n_experts, (uint64_t) slots);
 }
 
+static uint64_t ggml_backend_vk_queue_wait_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->queue_wait_count.load(std::memory_order_relaxed);
+}
+
+// the VkEvents that an event has created
+static size_t ggml_backend_vk_event_handles(ggml_backend_event_t event) {
+    const vk_event * vkev = (const vk_event *) event->context;
+    return vkev->events_free.size() + vkev->events_submitted.size() + vkev->events_retired.size() + (vkev->has_event ? 1 : 0);
+}
+
 static uint64_t ggml_backend_vk_ramp_submit_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->ramp_submit_count.load(std::memory_order_relaxed);
@@ -35313,6 +35392,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmid_routed_takes") == 0) {
         return (void *) ggml_backend_vk_mmid_routed_takes;
+    }
+    if (strcmp(name, "ggml_backend_vk_queue_wait_count") == 0) {
+        return (void *) ggml_backend_vk_queue_wait_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_event_handles") == 0) {
+        return (void *) ggml_backend_vk_event_handles;
     }
     if (strcmp(name, "ggml_backend_vk_ramp_submit_count") == 0) {
         return (void *) ggml_backend_vk_ramp_submit_count;

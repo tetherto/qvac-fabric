@@ -217,6 +217,62 @@ static bool test_host_transfers(ggml_backend_dev_t dev) {
     return ok;
 }
 
+// Vulkan backends of one device share its queue: a synchronize waits for the work of its own backend, an event wait alone is
+// no work, and an event that only the device waits for reuses its handles
+static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto * queue_waits   = (uint64_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_queue_wait_count");
+    auto * event_handles = (size_t (*)(ggml_backend_event_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_event_handles");
+    if (!queue_waits || !event_handles) {
+        return true;
+    }
+
+    constexpr int    n_steps       = 32;
+    constexpr size_t n_handles_max = 3; // the current one, the one before it and a free one
+
+    ggml_backend_t       prod  = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t       cons  = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_event_t event = ggml_backend_event_new(dev);
+    ggml_backend_event_t done  = ggml_backend_event_new(dev);
+
+    graph_ctx g;
+    g.ctx = new_ctx(8);
+    g.gf  = ggml_new_graph(g.ctx);
+    ggml_tensor * x = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, N_ELEM);
+    ggml_build_forward_expand(g.gf, ggml_scale_inplace(g.ctx, x, 1.0f));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(g.ctx, prod);
+
+    bool ok = true;
+    for (int i = 0; i < n_steps; ++i) {
+        ok = run_scale(prod, g.gf) && ok;
+        ggml_backend_event_record(event, prod);
+        ggml_backend_event_wait(cons, event);
+        ggml_backend_synchronize(cons);
+        ok = run_scale(cons, g.gf) && ok;
+        ggml_backend_event_record(done, cons);
+        ggml_backend_synchronize(prod);
+        ggml_backend_synchronize(cons);
+    }
+    ok = queue_waits(cons) == 0 && queue_waits(prod) == 0 && ok;
+
+    ok = run_scale(cons, g.gf) && ok;
+    ggml_backend_synchronize(cons);
+    ok = queue_waits(cons) == 1 && ok; // no event covers this graph
+
+    const size_t n_handles = event_handles(event);
+    ok = n_handles <= n_handles_max && ok;
+    printf("  own work: %d queue waits of the producer, %d of the consumer, %zu event handles after %d steps\n",
+            (int) queue_waits(prod), (int) queue_waits(cons), n_handles, n_steps);
+
+    ggml_backend_event_free(event);
+    ggml_backend_event_free(done);
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(cons);
+    ggml_backend_free(prod);
+
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -234,7 +290,8 @@ int main() {
 
         const bool ok_order     = test_device(dev);
         const bool ok_transfers = test_host_transfers(dev);
-        const bool ok           = ok_order && ok_transfers;
+        const bool ok_own_work  = test_vulkan_own_work(dev);
+        const bool ok           = ok_order && ok_transfers && ok_own_work;
         printf("%s: %s\n", ggml_backend_dev_name(dev), ok ? "OK" : "FAIL");
         n_tested++;
         n_failed += ok ? 0 : 1;
