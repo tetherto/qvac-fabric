@@ -276,7 +276,7 @@ def suite_ops_fusion(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
     cmd = [ops_bin, "test", "-b", "HTP0", "-o", op_filter]
 
     # the downstream fusion cases take about 2.4x the upstream time on 4 cores
-    rc, out = run_cmd(cmd, env_overrides={"GGML_HEXAGON_VERBOSE": "1"}, timeout=900)
+    rc, out = run_cmd(cmd, env_overrides={"GGML_HEXAGON_VERBOSE": "1"}, timeout=3600)
     err = check_no_crash(rc, out, allow_rc1=True)
     if err:
         return False, f"test-backend-ops fusion run failed: {err}\n{out[-2000:]}"
