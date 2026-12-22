@@ -9172,6 +9172,7 @@ struct test_ssm_conv_direct : public test_case {
     const int64_t channels, n_t, n_s, n_slots;
     const bool extra_reader; // a whole-concat reader besides the conv: must fall back to the full concat
     const int64_t row_pad;
+    const bool compact;
 
     std::vector<ggml_tensor *> verify;
     bool has_fusion_label = false;
@@ -9185,7 +9186,8 @@ struct test_ssm_conv_direct : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(channels, n_t, n_s, n_slots, extra_reader) + (row_pad > 0 ? ",row_pad=" + std::to_string(row_pad) : "");
+        return VARS_TO_STR5(channels, n_t, n_s, n_slots, extra_reader) + (compact ? ",compact=1" : "") +
+               (row_pad > 0 ? ",row_pad=" + std::to_string(row_pad) : "");
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -9201,8 +9203,8 @@ struct test_ssm_conv_direct : public test_case {
     int  expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
 
     test_ssm_conv_direct(int64_t channels = 64, int64_t n_t = 7, int64_t n_s = 1, int64_t n_slots = 1, bool extra_reader = false,
-                         int64_t row_pad = 0)
-        : channels(channels), n_t(n_t), n_s(n_s), n_slots(n_slots), extra_reader(extra_reader), row_pad(row_pad) {}
+                         int64_t row_pad = 0, bool compact = false)
+        : channels(channels), n_t(n_t), n_s(n_s), n_slots(n_slots), extra_reader(extra_reader), row_pad(row_pad), compact(compact) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -9240,9 +9242,8 @@ struct test_ssm_conv_direct : public test_case {
             verify.push_back(whole);
         }
         // an independent full-size allocation between the concat and the conv
-        ggml_tensor * scratch = ggml_scale(ctx, x_src, 0.25f);
-        if (gf) {
-            ggml_build_forward_expand(gf, scratch);
+        if (gf && !compact) {
+            ggml_build_forward_expand(gf, ggml_scale(ctx, x_src, 0.25f));
         }
 
         ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, cc, kern));
@@ -33937,6 +33938,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 1,   false, false, false, true, 2048));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 9,   false, false, false, true, 2048));
     test_cases.emplace_back(new test_moe_reduce(64,   3, 5,   false, false, false, true, 256));
+
+    // Adjacent state update and convolution, as in single-sequence Qwen3.5 prefill.
+    // Verify both outputs, including tails, an extra reader and a padded input.
+    for (int64_t nt : { 31, 32, 33, 128 }) {
+        test_cases.emplace_back(new test_ssm_conv_direct(288, nt, 1, 1, false, 0, true));
+    }
+    test_cases.emplace_back(new test_ssm_conv_direct(8192, 512, 1, 1, false, 0, true));
+    test_cases.emplace_back(new test_ssm_conv_direct(256, 64, 1, 1, true, 0, true));
+    test_cases.emplace_back(new test_ssm_conv_direct(256, 64, 1, 1, false, 32, true));
 
     // CONCAT + SSM_CONV + SILU with the conv-state copies (Vulkan direct conv). n_t below 8 stays on the concat
     // path; ragged channels (130) and token tiles (32 per workgroup); two sequences; 1 and 4 rollback slots.
