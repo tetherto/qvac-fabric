@@ -2258,6 +2258,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmid_prefetch_k_high_rows_count {};
     std::atomic<uint64_t> loop_ctrl_bf16_count {};
     std::atomic<uint64_t> bf16_copy_count {};  // BF16 weight copies this context allocated
+    std::atomic<uint64_t> mmid_grouped_count {};     // MUL_MAT_IDs that read each expert once for up to four of its tokens
     std::atomic<uint64_t> float_mmv_wide_count {};   // mat-vecs of an F32 or BF16 weight past mul_mat_vec_max_cols columns
     std::atomic<uint64_t> mmv_bf16_weight_count {};  // mat-vecs that read an exactly-BF16 F32 weight through its BF16 copy
     std::atomic<uint64_t> fa_bias_sub_fusion_count {};

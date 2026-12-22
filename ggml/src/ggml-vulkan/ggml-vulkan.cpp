@@ -5894,7 +5894,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     const char * groups = getenv("GGML_VK_MMID_GROUPS");
-    if (groups && atoi(groups) != 0 && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
+    if ((!groups || atoi(groups) != 0) && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
         device->subgroup_basic && device->subgroup_arithmetic && device->subgroup_shuffle &&
         device->subgroup_size_control && device->subgroup_require_full_support && device->subgroup_size == 64 &&
         device->properties.limits.maxComputeSharedMemorySize >= 12288 &&
@@ -5907,13 +5907,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_gate[i], "mmvq_id_gate",
                                     mmvq_id_grouped_len, mmvq_id_grouped_data, "main", 6,
                                     sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {64, 2, 1, 4 + i}, 1, true, true, 64);
-            ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_down[i], "mmvq_id_down",
-                                    mmvq_id_grouped_len, mmvq_id_grouped_data, "main", 6,
-                                    sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4, 1, 5 + i}, 1, true, true, 64);
+            // the Q6_K tiles are not checked against the ungrouped ones bit for bit: only on request
+            if (i == 0 || groups) {
+                ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_down[i], "mmvq_id_down",
+                                        mmvq_id_grouped_len, mmvq_id_grouped_data, "main", 6,
+                                        sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4, 1, 5 + i}, 1, true, true, 64);
+            }
         }
-        ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_down[2], "mmvq_id_down_swiglu",
-                                mmvq_id_grouped_swiglu_len, mmvq_id_grouped_swiglu_data, "main", 6,
-                                sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4, 1, 6}, 1, true, true, 64);
+        if (groups) {
+            ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_down[2], "mmvq_id_down_swiglu",
+                                    mmvq_id_grouped_swiglu_len, mmvq_id_grouped_swiglu_data, "main", 6,
+                                    sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4, 1, 6}, 1, true, true, 64);
+        }
     }
 
     // Use the same 64-lane reduction as the generic matrix-vector product.
@@ -14956,6 +14961,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     constexpr uint32_t map_size = 32 * 8 * 16;
     constexpr uint32_t map_capacity = 128 * map_size;
     vk_pipeline grouped;
+    // Up to 8 tokens repeat too few experts to pay for the wider groups.
     if (batch && nei1 >= 9 && nei1 <= 32 && ctx->device->pipeline_mmvq_id_groups &&
         ctx->mmid_group_offset < map_capacity && src0->ne[2] == 256 && src0->ne[3] == 1 &&
         ne12 == nei1 && src1->ne[3] == 1 && src1->type == GGML_TYPE_F32 && ids->nb[0] == sizeof(int32_t) &&
@@ -14983,6 +14989,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
     }
     const bool group_routes = grouped && ctx->mmid_groups;
+    if (group_routes) {
+        ctx->mmid_grouped_count.fetch_add(1, std::memory_order_relaxed);
+    }
     if (group_routes) {
         dmmv = grouped;
     }
@@ -34168,6 +34177,16 @@ static uint64_t ggml_backend_vk_bf16_copy_count(ggml_backend_t backend) {
     return ctx->bf16_copy_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_mmid_grouped_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmid_grouped_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_mmid_grouped_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->device->pipeline_mmvq_id_groups != nullptr;
+}
+
 static uint64_t ggml_backend_vk_float_mmv_wide_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->float_mmv_wide_count.load(std::memory_order_relaxed);
@@ -35083,6 +35102,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_control_mix_fusion_count") == 0 && ggml_vk_fuse_control_mix_enabled()) {
         return (void *) ggml_backend_vk_control_mix_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_grouped_supported") == 0) {
+        return (void *) ggml_backend_vk_mmid_grouped_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_grouped_count") == 0) {
+        return (void *) ggml_backend_vk_mmid_grouped_count;
     }
     if (strcmp(name, "ggml_backend_vk_float_mmv_wide_supported") == 0) {
         return (void *) ggml_backend_vk_float_mmv_wide_supported;

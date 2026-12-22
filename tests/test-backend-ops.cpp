@@ -15177,6 +15177,76 @@ struct test_mul_mat_id_repeated : public test_mul_mat_id {
     void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
 };
 
+// The tokens of one batch against the same tokens in even batches of at most 8, which never group: grouping shares the weight
+// reads of an expert only, so both give the same bits.
+struct test_mul_mat_id_grouped : public test_case {
+    static constexpr int64_t n_mats = 256, n_used = 8;
+    const ggml_type type;
+    const bool gate;
+    const int64_t n;
+    ggml_tensor * whole = nullptr, * blocks = nullptr;
+    bool has_counter = false, supported = false;
+
+    test_mul_mat_id_grouped(ggml_type type, bool gate, int64_t n) : type(type), gate(gate), n(n) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_GROUPED"; }
+    std::string vars() override { return VARS_TO_STR3(type, gate, n); }
+    bool serial_test() override { return true; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return supported ? 0.0 : 5e-4; }
+    double err(const float * a, const float * b, size_t count) override {
+        return supported ? (double) test_loop_ctrl::count_bit_differences(a, b, count) : nmse(a, b, count);
+    }
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return { whole, blocks }; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_mmid_grouped_count", "ggml_backend_vk_mmid_grouped_supported",
+                                    has_counter, supported);
+    }
+    bool expect_fusion() override { return has_counter && supported; }
+    bool expect_no_fusion() override { return has_counter && !supported; }
+    int expected_fusion_delta() override { return supported ? 1 : -1; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t max_block = 8;
+        const int64_t n_blocks = (n + max_block - 1)/max_block, block = (n + n_blocks - 1)/n_blocks;
+        const int64_t k = gate ? 2048 : 512, m = gate ? 512 : 2048, n_b = gate ? 1 : n_used;
+        ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_b, n);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+        whole = ggml_mul_mat_id(ctx, w, x, ids);
+        for (int64_t n0 = 0; n0 < n; n0 += block) {
+            const int64_t nb = std::min(block, n - n0);
+            ggml_tensor * part = ggml_mul_mat_id(ctx, w, ggml_view_3d(ctx, x, k, n_b, nb, x->nb[1], x->nb[2], n0*x->nb[2]),
+                                                 ggml_view_2d(ctx, ids, n_used, nb, ids->nb[1], n0*ids->nb[1]));
+            blocks = n0 == 0 ? part : ggml_concat(ctx, blocks, part, 2);
+        }
+        ggml_tensor * out = ggml_concat(ctx, whole, blocks, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            // five experts every token shares and three of its own
+            std::vector<int32_t> data(ggml_nelements(t));
+            for (size_t i = 0; i < data.size(); ++i) {
+                const int32_t slot = i % n_used, token = i / n_used;
+                data[i] = slot < 5 ? (slot + token) % 5 : 5 + 3*token + slot;
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
 // Every token sends its first route to expert 0 and spreads the second over the others: one multi-tile expert among
 // experts with a few rows each.
 struct test_mul_mat_id_skewed : public test_mul_mat_id {
@@ -32328,6 +32398,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (ggml_type type : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         test_cases.emplace_back(new test_mul_mat_id_repeated(type, false));
+    }
+    for (int64_t n : { 9, 16, 31 }) {
+        test_cases.emplace_back(new test_mul_mat_id_grouped(GGML_TYPE_Q4_K, true, n));
+        test_cases.emplace_back(new test_mul_mat_id_grouped(GGML_TYPE_Q5_K, true, n));
+        test_cases.emplace_back(new test_mul_mat_id_grouped(GGML_TYPE_Q5_K, false, n));
     }
 
     // Boundary of the optional wider Strix Halo verification path.
