@@ -56,7 +56,8 @@ struct common_spec_draft_rate {
     // per row. The probability of keeping token j is the probability that
     // the entire prefix through j matches. These probabilities decrease
     // within a proposal, so a stable sort gives legal prefixes at every
-    // budget, including ties. Keep an anchor and at least one draft per slot.
+    // budget, including ties. Every slot keeps its anchor; one with weak
+    // proposals gets no draft, and its rows go to the others.
     static std::vector<std::size_t> choose_packed(const std::vector<common_spec_draft_rate *> & policies) {
         struct candidate {
             double probability;
@@ -65,7 +66,6 @@ struct common_spec_draft_rate {
         const std::size_t n = policies.size();
         std::vector<candidate> candidates;
         std::vector<std::size_t> widths(n, 0);
-        std::size_t base = n;
         double mass = double(n);
         for (std::size_t seq = 0; seq < n; ++seq) {
             const auto & policy = *policies[seq];
@@ -73,13 +73,7 @@ struct common_spec_draft_rate {
             for (float p : policy.probs) {
                 const std::size_t b = bin(p);
                 survival *= policy.hits[b] / policy.seen[b];
-                if (widths[seq] == 0) {
-                    ++widths[seq];
-                    ++base;
-                    mass += survival;
-                } else {
-                    candidates.push_back({survival, seq});
-                }
+                candidates.push_back({survival, seq});
             }
         }
         std::stable_sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
@@ -87,15 +81,15 @@ struct common_spec_draft_rate {
         });
 
         const auto step = [n](double rows) { return packed_step_ms(n, rows); };
-        double best_rate = mass / step(base);
+        double best_rate = mass / step(n);
         std::size_t best = 0;
         for (std::size_t k = 1; k <= candidates.size(); ++k) {
             mass += candidates[k - 1].probability;
             // Prefer a small set of reusable graph sizes. Always consider the full batch.
-            if ((base + k) % 2 && k != candidates.size()) {
+            if ((n + k) % 2 && k != candidates.size()) {
                 continue;
             }
-            const double rate = mass / step(base + k);
+            const double rate = mass / step(n + k);
             if (rate > best_rate) {
                 best = k;
                 best_rate = rate;
@@ -137,15 +131,18 @@ private:
     }
 
 public:
-    // Approximate DFlash2 step time (ms) of a packed verification on Strix Halo, fitted by hand: not measured on
-    // other devices. The marginal cost per row drops once the verifier switches to matrix kernels above 32 rows.
-    static constexpr double packed_fixed_ms      = 17.7;
-    static constexpr double packed_per_seq_ms    = 1.6;
-    static constexpr double packed_per_row_ms    = 2.0;
-    static constexpr double packed_knee_rows     = 6.0;
-    static constexpr double packed_knee_ms       = 0.5;
-    static constexpr double packed_matrix_rows   = 32.0;
-    static constexpr double packed_matrix_save_ms = 1.6;
+    struct packed_point {
+        double rows;
+        double ms;
+    };
+
+    // DFlash2 step time (ms) of a packed verification, measured with Qwen4-35B-A3B on Strix Halo for 2, 4 and 8
+    // sequences: it jumps above 8 and 16 rows, where the verifier changes kernels, and is nearly flat between and above.
+    static constexpr double packed_fixed_ms   = 3.4;
+    static constexpr double packed_per_seq_ms = 1.65;
+    static constexpr std::array<packed_point, 12> packed_verify_ms = {{
+        {4, 21.8}, {8, 28.8}, {10, 37.4}, {12, 39.9}, {16, 44.7}, {18, 51.9}, {20, 53.0}, {24, 55.6}, {32, 60.4}, {40, 65.1}, {48, 68.2}, {64, 73.0},
+    }};
 
     // Joint packed pricing needs the fixed Strix Halo costs, a packed batch and unrestricted widths;
     // every other draft chooses its own width from the learned rate.
@@ -162,10 +159,16 @@ public:
         return true;
     }
 
+    // linear between the measured points, the end segments extend
     static double packed_step_ms(std::size_t n_seqs, double rows) {
-        return packed_fixed_ms + packed_per_seq_ms * double(n_seqs) + packed_per_row_ms * rows +
-               packed_knee_ms * std::max(0.0, rows - packed_knee_rows) -
-               packed_matrix_save_ms * std::max(0.0, rows - packed_matrix_rows);
+        std::size_t i = 1;
+        while (i + 1 < packed_verify_ms.size() && rows > packed_verify_ms[i].rows) {
+            ++i;
+        }
+        const packed_point & lo = packed_verify_ms[i - 1];
+        const packed_point & hi = packed_verify_ms[i];
+        const double verify = lo.ms + (rows - lo.rows) * (hi.ms - lo.ms) / (hi.rows - lo.rows);
+        return packed_fixed_ms + packed_per_seq_ms * double(n_seqs) + verify;
     }
 
 private:
