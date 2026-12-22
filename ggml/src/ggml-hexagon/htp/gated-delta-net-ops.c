@@ -1468,6 +1468,11 @@ static inline void gdn_dma_push_chunk_inputs(
     dma_queue_push(dma_q, dma_make_data(vtcm_v, v_dma), S_v * sizeof(float), v->nb[2], S_v * sizeof(float), chunk_size);
 }
 
+// Single-head rows are dense. Multi-head rows have one float of DMA padding.
+static inline uint32_t gdn_gb_stride(uint32_t n_batch) {
+    return n_batch > 1 ? n_batch + 1 : 1;
+}
+
 static inline void gdn_dma_push_chunk_gb(
     dma_queue * dma_q,
     float * vtcm_g_raw,
@@ -1483,7 +1488,7 @@ static inline void gdn_dma_push_chunk_gb(
     const dma_addr_t g_dma    = g->data + (uint64_t) iv3 * g->nb[3] + (uint64_t) t_chunk * g->nb[2] + (uint64_t) iv1 * g->nb[1];
     const dma_addr_t beta_dma = beta->data + (uint64_t) iv3 * beta->nb[3] + (uint64_t) t_chunk * beta->nb[2] + (uint64_t) iv1 * beta->nb[1];
     const uint32_t row_bytes  = n_batch * sizeof(float);
-    const uint32_t dst_stride = (n_batch > 1) ? row_bytes + sizeof(float) : row_bytes;
+    const uint32_t dst_stride = gdn_gb_stride(n_batch) * sizeof(float);
 
     dma_queue_push(dma_q, dma_make_data(vtcm_g_raw, g_dma), dst_stride, g->nb[2], row_bytes, chunk_size);
     dma_queue_push(dma_q, dma_make_data(vtcm_b_raw, beta_dma), dst_stride, beta->nb[2], row_bytes, chunk_size);
@@ -1737,7 +1742,7 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
         hvx_vmem(head->b_f32[curr_buf] + 0)  = hvx_vmem(bctx->vtcm_b_raw + 0);
         hvx_vmem(head->b_f32[curr_buf] + 32) = hvx_vmem(bctx->vtcm_b_raw + 32);
     } else {
-        const uint32_t vtcm_stride = (n_batch + 1) * sizeof(float);
+        const uint32_t vtcm_stride = gdn_gb_stride(n_batch) * sizeof(float);
         const HVX_Vector vv = hvx_vec_gather_offsets_w(vtcm_stride);
         const size_t rt_g = (size_t) ((const uint8_t *) bctx->vtcm_g_raw + i * sizeof(float));
         const size_t rt_b = (size_t) ((const uint8_t *) bctx->vtcm_b_raw + i * sizeof(float));
@@ -1964,6 +1969,32 @@ static void gdn_hvx_phase5_worker(const htp_thread_t * th, unsigned int n, unsig
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_OUT, info);
 }
 
+static inline void gdn_apply_fp32_tail(
+    const struct htp_gdn_batch_context * bctx, struct htp_gdn_head_ptrs * head,
+    uint32_t start, uint32_t end, const float * gates, const float * beta, uint32_t stride
+) {
+    const uint32_t buf = bctx->curr_buf;
+    const uint32_t S_v = bctx->S_v;
+    for (uint32_t t = start; t < end; ++t) {
+        const uint32_t offset = t * S_v;
+        const uint32_t gb = (t - start) * stride;
+        gdn_step_scalar_f32(head->s_state, head->o_f32[buf] + offset,
+                            head->q_f32[buf] + offset, head->k_f32[buf] + offset, head->v_f32[buf] + offset,
+                            gates + gb, beta[gb], bctx->scale, S_v);
+    }
+}
+
+// All remaining tokens use the recurrent step. Read their gates straight from the DMA buffer.
+static void gdn_hvx_tail_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
+    const uint32_t valid = bctx->kparams->n_tokens - bctx->c * bctx->kparams->chunk_size;
+    htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_GDN_STATE, (uint16_t) bctx->c);
+    gdn_apply_fp32_tail(bctx, &bctx->heads[i], 0, valid, bctx->vtcm_g_raw + i, bctx->vtcm_b_raw + i,
+                        gdn_gb_stride(bctx->n_batch));
+    htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HVX_GDN_STATE, (uint16_t) bctx->c);
+}
+
 static void gdn_hvx_phase6_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
     (void) n;
     struct htp_gdn_batch_context * bctx = (struct htp_gdn_batch_context *) data;
@@ -1991,13 +2022,8 @@ static void gdn_hvx_phase6_worker(const htp_thread_t * th, unsigned int n, unsig
     // Strong decay can leave the persistent state dominated by the last
     // few rank-one updates. Compute those outputs and the state in FP32.
     const uint32_t valid = hex_smin(64, bctx->kparams->n_tokens - c * 64);
-    const uint32_t buf = bctx->curr_buf;
-    for (uint32_t t = head->tail_start; t < valid; ++t) {
-        const uint32_t offset = t * S_v;
-        gdn_step_scalar_f32(head->s_state, head->o_f32[buf] + offset,
-                            head->q_f32[buf] + offset, head->k_f32[buf] + offset, head->v_f32[buf] + offset,
-                            &head->tail_g[t - head->tail_start], head->b_f32[buf][t], bctx->scale, S_v);
-    }
+    gdn_apply_fp32_tail(bctx, head, head->tail_start, valid, head->tail_g,
+                        head->b_f32[bctx->curr_buf] + head->tail_start, 1);
 
     if (c + 1 < n_chunks) {
         gdn_pack_s_col_tiles(head->s_col_tiles, head->s_f16, head->s_state, S_v);
@@ -2139,6 +2165,13 @@ static int gated_delta_net_f32_hmx_chunked(
                 }
             }
 
+            const uint32_t valid_tokens = hex_smin(chunk_size, n_tokens - t_chunk);
+            if (valid_tokens <= GDN_FP32_TAIL) {
+                // No HMX prefix in this final chunk. Keep the same output and state DMA ordering.
+                work_queue_run(wp, gdn_hvx_tail_worker, &bctx, n_batch);
+                goto store_chunk;
+            }
+
             work_queue_run(wp, gdn_hvx_phase1a_worker, &bctx, n_batch);
 
             for (uint32_t h = 0; h < n_batch; ++h) {
@@ -2230,7 +2263,7 @@ static int gated_delta_net_f32_hmx_chunked(
 
             work_queue_run(wp, gdn_hvx_phase6_worker, &bctx, n_batch);
 
-            const uint32_t valid_tokens = hex_smin(chunk_size, n_tokens - t_chunk);
+store_chunk:
             for (uint32_t h = 0; h < n_batch; ++h) {
                 const dma_addr_t attn_chunk_dma = dst->data +
                     ((uint64_t) heads[h].iv3 * n_tokens * H + (uint64_t) t_chunk * H + heads[h].iv1) * S_v * sizeof(float);

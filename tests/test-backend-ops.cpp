@@ -34241,7 +34241,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Scalar gates with grouped value heads. Exercise the 128-wide
     // recurrent update and both sides of a 64-token HMX chunk boundary.
-    for (int n : { 4, 63, 64, 65 }) {
+    for (int n : { 4, 63, 64, 65, 66, 67, 68, 69, 129 }) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n, 1, 2));
     }
 
