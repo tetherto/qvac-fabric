@@ -477,7 +477,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
     const int t = threadIdx.x % 4;
 
 #pragma unroll
-    for (int s = 0; s < 8; ++s) {
+    for (int s = 0; s < nsub; ++s) {
         int   lo[2];
         int   hi[2];
         float d[2];
