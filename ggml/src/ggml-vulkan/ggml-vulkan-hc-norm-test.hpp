@@ -423,6 +423,7 @@ bool ggml_vk_test_hc_norm_census(ggml_cgraph * graph, ggml_vk_hc_norm_census * c
         ggml_backend_device dev {};
         dev.context = &buft;
         dev.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_CPU; };
+        dev.iface.get_props = [](ggml_backend_dev_t, ggml_backend_dev_props *) {};
         dev.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor *) { return true; };
         dev.iface.supports_buft = [](ggml_backend_dev_t dev, ggml_backend_buffer_type_t b) { return b == dev->context; };
         d.backend->device = &dev;
