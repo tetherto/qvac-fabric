@@ -22,7 +22,7 @@
 //
 
 // whether dev can run the deferred gated delta net ops of a layer, as built by build_conv_deferred and build_recurrent_attn
-static bool llama_gdn_deferred_supported(ggml_backend_dev_t dev, const llama_hparams & hparams, uint32_t n_rs_seq, bool tree = false,
+static bool llama_gdn_deferred_supported(ggml_backend_dev_t dev, const llama_hparams & hparams, int64_t K, bool append, bool tree = false,
         bool ragged = false) {
     const int64_t H_v    = hparams.ssm_dt_rank;
     const int64_t S_v    = hparams.ssm_d_inner / H_v;
@@ -30,7 +30,6 @@ static bool llama_gdn_deferred_supported(ggml_backend_dev_t dev, const llama_hpa
     const int64_t S_k    = hparams.ssm_d_state;
     const int64_t C      = hparams.ssm_d_inner + 2*H_k*S_k;
     const int64_t d_conv = hparams.ssm_d_conv;
-    const int64_t K      = n_rs_seq + 1;
 
     if (S_k != S_v || H_v % H_k != 0) {
         return false;
@@ -68,6 +67,9 @@ static bool llama_gdn_deferred_supported(ggml_backend_dev_t dev, const llama_hpa
     ggml_tensor * gdn = ragged ?
         ggml_gated_delta_net_deferred_ragged(ctx, q, k, v, g, b, s, rec, rec_idx, dt, a, K) :
         ggml_gated_delta_net_deferred       (ctx, q, k, v, g, b, s, rec, rec_idx, dt, a, K);
+
+    ggml_gdn_deferred_set_append(conv, append);
+    ggml_gdn_deferred_set_append(gdn,  append);
 
     return ggml_backend_dev_supports_op(dev, conv) && ggml_backend_dev_supports_op(dev, gdn);
 }
@@ -111,6 +113,13 @@ static bool llama_rs_ragged_supported(ggml_backend_dev_t dev, const llama_hparam
     return ggml_backend_dev_supports_op(dev, conv) && ggml_backend_dev_supports_op(dev, gdn);
 }
 
+// LLAMA_GDN_APPEND_ROWS: the rows a gated delta net replays at most before it commits its state (0: commit every ubatch)
+static uint32_t gdn_append_rows_wanted() {
+    static constexpr int default_rows = 8;
+    const char * env = getenv("LLAMA_GDN_APPEND_ROWS");
+    return (uint32_t) std::max(0, env ? atoi(env) : default_rows);
+}
+
 llama_memory_recurrent::llama_memory_recurrent(
         const llama_model & model,
                  bool   no_alloc,
@@ -151,14 +160,25 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (!offload && env && mode != 0) {
             LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored when the recurrent states are not offloaded\n", __func__);
         }
-        gdn_deferred = offload && n_rs_seq > 0 && arch_ok && mode != 0;
+        gdn_deferred = offload && arch_ok && mode != 0;
+        gdn_append_rows = gdn_deferred ? gdn_append_rows_wanted() : 0;
+        for (int32_t il = 0; gdn_append_rows > 0 && il < n_layer; ++il) {
+            if ((!filter || filter(il)) &&
+                !llama_gdn_deferred_supported(model.dev_layer(il), hparams, std::max(n_rs_seq + 1, gdn_append_rows), true)) {
+                gdn_append_rows = 0;
+            }
+        }
+        gdn_k = std::max(n_rs_seq + 1, gdn_append_rows);
+
+        // without rollback the deferred commit only pays off when it saves commits
+        gdn_deferred = gdn_deferred && (n_rs_seq > 0 || (gdn_append_rows > 0 && model.arch == LLM_ARCH_QWEN4EXP));
         // the device of each layer has to run the deferred ops: the cpu cannot update records in device memory
         for (int32_t il = 0; gdn_deferred && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
             ggml_backend_dev_t dev = model.dev_layer(il);
-            if (!llama_gdn_deferred_supported(dev, hparams, n_rs_seq)) {
+            if (!llama_gdn_deferred_supported(dev, hparams, gdn_k, gdn_append_rows > 0)) {
                 if (env) {
                     LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored, %s does not support the deferred gated delta net ops\n",
                             __func__, ggml_backend_dev_name(dev));
@@ -173,17 +193,17 @@ llama_memory_recurrent::llama_memory_recurrent(
         gdn_inplace  = gdn_deferred && mode != 2;
 
         // tree verify on the replay, for the graphs that verify trees, where every layer's device runs the tree layout
-        gdn_tree = gdn_deferred && model.arch == LLM_ARCH_QWEN4EXP;
+        gdn_tree = gdn_deferred && n_rs_seq > 0 && model.arch == LLM_ARCH_QWEN4EXP;
         for (int32_t il = 0; gdn_tree && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
-            if (!llama_gdn_deferred_supported(model.dev_layer(il), hparams, n_rs_seq, true)) {
+            if (!llama_gdn_deferred_supported(model.dev_layer(il), hparams, gdn_k, gdn_append_rows > 0, true)) {
                 // Metal takes trees of up to 16 tokens; the server then verifies chains (LLAMA_GDN_DEFERRED=0 keeps the
                 // snapshots, which verify trees of any size)
                 LLAMA_LOG_WARN("%s: no tree verify on the deferred commit: %s does not support its tree layout for "
                         "trees of %u tokens (n_rs_seq + 1)\n",
-                        __func__, ggml_backend_dev_name(model.dev_layer(il)), n_rs_seq + 1);
+                        __func__, ggml_backend_dev_name(model.dev_layer(il)), gdn_k);
                 gdn_tree = false;
             }
         }
@@ -194,7 +214,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (gdn_deferred) {
             const int64_t H_v = hparams.ssm_dt_rank;
             const int64_t S_v = hparams.ssm_d_inner / H_v;
-            gdn_rec_size = ggml_gated_delta_net_rec_size(hparams.ssm_d_state, hparams.ssm_n_group, S_v, H_v, 1, n_rs_seq + 1);
+            gdn_rec_size = ggml_gated_delta_net_rec_size(hparams.ssm_d_state, hparams.ssm_n_group, S_v, H_v, 1, gdn_k);
             GGML_ASSERT((int64_t) hparams.n_embd_s() == S_v * S_v * H_v);
         }
     }
@@ -205,14 +225,14 @@ llama_memory_recurrent::llama_memory_recurrent(
     {
         const char * env = getenv("LLAMA_RS_RAGGED");
         const bool arch_ok  = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
-        const bool deferred = model.arch == LLM_ARCH_QWEN4EXP && gdn_deferred;
+        const bool deferred = model.arch == LLM_ARCH_QWEN4EXP && gdn_deferred && n_rs_seq > 0;
         rs_ragged = ((n_rs_seq == 0 && arch_ok) || deferred) && !(env && atoi(env) == 0);
         for (int32_t il = 0; rs_ragged && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
             ggml_backend_dev_t dev = offload ? model.dev_layer(il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (deferred ? !llama_gdn_deferred_supported(dev, hparams, n_rs_seq, gdn_tree, true) : !llama_rs_ragged_supported(dev, hparams)) {
+            if (deferred ? !llama_gdn_deferred_supported(dev, hparams, gdn_k, gdn_append_rows > 0, gdn_tree, true) : !llama_rs_ragged_supported(dev, hparams)) {
                 LLAMA_LOG_INFO("%s: ragged ubatches disabled, %s does not support the ragged conv and gated delta net ops\n",
                         __func__, ggml_backend_dev_name(dev));
                 rs_ragged = false;
@@ -225,8 +245,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     if (gdn_tree) {
         rec_tree.assign(mem_size, 0);
         rec_plen.assign(mem_size, -1);
-        rec_path.assign((size_t) mem_size * (n_rs_seq + 1), 0);
-        rec_par .assign((size_t) mem_size * (n_rs_seq + 1), 0);
+        rec_path.assign((size_t) mem_size * gdn_k, 0);
+        rec_par .assign((size_t) mem_size * gdn_k, 0);
     }
 
     cells.clear();
@@ -311,7 +331,7 @@ llama_memory_recurrent::llama_memory_recurrent(
             d_l[i] = d;
 
             GGML_ASSERT(type_r == GGML_TYPE_F32);
-            const int64_t n_hist = (int64_t) (n_rs_seq + hparams.ssm_d_conv) * gdn_conv_channels();
+            const int64_t n_hist = (int64_t) (gdn_k + hparams.ssm_d_conv - 1) * gdn_conv_channels();
             ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_hist, 2 * mem_size);
             ggml_format_name(h, "cache_h_l%d", i);
             h_l[i] = h;
@@ -346,7 +366,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         const size_t memory_size_p = size_p_bytes();
 
         if (gdn_deferred) {
-            LLAMA_LOG_INFO("%s: deferred gated delta net commit, records: %7.2f MiB\n", __func__, size_d_bytes() / (1024.0f * 1024.0f));
+            LLAMA_LOG_INFO("%s: deferred gated delta net commit, records: %7.2f MiB, appended rows: %u\n", __func__,
+                    size_d_bytes() / (1024.0f * 1024.0f), gdn_append_rows);
             GGML_ASSERT(hparams.n_embd_r() == (hparams.ssm_d_conv - 1) * gdn_conv_channels());
         }
 
@@ -416,7 +437,7 @@ bool llama_memory_recurrent::tree_accept_check(llama_seq_id seq_id, const std::v
     // the deferred commit replays the accepted path (the kept tokens, root first: a parent comes before its children),
     // so the mask has to be one root-to-node path of the tree that the last ubatch verified
     if (gdn_tree) {
-        const uint32_t K = n_rs_seq + 1;
+        const uint32_t K = gdn_k;
         if (!rec_tree[tail_id] || keep.size() != rec_rows[tail_id]) {
             LLAMA_LOG_ERROR("%s: the last ubatch of seq %d was not a tree of %zu tokens\n", __func__, seq_id, keep.size());
             return false;
@@ -445,7 +466,7 @@ bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const std::vector<
     }
 
     const int32_t tail_id = cells[seq_id].tail;
-    const uint32_t K = n_rs_seq + 1;
+    const uint32_t K = gdn_k;
 
     // seq_rm(seq_id, pos_last + 1, -1) rolls back cell.pos - pos_last tokens, which reads the slot of the last accepted token
     cells[tail_id].pos = pos_last + tree_accept_rollback(keep);
@@ -1134,7 +1155,7 @@ size_t llama_memory_recurrent::size_d_bytes() const {
 
 int32_t llama_memory_recurrent::gdn_tree_rollback(uint32_t cell_id) const {
     GGML_ASSERT(gdn_tree && rec_tree[cell_id] && rec_plen[cell_id] > 0);
-    return (int32_t) rec_rows[cell_id] - 1 - rec_path[(size_t) cell_id * (n_rs_seq + 1) + rec_plen[cell_id] - 1];
+    return (int32_t) rec_rows[cell_id] - 1 - rec_path[(size_t) cell_id * gdn_k + rec_plen[cell_id] - 1];
 }
 
 std::vector<int32_t> llama_memory_recurrent::gdn_replay_rows(uint32_t cell_id, uint32_t rollback) const {
@@ -1144,7 +1165,7 @@ std::vector<int32_t> llama_memory_recurrent::gdn_replay_rows(uint32_t cell_id, u
         GGML_ASSERT(rec_plen[cell_id] >= 0 && "a tree verify needs llama_memory_tree_accept() before the next ubatch");
         GGML_ASSERT((rollback == 0 || (int32_t) rollback == gdn_tree_rollback(cell_id)) &&
                 "a tree verify needs seq_rm(pos_last + 1, -1) after llama_memory_tree_accept()");
-        const int32_t * path = rec_path.data() + (size_t) cell_id * (n_rs_seq + 1);
+        const int32_t * path = rec_path.data() + (size_t) cell_id * gdn_k;
         return std::vector<int32_t>(path, path + rec_plen[cell_id]);
     }
 
@@ -1156,15 +1177,26 @@ std::vector<int32_t> llama_memory_recurrent::gdn_replay_rows(uint32_t cell_id, u
     return rows;
 }
 
+bool llama_memory_recurrent::gdn_cells_stay(uint32_t n_rs) const {
+    for (uint32_t i = 0; i < n_rs; ++i) {
+        if (cells[head + i].src0 != (int32_t) (head + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens,
         const int32_t * tree_parent, const int32_t * seq_off) {
     GGML_ASSERT(gdn_deferred);
     // trees: one per seq, the seqs one after another (the equal split, or ragged with seq_off), each of at most K tokens
     GGML_ASSERT(!tree_parent || gdn_tree);
 
-    const uint32_t K       = n_rs_seq + 1;
+    const uint32_t K       = gdn_k;
     const int64_t  n_idx   = gdn_n_idx();
     const int64_t  n_row   = n_idx + (seq_off ? 2 : 0); // a ragged row ends with {tok_off, n_tok}
+
+    const bool can_append = gdn_append_rows > 0 && !tree_parent && gdn_cells_stay(n_rs);
 
     // read everything before the metadata moves on: a cell can be both a source and a destination
     std::vector<uint8_t>  slot_new(n_rs);
@@ -1210,7 +1242,8 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
             }
             r[0] = (int32_t) replay.size();
             r[1] = 2*src0 + rec_slot[src0];
-            r[2] = 2*cell_id + 1 - rec_slot[cell_id];
+            const bool append = can_append && !src_tree && replay.size() + n_tok <= gdn_append_rows;
+            r[2] = append ? r[1] : (int32_t) (2*cell_id + 1 - rec_slot[cell_id]);
             if (gdn_tree) {
                 for (uint32_t k = 0; k < K; ++k) {
                     r[3 + k] = k < replay.size() ? replay[k] : 0;
@@ -1230,8 +1263,8 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
                 }
             }
 
-            slot_new[i] = 1 - rec_slot[cell_id];
-            rows_new[i] = std::min(n_tok, K);
+            slot_new[i] = append ? rec_slot[cell_id] : 1 - rec_slot[cell_id];
+            rows_new[i] = append ? (uint32_t) replay.size() + n_tok : std::min(n_tok, K);
             tree_new[i] = tree_parent != nullptr;
         } else if (src_tree) {
             // extra cells get a copy of both record slots of their source (see build_conv_deferred and build_recurrent_attn),
@@ -1264,7 +1297,7 @@ std::vector<float> llama_memory_recurrent::gdn_deferred_state(int32_t il, uint32
     const int64_t H_v = hparams.ssm_dt_rank;
     const int64_t S   = hparams.ssm_d_inner / H_v;
     const int64_t H_k = hparams.ssm_n_group;
-    const int64_t K   = n_rs_seq + 1;
+    const int64_t K   = gdn_k;
 
     const int64_t n_state = S * S * H_v;
 
@@ -2068,8 +2101,12 @@ bool llama_memory_recurrent_context::get_s_base_inplace(uint32_t n_seqs) const {
     return mem->gdn_inplace || mem->rs_inplace;
 }
 
+bool llama_memory_recurrent_context::get_gdn_append() const {
+    return mem->gdn_append_rows > 0;
+}
+
 int64_t llama_memory_recurrent_context::get_gdn_k() const {
-    return (int64_t) mem->n_rs_seq + 1;
+    return mem->gdn_k;
 }
 
 void llama_memory_recurrent_context::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, const llama_ubatch & ubatch) const {

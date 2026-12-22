@@ -23,6 +23,7 @@ layout(push_constant) uniform Parameters {
     uint s_hist;
     uint x_off;
     uint packed_seqs;
+    uint append; // sequences with write_row == read_row record behind their pending rows
 };
 
 layout(binding = 0) readonly buffer XBuf    { float data_x[];    };
@@ -110,6 +111,12 @@ void main() {
     }
 
     data_dst[(off + t) * s1 + batch * s2 + c] = y;
+
+    // the window columns and the pending rows stay, see ggml_gdn_deferred_set_append
+    if (append != 0 && h_in == h_out) {
+        data_hist[h_out + (pending + t + 3) * C + c] = ci[3];
+        return;
+    }
 
     // keep the last R + 3 conv input columns, i.e. column i - (count - R) for i >= count - R
     const uint i0 = count - min(count, K);

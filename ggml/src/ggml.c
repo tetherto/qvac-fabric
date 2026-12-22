@@ -7877,6 +7877,21 @@ struct ggml_tensor * ggml_gdn_conv_deferred_ragged(
     return ggml_gdn_conv_deferred_impl(ctx, x, w, hist, rec_idx, K, n_norm, head_dim, eps, true);
 }
 
+// ggml_gdn_deferred_set_append
+
+static int ggml_gdn_deferred_append_param(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_GATED_DELTA_NET_DEFERRED || a->op == GGML_OP_GDN_CONV_DEFERRED);
+    return a->op == GGML_OP_GATED_DELTA_NET_DEFERRED ? 3 : 5;
+}
+
+void ggml_gdn_deferred_set_append(struct ggml_tensor * a, bool append) {
+    ggml_set_op_params_i32(a, ggml_gdn_deferred_append_param(a), append ? 1 : 0);
+}
+
+bool ggml_gdn_deferred_can_append(const struct ggml_tensor * a) {
+    return ggml_get_op_params_i32(a, ggml_gdn_deferred_append_param(a)) != 0;
+}
+
 // ggml_ssm_conv_ragged
 
 struct ggml_tensor * ggml_ssm_conv_ragged(

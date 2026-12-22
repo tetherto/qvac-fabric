@@ -323,6 +323,7 @@ llama_test(test-llama-archs NAME test-qsa-dense-eval-cb ARGS --qsa-dense-eval-cb
 llama_test(test-llama-archs NAME test-rs-seq-cap ARGS --rs-seq-cap --seed 1)
 llama_test(test-llama-archs NAME test-output-logits-off ARGS --output-logits-off --seed 1)
 llama_test(test-llama-archs NAME test-qwen4-packed ARGS --qwen4-packed --seed 1)
+llama_test(test-llama-archs NAME test-qwen4-append ARGS --qwen4-append --seed 1)
 llama_test(test-llama-archs NAME test-qsa-output-rows ARGS --qsa-output-rows --seed 1)
 set_tests_properties(test-qsa-output-rows PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
 llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)

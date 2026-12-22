@@ -996,6 +996,7 @@ struct vk_op_gdn_conv_deferred_push_constants {
     uint32_t s_hist;
     uint32_t x_off;
     uint32_t packed_seqs;
+    uint32_t append;
 };
 
 struct vk_op_gated_delta_net_back_push_constants {

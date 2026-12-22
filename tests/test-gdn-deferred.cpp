@@ -2,6 +2,7 @@
 // decoding cycles: each cycle runs a verify block, then rolls back a random number of tokens.
 // The snapshot path keeps the true state by picking a snapshot slot; the deferred path keeps a
 // base state, the recorded rows and a pending count. Both must produce the same outputs.
+// With append, a block that fits behind the pending rows is only recorded and must leave the base as it is.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -24,6 +25,36 @@ struct gdn_cfg {
     int G; // 1 = scalar gate per head, S = per-channel gate (KDA)
 };
 
+// a long prompt first, then verify blocks of 1..K+1 tokens (short ones with append) with an occasional long one
+static int block_size(std::mt19937 & rng, int cycle, int K, bool append) {
+    if (cycle == 0) {
+        return 2 * K + 3;
+    }
+    if (cycle % 7 == 3) {
+        return K + 1 + (int) (rng() % (2 * K));
+    }
+    return 1 + (int) (rng() % (append ? K / 3 + 1 : K + 1));
+}
+
+// {pending, read_row, write_row} of each seq: the same row twice where its block is appended
+static std::vector<int32_t> make_rec_idx(const std::vector<int32_t> & pending, const std::vector<int32_t> & half, const std::vector<bool> & appended) {
+    std::vector<int32_t> idx;
+    for (size_t s = 0; s < pending.size(); ++s) {
+        const int32_t read_row  = (int32_t) (2 * s) + half[s];
+        const int32_t other_row = (int32_t) (2 * s) + 1 - half[s];
+        idx.insert(idx.end(), { pending[s], read_row, appended[s] ? read_row : other_row });
+    }
+    return idx;
+}
+
+static std::vector<bool> fits_behind_pending(const std::vector<int32_t> & pending, int T, int K, bool append) {
+    std::vector<bool> fits;
+    for (const int32_t p : pending) {
+        fits.push_back(append && p + T <= K);
+    }
+    return fits;
+}
+
 static void fill_unit_rows(std::vector<float> & x, int S, std::mt19937 & rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (size_t i = 0; i < x.size(); i += S) {
@@ -39,7 +70,7 @@ static void fill_unit_rows(std::vector<float> & x, int S, std::mt19937 & rng) {
     }
 }
 
-static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uint32_t seed) {
+static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uint32_t seed, bool append) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
 
@@ -60,19 +91,13 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
     }
     base = state_true;
 
-    double max_diff = 0.0;
-    bool   bitwise  = true;
+    double max_diff   = 0.0;
+    bool   bitwise    = true;
+    int    n_appended = 0;
 
     for (int cycle = 0; cycle < n_cycles; ++cycle) {
-        // a long prompt first, then verify blocks of 1..K+1 tokens with an occasional long one
-        int T;
-        if (cycle == 0) {
-            T = 2 * K + 3;
-        } else if (cycle % 7 == 3) {
-            T = K + 1 + (int) (rng() % (2 * K));
-        } else {
-            T = 1 + (int) (rng() % (K + 1));
-        }
+        const int T = block_size(rng, cycle, K, append);
+        const std::vector<bool> appended = fits_behind_pending(pending, T, K, append);
 
         ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(ip);
@@ -89,10 +114,11 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
 
         ggml_tensor * out_a = ggml_gated_delta_net(ctx, q, k, v, g, beta, st_a, K);
         ggml_tensor * out_b = ggml_gated_delta_net_deferred(ctx, q, k, v, g, beta, st_b, rc, idx, nullptr, nullptr, K);
+        ggml_gdn_deferred_set_append(out_b, append);
 
         if (!ggml_backend_supports_op(backend, out_a) || !ggml_backend_supports_op(backend, out_b)) {
             ggml_free(ctx);
-            printf("  S=%3d H_k=%d H=%2d seqs=%d K=%d G=%3d: not supported, skipped\n", S, H_k, H, n_seqs, K, G);
+            printf("  S=%3d H_k=%d H=%2d seqs=%d K=%d G=%3d append=%d: not supported, skipped\n", S, H_k, H, n_seqs, K, G, append);
             return true;
         }
 
@@ -129,12 +155,7 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
         ggml_backend_tensor_set(st_a, state_true.data(), 0, ggml_nbytes(st_a));
         ggml_backend_tensor_set(st_b, base.data(),       0, ggml_nbytes(st_b));
         ggml_backend_tensor_set(rc,   rec.data(),        0, ggml_nbytes(rc));
-        std::vector<int32_t> hidx(3 * n_seqs);
-        for (int s = 0; s < n_seqs; ++s) {
-            hidx[3 * s + 0] = pending[s];
-            hidx[3 * s + 1] = 2 * s + half[s];
-            hidx[3 * s + 2] = 2 * s + 1 - half[s];
-        }
+        const std::vector<int32_t> hidx = make_rec_idx(pending, half, appended);
         ggml_backend_tensor_set(idx,  hidx.data(),       0, ggml_nbytes(idx));
 
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
@@ -164,13 +185,17 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
             const size_t n_seq_state = (size_t) S * S * H;
             memcpy(state_true.data() + s * n_seq_state,
                    ra.data() + n_attn + (size_t) r * n_state + s * n_seq_state, n_seq_state * sizeof(float));
-            pending[s] = R - r;
+            const size_t base_off = s * n_seq_state;
+            if (appended[s] && memcmp(base.data() + base_off, rb.data() + n_attn + base_off, n_seq_state * sizeof(float)) != 0) {
+                fprintf(stderr, "  cycle %d (T = %d): an appended block changed the base of seq %d\n", cycle, T, s);
+                return false;
+            }
+            n_appended += appended[s];
+            half[s]     = appended[s] ? half[s] : 1 - half[s];
+            pending[s]  = (appended[s] ? pending[s] : 0) + R - r;
         }
         memcpy(base.data(), rb.data() + n_attn, n_state * sizeof(float));
         ggml_backend_tensor_get(rc, rec.data(), 0, ggml_nbytes(rc));
-        for (int s = 0; s < n_seqs; ++s) {
-            half[s] = 1 - half[s];
-        }
 
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
@@ -181,14 +206,14 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
         }
     }
 
-    printf("  S=%3d H_k=%d H=%2d seqs=%d K=%d G=%3d: max diff %g%s\n", S, H_k, H, n_seqs, K, G, max_diff,
+    printf("  S=%3d H_k=%d H=%2d seqs=%d K=%d G=%3d appended=%d: max diff %g%s\n", S, H_k, H, n_seqs, K, G, n_appended, max_diff,
            bitwise ? " (bitwise)" : "");
-    return true;
+    return !append || K == 1 || n_appended > 0; // a record of one row is never empty after a block
 }
 
 // checks ggml_gdn_conv_deferred over draft/verify/rollback cycles against a host reference that
 // keeps the true conv state (the last 3 conv inputs of the kept tokens)
-static bool run_conv(ggml_backend_t backend, int C, int head_dim, int n_norm, int n_seqs, int K, int n_cycles, uint32_t seed) {
+static bool run_conv(ggml_backend_t backend, int C, int head_dim, int n_norm, int n_seqs, int K, int n_cycles, uint32_t seed, bool append) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
 
@@ -218,10 +243,12 @@ static bool run_conv(ggml_backend_t backend, int C, int head_dim, int n_norm, in
         }
     }
 
-    double max_diff = 0.0;
+    double max_diff   = 0.0;
+    int    n_appended = 0;
 
     for (int cycle = 0; cycle < n_cycles; ++cycle) {
-        const int T = cycle == 0 ? 2 * K + 3 : (cycle % 7 == 3 ? K + 1 + (int) (rng() % (2 * K)) : 1 + (int) (rng() % (K + 1)));
+        const int T = block_size(rng, cycle, K, append);
+        const std::vector<bool> appended = fits_behind_pending(pending, T, K, append);
 
         ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(ip);
@@ -232,10 +259,11 @@ static bool run_conv(ggml_backend_t backend, int C, int head_dim, int n_norm, in
         ggml_tensor * id = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n_seqs);
 
         ggml_tensor * y = ggml_gdn_conv_deferred(ctx, x, wt, h, id, K, n_norm, head_dim, eps);
+        ggml_gdn_deferred_set_append(y, append);
 
         if (!ggml_backend_supports_op(backend, y)) {
             ggml_free(ctx);
-            printf("  conv C=%d seqs=%d K=%d: not supported, skipped\n", C, n_seqs, K);
+            printf("  conv C=%d seqs=%d K=%d append=%d: not supported, skipped\n", C, n_seqs, K, append);
             return true;
         }
 
@@ -248,12 +276,7 @@ static bool run_conv(ggml_backend_t backend, int C, int head_dim, int n_norm, in
         for (auto & v : hx) {
             v = ud(rng);
         }
-        std::vector<int32_t> hidx(3 * n_seqs);
-        for (int s = 0; s < n_seqs; ++s) {
-            hidx[3 * s + 0] = pending[s];
-            hidx[3 * s + 1] = 2 * s + half[s];
-            hidx[3 * s + 2] = 2 * s + 1 - half[s];
-        }
+        const std::vector<int32_t> hidx = make_rec_idx(pending, half, appended);
 
         ggml_backend_tensor_set(x,  hx.data(),   0, ggml_nbytes(x));
         ggml_backend_tensor_set(wt, w.data(),    0, ggml_nbytes(wt));
@@ -312,8 +335,9 @@ static bool run_conv(ggml_backend_t backend, int C, int head_dim, int n_norm, in
                 }
             }
             std::copy(win.begin(), win.end(), state.begin() + (size_t) s * n_win * C);
-            pending[s] = R - r;
-            half[s] = 1 - half[s];
+            n_appended += appended[s];
+            half[s]     = appended[s] ? half[s] : 1 - half[s];
+            pending[s]  = (appended[s] ? pending[s] : 0) + R - r;
         }
 
         if (max_diff > 1e-4) {
@@ -322,8 +346,8 @@ static bool run_conv(ggml_backend_t backend, int C, int head_dim, int n_norm, in
         }
     }
 
-    printf("  conv C=%d head_dim=%d n_norm=%d seqs=%d K=%d: max diff %g\n", C, head_dim, n_norm, n_seqs, K, max_diff);
-    return true;
+    printf("  conv C=%d head_dim=%d n_norm=%d seqs=%d K=%d appended=%d: max diff %g\n", C, head_dim, n_norm, n_seqs, K, n_appended, max_diff);
+    return !append || K == 1 || n_appended > 0; // a record of one row is never empty after a block
 }
 
 int main() {
@@ -348,19 +372,25 @@ int main() {
         }
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
         printf("%s:\n", ggml_backend_dev_name(dev));
-        for (size_t j = 0; j < cfgs.size(); ++j) {
-            if (!run_cfg(backend, cfgs[j], 40, 1234 + (uint32_t) j)) {
-                printf("  config %zu FAILED\n", j);
+        for (const bool append : { false, true }) {
+            for (size_t j = 0; j < cfgs.size(); ++j) {
+                if (!run_cfg(backend, cfgs[j], 40, 1234 + (uint32_t) j, append)) {
+                    printf("  config %zu FAILED\n", j);
+                    ok = false;
+                }
+            }
+            if (!run_conv(backend, 256, 32, 4, 2, 4, 40, 99, append)) {
+                printf("  conv config 0 FAILED\n");
                 ok = false;
             }
-        }
-        if (!run_conv(backend, 256, 32, 4, 2, 4, 40, 99)) {
-            printf("  conv config 0 FAILED\n");
-            ok = false;
-        }
-        if (!run_conv(backend, 10240, 128, 32, 1, 8, 40, 100)) {
-            printf("  conv config 1 FAILED\n");
-            ok = false;
+            if (!run_conv(backend, 10240, 128, 32, 1, 8, 40, 100, append)) {
+                printf("  conv config 1 FAILED\n");
+                ok = false;
+            }
+            if (!run_conv(backend, 8192, 128, 32, 3, 8, 40, 101, append)) {
+                printf("  conv config 2 FAILED\n");
+                ok = false;
+            }
         }
         ggml_backend_free(backend);
     }

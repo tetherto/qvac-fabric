@@ -3202,6 +3202,12 @@ extern "C" {
             int64_t               head_dim,
             float                 eps);
 
+    // lets the sequences of a deferred gated delta net op (ggml_gated_delta_net_deferred, ggml_gdn_conv_deferred) keep
+    // their base: where write_row == read_row the block's rows are recorded behind the `pending` replayed ones and the
+    // new base is the old one. such a sequence is a chain (path[p] = p, parents[t] = t - 1) with pending + n_tokens <= K
+    GGML_API void ggml_gdn_deferred_set_append(struct ggml_tensor * a, bool append);
+    GGML_API bool ggml_gdn_deferred_can_append(const struct ggml_tensor * a);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

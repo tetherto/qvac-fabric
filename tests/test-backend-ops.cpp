@@ -10531,6 +10531,22 @@ static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_s
     return idx;
 }
 
+// turns rec_idx rows of gdn_deferred_rec_idx(_ragged) into appends: every seq reads and writes the same row, as a chain
+// whose pending rows leave room for its tokens (see ggml_gdn_deferred_set_append)
+static void gdn_deferred_append_rec_idx(std::vector<int32_t> & idx, int64_t n_seqs, int64_t K, bool tree, int64_t max_tokens) {
+    const size_t n_idx = idx.size() / n_seqs;
+    GGML_ASSERT(max_tokens <= K);
+    for (int64_t s = 0; s < n_seqs; ++s) {
+        int32_t * r = idx.data() + n_idx * s;
+        r[0] = (int32_t) (r[0] % (K - max_tokens + 1));
+        r[2] = r[1];
+        for (int64_t i = 0; tree && i < K; ++i) {
+            r[3 + i]     = (int32_t) i;
+            r[3 + K + i] = (int32_t) i - 1;
+        }
+    }
+}
+
 struct test_gated_delta_net_deferred : public test_case {
     const ggml_type type;
 
@@ -10551,6 +10567,7 @@ struct test_gated_delta_net_deferred : public test_case {
     // fused norms than count slots, run concurrently, and the counts reused across the replays)
     const int     n_layers;
     const bool    full_pending; // every seq replays K recorded rows, read from rows the op does not write
+    const bool    append; // the blocks are recorded behind the pending rows and the base stays
 
     ggml_tensor * cpy_node = nullptr;
     ggml_tensor * out_node = nullptr;
@@ -10566,17 +10583,18 @@ struct test_gated_delta_net_deferred : public test_case {
             (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens)) +
             (norm_gate ? ",norm_gate=1" : "") +
             (n_layers > 1 ? ",n_layers=" + std::to_string(n_layers) : "") +
-            (full_pending ? ",pending=K" : "");
+            (full_pending ? ",pending=K" : "") +
+            (append ? ",append=1" : "");
     }
 
     test_gated_delta_net_deferred(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 2, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
             int v_repeat = 1, bool kda = false, int64_t K = 4, bool fuse_cache = false, bool gates = false,
             gdn_cache_state_src state_src = GDN_STATE_SEPARATE, bool tree = false, std::vector<int64_t> seq_lens = {},
-            bool norm_gate = false, int n_layers = 1, bool full_pending = false)
+            bool norm_gate = false, int n_layers = 1, bool full_pending = false, bool append = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), kda(kda), K(K), fuse_cache(fuse_cache), gates(gates), state_src(state_src), tree(tree),
-          seq_lens(std::move(seq_lens)), norm_gate(norm_gate), n_layers(n_layers), full_pending(full_pending) {
+          seq_lens(std::move(seq_lens)), norm_gate(norm_gate), n_layers(n_layers), full_pending(full_pending), append(append) {
         GGML_ASSERT(fuse_cache || state_src == GDN_STATE_SEPARATE);
         GGML_ASSERT(n_layers == 1 || (norm_gate && !fuse_cache));
         GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
@@ -10691,6 +10709,7 @@ struct test_gated_delta_net_deferred : public test_case {
         ggml_tensor * out = ragged ?
             ggml_gated_delta_net_deferred_ragged(ctx, q, k, v, g, beta, state, rec, idx, dt, a, K) :
             ggml_gated_delta_net_deferred       (ctx, q, k, v, g, beta, state, rec, idx, dt, a, K);
+        ggml_gdn_deferred_set_append(out, append);
         ggml_set_name(out, "gdn_out");
 
         // the gated RMS norm of each head's outputs, with z a slice of a wider tensor (as qwen4exp's z of the qkvz matmul)
@@ -10780,9 +10799,13 @@ struct test_gated_delta_net_deferred : public test_case {
             } else if (strcmp(t->name, "rec") == 0) {
                 init_tensor_uniform(t, -0.5f, 0.5f);
             } else if (strcmp(t->name, "rec_idx") == 0) {
-                const std::vector<int32_t> idx = seq_lens.empty() ?
+                std::vector<int32_t> idx = seq_lens.empty() ?
                     gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending, n_seq_tokens) :
                     gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
+                if (append) {
+                    gdn_deferred_append_rec_idx(idx, n_seqs, K, tree,
+                        seq_lens.empty() ? n_seq_tokens : *std::max_element(seq_lens.begin(), seq_lens.end()));
+                }
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -34650,6 +34673,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 8, 1, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 1, 4, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 2, 8, 8));
+    // the base stays: read in place from the cache (nothing to write), or copied to the output
+    for (gdn_cache_state_src src : { GDN_STATE_IN_PLACE, GDN_STATE_SEPARATE }) {
+        for (int64_t n : { 1, 5 }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 8, 2, false, 8, true, true, src,
+                false, {}, false, 1, false, true));
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 1, 2, false, 8, true, true, src,
+                true, {}, false, 1, false, true));
+        }
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 3, 2, false, 8, true, true, src,
+            true, { 1, 4, 2 }, false, 1, false, true));
+    }
     test_cases.emplace_back(new test_gated_delta_net_deferred_bounds());
     test_cases.emplace_back(new test_gdn_conv_deferred_bounds());
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));

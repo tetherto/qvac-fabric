@@ -13451,6 +13451,17 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
         const float * rec_in  = (const float *) ((const char *) src_rec->data + idx[1] * src_rec->nb[1]);
               float * rec_out = (float *)       ((char *)       src_rec->data + idx[2] * src_rec->nb[1]);
         const int64_t pending = MAX(0, MIN((int64_t) idx[0], K));
+
+        float * base_out = base_out_base + (iv3 * H + iv1) * S_v * S_v;
+
+        // append: the rows go behind the pending ones and the base stays (ggml_gdn_deferred_set_append)
+        const bool append = ggml_gdn_deferred_can_append(dst) && idx[1] == idx[2];
+        if (append) {
+            GGML_ASSERT(pending + ntok <= K);
+            memcpy(base_out, s, S_v * S_v * sizeof(float));
+        }
+        const int64_t r0 = append ? pending : 0;
+
         for (int64_t p = 0; p < pending; ++p) {
             const int64_t r = path_row(p);
             update(rec_in + (r * H_k + ik1) * S_k,
@@ -13462,7 +13473,6 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
             memcpy(s_base, s, S_v * S_v * sizeof(float));
         }
 
-        float * base_out = base_out_base + (iv3 * H + iv1) * S_v * S_v;
         float * attn_data = attn_out_base + ((i3 * n_tokens + tok0) * H + iv1) * S_v;
 
         // the k, v, gate and beta of token t, the gates activated for raw ones
@@ -13481,7 +13491,7 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
         };
 
         for (int64_t t = 0; t < ntok; t++) {
-            if (t == t_base) {
+            if (t == t_base && !append) {
                 memcpy(base_out, s, S_v * S_v * sizeof(float));
             }
 
@@ -13511,7 +13521,7 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
             token(t, k_d, v_d, g_d, g_act, beta_val);
 
             if (t >= t_base) {
-                const int64_t r = t - t_base;
+                const int64_t r = r0 + t - t_base;
                 if (iv1 < H_k) {
                     memcpy(rec_out + (r * H_k + iv1) * S_k, k_d, S_k * sizeof(float));
                 }
@@ -13679,8 +13689,15 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
             }
         }
 
+        // append: the window columns and the pending rows stay, the new inputs go behind them
+        const bool append = ggml_gdn_deferred_can_append(dst) && idx[1] == idx[2];
+        if (append) {
+            GGML_ASSERT(pending + n_tokens <= K);
+            h_out += pending * C;
+        }
+
         // keep the last R + n_win conv input columns
-        for (int64_t j = 0; j < R + n_win; ++j) {
+        for (int64_t j = append ? n_win : 0; j < R + n_win; ++j) {
             for (int64_t c = 0; c < head_dim; ++c) {
                 h_out[j * C + c0 + c] = ci(n_tokens - R + j, c0 + c);
             }

@@ -237,6 +237,7 @@ static void usage(char ** argv) {
     LOG("  --rs-seq-cap             Run only the n_rs_seq ubatch cap test (CPU only)\n");
     LOG("  --output-logits-off      Run only the test of batches that output the arg-max without the logits\n");
     LOG("  --qwen4-packed           Compare Qwen4 packed and equal splits after speculative rollback\n");
+    LOG("  --qwen4-append           Compare Qwen4 with gated delta net states committed every ubatch and every few tokens\n");
     LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
@@ -2080,6 +2081,131 @@ static void compare_qwen4_packed(size_t seed, float stdev, uint32_t n_rs_seq) {
 static int test_qwen4_packed(size_t seed, float stdev) {
     for (uint32_t n_rs_seq : { 7u, 15u }) {
         compare_qwen4_packed(seed, stdev, n_rs_seq);
+    }
+    return 0;
+}
+
+// the same model in two contexts that commit the gated delta net states at different times
+struct gdn_append_pair {
+    llama_context_ptr commit; // every ubatch commits its states
+    llama_context_ptr append; // most ubatches only record their rows
+    std::vector<llama_token> tokens;
+    llama_pos pos[4] = {};
+    int       n_vocab  = 0;
+    int       compared = 0;
+
+    // one ubatch with n_tok tokens of each seq, all of them outputs
+    void decode(const std::vector<llama_seq_id> & seqs, int n_tok, double max_nmse) {
+        common_batch a(commit.get()), b(append.get());
+        for (const llama_seq_id seq : seqs) {
+            for (int i = 0; i < n_tok; ++i, ++pos[seq]) {
+                const llama_token token = tokens[(pos[seq] + 61*seq) % tokens.size()];
+                a.add(token, pos[seq], seq, true);
+                b.add(token, pos[seq], seq, true);
+            }
+        }
+        GGML_ASSERT(llama_process(commit.get(), LLAMA_PROCESS_TYPE_DECODE, a.get()) == 0);
+        GGML_ASSERT(llama_process(append.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+        for (int i = 0; i < (int) seqs.size() * n_tok; ++i, ++compared) {
+            const float * la = llama_get_logits_ith(commit.get(), i);
+            const float * lb = llama_get_logits_ith(append.get(), i);
+            GGML_ASSERT(::nmse(std::vector<float>(la, la + n_vocab), std::vector<float>(lb, lb + n_vocab)) <= max_nmse);
+        }
+    }
+
+    void rollback(llama_seq_id seq, int n) {
+        pos[seq] -= n;
+        for (llama_context * ctx : { commit.get(), append.get() }) {
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), seq, pos[seq], -1));
+        }
+    }
+
+    void copy(llama_seq_id src, llama_seq_id dst) {
+        pos[dst] = pos[src];
+        for (llama_context * ctx : { commit.get(), append.get() }) {
+            llama_memory_seq_cp(llama_get_memory(ctx), src, dst, -1, -1);
+        }
+    }
+
+    void save_and_restore(llama_seq_id seq) {
+        for (llama_context * ctx : { commit.get(), append.get() }) {
+            std::vector<uint8_t> data(llama_state_seq_get_size(ctx, seq));
+            GGML_ASSERT(llama_state_seq_get_data(ctx, data.data(), data.size(), seq) == data.size());
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), seq, -1, -1));
+            GGML_ASSERT(llama_state_seq_set_data(ctx, data.data(), data.size(), seq) == data.size());
+        }
+    }
+};
+
+static llama_context_ptr init_gdn_append_ctx(llama_model * model, llama_context_params params, uint32_t n_rs_seq, const char * rows) {
+    params.n_rs_seq = n_rs_seq;
+    set_env_var("LLAMA_GDN_APPEND_ROWS", rows);
+
+    ggml_log_callback log_old_callback = nullptr;
+    void *            log_old_data     = nullptr;
+    llama_log_get(&log_old_callback, &log_old_data);
+    std::string log_text;
+    llama_log_set(append_log_text, &log_text);
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    llama_log_set(log_old_callback, log_old_data);
+    set_env_var("LLAMA_GDN_APPEND_ROWS", nullptr);
+
+    GGML_ASSERT(ctx && log_text.find("appended rows: " + std::string(rows)) != std::string::npos);
+    return ctx;
+}
+
+// Recording the rows of a ubatch instead of committing its states must not change a result, also when a seq is rolled
+// back, copied, or saved and restored while rows are pending.
+static void compare_qwen4_append(size_t seed, float stdev, uint32_t n_rs_seq) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+
+    auto params = llama_context_default_params();
+    params.n_ctx = 1024;
+    params.n_batch = params.n_ubatch = 64;
+    params.n_seq_max = 4;
+    params.kv_unified = true;
+    params.n_threads = params.n_threads_batch = 2;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    constexpr double exact    = 0.0;
+    constexpr double replayed = 1e-6; // a saved state is replayed by the host, which rounds differently
+
+    set_env_var("LLAMA_GDN_DEFERRED", "1");
+    gdn_append_pair pair;
+    pair.n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    pair.tokens  = get_tokens(512, pair.n_vocab, seed);
+    pair.commit  = init_gdn_append_ctx(model.get(), params, 7, "0");
+    pair.append  = init_gdn_append_ctx(model.get(), params, n_rs_seq, "8");
+    set_env_var("LLAMA_GDN_DEFERRED", nullptr);
+
+    pair.decode({ 0, 1, 2 }, 13, exact);
+    for (int i = 0; i < 11; ++i) {
+        pair.decode({ 0, 1, 2 }, 1, exact);
+        pair.decode({ 1 },       2, exact);
+    }
+    for (int i = 0; n_rs_seq > 0 && i < 6; ++i) {
+        pair.decode({ 0, 2 }, 4, exact);
+        pair.rollback(0, 1 + i % 3);
+        pair.rollback(2, 3);
+        pair.decode({ 0, 1, 2 }, 1, exact);
+    }
+    pair.copy(0, 3);
+    for (int i = 0; i < 10; ++i) {
+        pair.decode({ 0, 3 }, 1, exact);
+    }
+    pair.save_and_restore(1);
+    for (int i = 0; i < 10; ++i) {
+        pair.decode({ 0, 1, 2, 3 }, 1, replayed);
+    }
+    printf("Qwen4 appended rows (n_rs_seq %u) compared %d rows\n", n_rs_seq, pair.compared);
+}
+
+static int test_qwen4_append(size_t seed, float stdev) {
+    for (uint32_t n_rs_seq : { 0u, 7u }) {
+        compare_qwen4_append(seed, stdev, n_rs_seq);
     }
     return 0;
 }
@@ -6110,6 +6236,7 @@ int main(int argc, char ** argv) {
     bool rs_seq_cap           = false;
     bool output_logits_off    = false;
     bool qwen4_packed         = false;
+    bool qwen4_append         = false;
     bool qsa_output_rows      = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -6130,6 +6257,8 @@ int main(int argc, char ** argv) {
             output_logits_off = true;
         } else if (strcmp(argv[i], "--qwen4-packed") == 0) {
             qwen4_packed = true;
+        } else if (strcmp(argv[i], "--qwen4-append") == 0) {
+            qwen4_append = true;
         } else if (strcmp(argv[i], "--qsa-output-rows") == 0) {
             qsa_output_rows = true;
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -6220,6 +6349,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_output_rows) {
             return test_qsa_output_rows(seed, stdev);
+        }
+        if (qwen4_append) {
+            return test_qwen4_append(seed, stdev);
         }
         if (qwen4_packed) {
             return test_qwen4_packed(seed, stdev);

@@ -8,6 +8,8 @@
 
 const uint FLAG_GATES = 1u;
 const uint FLAG_PACKED = 2u;
+const uint FLAG_APPEND = 4u;   // sequences with write_row == read_row keep their base
+const uint FLAG_IN_PLACE = 8u; // the new base is written over the state it was read from
 
 // 1: rec_idx has the tree layout, {pending, read_row, write_row, path[K], parents[K]}
 layout(constant_id = 4) const uint TREE = 0;
@@ -27,7 +29,7 @@ layout(push_constant) uniform Parameters {
     uint ss1, ss2, ss3;
     uint s_rec, rec_v, rec_g, rec_b;
     uint base_off;
-    uint flags; // bit 0: raw gates, bit 1: per-sequence offsets and lengths in rec_idx
+    uint flags;
     float scale;
     uint q_off, k_off, v_off, g_off, b_off, s_off;
 };
@@ -193,6 +195,16 @@ void main() {
     const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
     const uint rin     = uint(data_idx[idx + 1]) * s_rec;
     const uint rout    = uint(data_idx[idx + 2]) * s_rec;
+    const uint base_base = base_off + (seq_id * H + head_id) * S_V * S_V + col * S_V;
+
+    // the rows go behind the pending ones and the base stays, see ggml_gdn_deferred_set_append
+    const bool append = (flags & FLAG_APPEND) != 0 && rin == rout;
+    if (append && (flags & FLAG_IN_PLACE) == 0) {
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
+        }
+    }
+    const uint r0 = append ? pending : 0;
 
     FLOAT_TYPE k_reg[ROWS_PER_LANE];
     FLOAT_TYPE q_reg[ROWS_PER_LANE];
@@ -220,7 +232,6 @@ void main() {
     const uint R      = min(count, K);
     const uint t_base = count - R;
 
-    const uint base_base = base_off + (seq_id * H + head_id) * S_V * S_V + col * S_V;
     uint attn_off = ((xseq * n_tokens + xoff) * H + head_id) * S_V;
 
     const FLOAT_TYPE dt_h = (flags & FLAG_GATES) != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
@@ -244,7 +255,7 @@ void main() {
     }
 #endif
     for (uint t = first; t < count; t++) {
-        if (t == t_base) {
+        if (t == t_base && !append) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
             }
@@ -266,7 +277,7 @@ void main() {
         read_token(xseq, head_id, col, lane, t + xoff, dt_h, a_h, k_reg, g_exp, v_val, g_val, beta_val);
 
         if (t >= t_base) {
-            const uint rr = t - t_base;
+            const uint rr = r0 + t - t_base;
             if (head_id < H_k && col == 0) {
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                     data_rec[rout + (rr * H_k + head_id) * S_V + r * LANES_PER_COLUMN + lane] = k_reg[r];

@@ -19256,6 +19256,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         pc, { H, n_seqs, S_v });
 }
 
+static bool ggml_vk_is_gdn_cache_slot0(const ggml_tensor * state, const ggml_tensor * cache);
+
 static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
@@ -19310,6 +19312,8 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
         ctx->gdn_cache_fusion_count.fetch_add(1, std::memory_order_relaxed);
     }
 
+    const bool in_place = cache != nullptr && ggml_vk_is_gdn_cache_slot0(state, cache);
+
     const uint32_t rec_v = K * S_v * H_k;
     const uint32_t rec_g = rec_v + K * S_v * H;
     const uint32_t rec_b = rec_g + K * G * H;
@@ -19323,7 +19327,7 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
         fs(state->nb[1]), fs(state->nb[2]), fs(state->nb[3]),
         fs(rec->nb[1]), rec_v, rec_g, rec_b,
         base_off,
-        (dt ? 1u : 0u) | (packed ? 2u : 0u),
+        (dt ? 1u : 0u) | (packed ? 2u : 0u) | (ggml_gdn_deferred_can_append(dst) ? 4u : 0u) | (in_place ? 8u : 0u),
         1.0f / sqrtf((float) S_v),
         off(q), off(k), off(v), off(g), off(beta), off(state),
     };
@@ -19359,6 +19363,7 @@ static void ggml_vk_gdn_conv_deferred(ggml_backend_vk_context * ctx, vk_context&
         fs(hist->nb[1]),
         get_misalign_bytes(ctx, x) / (uint32_t) sizeof(float),
         packed ? n_seqs : 0u,
+        ggml_gdn_deferred_can_append(dst) ? 1u : 0u,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
