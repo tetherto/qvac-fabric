@@ -53,6 +53,8 @@ struct llama_cparams {
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
+    bool fused_lid_rows;     // score the k-pool in place through its row list (ggml_lightning_indexer_rows), small graphs only
+    bool auto_flidr;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;

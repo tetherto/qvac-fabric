@@ -1129,6 +1129,9 @@ llama_model_qwen4exp::graph::qsa_query llama_model_qwen4exp::graph::build_qsa_qu
     return { ggml_get_rows(ctx0, cur, out_ids), pos, pool_mask, ggml_get_rows(ctx0, inp_kpool->tail_idxs, out_ids), dense_top_k };
 }
 
+// queries per graph up to which the indexer reads its keys through the row list: the tiled prompt kernels start at 64
+static constexpr int64_t indexer_rows_max_queries = 63;
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
@@ -1226,8 +1229,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         return dense_sel;
     }
 
+    // decode and drafts: read the pooled keys through the cell list instead of copying them every layer
+    const bool lid_rows = inp_kpool->n_group == 0 && cparams.fused_lid_rows && n_q <= indexer_rows_max_queries;
+
     ggml_tensor * pooled = nullptr;
-    if (inp_kpool->n_group > 0) {
+    if (inp_kpool->n_group > 0 || lid_rows) {
         // score the pooled keys in place through their rows: a gathered F32 copy of them costs a write and a read
         // of n_pool rows per layer, which grows with the context. the view of the scatter orders the read after it
         pooled = ggml_view_4d(ctx0, pooled_all, idx_dim, 1, pooled_all->ne[1], 1,
@@ -1239,7 +1245,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         cb(pooled, "indexer_k", il);
     }
 
-    return build_qsa_mask(inp_kpool, pooled, qry, sel_rows, il);
+    return build_qsa_mask(inp_kpool, pooled, lid_rows, qry, sel_rows, il);
 }
 
 // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
@@ -1275,7 +1281,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
     cb(pooled, "indexer_k", il);
 
     // n_group is 0 without memory, so there are no row lists
-    return build_qsa_mask(inp_kpool, pooled, build_qsa_query(inp_kpool, cur, inp_pos, nullptr), nullptr, il);
+    return build_qsa_mask(inp_kpool, pooled, false, build_qsa_query(inp_kpool, cur, inp_pos, nullptr), nullptr, il);
 }
 
 // score the pooled keys, keep the top blocks and the tail
@@ -1283,6 +1289,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         llm_graph_input_kpool * inp_kpool,
         ggml_tensor *           pooled,
+        bool                    lid_rows,
         const qsa_query &       qry,
         ggml_tensor **          sel_rows,
         int                     il) {
@@ -1315,6 +1322,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
         // probed with the row-list attention, like the row lists below
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, score, il});
+    } else if (lid_rows) {
+        score = ggml_lightning_indexer_rows(ctx0, q, pooled, weights, qry.pool_mask, inp_kpool->pool_cells);
+        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER_ROWS, score, il});
     } else {
         score = ggml_lightning_indexer(ctx0, q, pooled, weights, qry.pool_mask); // [n_pool, n_q]
     }

@@ -3381,6 +3381,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * build_qsa_mask(
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * pooled,
+                           bool   lid_rows,
               const qsa_query & qry,
                     ggml_tensor ** sel_rows,
                             int   il);
