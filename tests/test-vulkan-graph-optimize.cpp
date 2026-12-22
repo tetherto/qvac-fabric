@@ -62,7 +62,7 @@ ggml_cgraph * optimized_graph(ggml_context * ctx, ggml_backend_t backend, std::i
         ggml_build_forward_expand(graph, out);
     }
     buf.reset(ggml_backend_alloc_ctx_tensors(ctx, backend));
-    ggml_backend_graph_optimize_params params = { ignore_alloc_dep, nullptr };
+    ggml_backend_graph_optimize_params params = { ignore_alloc_dep, nullptr, nullptr };
     backend->iface.graph_optimize(backend, graph, &params);
     return graph;
 }

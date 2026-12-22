@@ -9955,7 +9955,7 @@ struct test_gdn_two_outputs : public test_case {
         // The normal comparison harness calls graph_compute directly. Exercise the same scheduling
         // pass as inference, including its treatment of the views between the two gate branches.
         // Every tensor already has dedicated storage, so no allocation lifetime needs extending.
-        ggml_backend_graph_optimize_params params = { [](void *, ggml_tensor *, ggml_tensor *) {}, nullptr };
+        ggml_backend_graph_optimize_params params = { [](void *, ggml_tensor *, ggml_tensor *) {}, nullptr, nullptr };
         backend->iface.graph_optimize(backend, gf, &params);
         device_fusions = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
         counter.sample(backend);
@@ -12810,7 +12810,19 @@ struct test_gdn_wide : public test_case {
         cache = ggml_new_tensor_3d(ctx, type, state_size, cache_cpy ? 2 : 1, cache_cpy ? K : 1);
         const size_t cell_offset = cache_cpy ? cache->nb[1] : 0;
         auto * state = ggml_reshape_4d(ctx, ggml_view_1d(ctx, cache, state_size, cell_offset), d, d, v_heads, 1);
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
         auto * gdn = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         const int64_t n_scores = d*v_heads*n_tokens;
         scores = ggml_view_1d(ctx, gdn, n_scores, 0);
         snapshots = ggml_view_3d(ctx, gdn, state_size, 1, K, cache->nb[1], cache->nb[1], n_scores*sizeof(float));
@@ -12949,7 +12961,19 @@ struct test_gdn_gated_norm : test_vk_glue_fusion {
         cache = ggml_new_tensor_3d(ctx, type, state_size, cells, slots);
         const size_t offset = active_cell*cache->nb[1];
         auto * state = ggml_reshape_4d(ctx, ggml_view_1d(ctx, cache, state_size, offset), dim, dim, heads, 1);
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
         packed = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, slots);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         const int64_t written = std::min(n_tokens, slots);
         auto * tail = ggml_view_3d(ctx, packed, state_size, 1, written, cache->nb[1], cache->nb[1], ggml_nelements(v)*sizeof(float));
         auto * dst = ggml_view_3d(ctx, cache, state_size, 1, written, cache->nb[1], cache->nb[2], offset);
@@ -13135,7 +13159,19 @@ struct test_gdn_out_f16b : test_vk_glue_fusion {
         cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, state_size, cells, 1);
         const size_t offset = active_cell*cache->nb[1];
         auto * state = ggml_reshape_4d(ctx, ggml_view_1d(ctx, cache, state_size, offset), dim, dim, heads, 1);
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
         auto * packed = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, 1);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         auto * tail = ggml_view_3d(ctx, packed, state_size, 1, 1, cache->nb[1], cache->nb[1], ggml_nelements(v)*sizeof(float));
         auto * cache_dst = ggml_view_3d(ctx, cache, state_size, 1, 1, cache->nb[1], cache->nb[2], offset);
         auto * cpy = ggml_cpy(ctx, tail, cache_dst);
