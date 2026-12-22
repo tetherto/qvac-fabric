@@ -31,6 +31,7 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
     bool     output_argmax      = false; // also output the arg-max of every logits row (llama_get_argmax_ith)
+    bool     output_logits      = true;  // false: a batch with arg-max outputs may leave its logits out (llama_set_output_logits)
 
     std::vector<int32_t> draft_vocab; // [begin, end) token id pairs a DFlash2 drafter may propose, empty = all
 

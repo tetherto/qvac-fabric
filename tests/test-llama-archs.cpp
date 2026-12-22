@@ -1,5 +1,6 @@
 #include "common.h"
 #include "fit.h"
+#include "sampling.h"
 #include "speculative.h"
 #include "../src/llama-context.h"
 #include "../ggml/src/ggml-backend-impl.h"
@@ -234,6 +235,7 @@ static void usage(char ** argv) {
     LOG("  --idx-row-pad            Check indexer row pitch and session compatibility (CPU only)\n");
 #endif
     LOG("  --rs-seq-cap             Run only the n_rs_seq ubatch cap test (CPU only)\n");
+    LOG("  --output-logits-off      Run only the test of batches that output the arg-max without the logits\n");
     LOG("  --qwen4-packed           Compare Qwen4 packed and equal splits after speculative rollback\n");
     LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
@@ -2079,6 +2081,57 @@ static int test_qwen4_packed(size_t seed, float stdev) {
     for (uint32_t n_rs_seq : { 7u, 15u }) {
         compare_qwen4_packed(seed, stdev, n_rs_seq);
     }
+    return 0;
+}
+
+static std::vector<int32_t> get_argmax_rows(llama_context * ctx, int32_t n_rows) {
+    std::vector<int32_t> rows(n_rows);
+    for (int32_t i = 0; i < n_rows; ++i) {
+        rows[i] = llama_get_argmax_ith(ctx, i);
+    }
+    return rows;
+}
+
+static void decode_all_outputs(llama_context * ctx, const std::vector<llama_token> & tokens) {
+    llama_memory_clear(llama_get_memory(ctx), true);
+    common_batch batch(ctx);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        batch.add(tokens[i], (llama_pos) i, 0, true);
+    }
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+}
+
+// llama_set_output_logits(ctx, false) keeps the arg-max of every row and takes the logits away, until it is set again
+static int test_output_logits_off(size_t seed, float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto pair = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+    llama_model   * model = pair.first.get();
+    llama_context * ctx   = pair.second.get();
+    const auto tokens = get_tokens(16, llama_vocab_n_tokens(llama_model_get_vocab(model)), seed);
+    const int32_t n = (int32_t) tokens.size();
+
+    llama_set_output_logits(ctx, false); // no arg-max outputs yet: the logits stay
+    const std::vector<float> logits = get_logits(model, ctx, tokens);
+
+    llama_set_output_argmax(ctx, true);
+    decode_all_outputs(ctx, tokens);
+    const std::vector<int32_t> argmax = get_argmax_rows(ctx, n);
+    GGML_ASSERT(llama_get_logits_ith(ctx, n - 1) != nullptr);
+
+    common_params_sampling params;
+    params.temp = 0.0f;
+    common_sampler_ptr sampler(common_sampler_init(model, params));
+    const llama_token sampled = common_sampler_sample(sampler.get(), ctx, n - 1);
+
+    llama_set_output_logits(ctx, false);
+    decode_all_outputs(ctx, tokens);
+    GGML_ASSERT(llama_get_logits(ctx) == nullptr && llama_get_logits_ith(ctx, 0) == nullptr);
+    GGML_ASSERT(get_argmax_rows(ctx, n) == argmax);
+    GGML_ASSERT(common_sampler_sample(sampler.get(), ctx, n - 1) == sampled && sampled == argmax[n - 1]);
+
+    llama_set_output_logits(ctx, true);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    GGML_ASSERT(get_logits(model, ctx, tokens) == logits);
     return 0;
 }
 
@@ -6055,6 +6108,7 @@ int main(int argc, char ** argv) {
     bool qsa_one_seq_rows     = false;
     bool qsa_dense_eval_cb    = false;
     bool rs_seq_cap           = false;
+    bool output_logits_off    = false;
     bool qwen4_packed         = false;
     bool qsa_output_rows      = false;
 
@@ -6072,6 +6126,8 @@ int main(int argc, char ** argv) {
             qsa_dense_eval_cb = true;
         } else if (strcmp(argv[i], "--rs-seq-cap") == 0) {
             rs_seq_cap = true;
+        } else if (strcmp(argv[i], "--output-logits-off") == 0) {
+            output_logits_off = true;
         } else if (strcmp(argv[i], "--qwen4-packed") == 0) {
             qwen4_packed = true;
         } else if (strcmp(argv[i], "--qsa-output-rows") == 0) {
@@ -6170,6 +6226,9 @@ int main(int argc, char ** argv) {
         }
         if (rs_seq_cap) {
             return test_rs_seq_cap(seed, stdev);
+        }
+        if (output_logits_off) {
+            return test_output_logits_off(seed, stdev);
         }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);

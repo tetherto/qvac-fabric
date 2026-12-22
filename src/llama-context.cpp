@@ -1514,7 +1514,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
 
-    return logits.data;
+    return output_argmax_only ? nullptr : logits.data;
 }
 
 int64_t llama_context::output_resolve_row(int32_t i) const {
@@ -1548,6 +1548,10 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
+
+    if (output_argmax_only) {
+        return nullptr;
+    }
 
     try {
         if (logits.data == nullptr) {
@@ -1962,8 +1966,23 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
 void llama_context::set_output_argmax(bool value) {
     if (cparams.output_argmax != value) {
         cparams.output_argmax = value;
+        cparams.output_logits = true;
         sched_need_reserve    = true;
     }
+}
+
+void llama_context::set_output_logits(bool value) {
+    cparams.output_logits = value || !cparams.output_argmax;
+}
+
+bool llama_context::screens_argmax() const {
+    return std::any_of(backends.begin(), backends.end(), [](const ggml_backend_ptr & backend) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        using supported_t = bool (*)(ggml_backend_t);
+        auto * supported = reg ? (supported_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_head_screen_supported") : nullptr;
+        return supported != nullptr && supported(backend.get());
+    });
 }
 
 bool llama_context::set_draft_vocab(const int32_t * ranges, int32_t n_ranges) {
@@ -2978,7 +2997,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
 
     // extract logits
-    if (logits.data && t_logits) {
+    output_argmax_only = res->argmax_only;
+    if (logits.data && t_logits && !res->argmax_only) {
         ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(get_sched_ubatch(), t_logits);
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
@@ -3329,7 +3349,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     };
 
     // the arg-max of each output row, filled by the ubatches below
-    output_argmax_ok = cparams.output_argmax && n_outputs_all > 0;
+    output_argmax_ok   = cparams.output_argmax && n_outputs_all > 0;
+    output_argmax_only = false;
     if (output_argmax_ok && output_argmax.size() < (size_t) n_outputs_all) {
         // no copy of an earlier batch is still in flight into the buffer
         synchronize();
@@ -3469,7 +3490,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers, sampling.paused)) {
+        if (n_outputs > 0) {
+            output_argmax_only = res->argmax_only;
+        }
+        if (logits.data && t_logits && !res->argmax_only && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers, sampling.paused)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(get_sched_ubatch(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -6540,6 +6564,14 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 
 void llama_set_output_argmax(llama_context * ctx, bool value) {
     ctx->set_output_argmax(value);
+}
+
+void llama_set_output_logits(llama_context * ctx, bool value) {
+    ctx->set_output_logits(value);
+}
+
+bool llama_screens_argmax(const llama_context * ctx) {
+    return ctx->screens_argmax();
 }
 
 int32_t llama_get_argmax_ith(llama_context * ctx, int32_t i) {

@@ -667,8 +667,9 @@ struct server_slot {
         return llama_set_sampler_active(ctx_tgt, id, false);
     }
 
+    // false without a chain: the context then computes the arg-max of every row itself
     bool resume_backend_argmax() {
-        return smpl_argmax && llama_set_sampler(ctx_tgt, id, smpl_argmax) && llama_set_sampler_active(ctx_tgt, id, true);
+        return llama_set_sampler(ctx_tgt, id, smpl_argmax) && smpl_argmax && llama_set_sampler_active(ctx_tgt, id, true);
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -1232,6 +1233,8 @@ private:
     // (llama_tree_verify_multi_seq), set in init()
     bool spec_tree_tgt       = false;
     bool spec_tree_multi_tgt = false;
+    // greedy slots without a drafter read the arg-max of the context's output rows instead of a sampler chain each
+    bool argmax_rows_tgt     = false;
     // the step costs of the draft rate policy fit the target's device: the policy may size trees too
     bool spec_tree_rates_tgt = false;
 
@@ -1947,6 +1950,12 @@ private:
             return false;
         }
 
+        // one arg-max over the rows of all slots, which such a backend computes without the logits, instead of a chain a slot
+        argmax_rows_tgt = params_base.sampling.backend_sampling_auto && llama_screens_argmax(ctx_tgt);
+        if (argmax_rows_tgt) {
+            llama_set_output_argmax(ctx_tgt, true);
+        }
+
         prompt_copy_cap = 0;
         if (spec && copy_rows > 0) {
             // A copy verification and the draft model's injection must each fit in one ubatch.
@@ -1961,6 +1970,10 @@ private:
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.smpl_argmax = llama_init->sampler_argmax(i);
+            if (argmax_rows_tgt) {
+                llama_set_sampler(ctx_tgt, i, nullptr);
+                slot.smpl_argmax = nullptr;
+            }
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
@@ -2309,8 +2322,21 @@ private:
     bool can_sample_argmax_on_backend(const server_slot & slot, const server_task & task) const {
         const bool is_text = task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL;
 
-        return slot.smpl_argmax && task.params.sampling.backend_sampling_auto && is_text && !slot.can_speculate() &&
+        return (slot.smpl_argmax || argmax_rows_tgt) && task.params.sampling.backend_sampling_auto && is_text && !slot.can_speculate() &&
             common_sampler_is_argmax(slot.smpl.get(), vocab);
+    }
+
+    // whether the slot samples from the logits: a greedy text request reads the arg-max only
+    static bool slot_reads_logits(const server_slot & slot, const llama_vocab * vocab) {
+        const auto & task = slot.task;
+        const bool is_text = task && (task->type == SERVER_TASK_TYPE_COMPLETION || task->type == SERVER_TASK_TYPE_INFILL);
+        return !is_text || !slot.smpl || task->params.sampling.n_probs > 0 || !common_sampler_is_argmax(slot.smpl.get(), vocab);
+    }
+
+    bool batch_reads_logits() const {
+        return std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
+            return slot.is_processing() && slot_reads_logits(slot, vocab);
+        });
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
@@ -5689,6 +5715,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         spec_deferred_batch = false;
+        llama_set_output_logits(ctx_tgt, batch_reads_logits());
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             // a batch of greedy trees: the drafter accepts the paths on the device, injects them and drafts the next

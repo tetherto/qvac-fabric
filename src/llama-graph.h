@@ -1110,7 +1110,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (cparams.output_argmax != other.cparams.output_argmax) {
+        if (cparams.output_argmax != other.cparams.output_argmax || cparams.output_logits != other.cparams.output_logits) {
             return false;
         }
 
@@ -1204,6 +1204,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
     ggml_tensor * t_argmax      = nullptr; // I32 [n_outputs] arg-max of each logits row (cparams.output_argmax)
+    bool          argmax_only   = false;   // t_logits holds no logits: its only reader is t_argmax (cparams.output_logits)
 
     std::vector<ggml_tensor *> t_layer_inp;
 

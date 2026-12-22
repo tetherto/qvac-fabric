@@ -5024,6 +5024,12 @@ void llm_graph_context::build_argmax() const {
         return;
     }
 
+    // the logits stay an output of the graph, so that its memory plan does not depend on who reads them
+    res->argmax_only = !cparams.output_logits && samplers.empty();
+    if (res->argmax_only && res->t_logits->op == GGML_OP_MUL_MAT) {
+        ggml_mul_mat_set_hint(res->t_logits, GGML_HINT_ARGMAX_ONLY);
+    }
+
     ggml_tensor * cur = ggml_argmax(ctx0, res->t_logits);
     cb(cur, "result_argmax", -1);
     res->t_argmax = cur;

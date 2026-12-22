@@ -175,6 +175,8 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_output_argmax(bool value);
+    void set_output_logits(bool value);
+    bool screens_argmax() const;
     bool set_draft_vocab(const int32_t * ranges, int32_t n_ranges);
     void set_causal_attn(bool value);
 
@@ -481,6 +483,8 @@ private:
     // the arg-max of each output's logits row (cparams.output_argmax), valid while output_argmax_ok
     std::vector<int32_t> output_argmax;
     bool                 output_argmax_ok = false;
+    // the last batch left its logits out (cparams.output_logits)
+    bool                 output_argmax_only = false;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
