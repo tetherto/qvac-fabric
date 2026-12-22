@@ -692,7 +692,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DEBUG_MARKERS` | Set: enable VK_EXT_debug_utils so captures show named regions |
 | `GGML_VK_DENSE_F16COOPMAT` | 0: keep dense GEMMs on int8 MMQ instead of the f16 cooperative-matrix route; default on |
 | `GGML_VK_DENSE_N_CHUNK` | 0: run wide dense Q8_0 GEMMs whole instead of in column chunks; default on |
-| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for the wide dense Q8_0 case; 0 off; unset: the RADV RDNA3 default |
+| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for wide dense Q8_0, F32 and BF16 GEMMs with a small weight; 0 off; unset: the RADV RDNA3 default |
 | `GGML_VK_DISABLE_ALLREDUCE` | Set: disable the multi-GPU all-reduce |
 | `GGML_VK_DISABLE_ASYNC` | Set: disable async execution |
 | `GGML_VK_DISABLE_BFLOAT16` | Set: do not use VK_KHR_shader_bfloat16 |

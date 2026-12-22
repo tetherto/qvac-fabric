@@ -429,7 +429,7 @@ static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
 // dense_n_chunk_min_weights change their split_k per chunk and lose more to the extra dispatches than they gain.
 static constexpr int64_t dense_n_chunk_cols_radv_rdna3 = 512;
 static constexpr int64_t dense_n_chunk_min_weights = 2097152;
-// ... while a Q8_0 or F32 GEMM with a smaller weight and more than one row tile (Qwen4's shared-expert and k/v
+// ... while a Q8_0, F32 or BF16 GEMM with a smaller weight and more than one row tile (Qwen4's shared-expert and k/v
 // projections, its MoE router) runs as chunks of this width, since past 4096 columns it slows down per column
 static constexpr int64_t dense_n_chunk_wide_cols_radv_rdna3 = 2048;
 // an F32 B from this size is rounded to f16 before the GEMM of an F32 weight: half of the 32 MiB cache of gfx1151
