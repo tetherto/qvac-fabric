@@ -5848,7 +5848,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_ssm_qkvz, "ssm_qkvz", ssm_qkvz_len, ssm_qkvz_data,
                                 "main", 9, 2 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
         ggml_vk_create_pipeline(device, device->pipeline_ffn_router, "ffn_router", ffn_router_len, ffn_router_data,
-                                "main", 9, sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
+                                "main", 7, sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
     }
     const char * hc_up_pack = getenv("GGML_VK_HC_UP_PACK");
     if (hc_up_pack && atoi(hc_up_pack) != 0 && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
@@ -13622,56 +13622,59 @@ struct vk_ffn_router_push_constants {
     uint32_t bf16;
 };
 
-// Qwen4 shared expert and the router read the same 2048-element vector.
-// Group the four independent projections only if every output is disjoint
-// from all other outputs and inputs. None of the results are elided.
+// The router, the shared expert gate and the merged gate + up projection of the shared expert with its SWIGLU, in the
+// order of ggml_vk_order_ffn_router. All read the same 2048-element row.
+static bool ggml_vk_ffn_router_shape(const ggml_cgraph * g, int i) {
+    if (i + 3 >= g->n_nodes) {
+        return false;
+    }
+    const auto * router = g->nodes[i], * shared = g->nodes[i + 1], * gate_up = g->nodes[i + 2], * glu = g->nodes[i + 3];
+    const auto reads_row = [&](const ggml_tensor * mm, ggml_type type, int64_t rows) {
+        return mm->op == GGML_OP_MUL_MAT && mm->src[1] == router->src[1] && mm->src[0]->type == type && ggml_is_matrix(mm->src[0]) &&
+               mm->src[0]->ne[0] == 2048 && mm->ne[0] == rows && ggml_is_matrix(mm);
+    };
+    return reads_row(router, GGML_TYPE_F32, 256) && reads_row(shared, GGML_TYPE_F32, 1) && reads_row(gate_up, GGML_TYPE_Q8_0, 1024) &&
+           glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(glu, 1) == 0 &&
+           glu->src[0] == gate_up && glu->src[1] == nullptr;
+}
+
+// Compute the four nodes in one pass if every output is disjoint from all other outputs and inputs.
 static bool ggml_vk_can_fuse_ffn_router(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
-    const auto * gate = g->nodes[i];
-    if (gate->op != GGML_OP_MUL_MAT || gate->ne[0] != 512 || gate->ne[1] != 1 || i + 3 >= g->n_nodes ||
-        !ctx->device->pipeline_ffn_router) {
+    if (!ctx->device->pipeline_ffn_router || !ggml_vk_ffn_router_shape(g, i) || g->nodes[i]->ne[1] != 1) {
         return false;
     }
     const char * sw = getenv("GGML_VK_FUSE_FFN_ROUTER");
     if (sw && atoi(sw) == 0) {
         return false;
     }
-    const auto valid = [&](const ggml_tensor * t) {
-        return t->buffer && t->data && ggml_is_matrix(t) && ggml_is_contiguous(t) && get_misalign_bytes(ctx, t) == 0 &&
-               ggml_nbytes(t) <= ctx->device->properties.limits.maxStorageBufferRange;
-    };
-    const auto * x = gate->src[1];
-    if (x->type != GGML_TYPE_F32 || x->ne[0] != 2048 || x->ne[1] != 1 || !valid(x)) {
+    if (!ggml_can_fuse_subgraph(g, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i, i + 1, i + 3 }) ||
+        ctx->skip_node[i + 1] || ctx->skip_node[i + 2] || ctx->skip_node[i + 3]) {
         return false;
     }
+    const auto * router = g->nodes[i], * shared = g->nodes[i + 1], * gate_up = g->nodes[i + 2], * glu = g->nodes[i + 3];
+    const auto * x = router->src[1];
     // The two floating-point projections must use the same K rotation as the shader.
     const auto & ref = ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_SUBGROUP][GGML_TYPE_F32][0];
-    if (!ref || !ggml_vk_dmmv_k_rotate(ctx, ref, GGML_TYPE_F32, 2048, 1)) {
+    if (x->type != GGML_TYPE_F32 || !ref || !ggml_vk_dmmv_k_rotate(ctx, ref, GGML_TYPE_F32, 2048, 1) || ggml_vk_mmvq_reads_q8(ctx, gate_up)) {
         return false;
     }
-    constexpr int rows[] = { 512, 512, 1, 256 };
-    vk_subbuffer ranges[9];
-    ranges[0] = ggml_vk_tensor_range(ctx, x);
-    for (int j = 0; j < 4; ++j) {
-        const auto * mm = g->nodes[i + j];
-        if (ctx->skip_node[i + j] || mm->op != GGML_OP_MUL_MAT || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) ||
-            mm->src[1] != x || mm->ne[0] != rows[j] || mm->ne[1] != 1 || mm->type != GGML_TYPE_F32 ||
-            mm->view_src || !valid(mm)) {
+    for (const auto * mm : { router, shared }) {
+        if (ggml_vk_get_dequantize_mul_mat_vec(ctx, GGML_TYPE_F32, GGML_TYPE_F32, 1, mm->ne[0], 2048) != ref) {
             return false;
         }
-        const auto * w = mm->src[0];
-        if (w->type != (j < 2 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32) || w->ne[0] != 2048 || w->ne[1] != rows[j] ||
-            !valid(w) || (j < 2 && ggml_vk_mmvq_reads_q8(ctx, mm)) ||
-            (j >= 2 && ggml_vk_get_dequantize_mul_mat_vec(ctx, GGML_TYPE_F32, GGML_TYPE_F32, 1, rows[j], 2048) != ref)) {
-            return false;
-        }
-        ranges[1 + j] = ggml_vk_tensor_range(ctx, w);
-        ranges[5 + j] = ggml_vk_tensor_range(ctx, mm);
     }
-    for (int a = 5; a < 9; ++a) {
-        for (int b = 0; b < a; ++b) {
-            if (ggml_vk_subbuffers_overlap(ranges[a], ranges[b])) {
-                return false;
-            }
+    constexpr int n_reads = 4;
+    const ggml_tensor * tensors[] = { x, router->src[0], shared->src[0], gate_up->src[0], router, shared, glu };
+    std::vector<vk_subbuffer> ranges;
+    for (const auto * t : tensors) {
+        if (!t->buffer || !t->data || !ggml_is_contiguous(t) || get_misalign_bytes(ctx, t) != 0 ||
+            ggml_nbytes(t) > ctx->device->properties.limits.maxStorageBufferRange) {
+            return false;
+        }
+        const bool written = int(ranges.size()) >= n_reads;
+        ranges.push_back(ggml_vk_tensor_range(ctx, t));
+        if (written && std::any_of(ranges.begin(), ranges.end() - 1, [&](const vk_subbuffer & r) { return ggml_vk_subbuffers_overlap(ranges.back(), r); })) {
+            return false;
         }
     }
     return true;
@@ -13703,10 +13706,10 @@ static void ggml_vk_ssm_gates(ggml_backend_vk_context * ctx, vk_context & subctx
 }
 
 static void ggml_vk_ffn_router(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i) {
-    ggml_tensor ** nodes = g->nodes + i;
-    const auto * router = nodes[3]->src[0];
+    constexpr uint32_t n_groups = 512 + 1 + 256; // the SWIGLU rows, the shared gate, the router rows
+    const auto * router = g->nodes[i], * shared = g->nodes[i + 1], * gate_up = g->nodes[i + 2], * glu = g->nodes[i + 3];
     const auto & ref = ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_SUBGROUP][GGML_TYPE_F32][0];
-    const vk_buffer copy = ggml_vk_bf16_matvec_copy(ctx, router, ref, false, 1);
+    const vk_buffer copy = ggml_vk_bf16_matvec_copy(ctx, router->src[0], ref, false, 1);
     if (copy) {
         ctx->mmv_bf16_weight_count.fetch_add(1, std::memory_order_relaxed);
     }
@@ -13714,12 +13717,11 @@ static void ggml_vk_ffn_router(ggml_backend_vk_context * ctx, vk_context & subct
     auto & pipe = ctx->device->pipeline_ffn_router;
     ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipe, {
-        ggml_vk_tensor_subbuffer(ctx, nodes[0]->src[0]), ggml_vk_tensor_subbuffer(ctx, nodes[1]->src[0]),
-        ggml_vk_tensor_subbuffer(ctx, nodes[2]->src[0]),
-        copy ? vk_subbuffer{ copy, 0, copy->size } : ggml_vk_tensor_subbuffer(ctx, router),
-        ggml_vk_tensor_subbuffer(ctx, nodes[0]->src[1]), ggml_vk_tensor_subbuffer(ctx, nodes[0]),
-        ggml_vk_tensor_subbuffer(ctx, nodes[1]), ggml_vk_tensor_subbuffer(ctx, nodes[2]), ggml_vk_tensor_subbuffer(ctx, nodes[3])
-    }, vk_ffn_router_push_constants{ uint32_t(copy != nullptr) }, { 1281, 1, 1 });
+        ggml_vk_tensor_subbuffer(ctx, gate_up->src[0]), ggml_vk_tensor_subbuffer(ctx, shared->src[0]),
+        copy ? vk_subbuffer{ copy, 0, copy->size } : ggml_vk_tensor_subbuffer(ctx, router->src[0]),
+        ggml_vk_tensor_subbuffer(ctx, router->src[1]), ggml_vk_tensor_subbuffer(ctx, glu),
+        ggml_vk_tensor_subbuffer(ctx, shared), ggml_vk_tensor_subbuffer(ctx, router)
+    }, vk_ffn_router_push_constants{ uint32_t(copy != nullptr) }, { n_groups, 1, 1 });
     ctx->ffn_router_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -29544,7 +29546,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             } else if (ggml_vk_can_fuse_ffn_router(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 3;
                 ctx->fused_ffn_router = true;
-                ctx->fused_ops_write_mask = 0xf;
+                ctx->fused_ops_write_mask = (1 << 0) | (1 << 1) | (1 << 3);
                 fusion_string = "FFN_ROUTER";
             } else if (ggml_vk_can_fuse_hc_down_act(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 6;
@@ -31885,6 +31887,9 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
 
     if (ggml_vk_moe_hc_enabled(ctx)) {
         ggml_vk_order_shared_expert(graph, is_src_of);
+    }
+    if (!ctx->device->disable_fusion && ctx->device->pipeline_ffn_router) {
+        ggml_vk_order_ffn_router(graph, is_src_of);
     }
     if (ggml_vk_glue_fusions_enabled(ctx->device)) {
         ggml_vk_order_dw_conv(graph, params, is_src_of);
@@ -35453,6 +35458,7 @@ static void ggml_vk_configure_cover_device(vk_device_struct & device) {
     std::fill(std::begin(device.pipeline_moe_gate_add), std::end(device.pipeline_moe_gate_add), pipeline);
     device.pipeline_ssm_in_conv = pipeline;
     device.pipeline_ssm_in_conv_l2 = pipeline;
+    device.pipeline_ffn_router = pipeline;
 }
 
 template<class Test>

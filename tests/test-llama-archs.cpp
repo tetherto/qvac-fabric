@@ -5518,6 +5518,18 @@ static gguf_context_ptr qwen4_order_metadata(uint32_t layers) {
     return meta;
 }
 
+// The fixture loads no weight data. Give the shared expert's gate and up weights the adjacent addresses they have in a
+// loaded GGUF, so that the builder merges the two projections. The graphs are never executed.
+static void qwen4_place_shared_experts(llama_model & model) {
+    char * const base = reinterpret_cast<char *>(uintptr_t(1) << 20);
+    for (auto & layer : model.layers) {
+        if (layer.ffn_gate_shexp && layer.ffn_up_shexp) {
+            layer.ffn_gate_shexp->data = base;
+            layer.ffn_up_shexp->data   = base + ggml_nbytes(layer.ffn_gate_shexp);
+        }
+    }
+}
+
 static llama_model_ptr qwen4_vk_model(uint32_t layers, ggml_type hc_type) {
     auto meta = qwen4_order_metadata(layers);
 
@@ -5571,13 +5583,20 @@ static llama_model_ptr qwen4_vk_model(uint32_t layers, ggml_type hc_type) {
         gguf_add_tensor(file.get(), entry.second);
         if (name.find(".ffn_down_exps.weight") != std::string::npos) {
             gguf_set_tensor_type(file.get(), name.c_str(), GGML_TYPE_Q6_K);
+        } else if (name.find(".ffn_gate_shexp.weight") != std::string::npos || name.find(".ffn_up_shexp.weight") != std::string::npos ||
+                   name.find(".ffn_down_shexp.weight") != std::string::npos) {
+            gguf_set_tensor_type(file.get(), name.c_str(), GGML_TYPE_Q8_0);
         } else if (name.find(".hc_attn_up.weight") != std::string::npos || name.find(".hc_ffn_up.weight") != std::string::npos) {
             gguf_set_tensor_type(file.get(), name.c_str(), hc_type);
         }
     }
     std::vector<uint8_t> metadata(gguf_get_meta_size(file.get()));
     gguf_get_meta_data(file.get(), metadata.data());
-    return llama_model_ptr(llama_model_load_from_buffer(std::move(metadata), mp));
+    llama_model_ptr model(llama_model_load_from_buffer(std::move(metadata), mp));
+    if (model) {
+        qwen4_place_shared_experts(*model);
+    }
+    return model;
 }
 
 // Apply the same cache slot bookkeeping as decode without executing the graph.

@@ -18584,35 +18584,40 @@ struct test_mmvq_id_swiglu : test_vk_glue_fusion {
     }
 };
 
+// The nodes in model order: the routing between the router and the shared expert, the shared gate behind the down projection
 struct test_ffn_router : test_vk_glue_fusion {
     const int64_t n, experts;
-    const bool other_input;
+    const bool other_input, up_first;
     std::vector<ggml_tensor *> outputs;
 
-    test_ffn_router(int64_t n, int64_t experts, bool other_input) :
+    test_ffn_router(int64_t n, int64_t experts, bool other_input, bool up_first) :
         test_vk_glue_fusion("GGML_VK_FUSE_FFN_ROUTER", "ggml_backend_vk_ffn_router_count",
-                            n == 1 && experts == 256 && !other_input),
-        n(n), experts(experts), other_input(other_input) {}
+                            n == 1 && experts == 256 && !other_input && !up_first),
+        n(n), experts(experts), other_input(other_input), up_first(up_first) {}
 
     std::string op_desc(ggml_tensor *) override { return "FFN_ROUTER"; }
-    std::string vars() override { return VARS_TO_STR3(n, experts, other_input); }
-    bool needs_graph_optimizer(ggml_backend_t) override { return false; }
+    std::string vars() override { return VARS_TO_STR4(n, experts, other_input, up_first); }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        outputs.clear();
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
-        const int64_t rows[] = { 512, 512, 1, experts };
-        for (int j = 0; j < 4; ++j) {
-            auto * w = ggml_new_tensor_2d(ctx, j < 2 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32, 2048, rows[j]);
-            auto * y = ggml_mul_mat(ctx, w, j == 3 && other_input ? ggml_dup_tensor(ctx, x) : x);
-            ggml_format_name(y, "projection_%d", j);
-            outputs.push_back(y);
-            if (gf) {
-                ggml_build_forward_expand(gf, y);
+        constexpr int64_t k = 2048, n_ff = 512;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        auto * logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, experts), other_input ? ggml_dup_tensor(ctx, x) : x);
+        auto * probs = ggml_soft_max(ctx, logits);
+        auto * gate_up = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 2*n_ff), x);
+        auto * glu = up_first ? ggml_swiglu_swapped(ctx, gate_up) : ggml_swiglu(ctx, gate_up);
+        auto * down = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_ff, k), glu);
+        auto * shared = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1), x);
+        ggml_set_name(logits, "logits");
+        ggml_set_name(glu, "glu");
+        ggml_set_name(shared, "shared");
+        outputs = { logits, glu, shared };
+        if (gf) {
+            for (auto * t : { probs, down, shared }) {
+                ggml_build_forward_expand(gf, t);
             }
         }
-        return outputs.back();
+        return shared;
     }
 
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
@@ -28697,10 +28702,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mmvq_id_swiglu(type, 1, true));
         test_cases.emplace_back(new test_mmvq_id_swiglu(type, 1, false, true));
     }
-    test_cases.emplace_back(new test_ffn_router(1, 256, false));
-    test_cases.emplace_back(new test_ffn_router(1, 256, true));
-    test_cases.emplace_back(new test_ffn_router(2, 256, false));
-    test_cases.emplace_back(new test_ffn_router(1, 128, false));
+    test_cases.emplace_back(new test_ffn_router(1, 256, false, false));
+    test_cases.emplace_back(new test_ffn_router(1, 256, false, true));
+    test_cases.emplace_back(new test_ffn_router(1, 256, true, false));
+    test_cases.emplace_back(new test_ffn_router(2, 256, false, false));
+    test_cases.emplace_back(new test_ffn_router(1, 128, false, false));
     test_cases.emplace_back(new test_hc_act(256, 4, 8, true));
     test_cases.emplace_back(new test_hc_act(256, 4, 1, false, true));
     test_cases.emplace_back(new test_hc_act(256, 4, 1, true, true));
