@@ -226,6 +226,21 @@ static void rms_norm_f32(const void * restrict src,
     memcpy(&epsilon, &op_params[0], sizeof(float));
     memcpy(&scale,   &op_params[1], sizeof(float));
 
+#if __HVX_ARCH__ >= 79
+    // A four-vector row has no tail. Interleave independent rows to hide
+    // the reduction and reciprocal-square-root latency.
+    if (ne0 == 4 * VLEN_FP32) {
+        #pragma unroll(2)
+        for (uint32_t ir = 0; ir < num_rows; ir++) {
+            const uint8_t * restrict src_local = (const uint8_t *) src + (ir * src0_row_size_aligned);
+            uint8_t * restrict dst_local       = (uint8_t *) dst + (ir * dst_row_size_aligned);
+
+            hvx_fast_rms_norm_f32(src_local, dst_local, 4 * VLEN_FP32, epsilon, scale);
+        }
+        return;
+    }
+#endif
+
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
         uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
@@ -244,6 +259,22 @@ static void rms_norm_mul_f32(const void * restrict src,
     float scale   = 0.f;
     memcpy(&epsilon, &op_params[0], sizeof(float));
     memcpy(&scale,   &op_params[1], sizeof(float));
+
+#if __HVX_ARCH__ >= 79
+    // A four-vector row has no tail. Interleave independent rows to hide
+    // the reduction and reciprocal-square-root latency.
+    if (ne0 == 4 * VLEN_FP32) {
+        #pragma unroll(2)
+        for (uint32_t ir = 0; ir < num_rows; ir++) {
+            const uint8_t * restrict src_local = (const uint8_t *) src + (ir * src0_row_size_aligned);
+            const uint8_t * restrict w_local   = (const uint8_t *) weight + (uctx->broadcast_weight ? 0 : ir * uctx->src1_row_size_aligned);
+            uint8_t * restrict dst_local       = (uint8_t *) dst + (ir * dst_row_size_aligned);
+
+            hvx_fast_rms_norm_mul_f32(src_local, w_local, dst_local, 4 * VLEN_FP32, epsilon, scale);
+        }
+        return;
+    }
+#endif
 
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);

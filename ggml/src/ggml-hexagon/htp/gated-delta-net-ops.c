@@ -677,35 +677,43 @@ static void gdn_step_scalar_128_f32(
     HVX_Vector beta,
     HVX_Vector scale
 ) {
-    for (int j = 0; j < 128; j += 4) {
-        HVX_Vector rows[4][4];
-        HVX_Vector_x4 pred = { 0 };
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const HVX_Vector key = hvx_vmemu(k + i * 32);
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                rows[r][i] = hvx_vec_mul_f32_f32(hvx_vmem(state + (j + r) * 128 + i * 32), gate);
-                pred.v[r] = hvx_vec_add_f32_f32(pred.v[r], hvx_vec_mul_f32_f32(rows[r][i], key));
-            }
-        }
-        // Load the containing 32-value group even for the last four rows.
-        const HVX_Vector values = Q6_V_vror_VR(hvx_vmemu(v + (j & ~31)), (j % 32) * sizeof(float));
-        const HVX_Vector diff = hvx_vec_sub_f32_f32(values, hvx_vec_reduce_sum_f32x4(pred));
-        const HVX_Vector delta = hvx_vec_mul_f32_f32(diff, beta);
-        HVX_Vector_x4 attn = { 0 };
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const HVX_Vector d = hvx_vec_repl_f32(Q6_V_vror_VR(delta, r * sizeof(float)));
+    for (int group = 0; group < 128; group += 32) {
+        HVX_Vector result = Q6_V_vzero();
+        HVX_Vector values = hvx_vmemu(v + group);
+        #pragma clang loop unroll(disable)
+        for (int j = group; j < group + 32; j += 4) {
+            HVX_Vector rows[4][4];
+            HVX_Vector_x4 pred = { 0 };
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const HVX_Vector update = hvx_vec_mul_f32_f32(hvx_vmemu(k + i * 32), d);
-                const HVX_Vector row = hvx_vec_add_f32_f32(rows[r][i], update);
-                hvx_vmem(state + (j + r) * 128 + i * 32) = row;
-                attn.v[r] = hvx_vec_add_f32_f32(attn.v[r], hvx_vec_mul_f32_f32(row, hvx_vmemu(q + i * 32)));
+                const HVX_Vector key = hvx_vmemu(k + i * 32);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    rows[r][i] = hvx_vec_mul_f32_f32(hvx_vmem(state + (j + r) * 128 + i * 32), gate);
+                    pred.v[r] = hvx_vec_add_f32_f32(pred.v[r], hvx_vec_mul_f32_f32(rows[r][i], key));
+                }
             }
+            const HVX_Vector diff = hvx_vec_sub_f32_f32(values, hvx_vec_reduce_sum_f32x4(pred));
+            const HVX_Vector delta = hvx_vec_mul_f32_f32(diff, beta);
+            values = Q6_V_vror_VR(values, 4 * sizeof(float));
+            HVX_Vector_x4 attn = { 0 };
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const HVX_Vector d = hvx_vec_repl_f32(Q6_V_vror_VR(delta, r * sizeof(float)));
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const HVX_Vector update = hvx_vec_mul_f32_f32(hvx_vmemu(k + i * 32), d);
+                    const HVX_Vector row = hvx_vec_add_f32_f32(rows[r][i], update);
+                    hvx_vmem(state + (j + r) * 128 + i * 32) = row;
+                    attn.v[r] = hvx_vec_add_f32_f32(attn.v[r], hvx_vec_mul_f32_f32(row, hvx_vmemu(q + i * 32)));
+                }
+            }
+            // Keep the four leading lanes from each reduction. After eight
+            // groups all 32 lanes are ready for a single output store.
+            const HVX_Vector y = hvx_vec_mul_f32_f32(hvx_vec_reduce_sum_f32x4(attn), scale);
+            result = Q6_V_valign_VVR(y, result, 4 * sizeof(float));
         }
-        hvx_vec_store_u(out + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(hvx_vec_reduce_sum_f32x4(attn), scale));
+        hvx_vmemu(out + group) = result;
     }
 }
 #endif
