@@ -5555,7 +5555,7 @@ static int test_shexp_gate_up_repack() {
 }
 #endif // LLAMA_TEST_INTERNALS
 static constexpr size_t      SLOT_ORDER_SEED     = 4321;
-static constexpr uint32_t    SLOT_ORDER_N_LAYER  = 8; // 4 recurrent layers at the full attention interval of 2
+static constexpr uint32_t    SLOT_ORDER_N_LAYER  = 8; // several short conv stores a layer
 static constexpr uint32_t    SLOT_ORDER_N_RS_SEQ = 4;
 static constexpr uint32_t    SLOT_ORDER_N_TOKENS = 8; // more than n_rs_seq + 1, so every store writes all slots
 static constexpr uint32_t    SLOT_ORDER_N_CTX    = 64;
@@ -5589,10 +5589,11 @@ static bool trace_slot_order_cb(struct ggml_tensor * t, bool ask, void * user_da
     return false;
 }
 
-// the rollback stores of all conv layers share one slot order per graph, which the first store adds to the graph
+// the rollback stores of all conv layers share one slot order per graph, which the first store adds to the graph. inkling2:
+// the delta net archs (qwen35, qwen4exp) roll back by replay and store no slots
 static int test_conv_slot_order() {
     init_normal_pool(SLOT_ORDER_SEED, 0.1f);
-    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false, SLOT_ORDER_N_LAYER);
+    auto metadata = get_gguf_ctx(LLM_ARCH_INKLING2, true, SLOT_ORDER_N_LAYER);
     auto mp = llama_model_default_params();
     mp.progress_callback = silent_model_load_progress;
     ggml_backend_dev_t cpu_only[] = { nullptr };
@@ -5659,7 +5660,8 @@ struct qwen4_rs_trace {
         } else if (t->op == GGML_OP_GET_ROWS) {
             if (qwen4_rs_names(t->src[0], "cache_s_l")) {
                 trace.ssm_rows += t->ne[1];
-            } else if (qwen4_rs_names(t->src[0], "cache_r_l")) {
+            } else if (qwen4_rs_names(t->src[0], "cache_r_l") && strncmp(t->src[0]->name, "conv_hist", 9) != 0) {
+                // conv_hist: the replay picks the window columns of a history read in place, no rows
                 trace.conv_rows += t->ne[1];
             }
         } else if (t->op == GGML_OP_CONCAT && qwen4_rs_names(t->src[0], "cache_r_l")) {
@@ -5718,7 +5720,8 @@ static int test_qwen4_rs_inplace(const char * dump_path) {
     bool ok = true;
 
     const auto step = [&](llama_context * ctx, const char * phase, std::initializer_list<llama_seq_id> seqs,
-                          llama_pos first, llama_pos end, int64_t rows_per_layer) {
+                          llama_pos first, llama_pos end, int64_t rows_per_layer, int64_t conv_rows_per_layer = -1) {
+        conv_rows_per_layer = conv_rows_per_layer < 0 ? rows_per_layer : conv_rows_per_layer;
         common_batch batch(ctx);
         for (llama_seq_id seq : seqs) {
             for (llama_pos pos = first; pos < end; ++pos) {
@@ -5732,10 +5735,11 @@ static int test_qwen4_rs_inplace(const char * dump_path) {
             ok = false;
         }
         if (rows_per_layer >= 0) {
-            printf("%s: %d GDN layers, %" PRId64 " SSM and %" PRId64 " conv gathered rows (expected %" PRId64 " each)\n",
-                   phase, trace.layers, trace.ssm_rows, trace.conv_rows, rows_per_layer * trace.layers);
+            printf("%s: %d GDN layers, %" PRId64 " SSM and %" PRId64 " conv gathered rows (expected %" PRId64 " and %" PRId64 ")\n",
+                   phase, trace.layers, trace.ssm_rows, trace.conv_rows, rows_per_layer * trace.layers,
+                   conv_rows_per_layer * trace.layers);
             ok &= trace.layers > 0 && trace.ssm_rows == rows_per_layer * trace.layers &&
-                                      trace.conv_rows == rows_per_layer * trace.layers;
+                                      trace.conv_rows == conv_rows_per_layer * trace.layers;
         }
         if (dump_path) {
             for (size_t i = 0; i < seqs.size() * (end - first); ++i) {
@@ -5757,29 +5761,31 @@ static int test_qwen4_rs_inplace(const char * dump_path) {
     }
     cp.n_seq_max = n_seqs;
     {
-        // without partial rollback every sequence reads its state in place; a cell swap moves only the swapped rows
+        // without partial rollback every sequence reads its state in place; after a cell swap not every state is in its own
+        // cell, so the gather takes all n_rs cells (the swapped seq's old cell included)
         llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
         GGML_ASSERT(ctx);
         step(ctx.get(), "multi prompt, no rollback", { 0, 1, 2 }, 0, prompt, -1);
         step(ctx.get(), "multi decode, no rollback", { 0, 1, 2 }, prompt, prompt + 1, 0);
         GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, -1, -1));
-        step(ctx.get(), "swap, no rollback", { 0, 2 }, prompt + 1, prompt + 2, 2);
+        step(ctx.get(), "swap, no rollback", { 0, 2 }, prompt + 1, prompt + 2, n_seqs);
     }
-    // with partial rollback the states are gathered, so a rollback leaves the graph reusable
+    // with partial rollback qwen4exp replays (rs_replay): the gdn op writes the state it reads, so the SSM states are
+    // gathered, while the conv histories are read in place
     cp.n_rs_seq = draft - 1;
     llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
     GGML_ASSERT(ctx && llama_n_rs_seq(ctx.get()) == cp.n_rs_seq);
     step(ctx.get(), "multi prompt", { 0, 1, 2 }, 0, prompt, -1);
-    step(ctx.get(), "multi decode", { 0, 1, 2 }, prompt, prompt + 1, n_seqs);
+    step(ctx.get(), "multi decode", { 0, 1, 2 }, prompt, prompt + 1, n_seqs, 0);
     const llama_pos verify = prompt + 1;
-    step(ctx.get(), "verify middle sequence", { 1 }, verify, verify + draft, 1);
+    step(ctx.get(), "verify middle sequence", { 1 }, verify, verify + draft, 1, 0);
     // Seq 2 takes seq 1's cell: the gather reads both sequences, seq 2's moved row and seq 1's rollback snapshots.
     step(ctx.get(), "swap", { 0, 2 }, verify, verify + 1, -1);
     GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, verify + 1, -1));
     if (dump_path) {
         dump_qwen4_rs_state(dump, ctx.get(), 1);
     }
-    step(ctx.get(), "rollback replay", { 1 }, verify + 1, verify + 2, 1);
+    step(ctx.get(), "rollback replay", { 1 }, verify + 1, verify + 2, 1, 0);
     if (dump_path) {
         dump.close();
     }
