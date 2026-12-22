@@ -703,20 +703,26 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DISABLE_ALLREDUCE` | Set: disable the multi-GPU all-reduce |
 | `GGML_VK_DISABLE_ASYNC` | Set: disable async execution |
 | `GGML_VK_DISABLE_BFLOAT16` | Set: do not use VK_KHR_shader_bfloat16 |
+| `GGML_VK_DISABLE_CONV2D_SPLIT_K` | Set: do not use the split-K convolution tile for CONV_2D |
+| `GGML_VK_DISABLE_CONV3D_SPLIT_K` | Set: do not use the split-K convolution tile for CONV_3D |
+| `GGML_VK_DISABLE_CONV_HALO` | Set: do not use the cooperative-matrix halo kernel for CONV_2D and CONV_3D |
 | `GGML_VK_DISABLE_COOPMAT` | Set: do not use VK_KHR_cooperative_matrix |
 | `GGML_VK_DISABLE_COOPMAT2` | Set: do not use VK_NV_cooperative_matrix2 |
 | `GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR` | Set: do not use the cooperative-matrix decode-vector extension |
+| `GGML_VK_DISABLE_COOPMAT_MAINTENANCE1` | Set: do not use VK_EXT_cooperative_matrix_maintenance1 |
 | `GGML_VK_DISABLE_DESCRIPTOR_REUSE` | Set: build new descriptor sets instead of reusing them |
 | `GGML_VK_DISABLE_DOT2` | Set: do not use VK_VALVE_shader_mixed_float_dot_product |
 | `GGML_VK_DISABLE_F16` | Set: do not use f16 storage and compute |
 | `GGML_VK_DISABLE_FA_FLIP` | Set: never use the flipped-ownership flash-attention kernel |
 | `GGML_VK_DISABLE_FUSION` | Set: disable graph fusion on every device |
+| `GGML_VK_DISABLE_GDN_CHUNKED` | Set: do not use the chunked cooperative-matrix GATED_DELTA_NET prefill |
 | `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | Set: skip the backend graph reordering |
 | `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` | Set: do not use VK_KHR_shader_integer_dot_product |
 | `GGML_VK_DISABLE_MMVQ` | Set: never use the quantized-B mat-vec (MMVQ) |
 | `GGML_VK_DISABLE_MULTI_ADD` | Set: do not fuse chains of ADDs into one multi-add pass |
 | `GGML_VK_DISABLE_NARROW_MUL_MAT` | Set: disable the narrow MUL_MAT path |
 | `GGML_VK_DISABLE_OCP_FP4` | Set: do not use the OCP FP4 shader path |
+| `GGML_VK_DISABLE_SHADER_CLOCK` | Set: do not use VK_KHR_shader_clock |
 | `GGML_VK_DISABLE_SMALL_K_MATVEC` | Set: disable the small-K mat-vec on RADV GFX11 |
 | `GGML_VK_DISABLE_STREAM_K` | Set: disable stream-K scheduling |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` | Set: use VK_EXT_memory_priority where the device has it |
@@ -744,6 +750,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FA_MR_VSTAGE` | 0: the group-list kernel reads V^T instead of staging V rows in LDS; default stages |
 | `GGML_VK_FA_NOSUBGROUP` | Flash-attention override: non-zero builds the kernel without subgroup ops, 0 keeps them |
 | `GGML_VK_FA_PREP_FUSE` | 0: keep the flash-attention input preparation as separate passes; default on |
+| `GGML_VK_FA_QTOK_FOLD_DISABLE` | Set: do not fold several query tokens into one GQA row tile in flash attention |
 | `GGML_VK_FA_RSPLIT` | Flash-attention split override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FA_SGS` | Flash-attention subgroup-size override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FA_SPARSE_DISABLE` | Set: never use the sparse flash-attention kernel |
@@ -819,6 +826,8 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_MM_XL` | 0: keep the prefetch matmuls on their 128x128 L tile; default on |
 | `GGML_VK_MOE_HC_COMBINE` | 0: disable the MoE hyper-connection combine; default on |
 | `GGML_VK_NORM_SMALL` | 0: disable the short-row RMS_NORM kernel and the fusions that only it has; default on |
+| `GGML_VK_OUT_PROD_MM` | 0: never run OUT_PROD as a mat-mul; 2: always; unset or 1: the device default |
+| `GGML_VK_OUT_PROD_MM_CHUNK_MB` | Memory in MiB for one chunk of the OUT_PROD mat-mul; default 256 |
 | `GGML_VK_PAIR_K256` | 0: disable the K256 pair-codes variant for Q4_K; default on |
 | `GGML_VK_PERF_LOGGER` | Set: log per-op timings |
 | `GGML_VK_PERF_LOGGER_CONCURRENT` | Set: the perf logger runs in its concurrent mode |
