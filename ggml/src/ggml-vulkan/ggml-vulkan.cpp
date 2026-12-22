@@ -16639,7 +16639,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const char * fa_dequant_env = getenv("GGML_VK_FA_DEQUANT");
     const bool fa_dequant_off = fa_dequant_env && fa_dequant_env[0] == '0';
     const bool fa_dequant_on  = fa_dequant_env && fa_dequant_env[0] == '1';
-    const bool use_dequant_kv = !fa_dequant_off && (dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
+    const bool use_dequant_kv = !fa_dequant_off && (dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= GGML_VK_FA_DEQUANT_MIN_ROWS)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
