@@ -33,6 +33,7 @@ typedef enum ggml_metal_fusion_mode {
 // identifier of each fusion pattern so the op encoders know which kernel to use
 typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_NONE = 0,
+    GGML_METAL_FUSION_ROUND_BF16,   // F32 -> BF16 -> F32
     GGML_METAL_FUSION_NORM_MUL,     // NORM/RMS_NORM + MUL
     GGML_METAL_FUSION_NORM_MUL_ADD, // NORM/RMS_NORM + MUL + ADD
     GGML_METAL_FUSION_NORM_SCALE,   // NORM/RMS_NORM + SCALE
@@ -74,6 +75,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_SRT,         // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), one sort of the pairs for both passes
     GGML_METAL_FUSION_BIAS_SWIGLU,     // ADD + ADD + split SWIGLU
     GGML_METAL_FUSION_BIAS_HALF_RESID, // ADD + SCALE(0.5) + ADD
+    GGML_METAL_FUSION_KPOOL_ROPE,      // GET_ROWS + ADD x (kpool - 1) or CONT + RMS_NORM + MUL + ROPE + SET_ROWS (qwen4exp's pooled indexer keys)
 } ggml_metal_fusion_id;
 
 // the most tokens of a GGML_METAL_FUSION_HC_PRE_MM group: on the scalar kernel, and on kernel_hc_pre_mm_mma (4 streams)

@@ -114,6 +114,9 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// whether n_gpu_layers places every repeating layer and the output layer on the model's devices
+LLAMA_API bool llama_model_all_layers_on_devices(const struct llama_model * model);
+
 // The weight ranges a load that maps the model file wraps in buffers of this type, one buffer per range,
 // as a load with no_alloc records them: it maps nothing itself. Weights such a load holds on the CPU are
 // recorded under the CPU's buffer type, whatever host buffer type the no_alloc load gave them.
@@ -136,6 +139,9 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 LLAMA_API bool llama_memory_gdn_deferred(const llama_memory_t mem);
 // the deferred gdn commit also verifies trees (llama_batch_ext_set_tree_parent)
 LLAMA_API bool llama_memory_gdn_tree(const llama_memory_t mem);
+
+// whether the target can verify unequal recurrent sequences in one batch
+LLAMA_API bool llama_memory_gdn_packed(const llama_memory_t mem);
 
 // a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
 LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,

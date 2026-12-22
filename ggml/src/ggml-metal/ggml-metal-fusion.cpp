@@ -2141,7 +2141,9 @@ static bool ggml_metal_fusion_check_mul_mat_add(
 // matrix-unit paths of ggml_metal_op_mul_mat_id takes it, on any device) fuses with its pair and GLU as at one token: the
 // MTP verify batches of Qwen4-35B-A3B q8_0 (4 tokens of 8 of 256 experts)
 static bool ggml_metal_fusion_mul_mv_id_glu_tokens_ok(const ggml_tensor * mm) {
-    return !ggml_metal_op_mul_mat_id_use_mm(mm, true) && !ggml_metal_op_mul_mat_id_use_mma(mm) &&
+    // (repacked tiles never take the few-row MMA kernels, see ggml_metal_op_mul_mat_id)
+    return !ggml_metal_op_mul_mat_id_use_mm(mm, true) &&
+        (ggml_metal_tensor_is_r32(mm->src[0]) || !ggml_metal_op_mul_mat_id_use_mma(mm)) &&
         !ggml_metal_op_mul_mat_id_use_grp(mm) && !ggml_metal_op_mul_mat_id_use_srt(mm);
 }
 
@@ -2166,6 +2168,13 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
             break;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
+            // the tile kernels only (kernel_mul_mv_k6_r32_f32_impl, kernel_mul_mm_id_srt_glu)
+            if (!ggml_metal_tensor_is_r32(src0)) {
+                return false;
+            }
+            break;
         default:
             return false;
     }
@@ -2181,9 +2190,9 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
         if (mm->op == GGML_OP_MUL_MAT && mm->ne[1] != 1) {
             return false;
         }
-        // several tokens: the mat-vec path, or q8_0 on the sorted kernel (kernel_mul_mm_id_srt_glu)
+        // several tokens: the mat-vec path, or q8_0 and the k-quant tiles on the sorted kernel (kernel_mul_mm_id_srt_glu)
         if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1 && !ggml_metal_fusion_mul_mv_id_glu_tokens_ok(mm) &&
-            !(src0->type == GGML_TYPE_Q8_0 && ggml_metal_op_mul_mat_id_use_srt(mm))) {
+            !((src0->type == GGML_TYPE_Q8_0 || ggml_metal_tensor_is_r32(src0)) && ggml_metal_op_mul_mat_id_use_srt(mm))) {
             return false;
         }
     }
@@ -2257,6 +2266,42 @@ static bool ggml_metal_fusion_check_mul_mv_glu(
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
 }
 
+// the weight types of the sorted MUL_MAT_ID passes (ggml_metal_op_mul_mat_id_use_srt) and kernel_moe_sp
+// (ggml_metal_op_moe_sp_ok), without the token counts they take
+static bool ggml_metal_fusion_moe_srt_type(const ggml_tensor * w) {
+    switch (w->type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q8_0:
+            return true;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
+            return w->ne[0] % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_metal_fusion_check_mul_mv_id_mul(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode);
+
+// a graph of one token (decode of one sequence): the token count of its first MUL_MAT_ID, as the last layer's count is the
+// ubatch's output count, which can be 0 or 1 in a graph of many tokens
+static bool ggml_metal_fusion_graph_one_token(const ggml_cgraph * gf) {
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (gf->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
+            return gf->nodes[i]->src[2]->ne[1] <= 1;
+        }
+    }
+    return true;
+}
+
 // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down): the MoE experts of several tokens on the sorted
 // matrix-unit kernels. The down projection reads the GLU output with the same ids, so it takes the tile list that the
 // gate/up pass sorted (after the GLU output) instead of sorting the pairs again
@@ -2269,6 +2314,8 @@ static bool ggml_metal_fusion_check_moe_srt(
               ggml_metal_fusion_mode   mode) {
     static const ggml_metal_fusion glu_fusion(GGML_METAL_FUSION_MUL_MV_GLU,
             { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, {}, true, ggml_metal_fusion_check_mul_mv_glu);
+    static const ggml_metal_fusion id_mul_fusion(GGML_METAL_FUSION_MUL_MV_ID_MUL,
+            { GGML_OP_MUL_MAT_ID, GGML_OP_MUL }, {}, true, ggml_metal_fusion_check_mul_mv_id_mul);
 
     if (!ggml_metal_fusion_check_mul_mv_glu(&glu_fusion, nodes, gf, node_idxs, idx, mode)) {
         return false;
@@ -2281,9 +2328,45 @@ static bool ggml_metal_fusion_check_moe_srt(
     // the down pass reads the gate/up pass's tile list and grids at offsets sized by its own expert count
     // (ggml_metal_op_mul_mat_id_max_tiles): the weights must hold the same number of experts (TENSOR_PAD_EXPERT pads each
     // weight on its own buffer type, so the shared expert slot can be on gate/up and not on down)
-    if (down->src[1] != glu || down->src[2] != gate->src[2] || gate->ne[2] <= 1 || down->ne[2] != gate->ne[2] ||
-        down->src[0]->ne[2] != gate->src[0]->ne[2] ||
-        !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
+    if (down->src[1] != glu || down->src[2] != gate->src[2] || down->ne[2] != gate->ne[2] ||
+        down->src[0]->ne[2] != gate->src[0]->ne[2]) {
+        return false;
+    }
+    // whether the sorted kernels or kernel_moe_sp take the group depends on the token count, and the last layer's token
+    // count is the ubatch's output count. the reorder packs the group without reading it, so that ubatches of any size
+    // and output count share the node order of the graph the scheduler reserved (a 106-token prompt ubatch without
+    // outputs, planned against a reserve with 8 outputs, was planned anew: GGML_SCHED_NO_REALLOC aborted)
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        // a one-token graph never takes the group, and packing it there cost 2.5% in tg128 (Qwen4-35B-A3B UD-Q4_K_M, M5
+        // Ultra): such graphs keep the packing they had
+        if (ggml_metal_fusion_graph_one_token(gf) || !ggml_metal_has_tensor_mmid() || !ggml_metal_fusion_moe_srt_type(gate->src[0]) ||
+            !ggml_metal_fusion_moe_srt_type(down->src[0])) {
+            return false;
+        }
+        // the gate/up/GLU pair chained with the down projection and its routing-weight MUL (GGML_METAL_FUSION_MUL_MV_GLU +
+        // GGML_METAL_FUSION_MUL_MV_ID_MUL) packs these nodes and the MUL as one unit, as for one token, where the
+        // MUL_MV_ID_MUL fusion needs the MUL right after the down projection: leave the group to that chain
+        const int i_down = node_idxs[idx + 3];
+        for (int i = i_down + 1; i < gf->n_nodes; ++i) {
+            if (ggml_op_is_empty(gf->nodes[i]->op)) {
+                continue;
+            }
+            const int           idxs_mul[2]  = { i_down, i };
+            const ggml_tensor * nodes_mul[2] = { down, gf->nodes[i] };
+            if (nodes_mul[1]->op == GGML_OP_MUL &&
+                ggml_metal_fusion_check_mul_mv_id_mul(&id_mul_fusion, nodes_mul, gf, idxs_mul, 0, GGML_METAL_FUSION_STRUCTURAL)) {
+                return false;
+            }
+            break;
+        }
+    } else if (gate->ne[2] <= 1 ||
+               (!(ggml_metal_op_mul_mat_id_use_srt(gate) && ggml_metal_op_mul_mat_id_use_srt(down)) &&
+                !ggml_metal_op_moe_sp_ok(glu, down))) {
+        return false;
+    }
+    // the down pass reads the gate/up pass's tile list: both weights in tiles or neither (a tiled q4_K gate with a q6_K
+    // down in rows gave garbage)
+    if (ggml_metal_tensor_is_r32(gate->src[0]) != ggml_metal_tensor_is_r32(down->src[0])) {
         return false;
     }
 
@@ -2897,6 +2980,35 @@ static bool ggml_metal_fusion_check_mul_mv_id_mul(
     const int outputs[1] = { raw_mul };
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), outputs, 1);
 }
+
+static bool ggml_metal_fuse_round_bf16_enabled() {
+    static const bool enabled = getenv("GGML_METAL_FUSION_ROUND_BF16_DISABLE") == nullptr;
+    return enabled;
+}
+
+static bool ggml_metal_fusion_check_round_bf16(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * cast = nodes[0];
+    const ggml_tensor * out  = nodes[1];
+    const ggml_tensor * src  = cast->src[0];
+    // The cast counts its own destination as a use; only the second cast may also read it.
+    return ggml_metal_fuse_round_bf16_enabled() && src && src->type == GGML_TYPE_F32 && cast->type == GGML_TYPE_BF16 &&
+           out->type == GGML_TYPE_F32 && out->src[0] == cast && cast->src[1] == cast && out->src[1] == out &&
+           !cast->view_src && !out->view_src && ggml_are_same_shape(src, cast) && ggml_are_same_shape(cast, out) &&
+           (cast->flags & GGML_TENSOR_FLAG_COMPUTE) && (out->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+           !(cast->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(gf, node_idxs[idx]) == 2 &&
+           ggml_is_contiguous(src) && ggml_is_contiguous(cast) && ggml_is_contiguous(out);
+}
+
+static const std::vector<ggml_op> ops_round_bf16 = { GGML_OP_CPY, GGML_OP_CPY };
 
 static const std::vector<ggml_op> ops_unary_mul = { GGML_OP_UNARY, GGML_OP_MUL };
 
@@ -3607,7 +3719,173 @@ static bool ggml_metal_fusion_check_dflash2_conv(
     return raw_count != 0 && ggml_metal_fusion_span_closed(gf, raw_idxs, raw_count);
 }
 
+
+// ---- qwen4exp k-pool upkeep ------------------------------------------------
+
+// GET_ROWS of the pools' member rows (f16 key cache) + the sum of its kpool slices (ADD x (kpool - 1), or a CONT of
+// the one slice) + RMS_NORM + MUL + multi-section ROPE + SET_ROWS of the f16 result into the pooled slots, see
+// kernel_kpool_rope_multi. The slices are VIEWs of the gathered rows, kpool rows apart; nothing else reads the chain
+static bool ggml_metal_fusion_check_kpool_rope(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(mode);
+
+    static const bool on = getenv("GGML_METAL_KPOOL_ROPE") == nullptr || atoi(getenv("GGML_METAL_KPOOL_ROPE")) != 0;
+    if (!on) {
+        return false;
+    }
+
+    const int n_ops = (int) fusion->ops.size();
+    const int * idxs = node_idxs + idx;
+
+    const ggml_tensor * g = nodes[0];
+    const ggml_tensor * c = g->src[0];
+
+    const int64_t D = c->ne[0];
+    if (c->type != GGML_TYPE_F16 || g->type != GGML_TYPE_F32 || D % 32 != 0 || D > 256 ||
+            c->nb[0] != sizeof(ggml_fp16_t) || c->ne[2] != 1 || c->ne[3] != 1 ||
+            (g->src[1]->type != GGML_TYPE_I32 && g->src[1]->type != GGML_TYPE_I64) || !ggml_is_contiguous(g->src[1]) ||
+            g->ne[2] != 1 || g->ne[3] != 1 || !ggml_is_contiguous(g)) {
+        return false;
+    }
+
+    const bool    cont  = nodes[1]->op == GGML_OP_CONT;
+    const int64_t kpool = cont ? 1 : n_ops - 4;
+    if (g->ne[1] % kpool != 0) {
+        return false;
+    }
+    const int64_t n_pool = g->ne[1]/kpool;
+
+    const auto is_slice = [&](const ggml_tensor * t, int64_t m) {
+        return t->view_src == g && t->type == GGML_TYPE_F32 && t->ne[0] == D && t->ne[1] == n_pool && t->ne[2] == 1 && t->ne[3] == 1 &&
+            t->nb[1] == (size_t) kpool*g->nb[1] && t->view_offs == (size_t) m*g->nb[1];
+    };
+
+    // the gathered rows are read only through the kpool slices (directly, or through one RESHAPE that is only sliced),
+    // each intermediate only by the next node (the use counts here; the closed-chain check below covers the RESHAPEs)
+    const int n_use = ggml_node_get_use_count(gf, idxs[0]);
+    if (n_use != 1 && n_use != kpool) {
+        return false;
+    }
+    const int n_sum = cont ? 1 : (int) kpool - 1;
+    const ggml_tensor * acc = nullptr;
+    for (int i = 1; i <= n_sum; ++i) {
+        const ggml_tensor * a = nodes[i];
+        if (cont) {
+            if (!is_slice(a->src[0], 0)) {
+                return false;
+            }
+        } else if (!(i == 1 ? is_slice(a->src[0], 0) : a->src[0] == acc) || !is_slice(a->src[1], i) ||
+                !ggml_are_same_shape(a, a->src[0]) || a->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (ggml_node_get_use_count(gf, idxs[i]) != 1) {
+            return false;
+        }
+        acc = a;
+    }
+
+    const ggml_tensor * norm = nodes[n_sum + 1];
+    const ggml_tensor * mul  = nodes[n_sum + 2];
+    const ggml_tensor * rope = nodes[n_sum + 3];
+    const ggml_tensor * sr   = nodes[n_sum + 4];
+
+    if ((norm->src[0] != acc && (norm->src[0]->view_src != acc || norm->src[0]->view_offs != 0)) || !ggml_is_contiguous(acc) ||
+            norm->ne[0] != D || norm->ne[1] != 1 || norm->ne[2] != n_pool || norm->ne[3] != 1 ||
+            mul->src[0] != norm || rope->src[0] != mul || !ggml_are_same_shape(norm, mul) || !ggml_are_same_shape(mul, rope) ||
+            norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32 ||
+            (sr->src[0] != rope && (sr->src[0]->view_src != rope || sr->src[0]->view_offs != 0)) ||
+            sr->type != GGML_TYPE_F16 || sr->ne[0] != D || sr->nb[0] != sizeof(ggml_fp16_t) || sr->ne[2] != 1 || sr->ne[3] != 1 ||
+            sr->src[0]->ne[0] != D || sr->src[0]->ne[1] != n_pool ||
+            (sr->src[1]->type != GGML_TYPE_I32 && sr->src[1]->type != GGML_TYPE_I64) || sr->src[1]->ne[0] != n_pool ||
+            ggml_nrows(sr->src[1]) != 1 || !ggml_is_contiguous(sr->src[1]) ||
+            ggml_node_get_use_count(gf, idxs[n_sum + 1]) != 1 ||
+            ggml_node_get_use_count(gf, idxs[n_sum + 2]) != 1 ||
+            ggml_node_get_use_count(gf, idxs[n_sum + 3]) != 1) {
+        return false;
+    }
+
+    const ggml_tensor * w = mul->src[1];
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != D || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
+        return false;
+    }
+
+    const int32_t * rp = (const int32_t *) rope->op_params;
+    const int rmode  = rp[2];
+    const int n_dims = rp[1];
+    if ((rmode != GGML_ROPE_TYPE_MROPE && rmode != GGML_ROPE_TYPE_IMROPE) || (n_dims != 64 && n_dims != 128 && n_dims != 256) ||
+            n_dims > D || rp[15] != 0 || rp[11] + rp[12] + rp[13] + rp[14] <= 0) {
+        return false;
+    }
+    const ggml_tensor * pos = rope->src[1];
+    const ggml_tensor * ff  = rope->src[2];
+    if (pos->type != GGML_TYPE_I32 || pos->ne[0] != 4*n_pool || !ggml_is_contiguous(pos) ||
+            (ff && (ff->type != GGML_TYPE_F32 || ff->ne[0] < n_dims/2 || !ggml_is_contiguous(ff)))) {
+        return false;
+    }
+
+    // the chain is closed: the fused nodes and the views in between that view one of them (the kpool slices and the
+    // RESHAPEs of the gathered rows, before RMS_NORM and after ROPE) are read only inside the chain and are no graph
+    // outputs, except the SET_ROWS. The use counts above count a RESHAPE as one use whatever reads it
+    {
+        const int raw_start = idxs[0];
+        const int raw_end   = idxs[n_ops - 1];
+        // kpool 8: GET_ROWS, 8 slices, 7 ADDs, 4 more ops and 3 RESHAPEs
+        constexpr int chain_max = 64;
+        if (raw_end - raw_start + 1 > chain_max) {
+            return false;
+        }
+        int chain[chain_max];
+        int n_chain = 0;
+        for (int r = raw_start, j = 0; r <= raw_end; ++r) {
+            const ggml_tensor * t = gf->nodes[r];
+            bool in_chain = j < n_ops && r == idxs[j];
+            if (in_chain) {
+                ++j;
+            } else if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                for (int i = 0; i < n_chain; ++i) {
+                    in_chain |= t->src[0] == gf->nodes[chain[i]];
+                }
+            }
+            if (in_chain) {
+                chain[n_chain++] = r;
+            }
+        }
+        if (!ggml_metal_fusion_span_closed(gf, chain, n_chain)) {
+            return false;
+        }
+    }
+
+    // the gathered keys and the written pooled slots are different columns of the indexer cache rows (key | pooled,
+    // see llama_memory_hybrid_idx_context::kpool_access), so the kernel never reads what another pool writes
+    return true;
+}
+
+static std::vector<ggml_op> ops_kpool_rope(int n_add) {
+    std::vector<ggml_op> ops = { GGML_OP_GET_ROWS };
+    if (n_add == 0) {
+        ops.push_back(GGML_OP_CONT);
+    }
+    for (int i = 0; i < n_add; ++i) {
+        ops.push_back(GGML_OP_ADD);
+    }
+    for (ggml_op op : { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_SET_ROWS }) {
+        ops.push_back(op);
+    }
+    return ops;
+}
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+    { GGML_METAL_FUSION_ROUND_BF16,   ops_round_bf16,       {}, true,  ggml_metal_fusion_check_round_bf16 },
+    // qwen4exp's pooled indexer keys, kpool 1-8 (before ADD_CHAIN and RMS_NORM_ROPE, which match parts of it)
+    { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(7), {}, true, ggml_metal_fusion_check_kpool_rope },
+    { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(3), {}, true, ggml_metal_fusion_check_kpool_rope },
+    { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(1), {}, true, ggml_metal_fusion_check_kpool_rope },
+    { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(0), {}, true, ggml_metal_fusion_check_kpool_rope },
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },
@@ -4219,7 +4497,8 @@ void ggml_metal_fusion_add_alloc_deps(
                 continue;
             }
             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
-                if (fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV || fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV_GLU) {
+                if (fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV ||
+                    fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV_GLU || fusion.id == GGML_METAL_FUSION_ROUND_BF16) {
                     const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
                     int idxs[GGML_METAL_FUSION_MAX];
                     for (int j = 0; j < (int) fusion.ops.size(); ++j) {
@@ -4405,6 +4684,13 @@ static bool ggml_metal_fusion_check_memory_ranges(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
         int                            node_count) {
+    if (fusion->id == GGML_METAL_FUSION_ROUND_BF16) {
+        const ggml_tensor * src = nodes[0]->src[0];
+        const ggml_tensor * dst = nodes[1];
+        return !ggml_metal_fusion_overlap(src, dst) ||
+               (src->data == dst->data && ggml_are_same_layout(src, dst));
+    }
+
     // some fused kernels write through a tensor that also appears as a source (e.g. the gdn
     // cache cpy): the output and the source are views of one tensor at the same offset, or one
     // is a view of the other. Only that structural identity makes the source a non-external
@@ -4483,6 +4769,13 @@ static bool ggml_metal_fusion_check_memory_ranges(
                         ((fusion->id == GGML_METAL_FUSION_SSM_CONV_VERIFY || fusion->id == GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE) &&
                          ggml_metal_fusion_conv_verify_in_place(src, dst));
                     if (src->data == dst->data && inplace_ok) {
+                        continue;
+                    }
+                    // the k-pool gather reads the key columns of the indexer cache rows, the SET_ROWS writes their
+                    // pooled columns (different bytes of the same rows)
+                    if (fusion->id == GGML_METAL_FUSION_KPOOL_ROPE && j == 0 && s == 0 && dst == nodes[node_count - 1] &&
+                        src->view_src && src->view_src == dst->view_src && src->nb[1] == dst->nb[1] &&
+                        (src->view_offs + src->ne[0]*src->nb[0] <= dst->view_offs || dst->view_offs + dst->ne[0]*dst->nb[0] <= src->view_offs)) {
                         continue;
                     }
                     return false;
@@ -4598,6 +4891,18 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 
             // structural subgraph checks (op sequence, elidable uses, view containment)
             if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_ops, fusion.ops.data(), outputs_buf, n_outputs)) {
+                continue;
+            }
+        }
+
+        // a MUL_MAT or GET_ROWS of an r32 LM head (ggml_metal_mul_mat_r32_head) runs only its own kernel: no fused kernel
+        // reads the tiles
+        {
+            bool r32_mm = false;
+            for (int j = 0; j < n_ops; ++j) {
+                r32_mm |= (nodes[j]->op == GGML_OP_MUL_MAT || nodes[j]->op == GGML_OP_GET_ROWS) && ggml_metal_tensor_is_r32(nodes[j]->src[0]);
+            }
+            if (r32_mm) {
                 continue;
             }
         }

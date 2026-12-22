@@ -81,10 +81,20 @@ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mma (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_grp (const struct ggml_tensor * op);
 
-// true if the tensor lives in the REPACK buffer type: Q8_0 MUL_MAT_ID weights in tiles (GGML_METAL_R32_TILE_Q8_0)
+// true if the tensor lives in the REPACK buffer type: MUL_MAT_ID weights of the types of ggml_metal_r32_supported (q8_0,
+// q4_K, q5_K, q6_K, iq4_xs) in tiles of 32 rows (GGML_METAL_R32_TILE_*)
 bool ggml_metal_tensor_is_r32(const struct ggml_tensor * t);
+bool ggml_metal_mul_mat_r32_head(const struct ggml_tensor * t);
 bool ggml_metal_mul_mv_id_q8_0_rows   (const struct ggml_tensor * op);
+int  ggml_metal_mul_mv_id_kq_rg      (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
+// kernel_moe_sp: a few-token gate/up MUL_MAT_ID that it takes, a fused gate/up/GLU/down group, and its sorted GLU rows
+// after the half copy of the input (bytes, 0 = none)
+bool   ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate);
+bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct ggml_tensor * down);
+size_t ggml_metal_op_moe_sp_extra  (const struct ggml_tensor * gate);
+// the sorted GLU rows of kernel_moe_sp fit in the GLU node's own output (none after it)
+bool   ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate);
 int  ggml_metal_mul_mv_mma_id_rt      (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 

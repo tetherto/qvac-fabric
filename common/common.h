@@ -10,6 +10,7 @@
 
 #include <array>
 #include <list>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -188,6 +189,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_COPY,     // greedy prompt lookup with adaptive copy width
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -363,6 +365,8 @@ struct common_params_speculative_draft {
     float   long_cost = 1.0f;
 
     bool n_auto = false; // server: pick the draft length (up to n_max) per step
+    bool n_auto_confidence = false; // server: choose the greedy DFlash2 prefix after drafting
+    std::vector<int32_t> widths;    // allowed confidence widths, increasing; empty means 1..n_max
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
@@ -372,6 +376,7 @@ struct common_params_speculative_draft {
     bool vocab_full = false;           // --spec-draft-vocab all: the whole vocabulary, no default subset
     bool vocab_tiers = false;          // set by common_speculative_init with the default Qwen subset: a step drafts from
                                        // its narrower Latin and code tier while it can (LLAMA_SPEC_DRAFT_NARROW=0 never)
+    bool vocab_auto = false;           // --spec-draft-vocab auto:N: a draft prefix may expand to the full vocabulary on low coverage
 
     common_params_model mparams;
 
@@ -422,8 +427,16 @@ struct common_spec_tree_env {
 
 const common_spec_tree_env & common_spec_tree_env_get();
 
+// LLAMA_SPEC_LOOKUP_N: the most tokens of the prompt-lookup chain the server adds to a tree draft (0: none, at most
+// COMMON_SPEC_LOOKUP_N_MAX): the tokens after the latest earlier occurrence of the last 3 or more tokens of the sequence
+#define COMMON_SPEC_LOOKUP_N_MAX 16
+int32_t common_spec_lookup_n();
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+
+    // the target runs on RADV gfx1151 only: speculative behaviors fitted there apply; unset = detect from draft.ctx_tgt
+    std::optional<bool> radv_gfx1151;
 
     double synth_len = -1.0;
     std::vector<double> synth_rates;
@@ -433,8 +446,10 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
+    bool ngram_simple_series = false;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
+    int32_t ngram_rs_max = 15; // maximum recurrent history requested by copy drafters, per sequence
 
     common_params_speculative_ngram_cache ngram_cache;
 
@@ -446,26 +461,7 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
-    uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
-
-        if (!needs_rs_seq) {
-            return 0u;
-        }
-
-        // a tree draft of LLAMA_SPEC_TREE_N nodes needs a rollback slot per node (trees are off with LLAMA_SPEC_TREE=0)
-        const common_spec_tree_env & tree = common_spec_tree_env_get();
-        const int32_t n_tree = tree.mode != 0 ? tree.n : 0;
-
-        return (uint32_t) std::max<int32_t>(draft.n_max, n_tree);
-    }
+    uint32_t need_n_rs_seq() const;
 };
 
 struct common_params_diffusion {
@@ -1122,6 +1118,9 @@ common_init_result_ptr common_init_from_model_and_params(llama_model * model, co
                                                          common_params & params);
 common_init_result_ptr common_init_from_model_and_params(llama_model * model, common_params & params);
 
+// true when one of the model's devices is a Metal GPU
+bool common_model_has_metal_device(const llama_model * model);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
@@ -1135,6 +1134,12 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 
 // model endpoint from env
 std::string common_get_model_endpoint();
+
+// true when the backend device is a RADV gfx1151 (Strix Halo) Vulkan device
+bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev);
+
+// true when the model has devices, all of them RADV gfx1151 Vulkan devices, and every layer is offloaded to them
+bool common_model_is_radv_gfx1151(const struct llama_model * model);
 
 // for testing purposes
 char * common_get_model_or_exit(int, char*[]);

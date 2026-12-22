@@ -49,6 +49,38 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// rows a prompt copy leaves free: the anchor row, the final single-token row and the correction row
+constexpr int PROMPT_COPY_RESERVED_ROWS = 3;
+
+static bool server_configure_prompt_copy(common_params & params, const llama_model * draft = nullptr) {
+    auto & types = params.speculative.types;
+    const auto copy = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
+    if (copy == types.end()) {
+        return false;
+    }
+    if (params.n_parallel == 1 && common_speculative_supports_prompt_copy(params.speculative, draft)) {
+        return true;
+    }
+    SRV_WRN("%s", "ngram-copy requires one slot and is incompatible with EAGLE3, MTP, DSpark or LiliCorr; using other speculators\n");
+    types.erase(std::remove(copy, types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY), types.end());
+    return false;
+}
+
+static bool server_prompt_copy_is_sole_unsupported(const common_params & params) {
+    const auto & types = params.speculative.types;
+    return types.size() == 1 && types.front() == COMMON_SPECULATIVE_TYPE_NGRAM_COPY &&
+           !(params.n_parallel == 1 && common_speculative_supports_prompt_copy(params.speculative));
+}
+
+static bool server_prompt_copy_is_greedy(const common_params_sampling & sampling) {
+    const auto has = [&](common_sampler_type type) {
+        return std::find(sampling.samplers.begin(), sampling.samplers.end(), type) != sampling.samplers.end();
+    };
+    return sampling.temp == 0.0f && sampling.dynatemp_range <= 0.0f && sampling.mirostat == 0 &&
+           has(COMMON_SAMPLER_TYPE_TEMPERATURE) && !has(COMMON_SAMPLER_TYPE_ADAPTIVE_P) &&
+           !(has(COMMON_SAMPLER_TYPE_XTC) && sampling.xtc_probability > 0.0f && sampling.xtc_threshold <= 0.5f);
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -66,7 +98,9 @@ static common_speculative_output_limits server_output_limits(const common_params
     // a tree draft (LLAMA_SPEC_TREE_N nodes) can be longer than the chain drafts: need_n_rs_seq() is the longest draft
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel,
-            std::max<int32_t>(common_speculative_n_max(&params.speculative), (int32_t) params.speculative.need_n_rs_seq()));
+            std::max<int32_t>(common_speculative_n_max(&params.speculative, false) +
+                              (common_spec_tree_env_get().mode != 0 ? common_spec_lookup_n() : 0), // the prompt-lookup chain's tree nodes
+                              (int32_t) params.speculative.need_n_rs_seq()));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -318,8 +352,25 @@ struct server_slot {
     std::vector<int32_t> spec_tree_obs_par;
     std::vector<float>   spec_tree_obs_est;
 
+    // the prompt-lookup chain of the last tree draft (LLAMA_SPEC_LOOKUP_N): its tokens (depths 1 ..), the history index of
+    // the token it follows and that token, its match-length bucket, and the depth of it the step kept, scored against the
+    // tokens the next step finds after it
+    llama_tokens spec_lk_chain;
+    size_t       spec_lk_hist = SIZE_MAX;
+    llama_token  spec_lk_last = LLAMA_TOKEN_NULL;
+    int32_t      spec_lk_bucket = 0;
+    int32_t      spec_lk_kept = 0;
+    // the nodes this step's draft may have (the slot's n_draft_max before the n-auto cap; 0: the slot did not draft this
+    // step): the chain takes what the drafter's tree leaves of it
+    int32_t      spec_lk_room = 0;
+    // after a merge, per node of spec_draft: the drafter's estimate (-1: a chain-only node) and the chain's (0: not on
+    // the chain); spec_draft_est is the larger. Empty: no merge this step
+    std::vector<float> spec_draft_est_dft;
+    std::vector<float> spec_draft_est_lk;
+
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    int32_t n_max_prompt_copy = 0;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -592,10 +643,26 @@ struct server_slot {
         return !!spec;
     }
 
+    bool has_prompt_copy() const {
+        return n_max_prompt_copy > 0 && !spec_draft.empty() &&
+            common_speculative_last_type(spec, id) == COMMON_SPECULATIVE_TYPE_NGRAM_COPY;
+    }
+
+    void build_spec_prompt() {
+        spec_prompt = prompt.tokens.get_text_tokens();
+    }
+
+    // for a multimodal prompt the caller has called build_spec_prompt() for this step
+    bool match_prompt_copy(int32_t cap) {
+        GGML_ASSERT(spec_draft.empty());
+        const auto & history = prompt.tokens.has_mtmd ? spec_prompt : prompt.tokens.get_tokens();
+        return common_speculative_match_prompt(spec, id, history, sampled, cap, task->params.sampling.temp);
+    }
+
     // back to the paused argmax chain, or no backend sampler without automatic backend sampling
-    void reset_backend_sampler() {
+    bool reset_backend_sampler() {
         llama_set_sampler(ctx_tgt, id, smpl_argmax);
-        llama_set_sampler_active(ctx_tgt, id, false);
+        return llama_set_sampler_active(ctx_tgt, id, false);
     }
 
     bool resume_backend_argmax() {
@@ -1114,7 +1181,7 @@ public:
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
-    server_context_impl() {
+    explicit server_context_impl(server_spec_clock clock) : spec_clock(std::move(clock)) {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
 
@@ -1154,8 +1221,10 @@ private:
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    uint32_t spec_rollback_limit = 0;
 
     common_speculative_ptr spec;
+    int32_t prompt_copy_cap = 0;
 
     // the target verifies trees (llama_tree_verify_supported), and those of several slots in one batch
     // (llama_tree_verify_multi_seq), set in init()
@@ -1163,8 +1232,13 @@ private:
     bool spec_tree_multi_tgt = false;
 
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
-    server_spec_n_auto spec_n_auto;
+    server_spec_width spec_width;
     int32_t spec_n_auto_rows = 0;
+    server_spec_clock spec_clock;
+
+    int64_t spec_time_us(server_spec_time_point point, int32_t rows = 0) const {
+        return spec_clock ? spec_clock(point, rows) : ggml_time_us();
+    }
 
     // tree drafts with --spec-draft-n-auto: per count of tree slots, the last tree size picked (-1: none yet) and the steps
     // taken, for the probes; per tree size, the tokens that a tree of that many nodes is expected to verify, a slot's
@@ -1175,6 +1249,173 @@ private:
     std::vector<int32_t> spec_tree_probe_left; // its steps left
     std::vector<double>  spec_tree_e;
     static constexpr double spec_tree_e_decay = 0.95;
+
+    // prompt-lookup chains: per match-length bucket (spec_lk_len_min, from spec_lk_len_mid, from spec_lk_len_long tokens)
+    // and depth (1 .. COMMON_SPEC_LOOKUP_N_MAX), the decayed count of chain nodes the target saw with their parent
+    // accepted, and of those it accepted
+    static constexpr int32_t spec_lk_len_min  = 3;  // the shortest match
+    static constexpr int32_t spec_lk_len_mid  = 4;  // the second bucket from here
+    static constexpr int32_t spec_lk_len_long = 8;  // the third from here
+    static constexpr int32_t spec_lk_len_max  = 16; // how far back a match is measured
+    static constexpr int32_t spec_lk_nb       = 3;
+    static constexpr double  spec_lk_prior_a  = 4.0; // prior rate 0.5 worth 8 observations
+    static constexpr double  spec_lk_prior_n  = 8.0;
+    static constexpr double  spec_lk_decay    = 0.999;
+    double spec_lk_n[spec_lk_nb][COMMON_SPEC_LOOKUP_N_MAX + 1] = {};
+    double spec_lk_a[spec_lk_nb][COMMON_SPEC_LOOKUP_N_MAX + 1] = {};
+
+    double spec_lk_rate(int32_t b, int32_t d) const {
+        return (spec_lk_a[b][d] + spec_lk_prior_a) / (spec_lk_n[b][d] + spec_lk_prior_n);
+    }
+
+    // score the slot's last lookup chain against the tokens after it, then find the new chain and merge it into the slot's
+    // tree draft (spec_draft, spec_draft_parents, spec_draft_est): a chain token that is a child of its parent there joins
+    // it, the others become nodes; each node's estimate is at least its parent's times the chain's rate at its depth, so
+    // a node's estimate stays at most its parent's. The nodes are then ordered by depth, parents before children.
+    // Only for a slot that drafted this step (spec_lk_room > 0), and at most spec_lk_room nodes in all: the context has
+    // room for those (a tree verify cannot be split)
+    void spec_lookup_merge(server_slot & slot) {
+        slot.spec_draft_est_dft.clear();
+        slot.spec_draft_est_lk.clear();
+        if (slot.spec_lk_room <= 0) {
+            // no draft this step, so no history to score the last chain against: drop it
+            slot.spec_lk_chain.clear();
+            slot.spec_lk_hist = SIZE_MAX;
+            slot.spec_lk_kept = 0;
+            return;
+        }
+        const int32_t ln = std::min(common_spec_lookup_n(), slot.spec_lk_room - (int32_t) slot.spec_draft.size());
+
+        const llama_tokens & hp = slot.spec_prompt;
+        const size_t nh = hp.size() + 1; // the history: the prompt's tokens, then the sampled one
+        const auto H = [&](size_t i) { return i + 1 < nh ? hp[i] : slot.sampled; };
+
+        // the last chain: H[hist + d] is the target's token at depth d while the path before it was accepted
+        if (slot.spec_lk_hist != SIZE_MAX && slot.spec_lk_hist < nh && H(slot.spec_lk_hist) == slot.spec_lk_last) {
+            for (int32_t d = 1; d <= slot.spec_lk_kept && slot.spec_lk_hist + d < nh; ++d) {
+                const bool ok = H(slot.spec_lk_hist + d) == slot.spec_lk_chain[d - 1];
+                double & n = spec_lk_n[slot.spec_lk_bucket][d];
+                double & a = spec_lk_a[slot.spec_lk_bucket][d];
+                n = spec_lk_decay*n + 1.0;
+                a = spec_lk_decay*a + (ok ? 1.0 : 0.0);
+                if (!ok) {
+                    break;
+                }
+            }
+        }
+        slot.spec_lk_chain.clear();
+        slot.spec_lk_hist = SIZE_MAX;
+        slot.spec_lk_kept = 0;
+
+        const int32_t n = (int32_t) slot.spec_draft.size();
+        if (ln <= 0 || nh < (size_t) spec_lk_len_min + 1 || slot.spec_draft_parents.size() != (size_t) n || slot.spec_draft_est.size() != (size_t) n) {
+            return;
+        }
+
+        // the latest earlier occurrence of the last spec_lk_len_min tokens, and how far back the match goes
+        const size_t e = nh - 1;
+        size_t j = SIZE_MAX;
+        for (size_t i = e; i-- > (size_t) spec_lk_len_min - 1; ) {
+            bool match = true;
+            for (int32_t q = 0; q < spec_lk_len_min && match; ++q) {
+                match = H(i - q) == H(e - q);
+            }
+            if (match) {
+                j = i;
+                break;
+            }
+        }
+        if (j == SIZE_MAX) {
+            return;
+        }
+        int32_t len = spec_lk_len_min;
+        while (len < spec_lk_len_max && j >= (size_t) len && H(j - len) == H(e - len)) {
+            ++len;
+        }
+        const int32_t bucket = len >= spec_lk_len_long ? 2 : len >= spec_lk_len_mid ? 1 : 0;
+
+        for (size_t i = j + 1; i < nh && (int32_t) slot.spec_lk_chain.size() < ln; ++i) {
+            slot.spec_lk_chain.push_back(H(i));
+        }
+        if (slot.spec_lk_chain.empty()) {
+            return;
+        }
+        slot.spec_lk_hist   = e;
+        slot.spec_lk_last   = H(e);
+        slot.spec_lk_bucket = bucket;
+
+        // merge
+        llama_tokens         & tok = slot.spec_draft;
+        std::vector<int32_t> & par = slot.spec_draft_parents;
+        std::vector<float>   & est = slot.spec_draft_est;
+        std::vector<float>     e_dft(est);
+        std::vector<float>     e_lk(n, 0.0f);
+        int32_t cur   = -1;
+        float   e_cur = 1.0f;
+        for (size_t d = 0; d < slot.spec_lk_chain.size(); ++d) {
+            const float e_new = e_cur*(float) spec_lk_rate(bucket, (int32_t) d + 1);
+            int32_t nx = -1;
+            for (size_t i = 0; i < tok.size(); ++i) {
+                if (par[i] == cur && tok[i] == slot.spec_lk_chain[d]) {
+                    nx = (int32_t) i;
+                    break;
+                }
+            }
+            if (nx < 0) {
+                nx = (int32_t) tok.size();
+                tok.push_back(slot.spec_lk_chain[d]);
+                par.push_back(cur);
+                est.push_back(e_new);
+                e_dft.push_back(-1.0f);
+                e_lk.push_back(e_new);
+            } else {
+                est[nx]  = std::max(est[nx], e_new);
+                e_lk[nx] = e_new;
+            }
+            cur   = nx;
+            e_cur = est[nx];
+        }
+
+        // by depth, parents before children (stable)
+        const int32_t m = (int32_t) tok.size();
+        if (m == n) {
+            slot.spec_draft_est_dft = std::move(e_dft);
+            slot.spec_draft_est_lk  = std::move(e_lk);
+            return;
+        }
+        std::vector<int32_t> depth(m, 0);
+        for (int32_t i = 0; i < m; ++i) {
+            for (int32_t q = par[i]; q >= 0; q = par[q]) {
+                depth[i]++;
+            }
+        }
+        std::vector<int32_t> ord(m);
+        for (int32_t i = 0; i < m; ++i) {
+            ord[i] = i;
+        }
+        std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return depth[a] < depth[b]; });
+        std::vector<int32_t> pos(m);
+        for (int32_t i = 0; i < m; ++i) {
+            pos[ord[i]] = i;
+        }
+        llama_tokens         tok2(m);
+        std::vector<int32_t> par2(m);
+        std::vector<float>   est2(m);
+        std::vector<float>   dft2(m);
+        std::vector<float>   lk2(m);
+        for (int32_t i = 0; i < m; ++i) {
+            tok2[pos[i]] = tok[i];
+            par2[pos[i]] = par[i] < 0 ? -1 : pos[par[i]];
+            est2[pos[i]] = est[i];
+            dft2[pos[i]] = e_dft[i];
+            lk2 [pos[i]] = e_lk[i];
+        }
+        tok = std::move(tok2);
+        par = std::move(par2);
+        est = std::move(est2);
+        slot.spec_draft_est_dft = std::move(dft2);
+        slot.spec_draft_est_lk  = std::move(lk2);
+    }
 
     // the tree size of n_gen tree slots: the last one picked, else 3 nodes. Not the size of another count of slots: one
     // request takes 5-7 nodes on an M5 Ultra, two of them 3, and with the step cost flat from 10 to 16 rows the search
@@ -1344,8 +1585,15 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (server_prompt_copy_is_sole_unsupported(params_base)) {
+            SRV_ERR("%s", "ngram-copy is the only speculator and needs --parallel 1 (the server default is 4)\n");
+            return false;
+        }
         const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
+        int32_t copy_rows = server_configure_prompt_copy(params_base) ?
+            common_speculative_get_output_limits(params_base.n_batch, 1, common_speculative_n_max(&params_base.speculative)).total : 0;
+        // Reserve the copy's logits, not extra backend sampler chains.
+        params_base.n_outputs_max = std::max(output_limits.total, copy_rows);
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
@@ -1359,7 +1607,7 @@ private:
         const bool is_embedding = params_base.embedding ||
             (params_base.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params_base.pooling_type != LLAMA_POOLING_TYPE_NONE);
         params_base.sampling.backend_sampling_auto = params_base.sampling.backend_sampling_auto && !has_spec &&
-            output_limits.per_seq == 1 && !is_embedding && params_base.coreml_model.empty();
+            std::max(output_limits.per_seq, copy_rows) == 1 && !is_embedding && params_base.coreml_model.empty();
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1504,7 +1752,6 @@ private:
                     return false;
                 }
 
-                params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
 
                 // a verify batch has an output per draft row, which a greedy slot takes the arg-max of: the backend
@@ -1641,10 +1888,17 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
+        spec_width = server_spec_width(slots.size());
+
+        if (copy_rows > 0 && model_dft && !server_configure_prompt_copy(params_base, model_dft)) {
+            copy_rows = 0;
+        }
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
+                // A standalone ngram-simple series also needs the target tokenizer.
+                params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
@@ -1654,9 +1908,10 @@ private:
             }
         }
 
-        if (ctx_dft) {
-            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
-        }
+        ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        // A rejected suffix is removed from both contexts, even when the copy drafter supplied it.
+        spec_rollback_limit = std::min(common_speculative_rollback_limit(ctx_tgt_seq_rm_type, ctx_tgt),
+                                       common_speculative_rollback_limit(ctx_dft_seq_rm_type, ctx_dft));
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
@@ -1684,6 +1939,14 @@ private:
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
+        }
+
+        prompt_copy_cap = 0;
+        if (spec && copy_rows > 0) {
+            // A copy verification and the draft model's injection must each fit in one ubatch.
+            const int32_t target_rows = std::min(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt));
+            const int32_t draft_rows = ctx_dft ? (int32_t) llama_n_ubatch(ctx_dft) : target_rows;
+            prompt_copy_cap = std::min({copy_rows, target_rows, draft_rows}) - 1;
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -2045,8 +2308,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
-        if (spec_n_auto.ready()) {
-            spec_n_auto.reset_seq(slot.id);
+        if (spec_width.history.ready()) {
+            spec_width.history.reset_seq(slot.id);
         }
 
         // per-request lora if given, otherwise the global config
@@ -2154,6 +2417,7 @@ private:
         }
 
         // initialize samplers
+        slot.n_max_prompt_copy = 0;
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
@@ -2175,13 +2439,20 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             // a greedy request, backend sampling asked or not, takes the argmax chain: no new chain, no reserve
+            bool sampler_attached;
             if (can_sample_argmax_on_backend(slot, task)) {
                 task.params.sampling.backend_sampling = slot.resume_backend_argmax();
+                sampler_attached = task.params.sampling.backend_sampling;
             } else if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                sampler_attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                slot.reset_backend_sampler();
+                sampler_attached = slot.reset_backend_sampler();
                 task.params.sampling.backend_sampling = false;
+            }
+            // the verify path fills pre-sampling probabilities only, so such a request copies nothing
+            const bool post_probs_requested = task.params.sampling.n_probs > 0 && task.params.post_sampling_probs;
+            if (prompt_copy_cap > 0 && !sampler_attached && !post_probs_requested && server_prompt_copy_is_greedy(task.params.sampling)) {
+                slot.n_max_prompt_copy = prompt_copy_cap;
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2199,6 +2470,20 @@ private:
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+
+        const bool is_text = task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL;
+        spec_width.begin_request(slot.id, params_base.speculative.draft, task.params.sampling,
+                is_text && common_speculative_has_dflash2(spec.get()) &&
+                common_speculative_get_synth_probs(spec.get()).empty());
+        if (params_base.speculative.draft.n_auto_confidence) {
+            const char * policy = "n_auto";
+            if (spec_width.rate_for(slot.id)) {
+                const bool packed = params_base.speculative.draft.widths.empty() &&
+                        llama_memory_gdn_packed(llama_get_memory(ctx_tgt));
+                policy = slots.size() == 1 ? "rate" : packed ? "rate with packed greedy requests" : "rate when alone";
+            }
+            SLT_INF(slot, "DFlash2 width policy: %s\n", policy);
+        }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -3714,11 +3999,11 @@ private:
             }
         }
 
-        const int64_t t_step_start = ggml_time_us();
+        int64_t t_step_start = params_base.speculative.draft.n_auto ? spec_time_us(server_spec_time_point::step_begin) : 0;
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
-            pre_decode();
+            pre_decode(t_step_start);
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -3812,7 +4097,8 @@ private:
 
         // the whole step (draft, verify, sampling) is the cost of its rows
         if (n_step_rows > 0 && !step_failed) {
-            spec_n_auto.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start), spec_n_auto_gen);
+            const int64_t elapsed_us = spec_time_us(server_spec_time_point::step_end, n_step_rows) - t_step_start;
+            spec_width.history.observe_step(n_step_rows, 1e-6 * (double) elapsed_us, spec_n_auto_gen);
         }
     }
 
@@ -3906,7 +4192,7 @@ private:
         });
     }
 
-    void pre_decode() {
+    void pre_decode(int64_t & t_step_start) {
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4019,14 +4305,13 @@ private:
         };
 
         // --spec-draft-n-auto: one draft length for all generating slots
+        // A mixed chain picks one model width; its copy drafters still get the slot's full budget.
         int32_t n_draft_cap = -1;
         bool    spec_n_auto_timed = false;
         spec_n_auto_rows = 0;
+        server_spec_n_auto * history = nullptr;
+        bool history_policy = false; // false: a rate policy sizes the draft, or trees are sized by the step times of n-auto
         if (spec && params_base.speculative.draft.n_auto) {
-            if (!spec_n_auto.ready()) {
-                spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()), params_base.speculative.draft.n_min);
-            }
-
             std::vector<int32_t> seqs;
             bool timed = true; // no prompt tokens in the step
             for (const auto & slot : slots) {
@@ -4036,21 +4321,40 @@ private:
                 timed = timed && (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING);
             }
 
-            if (!seqs.empty() && !tree_slots.empty()) {
-                // the trees are drafted one node deeper than their planned size (its neighbors and the probes fit), and the
-                // step keeps the nodes worth their time once they are drafted: a full 8-token block a tree at 8 slots cost
-                // ~2 ms a step of drafter rows that the 3-node trees never used
-                n_draft_cap       = std::min(common_speculative_n_max(spec.get()), spec_tree_plan((int32_t) tree_slots.size()) + 1);
-                spec_n_auto_timed = timed;
-                spec_n_auto_gen   = (int32_t) tree_slots.size();
-            } else if (!seqs.empty()) {
-                n_draft_cap      = spec_n_auto.pick(seqs);
-                spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
-                spec_n_auto_gen  = (int32_t) seqs.size();
+            const bool packed = seqs.size() > 1 && params_base.speculative.draft.widths.empty() &&
+                    llama_memory_gdn_packed(llama_get_memory(ctx_tgt));
+            history        = spec_width.before_draft(params_base.speculative.draft.n_auto, seqs, packed);
+            history_policy = history != nullptr;
+            if (!history && !tree_slots.empty()) {
+                history = &spec_width.history;
+            }
+            if (history && !seqs.empty()) {
+                if (!history->ready()) {
+                    // the sizes of tree steps reach past the drafter's n_max by the lookup chain; a chain step's draft does not
+                    history->init((int32_t) slots.size(), spec.get(), params_base.speculative.draft.n_min,
+                            spec_tree_tgt ? common_spec_lookup_n() : 0);
+                }
+                if (!tree_slots.empty()) {
+                    // the trees are drafted one node deeper than their planned size (its neighbors and the probes fit), and the
+                    // step keeps the nodes worth their time once they are drafted: a full 8-token block a tree at 8 slots cost
+                    // ~2 ms a step of drafter rows that the 3-node trees never used
+                    n_draft_cap       = std::min(common_speculative_n_max(spec.get()), spec_tree_plan((int32_t) tree_slots.size()) + 1);
+                    spec_n_auto_timed = timed;
+                    spec_n_auto_gen   = (int32_t) tree_slots.size();
+                } else {
+                    n_draft_cap      = history->pick(seqs, history->n_max - (spec_tree_tgt ? common_spec_lookup_n() : 0));
+                    spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
+                    spec_n_auto_gen  = (int32_t) seqs.size();
+                }
             }
         }
+        const bool model_only = history && history->model_only;
+        const int32_t n_max_model = model_only ? n_draft_cap : -1;
 
         // determine which slots are generating and drafting
+        for (auto & slot : slots) {
+            slot.spec_lk_room = 0;
+        }
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
@@ -4080,17 +4384,42 @@ private:
                 // batch into one ubatch per length (split_equal), a full pass over the weights each. Inkling 2 Mini at 16
                 // requests on an M5 Ultra: a 61-row step with one short draft took 140-260 ms, a 64-row one 68 ms
                 int n_draft_max = slot.get_n_draft_max(/*cap_remaining =*/ n_draft_cap < 0);
-                if (n_draft_cap >= 0) {
+                const int n_draft_room = n_draft_max;
+                int n_copy_max = 0;
+                if (slot.n_max_prompt_copy > 0) {
+                    // a copy ends with the request: only the model drafts of --spec-draft-n-auto ignore the tokens left
+                    n_copy_max = std::min(slot.n_max_prompt_copy, slot.get_n_draft_max());
+                    if (!params_base.ctx_shift) {
+                        // Leave the last context row to a single-token step: process_token sees the whole verified prefix.
+                        n_copy_max = std::min(n_copy_max, slot.n_ctx - slot.prompt.n_tokens() - PROMPT_COPY_RESERVED_ROWS);
+                    }
+                }
+                if (!model_only && n_draft_cap >= 0) {
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
 
-                if (n_draft_max > 0) {
+                const bool reuse = !slot.spec_draft.empty();
+                bool copied = false;
+                bool spec_prompt_built = false;
+                if (!reuse && n_copy_max > 0) {
+                    const bool timed = spec_n_auto_rows > 0;
+                    const int64_t before = timed ? spec_time_us(server_spec_time_point::lookup_begin, spec_n_auto_rows) : 0;
+                    if (slot.prompt.tokens.has_mtmd) {
+                        slot.build_spec_prompt();
+                        spec_prompt_built = true;
+                    }
+                    copied = slot.match_prompt_copy(n_copy_max);
+                    if (timed) {
+                        t_step_start += spec_time_us(server_spec_time_point::lookup_end, spec_n_auto_rows) - before;
+                    }
+                }
+                if (reuse || copied || n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
 
-                    if (!slot.spec_draft.empty()) {
+                    if (reuse) {
                         // we have a previous (partial) draft to reuse
                         if (use_ckpt_tgt) {
                             GGML_ASSERT(!slot.spec_ckpt.empty());
@@ -4098,6 +4427,10 @@ private:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        if (copied) {
+                            // A fresh copy may require different rollback payloads than its predecessor.
+                            slot.spec_ckpt.clear();
+                        }
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
@@ -4107,9 +4440,15 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (!spec_prompt_built) {
+                            slot.build_spec_prompt();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        auto * rate = spec_width.rate_for(slot.id);
+                        if (rate) {
+                            rate->probs.clear();
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -4121,14 +4460,21 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .rate_policy = */ history_policy ? nullptr : rate,
+                            /* .prompt_copy = */ copied,
                         };
 
                         // greedy only: the tree accept walk below takes the target's argmax at each node
                         slot.spec_draft_parents.clear();
                         slot.spec_draft_est.clear();
+                        slot.spec_draft_est_dft.clear();
+                        slot.spec_draft_est_lk.clear();
                         if (is_tree_slot(&slot)) {
                             common_speculative_get_draft_params(spec.get(), slot.id).result_parents = &slot.spec_draft_parents;
                             common_speculative_get_draft_params(spec.get(), slot.id).result_est     = &slot.spec_draft_est;
+                            // the n-auto cap sets how deep the drafter goes; the tree, lookup chain included, is sized
+                            // below, within the room the context has
+                            slot.spec_lk_room = n_draft_room;
                         }
 
                         drafting.push_back(&slot);
@@ -4140,8 +4486,16 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
+                common_speculative_draft(spec.get(), n_max_model);
             });
+        }
+
+        // the prompt-lookup chain (LLAMA_SPEC_LOOKUP_N) joins the tree of each slot that drafted this step: scored first,
+        // then merged, within the slot's room (spec_lk_room)
+        if (common_spec_lookup_n() > 0) {
+            for (auto * sp : tree_slots) {
+                spec_lookup_merge(*sp);
+            }
         }
 
         // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at
@@ -4172,6 +4526,11 @@ private:
                     }
                     has_est[g] = 0;
                 }
+                // no lookup chain merged: every node the drafter's
+                if (slot.spec_draft_est_dft.size() != (size_t) n || slot.spec_draft_est_lk.size() != (size_t) n) {
+                    slot.spec_draft_est_dft = slot.spec_draft_est;
+                    slot.spec_draft_est_lk.assign(n, 0.0f);
+                }
 
                 n_min = std::min(n_min, n);
                 n_max = std::max(n_max, n);
@@ -4182,16 +4541,41 @@ private:
                 std::stable_sort(order[g].begin(), order[g].end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
             }
 
-            // the values of the nodes, by rank in each slot's order: the drafter's estimates times what the target accepted
-            // of such nodes (spec_tree_ratios), kept non-increasing along the order so that every prefix stays a tree
+            // the drafter's nodes of each slot by its estimate (stable), and each one's rank there (-1: a node of the
+            // lookup chain only): the ranks of spec_tree_ratios and spec_tree_obs_*, which score the drafter alone
+            std::vector<std::vector<int32_t>> order_dft(n_gen);
+            std::vector<std::vector<int32_t>> rank_dft(n_gen);
+            for (int32_t g = 0; g < n_gen; ++g) {
+                const auto &  e_dft = tree_slots[g]->spec_draft_est_dft;
+                const int32_t n     = (int32_t) e_dft.size();
+                rank_dft[g].assign(n, -1);
+                for (int32_t i = 0; i < n; ++i) {
+                    if (e_dft[i] >= 0.0f) {
+                        order_dft[g].push_back(i);
+                    }
+                }
+                std::stable_sort(order_dft[g].begin(), order_dft[g].end(), [&](int32_t a, int32_t b) { return e_dft[a] > e_dft[b]; });
+                for (size_t j = 0; j < order_dft[g].size(); ++j) {
+                    rank_dft[g][order_dft[g][j]] = (int32_t) j;
+                }
+            }
+
+            // the values of the nodes, in each slot's order: the drafter's estimates times what the target accepted of
+            // such nodes at their rank (spec_tree_ratios), or a lookup chain's estimate, itself the target's measured
+            // rate, if larger; kept non-increasing along the order so that every prefix stays a tree
             const std::vector<double> ratio = spec_tree_ratios(n_max);
             std::vector<std::vector<float>> val(n_gen);
             for (int32_t g = 0; g < n_gen; ++g) {
-                const auto & est = tree_slots[g]->spec_draft_est;
+                const auto & slot = *tree_slots[g];
                 val[g].resize(order[g].size());
                 float v_prev = INFINITY;
                 for (size_t j = 0; j < order[g].size(); ++j) {
-                    const float v = has_est[g] ? (float) (ratio[j] * est[order[g][j]]) : est[order[g][j]];
+                    const int32_t i = order[g][j];
+                    float v = slot.spec_draft_est[i];
+                    if (has_est[g]) {
+                        const int32_t r = rank_dft[g][i];
+                        v = std::max(r >= 0 ? (float) (ratio[r] * slot.spec_draft_est_dft[i]) : 0.0f, slot.spec_draft_est_lk[i]);
+                    }
                     val[g][j] = std::min(v_prev, v);
                     v_prev    = val[g][j];
                 }
@@ -4224,7 +4608,7 @@ private:
             }
 
             int32_t k_best = n_min;
-            const bool auto_k = params_base.speculative.draft.n_auto && spec_n_auto.ready() && n_min > 0;
+            const bool auto_k = params_base.speculative.draft.n_auto && spec_width.history.ready() && n_min > 0;
             if (auto_k) {
                 // one size for many steps: the drafter's estimates of the kept nodes predict a step's tokens well (M5 Ultra, 3-7
                 // nodes: 2-7% low), but a step's own estimates swing 2-5x, and sizing each step from them lost to a fixed size
@@ -4259,11 +4643,11 @@ private:
                 }
 
                 const auto t_of = [&](int32_t k) {
-                    return spec_n_auto.n_meas_gk(n_gen, k) >= 2 ? spec_n_auto.t_meas_gk(n_gen, k) : 0.0;
+                    return spec_width.history.n_meas_gk(n_gen, k) >= 2 ? spec_width.history.t_meas_gk(n_gen, k) : 0.0;
                 };
                 const auto rate = [&](int32_t k) {
                     const double t = t_of(k);
-                    return spec_n_auto.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
+                    return spec_width.history.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
                 };
 
                 // the best of the sizes with two timed steps, if 2% better than the last one. The step cost runs in steps of
@@ -4300,7 +4684,7 @@ private:
                 int32_t & probe_k    = spec_tree_probe_k[n_gen];
                 int32_t & probe_left = spec_tree_probe_left[n_gen];
                 bool probing = false;
-                if (probe_left > 0 && probe_k >= 0 && probe_k <= n_min && spec_n_auto.allowed(probe_k)) {
+                if (probe_left > 0 && probe_k >= 0 && probe_k <= n_min && spec_width.history.allowed(probe_k)) {
                     k_best = probe_k;
                     --probe_left;
                     probing = true;
@@ -4310,17 +4694,17 @@ private:
                     bool fresh = false;
                     for (const int32_t o : probe_offs) {
                         const int32_t k = k_prev + o;
-                        fresh = fresh || (k >= 0 && k <= n_min && spec_n_auto.allowed(k) && spec_n_auto.n_meas_gk(n_gen, k) < 2);
+                        fresh = fresh || (k >= 0 && k <= n_min && spec_width.history.allowed(k) && spec_width.history.n_meas_gk(n_gen, k) < 2);
                     }
                     const int64_t every = fresh ? 8 : server_spec_n_auto::probe_every;
 
                     const int64_t i = spec_tree_steps[n_gen]++;
                     if (i % every == every - 1) {
                         const int32_t kp = k_prev + probe_offs[(i / every) % probe_offs.size()];
-                        if (kp >= 0 && kp <= n_min && spec_n_auto.allowed(kp)) {
+                        if (kp >= 0 && kp <= n_min && spec_width.history.allowed(kp)) {
                             k_best     = kp;
                             probe_k    = kp;
-                            probe_left = spec_n_auto.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
+                            probe_left = spec_width.history.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
                             probing    = true;
                         }
                     }
@@ -4338,7 +4722,7 @@ private:
                     double v_best = -INFINITY;
                     for (int32_t k = 0; k <= n_min; ++k) {
                         const double t = t_of(k);
-                        if (t <= 0.0 || !spec_n_auto.allowed(k)) {
+                        if (t <= 0.0 || !spec_width.history.allowed(k)) {
                             continue;
                         }
                         const double v = n_gen*e_now[k] - lam*t;
@@ -4371,19 +4755,18 @@ private:
                 const int32_t n    = (int32_t) slot.spec_draft.size();
                 const int32_t nk   = std::min(n_keep[g], n);
 
-                // what the verify scores: the whole drafted tree by rank, pruned nodes too. Scoring only the nodes a step
-                // keeps would score the larger ranks on the rich steps, which keep more nodes, and the estimates run lower
+                // what the verify scores: the drafter's whole tree by rank, pruned nodes too, with the drafter's estimates
+                // (lookup chain nodes not: their rates are scored apart, spec_lk_*). Scoring only the nodes a step keeps
+                // would score the larger ranks on the rich steps, which keep more nodes, and the estimates run lower
                 // there: offline, the 5th node's accepted over estimated was 1.09 over all steps and 1.21 over those
                 slot.spec_tree_obs_tok.clear();
                 slot.spec_tree_obs_par.clear();
                 slot.spec_tree_obs_est.clear();
                 if (has_est[g]) {
-                    std::vector<int32_t> rank(n, -1);
-                    for (int32_t j = 0; j < n; ++j) {
-                        rank[order[g][j]] = j;
-                    }
-                    for (int32_t j = 0; j < n; ++j) {
-                        const int32_t i = order[g][j];
+                    // a chain-only node is never the parent of a drafter's node: the drafter's nodes are a tree
+                    const std::vector<int32_t> & rank = rank_dft[g];
+                    for (int32_t j = 0; j < (int32_t) order_dft[g].size(); ++j) {
+                        const int32_t i = order_dft[g][j];
                         const int32_t p = slot.spec_draft_parents[i];
                         if (p >= 0 && rank[p] >= j) {
                             // a parent after its child: not a tree by estimate, so not scored
@@ -4394,7 +4777,7 @@ private:
                         }
                         slot.spec_tree_obs_tok.push_back(slot.spec_draft[i]);
                         slot.spec_tree_obs_par.push_back(p < 0 ? -1 : rank[p]);
-                        slot.spec_tree_obs_est.push_back(slot.spec_draft_est[i]);
+                        slot.spec_tree_obs_est.push_back(slot.spec_draft_est_dft[i]);
                     }
                 }
 
@@ -4422,9 +4805,32 @@ private:
                     slot.spec_draft_parents = std::move(parents);
                     slot.spec_draft_est     = std::move(est);
                 }
+                slot.spec_draft_est_dft.clear();
+                slot.spec_draft_est_lk.clear();
             }
             if (params_base.speculative.draft.n_auto) {
                 spec_n_auto_rows = spec_n_auto_timed && auto_k ? n_gen*(k_best + 1) : 0;
+            }
+
+            // the depth of each lookup chain the step kept: its path from the root in the kept tree
+            for (int32_t g = 0; g < n_gen; ++g) {
+                auto & slot = *tree_slots[g];
+                slot.spec_lk_kept = 0;
+                int32_t par = -1;
+                for (size_t d = 0; d < slot.spec_lk_chain.size(); ++d) {
+                    int32_t nx = -1;
+                    for (size_t i = 0; i < slot.spec_draft.size(); ++i) {
+                        if (slot.spec_draft_parents[i] == par && slot.spec_draft[i] == slot.spec_lk_chain[d]) {
+                            nx = (int32_t) i;
+                            break;
+                        }
+                    }
+                    if (nx < 0) {
+                        break;
+                    }
+                    par = nx;
+                    slot.spec_lk_kept = (int32_t) d + 1;
+                }
             }
         }
 
@@ -4449,9 +4855,7 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = draft.size() > spec_rollback_limit;
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -4477,8 +4881,16 @@ private:
         });
 
         // update the batch with the sampled/drafted tokens
+        // Copy verifies and replays do not measure the ordinary draft length.
         iterate(generating, [&](server_slot & slot) {
+            const int32_t rows_before = batch.size();
             slot.handle_last_sampled_token(batch);
+            const bool unplanned = n_max_model >= 0 &&
+                    (batch.size() - rows_before != n_max_model + 1 ||
+                     !history->planned_draft(spec.get(), slot.id, n_max_model, (int32_t) slot.spec_draft.size(), slot.spec_is_replay));
+            if (spec_n_auto_rows > 0 && (slot.has_prompt_copy() || unplanned)) {
+                spec_n_auto_rows = 0;
+            }
         });
 
         // process in chunks of params.n_batch
@@ -5271,7 +5683,9 @@ private:
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                // A copy batch always fits: get_n_draft_max() keeps two rows free, with or without ctx_shift.
+                // Splitting a copy verification would invalidate its rollback and output rows.
+                if (ret == 1 && (n_batch == 1 || (batch.slot_batched && batch.slot_batched->has_prompt_copy()))) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -5530,7 +5944,7 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens(), slot.n_max_prompt_copy > 0);
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
@@ -5612,11 +6026,10 @@ private:
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             // verify and try to accept the draft
+            const bool copy_draft = slot.has_prompt_copy();
             {
                 // the sampler is only restored together with a checkpoint below, and n_rollback <= n_draft
-                const bool may_load_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                const bool may_load_ckpt_tgt = !(copy_draft && slot.spec_is_replay) && n_draft > spec_rollback_limit;
 
                 common_sampler_ptr smpl_save(may_load_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
@@ -5723,7 +6136,7 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
+                } else if (slot.spec_is_replay && (copy_draft || slot.use_spec_rejection())) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -5734,20 +6147,22 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 // a replay is not a new draft
-                if (params_base.speculative.draft.n_auto && spec_n_auto.ready() && !slot.spec_is_replay && spec_chain) {
-                    spec_n_auto.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1);
+                if (!slot.spec_is_replay && !copy_draft) {
+                    auto * rate = spec_width.rate_for(slot.id);
+                    if (rate && !rate->probs.empty()) {
+                        GGML_ASSERT(rate->probs.size() == n_draft);
+                        SLT_DBG(slot, "DFlash2 rate width %zu, accepted %zu\n", n_draft, accepted.size() - 1);
+                        rate->observe(accepted.size() - 1);
+                    } else if (params_base.speculative.draft.n_auto && spec_width.history.ready() && spec_chain) {
+                        spec_width.history.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1, spec.get());
+                    }
                 }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
+                    if (may_load_ckpt_tgt) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
@@ -5780,7 +6195,12 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                // A copy replay also contains the target's correction, not a proposed token.
+                const size_t n_copy_correction = copy_draft && slot.spec_is_replay ? 1 : 0;
+                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1 - n_copy_correction);
+                if (copy_draft) {
+                    slot.spec_ckpt.clear(); // including after the last replay; never restore a copy's payload on a miss
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5800,8 +6220,8 @@ private:
             slot.stats.n_draft_verif_steps += 1;
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
-            if (n_accepted_per_pos.empty()) {
-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+            if (n_accepted_per_pos.empty() || copy_draft) {
+                n_accepted_per_pos.resize(common_speculative_n_max(spec.get(), copy_draft), 0);
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
@@ -5992,7 +6412,7 @@ private:
 // server_context (public API)
 //
 
-server_context::server_context() : impl(new server_context_impl()) {}
+server_context::server_context(server_spec_clock clock) : impl(new server_context_impl(std::move(clock))) {}
 server_context::~server_context() = default;
 
 bool server_context::load_model(common_params & params) {

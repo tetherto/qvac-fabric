@@ -94,11 +94,18 @@ llama-server -m Inkling-2-Mini.gguf -md Inkling-2-Mini-DFlash2-Q8_0.gguf \
 ```
 
 A DFlash2 drafter can propose tokens from part of the vocabulary only.
-`--spec-draft-vocab` takes ascending, disjoint `[begin, end)` token id ranges. The drafter computes its output head over those rows only, and the target still verifies over the full vocabulary, so the output is unchanged.
+`--spec-draft-vocab` takes ascending, disjoint `[begin, end)` token id ranges. The drafter computes its output head over the selected rows only.
 Tokens outside the ranges are never drafted, which can lower acceptance for text that uses them.
 Each range adds a mat-mul and a concat to the draft graph, so a few wide ranges cost less than many narrow ones.
 The ranges have no effect when the draft output head has a LoRA adapter or a Hadamard rotation, or when the loader stores it in a repacked or split buffer type, such as `CPU_REPACK` for a quantized head on the CPU. The drafter then uses the full vocabulary.
-Invalid ranges, ranges that cover fewer tokens than the drafter's selector top-k, a speculative type other than `draft-dflash`, or a drafter that is not DFlash2 or has a reduced (d2t) vocabulary stop the speculative setup with an error.
+Invalid ranges, ranges that cover fewer tokens than the drafter's selector top-k, a speculative type other than `draft-dflash` or `draft-dflash2`, or a drafter that is not DFlash2 or has a reduced (d2t) vocabulary stop the speculative setup with an error.
+
+With `--spec-draft-vocab auto:N`, DFlash2 starts with the prefix `[0, N)`.
+If at least three of the latest 64 tokens (including the sampled anchor) fall outside the prefix, it uses the full draft vocabulary for the rest of that request.
+Chat control tokens do not count as misses. All sequences in a draft batch share the full head if any active sequence needs it.
+This can improve acceptance for languages whose tokens frequently exceed the prefix.
+The target always verifies over the full vocabulary. Changing proposals can change verification batch sizes and floating-point rounding.
+
 For the Qwen3.8 DFlash2 drafter, `0:98304,248032:248320` keeps the first 98304 tokens and the special tokens at the end of the vocabulary:
 
 ```bash
@@ -164,9 +171,40 @@ Reconvert older DFlash2 GGUFs for image or video inputs; the draft needs the tar
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+When one slot is generating greedily, `--spec-draft-n-auto --spec-draft-n-auto-confidence` selects
+how many DFlash2 tokens to verify after seeing their probabilities. Other slots can be idle.
+A preceding n-gram copy is not capped.
+`--spec-draft-widths 2,4,7` restricts model widths; use ascending unique integers up to
+`--spec-draft-n-max`, or the empty string for all positive widths. If none fits the remaining
+budget, no model token is verified. This rule replaces the greedy `p-min`, `n-min` and `n-short` cuts.
+The rule tracks acceptance separately for each request. A single sequence prices its step from the measured 3, 5 and 7 row steps (21.5, 25.6 and 29.4 ms) and a learned long-run rate. A packed step on RADV gfx1151 (Strix Halo) prices one fixed 17.7 ms plus 1.6 ms per sequence and about 2 ms per row, 0.5 ms more per row above 6 rows and 1.6 ms less per row above 32. The packed costs are not measured on other devices, so joint packed pricing is used only when every layer of the target is offloaded to RADV gfx1151 devices; elsewhere, including a partial `-ngl`, each request in a packed step chooses its own width from its learned rate.
+The width is chosen per sequence, without the shared `n-auto` controller, when every generating sequence is a greedy request that qualifies for the rule and either only one sequence is generating, or the verifier is packed (a Qwen4 server with deferred GDN, see below) and `--spec-draft-widths` is empty. On RADV gfx1151 a packed step then chooses the widths of all its sequences together from one row budget, per draft decode call.
+In every other case the shared `n-auto` controller sets one model width: a sampled request, a sequence that does not qualify, several concurrent generators with an equal-width verifier or with `--spec-draft-widths`, or a server started without the confidence flag.
+Without the confidence flag, neither fixed widths nor `n-auto` change.
+
 See:
 
 - #27816, #30663
+
+#### Qwen4-35B-A3B
+
+Convert the original [RadixArk DFlash2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) using only the Qwen4 configuration and tokenizer from the target repository. Use a matching [Qwen4-35B-A3B GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) for inference.
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+    --local-dir qwen4-dflash2-hf
+hf download Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer_config.json \
+    tokenizer-compat/chat_template.jinja tokenizer-compat/merges.txt tokenizer-compat/tokenizer.json \
+    tokenizer-compat/tokenizer_config.json tokenizer-compat/vocab.json \
+    --local-dir qwen4-target-meta
+python convert_hf_to_gguf.py qwen4-dflash2-hf \
+    --target-model-dir qwen4-target-meta --outtype bf16 --outfile Qwen4-35B-A3B-DFlash2-BF16.gguf
+
+llama-server -m Qwen4-35B-A3B-Q6_K.gguf -md Qwen4-35B-A3B-DFlash2-BF16.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 5 -fa on --jinja
+```
+
+The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. DFlash2 reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
 
 ### DSpark (`draft-dspark`)
 
@@ -248,6 +286,19 @@ See:
 
 - #5479, #6828, #6848
 
+### Prompt copy (`ngram-copy`)
+
+With one server slot and greedy sampling (`--temp 0`), `ngram-copy` looks for the generated suffix in the
+original prompt. The target verifies up to 8 rows (anchor included). Two full accepts at each width grow it
+to 16, 32, then 64 rows; a rejection resets it to 8. Context, remaining generation and batch limits still apply.
+Other speculators take over when no copy qualifies. `--spec-draft-n-max` and `--spec-draft-n-auto` govern
+the fallback, not the copy. Copy is disabled for non-greedy requests, with a target backend sampler attached,
+with more than one configured slot, or with EAGLE3, MTP, DSpark or LiliCorr (including `draft-dflash` aliases).
+
+```
+llama-server -m TARGET.gguf -md DRAFT.gguf -np 1 --temp 0 --spec-type ngram-copy,draft-dflash --spec-draft-n-max 7
+```
+
 ### n-gram Map (`ngram-simple`, `ngram-map-*`)
 
 These implementations search the token history for patterns and use matching sequences as draft candidates.
@@ -256,7 +307,13 @@ An example to use this approach can be the rewriting of source code by a LLM.
 
 #### n-gram Map (`ngram-simple`)
 
-This implementation looks for the last n-gram in history that matches the current n-gram and creates a draft using the m tokens following the matched n-gram. It is the simplest self-speculative approach with minimal overhead.
+This implementation looks for the most recent occurrence of the current n-gram in the token history and proposes up to m tokens from its continuation.
+Only on a target with every layer offloaded to RADV gfx1151 (Strix Halo), if the two occurrences overlap or are adjacent, they contain at least two complete periods of a repeated suffix.
+For a suffix of at least six tokens, the drafter then extends that period up to m tokens even if the history holds fewer than m tokens after the match, and it also accepts matches at distance 1 and at the start of the history.
+On every other device the original lookup is used: it needs more than n + m + 1 tokens of history, skips such matches, and drafts only when the matched n-gram is followed by at least n tokens.
+The period extension changes the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
+`--spec-ngram-simple-series` additionally lets it propose a repeated pattern whose decimal fields grow in an arithmetic progression (for example numbered lines). It is off by default.
+The target verifies each proposed token.
 
 ```
 llama-server [...] --spec-type ngram-simple --spec-draft-n-max 64
@@ -337,6 +394,15 @@ Use `--backend-sampling` to run supported target-model samplers on the model bac
 
 Unsupported samplers and device layouts fall back to CPU sampling. Tensor split mode does not support backend sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
 
+### Qwen4 Packed Sequences
+
+A Qwen4 server with the deferred gated delta net commit (on by default where every layer runs on Metal, `LLAMA_GDN_DEFERRED=1` elsewhere) and more than one slot verifies sequences of different lengths in one packed step instead of equal splits. `LLAMA_RS_RAGGED=0` turns packed steps off.
+
+### DFlash2 Draft Shortlist
+
+`LLAMA_DFLASH2_SHORTLIST=32` keeps the 32 best rows of a first pass over the drafter head and rescores them in float with the original head rows before the selector. It is off by default and no other value turns it on.
+It applies only when the head is the target's shared Q6_K head (2048 columns, 2048 to 262144 rows, a multiple of 16), the drafter decodes blocks of 8 tokens with at most 8 blocks per step, and no logits are requested. Any other drafter keeps the full head and logs the reason when the variable is set.
+
 ### Synthetic Acceptance
 
 `llama-server` and `llama-cli` can replace normal speculative verification with synthetic decisions for benchmarking. The generated output is not valid model output because accepted draft tokens do not have to match the target model.
@@ -352,13 +418,17 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-copy]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
 --spec-default                          use default speculative decoding config
                                         (enables ngram-mod)
 ```
+
+`--spec-ngram-rs-max N` caps the rollback slots a hybrid target keeps for n-gram drafts next to a model drafter (default 15).
+Each slot holds one recurrent and one convolution state per sequence, so a mixed chain on qwen35 or qwen4exp can keep up to `N` slots beyond the draft length;
+`0` keeps the model drafter's budget only, and n-gram-only decoding allocates none.
 
 ### Draft Model Parameters
 
@@ -394,9 +464,9 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
                                         time of a step with more than --spec-draft-n-short drafts relative to one with --spec-draft-n-short drafts
                                         (default: 1.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_LONG_COST)
---spec-draft-vocab                      B:E[,B:E...]
-                                        token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary
-                                        (default: full vocabulary)
+--spec-draft-vocab                      B:E[,B:E...]|auto:N
+                                        DFlash2 draft token id ranges [B, E) or auto:N for [0, N) with a full-vocabulary fallback on low coverage.
+                                        The target always verifies over the full vocabulary (default: full vocabulary)
                                         (env: LLAMA_ARG_SPEC_DRAFT_VOCAB)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
@@ -476,6 +546,8 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
                                         ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48)
 --spec-ngram-simple-min-hits            N
                                         minimum hits for ngram-simple speculative decoding (default: 1)
+--spec-ngram-simple-series
+                                        let ngram-simple propose repeated patterns with progressing decimal fields (default: disabled)
 ```
 
 ### n-gram Map Key Parameters
@@ -519,6 +591,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
 | `ngram-mod` | Use basic ngram hasher for speculative decoding with shared pool |
+| `ngram-copy` | Copy matching portions of the prompt at adaptive widths for greedy requests |
 
 **Example:** Server-instance used to refactor source code.
 ```bash
