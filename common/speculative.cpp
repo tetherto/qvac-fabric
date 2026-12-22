@@ -2117,6 +2117,11 @@ static constexpr int32_t QWEN_DRAFT_VOCAB[4]        = { 0, 148288, 248000, 24832
 static constexpr int32_t QWEN_DRAFT_VOCAB_NARROW[4] = { 0,  95744, 248000, 248320 };
 static constexpr size_t  QWEN_DRAFT_VOCAB_WINDOW    = 64;
 
+// select_vocab (--spec-draft-vocab auto) looks at the same window: the sampled token and the 63 before it
+size_t common_speculative_draft_vocab_window() {
+    return QWEN_DRAFT_VOCAB_WINDOW;
+}
+
 // the ranges above are token ids of the Qwen3.5 tokenizer (pre-tokenizer qwen35, qwen4 for Qwen4), not of any
 // 248320-token vocabulary: its pre-tokenizer and the first chat tokens where that tokenizer has them
 static bool common_qwen_draft_vocab_layout(const llama_model * model) {
@@ -2322,6 +2327,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         // the draft: nb rows a sequence, placed after the inject rows; the device moves them after the accepted path.
         // The accepted path's tokens are the tree's, the token after it is not known yet
+        // --spec-draft-vocab auto: a device tree's step never calls draft(), so its sequence's recent tokens decide here,
+        // as select_vocab would at the step's draft (one step behind)
+        if (params.vocab_auto && tree_dev) {
+            const auto & sq = seqs[0];
+            if (!needs_full_vocab[sq.seq_id] && sq.recent != nullptr && !sq.recent->empty()) {
+                needs_full_vocab[sq.seq_id] = vocab_needs_full(sq.recent->back(), *sq.recent, 1);
+            }
+            set_full_vocab(needs_full_vocab[sq.seq_id]);
+        }
         if (vocab_tiers) {
             bool narrow = true;
             for (const auto & sq : seqs) {
@@ -2375,13 +2389,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     // A prefix can miss much of a language's vocabulary. After three misses
     // in the last 64 tokens, keep the full head for this request to avoid
     // oscillating between graph shapes. Exclude chat template control tokens.
-    void select_vocab(const common_speculative_draft_params_vec & dparams) {
+    // The misses among id_last and the last 63 tokens of history before its last n_skip ones
+    bool vocab_needs_full(llama_token id_last, const llama_tokens & history, size_t n_skip) const {
         const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
         const int32_t limit = params.vocab_ranges[1];
         const auto missed = [&](llama_token id) {
             return id >= limit && id < llama_vocab_n_tokens(vocab) &&
                     (llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE || !llama_vocab_is_control(vocab, id));
         };
+        const size_t n_hist = history.size() - std::min(n_skip, history.size());
+        const size_t n = std::min<size_t>(QWEN_DRAFT_VOCAB_WINDOW - 1, n_hist);
+        int misses = missed(id_last);
+        for (size_t i = 0; i < n && misses < 3; ++i) {
+            misses += missed(history[n_hist - 1 - i]);
+        }
+        return misses >= 3;
+    }
+
+    void select_vocab(const common_speculative_draft_params_vec & dparams) {
         // The draft head is shared by all sequences in a batch.
         bool want_full = false;
         for (uint32_t seq = 0; seq < n_seq; ++seq) {
@@ -2390,16 +2415,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
             if (!needs_full_vocab[seq] && dp.prompt) {
-                const auto & history = *dp.prompt;
-                const size_t n = std::min<size_t>(63, history.size());
-                int misses = missed(dp.id_last);
-                for (size_t i = 0; i < n && misses < 3; ++i) {
-                    misses += missed(history[history.size() - 1 - i]);
-                }
-                needs_full_vocab[seq] = misses >= 3;
+                needs_full_vocab[seq] = vocab_needs_full(dp.id_last, *dp.prompt, 0);
             }
             want_full |= needs_full_vocab[seq];
         }
+        set_full_vocab(want_full);
+    }
+
+    void set_full_vocab(bool want_full) {
         if (want_full != full_vocab) {
             GGML_ASSERT(llama_set_draft_vocab(params.ctx_dft, params.vocab_ranges.data(), want_full ? 0 : 1));
             full_vocab = want_full;

@@ -2292,16 +2292,39 @@ bool llama_tree_dev_supported(ggml_backend_dev_t dev) {
     if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
         return false;
     }
-    // a backend that has the tree ops has NGRAM_HASH, which it takes at any size (the others' checks look at sizes)
+    // each op the device tree needs, at a small size (the graphs' sizes are checked when they are scheduled): a node of
+    // the op over small sources, the walk with no offsets (src[3]), the selector tree K = N = 1 over one row
     ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_size   =*/ 16*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
     ggml_context * ctx = ggml_init(params);
-    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
-    t->op = GGML_OP_NGRAM_HASH;
-    const bool ok = ggml_backend_dev_supports_op(dev, t);
+    bool ok = true;
+    for (const ggml_op op : { GGML_OP_NGRAM_HASH, GGML_OP_SPEC_TREE, GGML_OP_TREE_WALK, GGML_OP_TREE_MASK }) {
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+        t->op = op;
+        switch (op) {
+            case GGML_OP_SPEC_TREE: // lattice, anchor
+                t->src[0] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 1);
+                t->src[1] = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+                break;
+            case GGML_OP_TREE_WALK: // parents
+                t->src[0] = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+                break;
+            case GGML_OP_TREE_MASK: // mask, parents
+                t->src[0] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8, 8);
+                t->src[1] = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+                break;
+            default:
+                break;
+        }
+        if (op == GGML_OP_SPEC_TREE) {
+            t->op_params[0] = 1; // K
+            t->op_params[1] = 1; // N
+        }
+        ok = ok && ggml_backend_dev_supports_op(dev, t);
+    }
     ggml_free(ctx);
     return ok;
 }
@@ -2433,6 +2456,12 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
 
     auto & st = spec_accept;
 
+    // tree null: the target's tree verify from the device, its tree is in tree_last: no parents to check here
+    const bool tree_dev = tree == nullptr;
+    if (tree_dev && (tgt->get_tree_last() == nullptr || n_seq != 1 || n_rows > tgt->get_tree_dev_n_out())) {
+        return false;
+    }
+
     st.seq_ids.resize(n_seq);
     st.seqs.resize(2*n_seq);
     for (int32_t s = 0; s < n_seq; ++s) {
@@ -2442,7 +2471,7 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
         }
         // a tree in the sequence's rows: the root first, every other row's parent a row before it in the same tree
         const int32_t r0 = seqs[s].root;
-        for (int32_t r = r0; r < r0 + seqs[s].n_rows; ++r) {
+        for (int32_t r = r0; !tree_dev && r < r0 + seqs[s].n_rows; ++r) {
             const int32_t p = tree[2*r + 1];
             if (r == r0 ? p != -1 : (p < r0 || p >= r)) {
                 st = {};
@@ -2453,13 +2482,7 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
         st.seqs[2*s + 0] = seqs[s].root;
         st.seqs[2*s + 1] = seqs[s].n_rows;
     }
-    const bool tree_dev = tree == nullptr;
     if (tree_dev) {
-        // the target's tree verify from the device: its tree is in tree_last
-        if (tgt->get_tree_last() == nullptr || n_seq != 1 || n_rows > tgt->get_tree_dev_n_out()) {
-            st = {};
-            return false;
-        }
         st.tree.clear();
     } else {
         st.tree.assign(tree, tree + 2*n_rows);
@@ -6851,6 +6874,11 @@ bool llama_tree_dev_upload(llama_context * ctx, const int32_t * planes) {
     return true;
 }
 
+int32_t llama_model_qsa_dense_cells(const llama_model * model) {
+    const auto & hp = model->hparams;
+    return hp.indexer_top_k > 0 && hp.indexer_kpool > 0 ? (int32_t) (hp.indexer_top_k + hp.indexer_kpool - 1) : 0;
+}
+
 bool llama_set_spec_tree(llama_context * ctx, int32_t n_nodes, const float * cal, int32_t n_cal) {
     if (n_nodes < 0 || n_cal < 0 || n_cal > GGML_SPEC_TREE_CAL_MAX || (n_cal > 0 && cal == nullptr)) {
         return false;
@@ -7012,11 +7040,13 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     mem->clear(data);
 }
 
-bool llama_memory_tree_fix(llama_memory_t mem, llama_seq_id seq_id, const llama_token * tok, const llama_pos * pos, int32_t n_tokens) {
-    if (!mem) {
+bool llama_memory_tree_fix(llama_memory_t mem, llama_seq_id seq_id, const llama_token * tok, const llama_pos * pos,
+        const int32_t * par, int32_t n_tokens) {
+    if (!mem || n_tokens <= 0 || !tok || !pos || !par) {
         return false;
     }
-    return mem->tree_fix(seq_id, std::vector<llama_token>(tok, tok + n_tokens), std::vector<llama_pos>(pos, pos + n_tokens));
+    return mem->tree_fix(seq_id, std::vector<llama_token>(tok, tok + n_tokens), std::vector<llama_pos>(pos, pos + n_tokens),
+            std::vector<int32_t>(par, par + n_tokens));
 }
 
 bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const bool * keep, int32_t n_tokens, llama_pos pos_last) {

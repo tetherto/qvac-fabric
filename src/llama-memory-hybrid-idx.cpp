@@ -243,11 +243,15 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
 
-bool llama_memory_hybrid_idx::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos) {
-    if (mem_idx && !mem_idx->tree_fix(seq_id, tok, pos)) {
+bool llama_memory_hybrid_idx::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+        const std::vector<int32_t> & par) {
+    if (!get_mem_recr()->tree_fix(seq_id, tok, pos, par)) {
         return false;
     }
-    return get_mem_attn()->tree_fix(seq_id, tok, pos);
+    if (mem_idx && !mem_idx->tree_fix(seq_id, tok, pos, par)) {
+        return false;
+    }
+    return get_mem_attn()->tree_fix(seq_id, tok, pos, par);
 }
 
 bool llama_memory_hybrid_idx::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {

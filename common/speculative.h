@@ -88,6 +88,10 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
 // the calibration of common_speculative_lattice_tree (slope, b_1, ..), for the tree built on the device (llama_set_spec_tree)
 const std::vector<float> & common_speculative_lattice_tree_cal();
 
+// the tokens the DFlash2 draft vocabulary checks look at (the narrower tier, --spec-draft-vocab auto), the last sampled
+// one included
+size_t common_speculative_draft_vocab_window();
+
 // common_speculative_process for the rows rows[i] of the target's last batch instead of rows 0 .. batch.size() - 1, e.g.
 // the accepted path of a tree verify
 bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & rows);

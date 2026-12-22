@@ -22,7 +22,8 @@ struct server_spec_n_auto {
     int32_t n_rows_max = 0;
 
     // step times per batch row count: last t_window samples, the first one dropped (graph setup)
-    // the estimate is their minimum, since other server work only makes a step slower
+    // the row-count estimate (t_meas) is their minimum, since other server work only makes a step slower; the estimate
+    // per (generating slots, k) below (t_meas_gk) is their mean, see there
     static constexpr int32_t t_window = 4;
     std::vector<double>  t_samples; // [n_rows_max + 1][t_window]
     std::vector<int32_t> n_timed;   // [n_rows_max + 1]

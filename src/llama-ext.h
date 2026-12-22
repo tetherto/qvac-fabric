@@ -176,6 +176,10 @@ LLAMA_API void    llama_tree_dev_next   (struct llama_context * ctx, bool value)
 LLAMA_API bool    llama_tree_dev_upload (struct llama_context * ctx, const int32_t * planes);
 LLAMA_API bool    llama_tree_last_get   (struct llama_context * ctx, int32_t * planes);
 
+// The cells of one sequence up to which a model with a k-pool indexer (qwen4exp QSA) may take its dense step
+// (indexer_top_k + kpool - 1), 0 for a model without one
+LLAMA_API int32_t llama_model_qsa_dense_cells(const struct llama_model * model);
+
 struct llama_spec_accept_seq {
     llama_seq_id seq_id;
     int32_t      root;   // target batch row of the token sampled before the tree
@@ -239,9 +243,11 @@ LLAMA_API bool llama_tree_verify_multi_seq(const struct llama_context * ctx);
 // last ubatch was not a tree of n_tokens)
 LLAMA_API bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const bool * keep, int32_t n_tokens, llama_pos pos_last);
 
-// After a tree verify of seq_id whose tree was on the device (llama_tree_dev_next): the tokens and positions of its
-// entries (n_tokens, in batch order), which replace the batch's placeholders. Call before llama_memory_tree_accept
-LLAMA_API bool llama_memory_tree_fix(llama_memory_t mem, llama_seq_id seq_id, const llama_token * tok, const llama_pos * pos, int32_t n_tokens);
+// After a tree verify of seq_id whose tree was on the device (llama_tree_dev_next): the tokens, positions and parents (the
+// parent's entry, -1 at the root) of its entries (n_tokens, in batch order), which replace the batch's placeholders. Call
+// before llama_memory_tree_accept
+LLAMA_API bool llama_memory_tree_fix(llama_memory_t mem, llama_seq_id seq_id, const llama_token * tok, const llama_pos * pos,
+        const int32_t * par, int32_t n_tokens);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);

@@ -548,7 +548,9 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
-bool llama_kv_cache::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos) {
+bool llama_kv_cache::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+        const std::vector<int32_t> & par) {
+    GGML_UNUSED(par); // the cells keep no parents: the mask of a tree comes from its ubatch
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;

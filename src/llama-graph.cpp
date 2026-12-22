@@ -3065,8 +3065,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         embd0 = ggml_get_rows(ctx0, tok_embd_tree, build_tree_plane(0));
     }
 
-    // token embeddings path (ubatch.token != nullptr)
-    inps[0] = build_tok(embd0, inp->tokens);
+    // token embeddings path (ubatch.token != nullptr); a LoRA of the table takes the device tree's tokens too
+    inps[0] = build_tok(embd0, ubatch.tree_dev ? build_tree_plane(0) : inp->tokens);
 
     // vector embeddings path (ubatch.embd != nullptr)
     inps[1] = embd1;

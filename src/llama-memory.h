@@ -145,11 +145,13 @@ struct llama_memory_i {
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
-    // a tree verify whose tree was on the device (llama_ubatch::tree_dev): the tokens and positions of the tree's entries
-    // of seq_id (in batch order), which replace the placeholders of the batch. Call before tree_accept
-    virtual bool tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos) {
-        GGML_UNUSED(seq_id); GGML_UNUSED(tok); GGML_UNUSED(pos);
-        return true;
+    // a tree verify whose tree was on the device (llama_ubatch::tree_dev): the tokens, positions and parents (the parent's
+    // entry, -1 at the root) of the tree's entries of seq_id (in batch order), which replace the placeholders of the batch.
+    // Call before tree_accept. A memory that does not override it cannot take such a tree
+    virtual bool tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+            const std::vector<int32_t> & par) {
+        GGML_UNUSED(seq_id); GGML_UNUSED(tok); GGML_UNUSED(pos); GGML_UNUSED(par);
+        return false;
     }
 
     // tree verify (see llama_batch_ext_set_tree_parent): after the last ubatch, a tree of seq_id, keep[i] tells whether its
