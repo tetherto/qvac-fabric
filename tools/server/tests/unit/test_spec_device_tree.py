@@ -88,3 +88,19 @@ def test_spec_device_tree_matches_host(tmp_path):
     assert m_dev["drafts"] >= 8
     assert m_dev["accepted_tokens"] >= 2 * m_dev["drafts"]
     assert tok_dev == tok_host
+
+
+@pytest.mark.heavy
+@pytest.mark.slow
+@pytest.mark.skipif(not TARGET or not DRAFT, reason="needs SPEC_TREE_DEV_TARGET and SPEC_TREE_DEV_DRAFT")
+def test_spec_device_tree_wider_than_selector(tmp_path):
+    # ggml_spec_tree grows at most the selector's top_k nodes (16 for the Qwen4 DFlash2 drafters): a larger LLAMA_TREE_DEV
+    # falls back to host trees
+    log_path = str(tmp_path / "wide.log")
+    tok_wide, _, n_wide = run("64", log_path)
+    tok_host, _, _ = run("0", str(tmp_path / "host.log"))
+
+    assert n_wide == 0
+    with open(log_path) as f:
+        assert "selector_top_k" in f.read()
+    assert tok_wide == tok_host

@@ -2371,8 +2371,8 @@ private:
             } else {
                 llama_set_tree_dev(ctx_tgt, 0);
                 if (req) {
-                    SRV_WRN("%s", "LLAMA_TREE_DEV: needs DFlash2 trees accepted on the device, no lookup chain and a GPU "
-                                  "with the tree ops; off\n");
+                    SRV_WRN("%s", "LLAMA_TREE_DEV: needs DFlash2 trees accepted on the device, no lookup chain, a GPU "
+                                  "with the tree ops and at most the drafter's selector_top_k nodes; off\n");
                 }
             }
         }

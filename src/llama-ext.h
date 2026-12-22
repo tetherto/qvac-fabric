@@ -200,7 +200,8 @@ LLAMA_API bool llama_spec_accept_set  (struct llama_context * ctx, const struct 
 
 // A draft context (DFlash2) whose deferred draft batches (llama_spec_accept_set) also build the tree of the target's next
 // verify on the device, n_nodes nodes from the block's lattice (ggml_spec_tree, cal: its calibration), into the target's
-// tree_dev (llama_set_tree_dev with the same n_nodes). n_nodes 0: off
+// tree_dev (llama_set_tree_dev with the same n_nodes). n_nodes 0: off. false (and no change) when n_nodes exceeds the
+// drafter's selector width (dflash.selector_top_k): the caller builds its trees on the host
 LLAMA_API bool llama_set_spec_tree    (struct llama_context * ctx, int32_t n_nodes, const float * cal, int32_t n_cal);
 LLAMA_API void llama_spec_accept_clear(struct llama_context * ctx);
 

@@ -6883,6 +6883,13 @@ bool llama_set_spec_tree(llama_context * ctx, int32_t n_nodes, const float * cal
     if (n_nodes < 0 || n_cal < 0 || n_cal > GGML_SPEC_TREE_CAL_MAX || (n_cal > 0 && cal == nullptr)) {
         return false;
     }
+    // ggml_spec_tree grows the tree from the selector's first-row candidates: at most top_k nodes
+    const int32_t top_k = (int32_t) ctx->get_model().hparams.dflash_selector_top_k;
+    if (n_nodes > top_k) {
+        LLAMA_LOG_WARN("%s: a device tree of %d nodes needs a DFlash2 drafter whose selector keeps at least as many "
+                       "candidates (selector_top_k = %d)\n", __func__, n_nodes, top_k);
+        return false;
+    }
     ctx->spec_tree_cfg.n_nodes = n_nodes;
     ctx->spec_tree_cfg.cal.assign(cal, cal + n_cal);
     return true;
