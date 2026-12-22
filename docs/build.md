@@ -713,6 +713,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DISABLE_SMALL_K_MATVEC` | Set: disable the small-K mat-vec on RADV GFX11 |
 | `GGML_VK_DISABLE_STREAM_K` | Set: disable stream-K scheduling |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` | Set: use VK_EXT_memory_priority where the device has it |
+| `GGML_VK_F32_WEIGHT_F16_B` | 0: a GEMM with an F32 weight reads its wide F32 activations directly; default: RADV RDNA3 rounds them to f16 with a copy first |
 | `GGML_VK_FA_BACK_SCALAR` | Set: force the scalar flash-attention path on devices with cooperative-matrix 2 |
 | `GGML_VK_FA_BC` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FA_BIAS_COOP` | Cooperative bias staging in flash attention; unset: coopmat1 on RADV GFX11, 1: every coopmat1 device, 0: off |

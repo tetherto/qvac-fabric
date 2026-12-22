@@ -10904,6 +10904,23 @@ static ggml_tensor ggml_vk_f32_columns(const ggml_tensor & b, int64_t columns) {
     return f32;
 }
 
+// GGML_VK_F32_WEIGHT_F16_B=0 keeps the wide F32 B of an F32 weight as F32
+static bool ggml_vk_f32_weight_f16_b_device(const vk_device & device) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_F32_WEIGHT_F16_B");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on && ggml_vk_is_radv_rdna3(device) && device->fp16 && device->coopmat_support && !device->coopmat2 &&
+           !device->coopmat_f32_support_16x16x16_f32acc;
+}
+
+// The F32 GEMM rounds both operands to f16 in the shader. Its tile loads read a B that left the cache far below the DRAM rate,
+// so a large B is rounded by the linear copy first: the same values, 2300 -> 946 us for the Qwen4 router at 8192 tokens.
+static bool ggml_vk_f32_weight_takes_f16_b(const vk_device & device, const ggml_tensor * w, const ggml_tensor * b) {
+    return w->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && w->ne[1] > wmma_tile_m && b->ne[2] * b->ne[3] == 1 &&
+           ggml_nbytes(b) >= f32_weight_f16_b_min_bytes && ggml_vk_f32_weight_f16_b_device(device);
+}
+
 static vk_dense_b_route ggml_vk_dense_b_route(ggml_backend_vk_context * ctx, const ggml_tensor * w, const ggml_tensor * b,
                                               const ggml_tensor * dst, ggml_type f16_type, bool x_non_contig, bool glu_pair) {
     if (ctx->gdn_f16b_forced && b->type == GGML_TYPE_F16) {
@@ -10915,9 +10932,13 @@ static vk_dense_b_route ggml_vk_dense_b_route(ggml_backend_vk_context * ctx, con
     const bool f16coopmat = ggml_vk_dense_f16coopmat_route(ctx->device, w->type, w->ne[1], b->ne[1], b->ne[0], glu_pair);
     const bool quantize = ggml_vk_can_quantize_y(ctx, b, dst, x_non_contig) && !f16coopmat;
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
-    const bool prefer_f16 = (ctx->device->coopmat_support || ctx->device->coopmat2) && ggml_is_quantized(w->type) && b->type == GGML_TYPE_F32;
+    const bool f32_weight = ggml_vk_f32_weight_takes_f16_b(ctx->device, w, b);
+    const bool prefer_f16 = f32_weight || ((ctx->device->coopmat_support || ctx->device->coopmat2) && ggml_is_quantized(w->type) && b->type == GGML_TYPE_F32);
     const auto type = w->type == GGML_TYPE_BF16 ? ggml_vk_bf16_b_type(ctx, w, b, ggml_prec_get_acc(dst)) :
         ggml_vk_mul_mat_b_type(ctx, w->type, b, f16_type, ggml_prec_get_acc(dst), false, quantize, prefer_f16);
+    if (f32_weight && type == GGML_TYPE_F16) {
+        ctx->f32_weight_f16_b_count.fetch_add(1, std::memory_order_relaxed);
+    }
     const auto * map = type == GGML_TYPE_Q8_1 && !glu_pair ? ggml_vk_dense_q8_0_wmma_map(ctx->device, w, b) : nullptr;
     return {map ? GGML_TYPE_F16 : type, map};
 }
@@ -33848,6 +33869,16 @@ static uint64_t ggml_backend_vk_dense_q8_0_wmma_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_wmma_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_f32_weight_f16_b_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->f32_weight_f16_b_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_f32_weight_f16_b_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_f32_weight_f16_b_device(((ggml_backend_vk_context *) backend->context)->device);
+}
+
 static uint64_t ggml_backend_vk_dense_n_chunk_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->dense_n_chunk_count.load(std::memory_order_relaxed);
@@ -34766,6 +34797,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_supported") == 0) {
         return (void *) ggml_backend_vk_dense_q8_0_wmma_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_f32_weight_f16_b_count") == 0) {
+        return (void *) ggml_backend_vk_f32_weight_f16_b_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_f32_weight_f16_b_supported") == 0) {
+        return (void *) ggml_backend_vk_f32_weight_f16_b_supported;
     }
     if (strcmp(name, "ggml_backend_vk_dense_n_chunk_wide_count") == 0) {
         return (void *) ggml_backend_vk_dense_n_chunk_wide_count;

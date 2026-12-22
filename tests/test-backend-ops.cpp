@@ -27572,6 +27572,33 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     }
 };
 
+// The wide F32 B of an F32 weight, rounded to f16 before the GEMM, against the same GEMM reading F32 as batch 0 of two
+struct test_mul_mat_f32_weight_f16_b : public test_mul_mat_dense_n_chunk_bit_exact {
+    static constexpr int64_t min_bytes = 16 * 1024 * 1024;
+    static constexpr int64_t tile_m = 128;
+
+    test_mul_mat_f32_weight_f16_b(int64_t m, int64_t n, int64_t k) : test_mul_mat_dense_n_chunk_bit_exact(m, n, k, GGML_TYPE_F32, true) {}
+
+    std::string vars() override { return VARS_TO_STR3(m, n, k) + ",f32_weight_f16_b=1"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_f32_weight_f16_b_supported");
+        return support == nullptr || !support(backend);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_f32_weight_f16_b_count", "ggml_backend_vk_f32_weight_f16_b_supported",
+                                    has_counter, supported);
+    }
+
+    // at most one chunk of these cases reaches the size
+    bool takes_f16_b() const { return m > tile_m && std::min<int64_t>(n, 2048) * k * (int64_t) sizeof(float) >= min_bytes; }
+
+    bool expect_fusion() override { return has_counter && supported && takes_f16_b(); }
+
+    int expected_fusion_delta() override { return has_counter && supported ? (takes_f16_b() ? 1 : 0) : -1; }
+};
+
 // BF16 values for test_mul_mat_bf16_f16: uniform, one value past the f16 range, all of them below f16's smallest subnormal,
 // one infinity, or all so small that the f16 scale exponent reaches its limit
 enum class bf16_f16_values { uniform, big, tiny, inf, below_scale };
@@ -30861,6 +30888,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, n, 2048, type_a, true));
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));
         }
+    }
+    // the f16 rounding of a wide F32 B starts at 16 MiB and needs more than one M tile
+    for (auto [m, n] : std::vector<std::pair<int64_t, int64_t>>{{256, 2048}, {256, 2047}, {257, 2048}, {128, 2048}}) {
+        test_cases.emplace_back(new test_mul_mat_f32_weight_f16_b(m, n, 2048));
     }
     // one M tile reads B once, so chunking would only add dispatches: the GDN gate projection and a single-tile GEMM stay whole
     for (auto [type_a, m, k] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{{GGML_TYPE_Q8_0, 48, 5120}, {GGML_TYPE_Q8_0, 128, 2048}, {GGML_TYPE_F32, 128, 2048}, {GGML_TYPE_Q8_0, 129, 2048}}) {
