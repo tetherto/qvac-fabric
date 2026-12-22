@@ -4536,6 +4536,9 @@ static int test_tree_verify_path() {
 // tree verify where llama_tree_verify_supported(): qwen4exp with rollback slots. There a tree decodes and its accepted path
 // is kept; on any other context a batch with tree parents fails to decode, without an abort, and the next decode works
 static int test_tree_verify_support() {
+    // without the deferred gated delta net commit qwen4exp rolls back by replay, which verifies chains only
+    scoped_env_var deferred("LLAMA_GDN_DEFERRED", "1");
+
     const size_t seed = 1234;
     init_normal_pool(seed, 0.1f);
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
