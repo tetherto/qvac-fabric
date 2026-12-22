@@ -777,23 +777,25 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_auto);
         }
 
-        // DFlash drafts run their embd graphs on a second stream of the GPU, see graph_stream. Only Metal so far: it is
-        // the backend the stream was measured and tested on
+        // DFlash drafts run their embd graphs on a second stream of the GPU, see graph_stream. Only Metal and integrated
+        // Vulkan GPUs so far: the stream was measured and tested on these
         if (model.arch == LLM_ARCH_DFLASH && !cparams.pipeline_parallel && !cparams.training && !moe_cache) {
             int  n_gpu = 0;
-            bool metal = false;
+            bool streams = false;
             for (ggml_backend_t backend : backend_ptrs) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend);
                 const auto type = ggml_backend_dev_type(dev);
                 if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                     n_gpu++;
-                    metal = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+                    const char * name = reg != nullptr ? ggml_backend_reg_name(reg) : "";
+                    streams = std::strcmp(name, "MTL") == 0 ||
+                              (std::strcmp(name, "Vulkan") == 0 && type == GGML_BACKEND_DEVICE_TYPE_IGPU);
                 }
             }
 
             const char * LLAMA_GRAPH_STREAM_DISABLE = getenv("LLAMA_GRAPH_STREAM_DISABLE");
-            embd_stream_enabled = n_gpu == 1 && metal && !(LLAMA_GRAPH_STREAM_DISABLE && atoi(LLAMA_GRAPH_STREAM_DISABLE) != 0);
+            embd_stream_enabled = n_gpu == 1 && streams && !(LLAMA_GRAPH_STREAM_DISABLE && atoi(LLAMA_GRAPH_STREAM_DISABLE) != 0);
         }
 
         sched_reserve();
@@ -2155,12 +2157,44 @@ bool llama_context::set_argmax_dev(bool value) {
         }
     }
     if (tok_embd_dev == nullptr) {
+        tok_embd_dev_copy(dev);
+    }
+    if (tok_embd_dev == nullptr) {
         LLAMA_LOG_WARN("%s: the token embeddings are not readable on the device: a draft context cannot take its anchors there\n", __func__);
     }
 
     // the graphs that compute the arg-max now also write it to the buffer: graph_params() differ, so none is reused
 
     return true;
+}
+
+void llama_context::tok_embd_dev_copy(ggml_backend_dev_t dev) {
+    const ggml_tensor * src = model.tok_embd;
+    // only in memory that the device shares with the host: on a discrete GPU the table is worth more than the host step
+    if (src == nullptr || src->buffer == nullptr || !ggml_backend_buffer_is_host(src->buffer) ||
+            ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_tok_embd_dev.reset(ggml_init(params));
+    ggml_tensor * copy = ggml_dup_tensor(ctx_tok_embd_dev.get(), src);
+    ggml_set_name(copy, "token_embd_dev");
+
+    buf_tok_embd_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tok_embd_dev.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf_tok_embd_dev) {
+        ctx_tok_embd_dev.reset();
+        return;
+    }
+    ggml_backend_tensor_set(copy, src->data, 0, ggml_nbytes(src));
+    tok_embd_dev = copy;
+
+    LLAMA_LOG_INFO("%s: %10s token embedding copy = %8.2f MiB\n", __func__,
+            ggml_backend_buffer_name(buf_tok_embd_dev.get()), ggml_backend_buffer_get_size(buf_tok_embd_dev.get())/1024.0/1024.0);
 }
 
 bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,

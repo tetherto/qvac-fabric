@@ -1,0 +1,165 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+
+// GGML_OP_SPEC_ACCEPT, see ggml_compute_forward_spec_accept: one workgroup a sequence, for the mask one a block of its columns
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform parameter {
+    int  mode;
+    int  k1;
+    int  nb;
+    int  mask_token;
+    uint n_seq;
+    uint n_sec;       // POS: sections of the positions
+    int  n_tree;
+    uint n_kv;        // MASK: columns and rows of one slice
+    uint n_mask_rows;
+    uint lists;       // MASK: 1 when the columns are the cells listed in Lists, a slice a sequence
+    uint list_stride;
+} p;
+
+layout(binding = 0, std430) readonly buffer Argmax { int argmax[]; };
+layout(binding = 1, std430) readonly buffer Tree   { ivec2 tree[]; };    // token, parent row
+layout(binding = 2, std430) readonly buffer Seqs   { ivec2 seqs[]; };    // root row, rows
+layout(binding = 3, std430) readonly buffer Pos    { int pos[]; };
+layout(binding = 3, std430) readonly buffer Cells  { uvec2 cells[]; };   // I64
+layout(binding = 3, std430) readonly buffer Mask   { uint16_t mask[]; }; // F16
+layout(binding = 4, std430) readonly buffer Inject { int inject[]; };
+layout(binding = 5, std430) readonly buffer Batch  { uvec2 batch[]; };   // I64
+layout(binding = 6, std430) readonly buffer Lists  { int lists[]; };
+layout(binding = 7, std430) writeonly buffer OutI32 { int out_i32[]; };
+layout(binding = 7, std430) writeonly buffer OutI64 { uvec2 out_i64[]; };
+layout(binding = 7, std430) writeonly buffer OutF16 { uint16_t out_f16[]; };
+
+// enum ggml_spec_accept_mode
+const int MODE_PATH   = 0;
+const int MODE_TOKENS = 1;
+const int MODE_POS    = 2;
+const int MODE_CELLS  = 3;
+const int MODE_MASK   = 4;
+const int MODE_RESULT = 5;
+
+const int  K1_MAX           = 64; // vk_spec_accept_max_path
+const uint F16_ZERO         = 0x0000u;
+const uint F16_MINUS_INF    = 0xfc00u;
+const uint SHIFTED_SECTIONS = 3; // the fourth section of the positions is not a position in the sequence
+
+int path[K1_MAX];
+int next_token;
+
+int find_child(const int row, const int first, const int end) {
+    for (int r = first; r < end; ++r) {
+        if (tree[r].y == row && tree[r].x == argmax[row]) {
+            return r;
+        }
+    }
+    return -1;
+}
+
+// fills path and next_token, returns the length of the path
+int walk_path(const uint s) {
+    const int root = clamp(seqs[s].x, 0, p.n_tree - 1);
+    const int end  = root + clamp(seqs[s].y, 1, p.n_tree - root);
+
+    int len = 1;
+    path[0] = root;
+    while (len < p.k1) {
+        const int child = find_child(path[len - 1], root + 1, end);
+        if (child < 0) {
+            break;
+        }
+        path[len++] = child;
+    }
+    next_token = argmax[path[len - 1]];
+    return len;
+}
+
+void write_path(const uint s, const int len) {
+    for (int k = 0; k < p.k1; ++k) {
+        out_i32[s * p.k1 + k] = path[min(k, len - 1)];
+    }
+}
+
+void write_tokens(const uint s) {
+    for (int i = 0; i < p.nb; ++i) {
+        out_i32[s * p.nb + i] = i == 0 ? next_token : p.mask_token;
+    }
+}
+
+void write_positions(const uint s, const int len) {
+    for (uint i = 0; i < p.n_sec * p.nb; ++i) {
+        const uint sec = i / p.nb;
+        const uint r   = (sec * p.n_seq + s) * p.nb + i % p.nb;
+        out_i32[r] = pos[r] + (sec < SHIFTED_SECTIONS ? len - p.k1 : 0);
+    }
+}
+
+void write_cells(const uint s, const int len) {
+    for (int i = 0; i < p.nb; ++i) {
+        const int j = len + i;
+        out_i64[s * p.nb + i] = j < p.k1 ? uvec2(inject[s * p.k1 + j], 0) : cells[s * p.nb + j - p.k1];
+    }
+}
+
+// the place of a cell in the sequence's list, its k1 inject cells and then its nb cells of the batch, or -1
+int find_cell(const uint s, const int cell) {
+    for (int q = 0; q < p.k1; ++q) {
+        if (inject[s * p.k1 + q] == cell) {
+            return q;
+        }
+    }
+    for (int q = 0; q < p.nb; ++q) {
+        if (batch[s * p.nb + q] == uvec2(cell, 0)) {
+            return p.k1 + q;
+        }
+    }
+    return -1;
+}
+
+void write_mask_column(const uint s, const uint col, const int len) {
+    // the rows of the sequence, of the last one also the rows past the batch
+    const uint slice = p.lists * s * p.n_mask_rows;
+    const uint first = p.lists != 0 ? 0 : s * p.nb;
+    const uint end   = p.lists != 0 || s + 1 < p.n_seq ? first + p.nb : p.n_mask_rows;
+
+    const int cell  = p.lists != 0 ? lists[s * p.list_stride + col] : int(col);
+    const int place = cell < 0 ? -1 : find_cell(s, cell);
+
+    for (uint row = first; row < end; ++row) {
+        const uint at = (slice + row) * p.n_kv + col;
+        const int  i  = int(row - first);
+        if (place < 0 || i >= p.nb) {
+            out_f16[at] = mask[at];
+        } else {
+            out_f16[at] = uint16_t(place <= len + i ? F16_ZERO : F16_MINUS_INF);
+        }
+    }
+}
+
+void main() {
+    const uint s   = gl_WorkGroupID.x;
+    const int  len = walk_path(s);
+
+    if (p.mode == MODE_MASK) {
+        const uint col = gl_WorkGroupID.y * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+        if (col < p.n_kv) {
+            write_mask_column(s, col, len);
+        }
+        return;
+    }
+    if (gl_LocalInvocationID.x != 0) {
+        return;
+    }
+    switch (p.mode) {
+        case MODE_PATH:   write_path(s, len);      break;
+        case MODE_TOKENS: write_tokens(s);         break;
+        case MODE_POS:    write_positions(s, len); break;
+        case MODE_CELLS:  write_cells(s, len);     break;
+        case MODE_RESULT:
+            out_i32[2 * s + 0] = len;
+            out_i32[2 * s + 1] = next_token;
+            break;
+    }
+}

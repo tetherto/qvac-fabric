@@ -1184,6 +1184,13 @@ struct vk_op_tdt_step_push_constants {
     uint32_t token_offset, dur_idx_offset, state_offset, dur_table_offset, dst_offset;
 };
 
+struct vk_op_spec_accept_push_constants {
+    int32_t  mode, k1, nb, mask_token;
+    uint32_t n_seq, n_sec;
+    int32_t  n_tree;
+    uint32_t n_kv, n_mask_rows, lists, list_stride;
+};
+
 struct vk_op_ssm_conv_back_sx_push_constants {
     uint32_t grad_nb0, grad_nb1, grad_nb2;
     uint32_t c_nb1;

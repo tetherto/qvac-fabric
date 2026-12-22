@@ -717,10 +717,13 @@ private:
     int32_t                 argmax_dev_rows = 0; // rows of the last batch it holds
 
     // the token embeddings as the device reads them, for the anchors a draft context takes from argmax_dev: the model's
-    // table itself, or a device buffer over the host memory of the table (no copy)
+    // table itself, a device buffer over the host memory of the table (no copy), or tok_embd_dev_copy()
     ggml_context_ptr        ctx_tok_embd_dev;
     ggml_backend_buffer_ptr buf_tok_embd_dev;
     ggml_tensor *           tok_embd_dev = nullptr;
+
+    // copies the model's table to an integrated GPU that cannot map it
+    void tok_embd_dev_copy(ggml_backend_dev_t dev);
 
     // device-side acceptance of ctx_other's last batch (llama_spec_accept_set), shape.n_seq == 0 when off
     llama_spec_accept_state spec_accept;

@@ -1923,10 +1923,10 @@ private:
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
 
-            // drafters that grow trees (DFlash2) accept on the device where the target's device can, see
-            // spec_draft_deferred(); LLAMA_SPEC_GPU_ACCEPT=0 accepts on the host
+            // a drafter that can draft behind the verify (DFlash2) accepts on the device where the target's device can,
+            // see spec_draft_deferred(); LLAMA_SPEC_GPU_ACCEPT=0 accepts on the host
             const char * gpu_accept = getenv("LLAMA_SPEC_GPU_ACCEPT");
-            if ((gpu_accept ? atoi(gpu_accept) != 0 : true) && common_speculative_drafts_trees(spec.get()) &&
+            if ((gpu_accept ? atoi(gpu_accept) != 0 : true) && common_speculative_can_defer(spec.get()) &&
                     llama_set_argmax_dev(ctx_tgt, true)) {
                 SRV_INF("%s", "the drafter accepts its trees on the device\n");
             }
@@ -5649,6 +5649,7 @@ private:
         }
 
         std::vector<common_speculative_deferred_seq> seqs;
+        std::vector<int32_t> slot_ids;
         int32_t n_rows = 0;
         for (const auto & slot : slots) {
             if (slot.spec_i_batch.empty()) {
@@ -5665,15 +5666,19 @@ private:
                 return count(6);
             }
             seqs.push_back({ slot.id, root, (int32_t) slot.spec_i_batch.size(), batch.view.tokens[root].pos[0] });
+            slot_ids.push_back(slot.id);
             n_rows += (int32_t) slot.spec_i_batch.size();
         }
         if (seqs.empty() || n_rows != n) {
             return count(4);
         }
 
-        // the drafter's depth, as the next step's draft sets it (n_draft_cap)
+        // the drafter's depth, as the next step's draft sets it (n_draft_cap): trees that the rate policy sizes are drafted
+        // at full depth
+        const bool    rated   = spec_tree_rates_tgt && spec_width.all_rated(slot_ids);
         const int32_t n_max   = common_speculative_n_max(spec.get());
-        const int32_t n_draft = params_base.speculative.draft.n_auto ? std::min(n_max, spec_tree_plan((int32_t) seqs.size()) + 1) : n_max;
+        const int32_t n_draft = params_base.speculative.draft.n_auto && !rated ?
+                std::min(n_max, spec_tree_plan((int32_t) seqs.size()) + 1) : n_max;
 
         return count(common_speculative_draft_deferred(spec.get(), seqs, tree, n_draft) ? 0 : 5);
     }

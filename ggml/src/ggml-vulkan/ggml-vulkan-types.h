@@ -427,6 +427,10 @@ static constexpr uint32_t dense_q8_0_few_cols_max_split_k = 8;
 static constexpr uint32_t dense_q8_0_few_cols_max_tiles = 3;
 // The decode hc_up mat-vec fused with DSV4_HC_PRE covers the single column where the unfused Q8_0 k=256 node is the f32 mat-vec.
 static constexpr uint32_t hc_up_pre_vec_tokens = 1;
+// spec_accept.comp: storage buffers, workgroup size and the longest path (K1_MAX)
+static constexpr uint32_t vk_spec_accept_buffers = 8;
+static constexpr uint32_t vk_spec_accept_wg_size = 64;
+static constexpr int32_t vk_spec_accept_max_path = 64;
 static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
 static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
 // RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Smaller weights than
@@ -1402,6 +1406,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lstm_cell_f32;
     vk_pipeline pipeline_lstm_cell_masked_f32;
     vk_pipeline pipeline_tdt_step_i32;
+    vk_pipeline pipeline_spec_accept;
     // CONCAT(state, x^T) + SSM_CONV + SILU without the transposed concat: the conv reads x and the state
     // directly, and the concat node only writes the tail columns its other readers (state copies) use
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;

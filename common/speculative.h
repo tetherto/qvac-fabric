@@ -97,6 +97,10 @@ struct common_speculative_deferred_seq {
     llama_pos    pos;    // the root's position
 };
 
+// true if spec has one model drafter and it can draft behind the verify (common_speculative_draft_deferred): DFlash2, also
+// next to lookup drafters
+bool common_speculative_can_defer(const common_speculative * spec);
+
 // greedy trees in the target batch just submitted (tree: token and parent row of each target batch row, -1 at a root):
 // the drafter injects each accepted path and drafts the next block (n_draft tokens) from the target's arg-max on the
 // device, queued behind the target batch with no host step between them (llama_spec_accept_set). The next

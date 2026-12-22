@@ -7204,6 +7204,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_lstm_cell_f32, "lstm_cell_f32", lstm_cell_f32_len, lstm_cell_f32_data, "main", 3, sizeof(vk_op_lstm_cell_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_lstm_cell_masked_f32, "lstm_cell_masked_f32", lstm_cell_masked_f32_len, lstm_cell_masked_f32_data, "main", 4, sizeof(vk_op_lstm_cell_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_tdt_step_i32, "tdt_step_i32", tdt_step_i32_len, tdt_step_i32_data, "main", 5, sizeof(vk_op_tdt_step_push_constants), {1, 1, 1}, {}, 1);
+    if (device->properties.limits.maxPerStageDescriptorStorageBuffers >= vk_spec_accept_buffers) {
+        ggml_vk_create_pipeline(device, device->pipeline_spec_accept, "spec_accept", spec_accept_len, spec_accept_data, "main", vk_spec_accept_buffers, sizeof(vk_op_spec_accept_push_constants), {1, 1, 1}, {}, 1);
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -20921,6 +20924,30 @@ static void ggml_vk_lstm_cell(ggml_backend_vk_context * ctx, vk_context& subctx,
     });
 }
 
+static void ggml_vk_spec_accept(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
+    const ggml_tensor * tree = dst->src[1], * seqs = dst->src[2], * a = dst->src[3], * lists = dst->src[6];
+    const int32_t  mode  = ggml_get_op_params_i32(dst, 0);
+    const int32_t  nb    = ggml_get_op_params_i32(dst, 2);
+    const uint32_t n_seq = uint32_t(seqs->ne[1]);
+    const bool     mask  = mode == GGML_SPEC_ACCEPT_MASK;
+
+    const vk_op_spec_accept_push_constants pc = {
+        mode, ggml_get_op_params_i32(dst, 1), nb, ggml_get_op_params_i32(dst, 3),
+        n_seq, mode == GGML_SPEC_ACCEPT_POS ? uint32_t(ggml_nelements(a) / (int64_t(nb) * n_seq)) : 0u,
+        int32_t(tree->ne[1]),
+        mask ? uint32_t(a->ne[0]) : 0u, mask ? uint32_t(a->ne[1]) : 0u,
+        uint32_t(mask && lists), mask && lists ? uint32_t(lists->nb[1] / sizeof(int32_t)) : 0u,
+    };
+    // the shader does not read the sources a mode has no use for
+    const vk_subbuffer out = ggml_vk_tensor_subbuffer(ctx, dst);
+    const auto src = [&](int i) { return dst->src[i] ? ggml_vk_tensor_subbuffer(ctx, dst->src[i]) : out; };
+
+    vk_pipeline & pipeline = ctx->device->pipeline_spec_accept;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src(0), src(1), src(2), src(3), src(4), src(5), src(6), out }, pc,
+                              { n_seq, mask ? CEIL_DIV(pc.n_kv, vk_spec_accept_wg_size) : 1u, 1 });
+}
+
 static void ggml_vk_tdt_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * token     = dst->src[0];
     const ggml_tensor * dur_idx   = dst->src[1];
@@ -24092,6 +24119,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     case GGML_OP_TDT_STEP:
         ggml_vk_tdt_step(ctx, compute_ctx, node);
+
+        break;
+    case GGML_OP_SPEC_ACCEPT:
+        ggml_vk_spec_accept(ctx, compute_ctx, node);
 
         break;
 
@@ -33730,6 +33761,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op->src[3]) &&
                    ggml_is_contiguous(op);
+        case GGML_OP_SPEC_ACCEPT:
+            return device->pipeline_spec_accept && ggml_get_op_params_i32(op, 1) <= vk_spec_accept_max_path &&
+                   ggml_vk_op_views_aligned(device, op) && (!op->src[6] || op->src[6]->nb[0] == sizeof(int32_t));
         case GGML_OP_SSM_CONV_BACK_SX:
         case GGML_OP_SSM_CONV_BACK_C:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
