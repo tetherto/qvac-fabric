@@ -1315,8 +1315,10 @@ void process_shaders() {
             li_dict.insert({{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}});
         }
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
+        // the same tile precision as the dense op, so the row list reads give the same scores
+        li_dict.insert({"ROWS", "1"});
+        string_to_spv("lightning_indexer_rows_f32", "lightning_indexer.comp", li_dict, fp16);
     }
-    string_to_spv("lightning_indexer_rows_f32", "lightning_indexer.comp", {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}, {"ROWS", "1"}});
     string_to_spv("lightning_indexer_rows_fast", "lightning_indexer_rows_fast.comp", {});
     string_to_spv("lightning_indexer", "lightning_indexer_cm1.comp", {}, true, true);
 
