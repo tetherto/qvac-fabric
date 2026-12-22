@@ -3203,9 +3203,9 @@ static bool ggml_vk_dense_q8_0_wmma_columns_ok(uint64_t m, uint64_t n) {
     return n >= dense_f16coopmat_min_n || (n >= dense_q8_0_wmma_min_n && m >= dense_q8_0_wmma_narrow_min_m);
 }
 
-// Strix Halo runs dense Q8_0 GEMMs of up to 48 columns on a 16-row tile whose waves each sum one part of K. The parts and their
-// order are those of the dense tile, so are the bits (Qwen4 at 28 columns, 8192 x 256: 33 -> 18 us, 12288 x 2048: 189 -> 149 us).
-// GGML_VK_Q8_0_WMMA_FEW_COLS=0 keeps them on the dense tile.
+// Strix Halo runs Q8_0 GEMMs of up to 48 columns on 16-row tiles whose waves each sum one part of K. The parts and their order are
+// those of the tile it replaces, the dense f16 one or the int8 MMQ one, so are the bits (Qwen4 8192 x 256 at 28 columns, f16:
+// 33 -> 18 us, at 16 columns, int8: 32 -> 17 us). GGML_VK_Q8_0_WMMA_FEW_COLS=0 keeps them on the old tiles.
 static constexpr uint32_t dense_q8_0_few_cols_tile = 16;
 static constexpr uint32_t dense_q8_0_few_cols_max_n = dense_q8_0_few_cols_tile * dense_q8_0_few_cols_max_tiles;
 static constexpr size_t dense_q8_0_few_cols_shared_bytes =
@@ -4743,6 +4743,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         const std::string name = "matmul_q8_0_f16_wmma_few_cols_k" + std::to_string(split_k) + "_t" + std::to_string(tiles);
                         ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_few_cols[split_k - 1][tiles - 1], name.c_str(),
                                                 matmul_q8_0_f16_wmma_few_cols_cm1_len, matmul_q8_0_f16_wmma_few_cols_cm1_data, "main", 3,
+                                                sizeof(vk_dense_q8_0_few_cols_push_constants), {dense_q8_0_few_cols_tile, 1, 1},
+                                                {split_k * wmma_subgroup_size, tiles}, 1, false, true, wmma_subgroup_size);
+                        const std::string int8_name = "matmul_q8_0_q8_1_few_cols_k" + std::to_string(split_k) + "_t" + std::to_string(tiles);
+                        ggml_vk_create_pipeline(device, device->pipeline_q8_0_q8_1_few_cols[split_k - 1][tiles - 1], int8_name.c_str(),
+                                                matmul_q8_0_q8_1_few_cols_cm1_len, matmul_q8_0_q8_1_few_cols_cm1_data, "main", 3,
                                                 sizeof(vk_dense_q8_0_few_cols_push_constants), {dense_q8_0_few_cols_tile, 1, 1},
                                                 {split_k * wmma_subgroup_size, tiles}, 1, false, true, wmma_subgroup_size);
                     }
@@ -11057,6 +11062,34 @@ static vk_hc_pre_epilogue ggml_vk_match_hc_pre(const ggml_backend_vk_context * c
 static bool ggml_vk_dense_q8_0_tiles(ggml_backend_vk_context * ctx, vk_context & subctx,
                                      const ggml_tensor * weight, vk_subbuffer & x);
 
+// A single dense Q8_0 GEMM of at most 48 columns whose tensors the few-column tiles can bind.
+static bool ggml_vk_q8_0_few_cols_plain(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && src1->ne[1] <= dense_q8_0_few_cols_max_n &&
+           ggml_vk_dense_q8_0_few_cols_device(ctx->device) && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && get_misalign_bytes(ctx, src0) == 0 &&
+           get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0;
+}
+
+// Whether the int8 few-column tile runs this GEMM in place of the int8 MMQ tiles, whose bits it gives.
+static bool ggml_vk_mmq_q8_0_few_cols(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static constexpr int64_t min_n = 9, k_multiple = 64;
+    return ggml_vk_q8_0_few_cols_plain(ctx, src0, src1, dst) && src1->ne[1] >= min_n && src0->ne[0] % k_multiple == 0;
+}
+
+// y: the quantized activations, split_k: the parts the int8 MMQ tile would sum K in
+static void ggml_vk_mmq_q8_0_few_cols_dispatch(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                               const ggml_tensor * dst, const vk_subbuffer & y, uint32_t split_k) {
+    const uint32_t m = src0->ne[1], n = src1->ne[1], k = src0->ne[0];
+    GGML_ASSERT(split_k <= dense_q8_0_few_cols_max_split_k);
+    vk_pipeline pipeline = ctx->device->pipeline_q8_0_q8_1_few_cols[split_k - 1][CEIL_DIV(n, dense_q8_0_few_cols_tile) - 1];
+    ctx->dense_q8_0_few_cols_count.fetch_add(1, std::memory_order_relaxed);
+
+    const vk_dense_q8_0_few_cols_push_constants pc = { m, n, k, k, uint32_t(dst->nb[1] / sizeof(float)) };
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, src0), y, ggml_vk_tensor_subbuffer(ctx, dst) },
+                              pc, { m, 1, 1 });
+}
+
 static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k,
                                   const ggml_cgraph * graph = nullptr, int node_idx = 0,
                                   vk_buffer src0_override = nullptr, vk_buffer src1_override = nullptr, vk_buffer dst_override = nullptr,
@@ -11493,6 +11526,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             a_type, b_type, d_type, tile_m, tile_n,
             d_X, x_buf_offset, d_Y, y_buf_offset, d_D, d_buf_offset, exp_slots
         );
+    } else if (quantize_y && !use_stream_k && !src0_override && !src1_override && !dst_override && !qx_needs_dequant &&
+               ggml_vk_mmq_q8_0_few_cols(ctx, src0, src1, dst)) {
+        ggml_vk_mmq_q8_0_few_cols_dispatch(ctx, subctx, src0, src1, dst, { d_Y, y_buf_offset, y_range }, split_k);
     } else if (hc_pre.out && !ggml_vk_subbuffers_overlap({ d_Y, y_buf_offset, y_range }, ggml_vk_tensor_range(ctx, hc_pre.out))) {
         ggml_vk_dispatch_hc_pre(ctx, subctx, hc_pre, { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
                                 ne01, ne11, ne10, padded_n, exp_slots);
@@ -14347,14 +14383,8 @@ static void ggml_vk_float_mmv_passes(ggml_backend_vk_context * ctx, vk_context &
 // Whether the few-column tile runs this product in place of the dense Q8_0 tile. Batches stay on the dense tile. An HC_PRE after the
 // product runs on its own: the dense tile with its HC_PRE epilogue is slower than both.
 static bool ggml_vk_dense_q8_0_few_cols(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || src1->ne[1] > dense_q8_0_few_cols_max_n ||
-        !ggml_vk_dense_q8_0_few_cols_device(ctx->device) || ctx->num_additional_fused_ops != 0 || ctx->fused_glu_q8_1 == src1) {
-        return false;
-    }
-    const bool plain = ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
-                       ggml_is_contiguous(dst) && get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 &&
-                       get_misalign_bytes(ctx, dst) == 0;
-    return plain && ggml_vk_dense_b_route(ctx, src0, src1, dst, GGML_TYPE_F16, false, false).wmma_map != nullptr;
+    return ggml_vk_q8_0_few_cols_plain(ctx, src0, src1, dst) && ctx->num_additional_fused_ops == 0 && ctx->fused_glu_q8_1 != src1 &&
+           ggml_vk_dense_b_route(ctx, src0, src1, dst, GGML_TYPE_F16, false, false).wmma_map != nullptr;
 }
 
 static void ggml_vk_mul_mat_few_cols(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1,

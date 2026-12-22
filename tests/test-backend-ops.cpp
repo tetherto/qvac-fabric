@@ -27801,7 +27801,7 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     }
 };
 
-// A dense Q8_0 GEMM of up to 48 columns on the few-column tile, against the dense tile, which runs it as batch 0 of two: bit for bit
+// A Q8_0 GEMM of up to 48 columns on a few-column tile, against the tile it replaces, which runs it as batch 0 of two: bit for bit
 struct test_mul_mat_dense_q8_0_few_cols : public test_mul_mat_dense_n_chunk_bit_exact {
     static constexpr int64_t max_n = 48;
     bool mat_vec_takes = false;
@@ -31160,6 +31160,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {1024, 2048}, {512, 2048}, {385, 2304}}) {
         for (int64_t n : {32, 41, 48}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
+        }
+    }
+    // the int8 tile: up to 16 columns from 4096 rows (the mat-vec takes fewer rows), up to 31 columns below 2048 rows
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{12288, 2048}, {8192, 2048}, {8192, 256}, {4100, 2304}}) {
+        for (int64_t n : {9, 12, 16}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
+        }
+    }
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {1024, 2048}, {512, 2048}, {64, 2048}, {385, 2304}}) {
+        for (int64_t n : {17, 24, 31}) {
             test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
         }
     }

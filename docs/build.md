@@ -825,7 +825,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_PIPELINE_STATS` | Name filter: print compiler statistics for matching pipelines |
 | `GGML_VK_PREFER_HOST_MEMORY` | 0: allocate buffers in device memory; any other value: prefer host memory; unset: on for RADV gfx1151, where it avoids "Not enough memory for command submission" on large contexts, off elsewhere. Before this change any value, including 0, turned it on |
 | `GGML_VK_Q8_0_WMMA` | 0: keep dense Q8_0 GEMMs on int8 MMQ; default on |
-| `GGML_VK_Q8_0_WMMA_FEW_COLS` | 0: keep dense Q8_0 GEMMs of up to 48 columns on the dense tile on Strix Halo; same bits; default on |
+| `GGML_VK_Q8_0_WMMA_FEW_COLS` | 0: keep Q8_0 GEMMs of up to 48 columns on the dense and int8 tiles on Strix Halo; same bits; default on |
 | `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
 | `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
 | `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
