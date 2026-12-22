@@ -5072,12 +5072,16 @@ private:
         const bool pp_ok = !pp_gen || pp_gap_us <= 0 || ggml_time_us() - pp_end_us >= pp_gap_us;
         const int32_t n_batch_gen = batch.size();
 
+        // multimodal chunks that process_mtmd_chunk() decoded on their own in this step while slots generate: they
+        // count as prompt tokens for the cap and the gap, though they are not in the batch
+        int32_t n_pp_mtmd = 0;
+
         // next, batch any pending prompts without exceeding n_batch
         if (pp_ok && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch_pp) {
+                if (!add_ok || batch.size() + n_pp_mtmd >= n_batch_pp) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -5497,6 +5501,12 @@ private:
                             break;
                         }
 
+                        // while slots generate and --pp-chunk-gen is set, decode at most one chunk per step (a chunk
+                        // is not split), and none once the step has its prompt tokens
+                        if (pp_gen && pp_chunk > 0 && (n_pp_mtmd > 0 || batch.size() >= n_batch_pp)) {
+                            break;
+                        }
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
@@ -5517,6 +5527,9 @@ private:
                         }
 
                         metrics_queue_prompt(n_tokens_out);
+                        if (pp_gen) {
+                            n_pp_mtmd += (int32_t) n_tokens_out;
+                        }
                         slot.stats.n_prompt_processed += n_tokens_out;
                         slot.stats.update_prompt_last();
 
@@ -5537,7 +5550,8 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     // the cap only splits what may be split anywhere
-                    const int32_t n_batch_lim = slot.can_split() && n_decision_first < 0 ? n_batch_pp : n_batch;
+                    // (minus the multimodal tokens this step already decoded)
+                    const int32_t n_batch_lim = slot.can_split() && n_decision_first < 0 ? n_batch_pp - n_pp_mtmd : n_batch;
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_lim) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
@@ -5678,7 +5692,7 @@ private:
                 }
             });
         }
-        pp_prev = batch.size() > n_batch_gen;
+        pp_prev = batch.size() > n_batch_gen || n_pp_mtmd > 0;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
