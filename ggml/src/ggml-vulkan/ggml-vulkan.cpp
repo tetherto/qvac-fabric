@@ -6627,6 +6627,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // one workgroup per row: a vocabulary-wide row needs more threads than a subgroup to keep its loads in flight
         const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
         ggml_vk_create_pipeline(device, device->pipeline_argmax_wide_f32, "argmax_wide_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { BLOCK_SIZE }, 1);
+        for (uint32_t merge : { 0u, 1u }) {
+            ggml_vk_create_pipeline(device, device->pipeline_argmax_split_f32[merge], merge ? "argmax_merge_f32" : "argmax_chunk_f32",
+                                    argmax_split_f32_len, argmax_split_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { BLOCK_SIZE, merge }, 1);
+        }
+        device->argmax_split_chunk = BLOCK_SIZE * 8; // CHUNK in argmax.comp
     }
     ggml_vk_create_pipeline(device, device->pipeline_farthest_point_sample_f32, "farthest_point_sample_f32",
         farthest_point_sample_f32_len, farthest_point_sample_f32_data, "main", 2,
@@ -22422,8 +22427,42 @@ void ggml_vk_cross_entropy_loss_back(ggml_backend_vk_context * ctx, vk_context& 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { grad_buf, logits_buf, labels_buf, dst_buf }, pc, ggml_vk_nrows_elements(nrows));
 }
 
+// A few long rows leave most of the GPU idle with one workgroup per row: spread each row over chunks, then merge them.
+static bool ggml_vk_argmax_splits_rows(const vk_device & device, const ggml_tensor * src0) {
+    const int64_t n_chunks = CEIL_DIV(src0->ne[0], int64_t(device->argmax_split_chunk));
+    return n_chunks >= 4 && n_chunks <= int64_t(device->argmax_split_chunk / 8) && ggml_nrows(src0) < int64_t(device->shader_core_count);
+}
+
+static void ggml_vk_argmax_split(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, ggml_tensor * dst,
+                                 const vk_op_push_constants & pc) {
+    auto & pipes = ctx->device->pipeline_argmax_split_f32;
+    const uint32_t n_chunks = CEIL_DIV(pc.KX, ctx->device->argmax_split_chunk), n_rows = uint32_t(ggml_nrows(src0));
+    const size_t parts_size = size_t(n_chunks) * n_rows * 2 * sizeof(uint32_t);
+    for (auto & pipe : pipes) {
+        ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+    }
+    if (ctx->prealloc_size_split_k < parts_size) {
+        ctx->prealloc_size_split_k = parts_size;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    if (ctx->prealloc_split_k_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    const vk_subbuffer src = ggml_vk_tensor_subbuffer(ctx, src0), out = ggml_vk_tensor_subbuffer(ctx, dst);
+    const vk_subbuffer parts { ctx->prealloc_split_k, 0, parts_size };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipes[0], { src, out, parts }, pc, { n_chunks, n_rows, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipes[1], { src, out, parts }, pc, { 1, n_rows, 1 });
+    ctx->prealloc_split_k_need_sync = true;
+}
+
 void ggml_vk_argmax(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX, { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], 0.0f, 0.0f, 0.0f, 0.0f });
+    const vk_op_push_constants pc { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], 0.0f, 0.0f, 0.0f, 0.0f };
+    if (ggml_vk_argmax_splits_rows(ctx->device, src0)) {
+        ggml_vk_argmax_split(ctx, subctx, src0, dst, pc);
+        return;
+    }
+    ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX, vk_op_push_constants(pc));
 }
 
 void ggml_vk_count_equal(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

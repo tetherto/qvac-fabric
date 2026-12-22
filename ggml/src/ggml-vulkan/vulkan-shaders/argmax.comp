@@ -12,8 +12,16 @@ layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 
-// below the key of every value that is not NaN
+#if ARGMAX_SPLIT
+// 0: a workgroup scans one chunk of a row, 1: a workgroup merges the chunks of a row
+layout (constant_id = 1) const uint MERGE = 0;
+layout (binding = 2) buffer Parts {uvec2 parts[];}; // {key, column} of each chunk
+const uint CHUNK = BLOCK_SIZE * 8;
+#endif
+
+// below the key of every value that is not NaN, and above it
 const uint KEY_NONE = 0;
+const uint KEY_NAN = 0xFFFFFFFFu;
 
 shared uint tmpkey[BLOCK_SIZE];
 shared uint tmp[BLOCK_SIZE];
@@ -47,12 +55,12 @@ uint argmax_in_order(const uint row) {
     return acol;
 }
 
-// the last maximum of this thread's stride of the row; returns whether the stride holds a NaN
-bool scan_stride(const uint row, const uint col, out uint kmax, out uint acol) {
+// the last maximum of this thread's stride of the columns [col, end) of the row; returns whether the stride holds a NaN
+bool scan_stride(const uint row, const uint col, const uint end, out uint kmax, out uint acol) {
     kmax = KEY_NONE;
     acol = 0;
     bool has_nan = false;
-    for (uint i = col; i < p.KX; i += BLOCK_SIZE) {
+    for (uint i = col; i < end; i += BLOCK_SIZE) {
         const uint bits = floatBitsToUint(float(data_a[row*p.KX + i]));
         if (is_nan_bits(bits)) {
             has_nan = true;
@@ -78,6 +86,40 @@ void reduce_strides(const uint col) {
     }
 }
 
+#if ARGMAX_SPLIT
+void scan_chunk(const uint row, const uint chunk, const uint col) {
+    uint kmax;
+    uint acol;
+    const uint begin = chunk * CHUNK;
+    tmpkey[col] = scan_stride(row, begin + col, min(begin + CHUNK, p.KX), kmax, acol) ? KEY_NAN : kmax;
+    tmp[col] = acol;
+    barrier();
+    reduce_strides(col);
+    if (col == 0) {
+        parts[row * ((p.KX + CHUNK - 1) / CHUNK) + chunk] = uvec2(tmpkey[0], tmp[0]);
+    }
+}
+
+void merge_chunks(const uint row, const uint col) {
+    const uint n_chunks = (p.KX + CHUNK - 1) / CHUNK;
+    const uvec2 part = col < n_chunks ? parts[row * n_chunks + col] : uvec2(KEY_NONE, 0);
+    tmpkey[col] = part.x;
+    tmp[col] = part.y;
+    barrier();
+    reduce_strides(col);
+    if (col == 0) {
+        data_d[row] = D_TYPE(tmpkey[0] == KEY_NAN ? argmax_in_order(row) : tmp[0]);
+    }
+}
+
+void main() {
+    if (MERGE == 0) {
+        scan_chunk(gl_WorkGroupID.y, gl_WorkGroupID.x, gl_LocalInvocationID.x);
+    } else {
+        merge_chunks(gl_WorkGroupID.y, gl_LocalInvocationID.x);
+    }
+}
+#else
 // the index of the last maximum of the row, as the CPU backend returns it
 void main() {
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
@@ -94,7 +136,7 @@ void main() {
 
     uint kmax;
     uint acol;
-    if (scan_stride(row, col, kmax, acol)) {
+    if (scan_stride(row, col, p.KX, kmax, acol)) {
         atomicOr(row_has_nan, 1);
     }
     tmpkey[col] = kmax;
@@ -107,3 +149,4 @@ void main() {
         data_d[row] = D_TYPE(row_has_nan != 0 ? argmax_in_order(row) : tmp[0]);
     }
 }
+#endif
