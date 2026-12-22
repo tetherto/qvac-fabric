@@ -7,6 +7,7 @@
 #include "llama-context.h"
 #include "llama-model.h"
 #include "llama-ext.h"
+#include "../src/models/models.h"
 #include "spec-draft-rate.h"
 #include "speculative.h"
 
@@ -559,6 +560,19 @@ static bool check_shortlist_falls_back() {
     set_env_var("LLAMA_DFLASH2_SHORTLIST", "32");
     const bool ok = run_on_dflash2_context(case_type::valid_selector, reserves_without_shortlist);
     set_env_var("LLAMA_DFLASH2_SHORTLIST", nullptr);
+    return ok;
+}
+
+// the shortlist finds the head's mat-mul bare and under a positive logit scale, not under a transform that changes the order
+static bool check_shortlist_head() {
+    const ggml_init_params params = { 16*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * mul  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, N_VOCAB), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, N_BLOCK));
+    ggml_tensor * capped = ggml_scale(ctx, ggml_tanh(ctx, mul), 2.0f);
+    const auto head = llama_model_dflash::dflash2_head_mul_mat;
+    const bool ok = head(mul, 0.0f) == mul && head(ggml_scale(ctx, mul, 0.5f), 0.5f) == mul &&
+                    head(ggml_scale(ctx, mul, -0.5f), -0.5f) == nullptr && head(capped, 2.0f) == nullptr;
+    ggml_free(ctx);
     return ok;
 }
 
@@ -1515,6 +1529,10 @@ int main(int argc, char ** argv) {
     }
     if (!check_shortlist_falls_back()) {
         fprintf(stderr, "FAIL: DFlash2 shortlist switch set for a drafter that does not fit the kernel: the graph used the shortlist\n");
+        ++failures;
+    }
+    if (!check_shortlist_head()) {
+        fprintf(stderr, "FAIL: DFlash2 shortlist: the head's mat-mul was not found under a logit scale, or was taken under another transform\n");
         ++failures;
     }
     if (!check_quantized_head_draft_vocab()) {

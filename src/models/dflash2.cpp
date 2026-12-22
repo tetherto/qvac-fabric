@@ -118,6 +118,11 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     return result;
 }
 
+ggml_tensor * llama_model_dflash::dflash2_head_mul_mat(ggml_tensor * logits, float logit_scale) {
+    ggml_tensor * head = logits->op == GGML_OP_SCALE && logit_scale > 0.0f ? logits->src[0] : logits;
+    return head->op == GGML_OP_MUL_MAT ? head : nullptr;
+}
+
 // the shortlist route mirrors what the Vulkan draft-head kernel accepts
 static constexpr int64_t SHORTLIST_SIZE             = 32;
 static constexpr int64_t SHORTLIST_N_EMBD           = 2048;
@@ -152,12 +157,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t row_used   = top_k + top_k * top_k;
 
     // Only the selector consumes the head when no logits were requested.
-    // Accept the shared head and its identity prefix. Mapped vocabularies,
-    // adapters, transformed logits and nonstandard layouts take the full path.
+    // Accept the shared head and its identity prefix, also under a logit scale.
+    // Mapped vocabularies, adapters, other transforms and nonstandard layouts
+    // take the full path.
     ggml_tensor * shortlist = nullptr;
+    ggml_tensor * head      = llama_model_dflash::dflash2_head_mul_mat(logits, hparams.f_logit_scale);
     const auto is_shared_head = [&]() {
         const llama_model * target = llama_get_model(g.cparams.ctx_other);
-        const ggml_tensor * weight = logits->src[0];
+        const ggml_tensor * weight = head->src[0];
         if (!target->output || target->has_backend_layout(target->output) || !g.loras->empty()) {
             return false;
         }
@@ -165,13 +172,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                (weight->op == GGML_OP_VIEW && weight->view_src == target->output && weight->view_offs == 0);
     };
     const auto shortlist_fits = [&]() {
-        return g.n_outputs == 0 && !draft_ids && !model.output && !model.d2t && g.cparams.ctx_other &&
+        return head && g.n_outputs == 0 && !draft_ids && !model.output && !model.d2t && g.cparams.ctx_other &&
                n_blocks <= SHORTLIST_MAX_BLOCKS && tokens_per_block == SHORTLIST_TOKENS_PER_BLOCK &&
                n_embd == SHORTLIST_N_EMBD && top_k <= SHORTLIST_SIZE &&
                logits->ne[0] >= SHORTLIST_MIN_ROWS && logits->ne[0] <= SHORTLIST_MAX_ROWS &&
-               logits->ne[0] % SHORTLIST_ROW_MULTIPLE == 0 && logits->op == GGML_OP_MUL_MAT && is_shared_head() &&
-               logits->src[0]->type == GGML_TYPE_Q6_K && ggml_is_contiguous(logits->src[0]) &&
-               ggml_is_contiguous(logits->src[1]);
+               logits->ne[0] % SHORTLIST_ROW_MULTIPLE == 0 && is_shared_head() &&
+               head->src[0]->type == GGML_TYPE_Q6_K && ggml_is_contiguous(head->src[0]) &&
+               ggml_is_contiguous(head->src[1]);
     };
     const char * option = std::getenv("LLAMA_DFLASH2_SHORTLIST");
     const bool shortlist_requested = option && std::strcmp(option, std::to_string(SHORTLIST_SIZE).c_str()) == 0;
@@ -186,12 +193,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     if (shortlist_requested && shortlist_fits()) {
         // Rerank the selected rows in float using the original head, including
         // the same hidden states as the first pass. Target verification is unchanged.
-        ggml_mul_mat_set_hint(logits, GGML_HINT_DRAFT_SHORTLIST);
-        shortlist = ggml_top_k(ctx0, logits, SHORTLIST_SIZE);
-        ggml_tensor * rows = ggml_get_rows(ctx0, logits->src[0], ggml_reshape_1d(ctx0, shortlist, SHORTLIST_SIZE * n_tokens));
-        ggml_tensor * hidden = ggml_reshape_3d(ctx0, logits->src[1], n_embd, 1, n_tokens);
+        ggml_mul_mat_set_hint(head, GGML_HINT_DRAFT_SHORTLIST);
+        shortlist = ggml_top_k(ctx0, head, SHORTLIST_SIZE);
+        ggml_tensor * rows = ggml_get_rows(ctx0, head->src[0], ggml_reshape_1d(ctx0, shortlist, SHORTLIST_SIZE * n_tokens));
+        ggml_tensor * hidden = ggml_reshape_3d(ctx0, head->src[1], n_embd, 1, n_tokens);
         rows = ggml_reshape_3d(ctx0, rows, n_embd, SHORTLIST_SIZE, n_tokens);
-        logits = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, rows, hidden), SHORTLIST_SIZE, n_tokens);
+        ggml_tensor * scores = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, rows, hidden), SHORTLIST_SIZE, n_tokens);
+        logits = head == logits ? scores : ggml_scale(ctx0, scores, hparams.f_logit_scale);
     }
 
     ggml_tensor * cand_cols   = ggml_top_k(ctx0, logits, top_k);
