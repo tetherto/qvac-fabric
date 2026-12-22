@@ -142,6 +142,20 @@ jobs:
       - name: Build
         run: cmake --build build -j4
 
+      - name: Build and test ACE Music V1 Flash without model weights
+        working-directory: .
+        run: |
+          cmake -S . -B build-flash -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_METAL=OFF \
+            -DFABRIC_BUILD_SPEECH=ON -DSPEECH_BUILD_AUDIOGEN=ON \
+            -DSPEECH_BUILD_TESTS=ON -DAUDIOGEN_BUILD_FLASH=ON \
+            -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_PARAKEET=OFF -DSPEECH_BUILD_TTS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build-flash --parallel 4 --target ace-music-cli test-ace-music-flash test-ace-music-loop
+          ctest --test-dir build-flash/engines/speech/audiogen -L '^unit$' -R 'ace-music' \
+            --no-tests=error --output-on-failure --timeout 120
+
       # Excludes gpu (no GPU on hosted runners) and perf (timing gates are
       # meaningless on shared runners). LD_LIBRARY_PATH: the ggml install ships
       # libqvac-speech-ggml.so whose dependency on the ggml-cpu/base siblings is
