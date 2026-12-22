@@ -27801,6 +27801,31 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     }
 };
 
+// A dense Q8_0 GEMM of up to 48 columns on the few-column tile, against the dense tile, which runs it as batch 0 of two: bit for bit
+struct test_mul_mat_dense_q8_0_few_cols : public test_mul_mat_dense_n_chunk_bit_exact {
+    static constexpr int64_t max_n = 48;
+    bool mat_vec_takes = false;
+
+    test_mul_mat_dense_q8_0_few_cols(int64_t m, int64_t n, int64_t k) : test_mul_mat_dense_n_chunk_bit_exact(m, n, k) {}
+
+    std::string vars() override { return VARS_TO_STR3(m, n, k) + ",few_cols_bit_exact=1"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_dense_q8_0_few_cols_supported");
+        mat_vec_takes = any_wmma_wide_route_takes(backend, m, n, k);
+        return support == nullptr || !support(backend) || mat_vec_takes;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_dense_q8_0_few_cols_count", "ggml_backend_vk_dense_q8_0_few_cols_supported",
+                                    has_counter, supported);
+    }
+
+    bool expect_fusion() override { return has_counter && supported && n <= max_n; }
+
+    int expected_fusion_delta() override { return has_counter && supported ? (n <= max_n ? 1 : 0) : -1; }
+};
+
 // The wide F32 B of an F32 weight, rounded to f16 before the GEMM, against the same GEMM reading F32 as batch 0 of two
 struct test_mul_mat_f32_weight_f16_b : public test_mul_mat_dense_n_chunk_bit_exact {
     static constexpr int64_t min_bytes = 16 * 1024 * 1024;
@@ -31125,6 +31150,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {12288, 2048}, {2048, 4096}, {8192, 2048}}) {
         for (int64_t n : {1000, 1029, 1759, 2044, 2048}) {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, k));
+        }
+    }
+    // the few-column tile at the Qwen4-35B-A3B shapes, which cover K in 1 to 8 parts, a ragged M and a last part shorter than the others
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{12288, 2048}, {8192, 2048}, {8192, 256}, {2048, 4096}, {2048, 512}, {2100, 2304}}) {
+        for (int64_t n : {17, 24, 31, 32, 33, 48, 49}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
+        }
+    }
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {1024, 2048}, {512, 2048}, {385, 2304}}) {
+        for (int64_t n : {32, 41, 48}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
         }
     }
     // wide small-weight GEMMs (the Qwen4-35B-A3B shared-expert and k/v projections at m512, the f32 router at m256 and the bf16 k/v projections at m512):

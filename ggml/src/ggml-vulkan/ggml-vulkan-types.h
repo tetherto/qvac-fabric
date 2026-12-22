@@ -423,6 +423,8 @@ static constexpr uint32_t mul_mat_vec_float_max_cols = 16;
 static constexpr uint32_t mul_mat_vecq_max_cols = 16;
 // The WMMA mat-vecs of RADV RDNA3 run up to three 16-column activation tiles.
 static constexpr uint32_t mul_mat_vecq_wmma_wide_max_cols = 48;
+static constexpr uint32_t dense_q8_0_few_cols_max_split_k = 8;
+static constexpr uint32_t dense_q8_0_few_cols_max_tiles = 3;
 // The decode hc_up mat-vec fused with DSV4_HC_PRE covers the single column where the unfused Q8_0 k=256 node is the f32 mat-vec.
 static constexpr uint32_t hc_up_pre_vec_tokens = 1;
 static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
@@ -1094,6 +1096,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_mmvq_wmma_wide_f16[mul_mat_vecq_wmma_wide_max_cols];  // Q8_0 with f16 activations
+    vk_pipeline pipeline_q8_0_wmma_few_cols[dense_q8_0_few_cols_max_split_k][dense_q8_0_few_cols_max_tiles];  // by split_k and 16-column tiles
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_dequant_f16_transpose_vt; // f16 V -> per-head V^T for the coopmat1 FA (V_TRANSPOSED)
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_float_max_cols];
@@ -2231,6 +2234,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
     std::atomic<uint64_t> ssm_in_conv_count {};
     std::atomic<uint64_t> gdn_l2_count {};
+    std::atomic<uint64_t> dense_q8_0_few_cols_count {};  // dense Q8_0 GEMMs of 17 to 48 columns on the few-column tile
     std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first

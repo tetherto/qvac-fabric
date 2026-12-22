@@ -3203,6 +3203,27 @@ static bool ggml_vk_dense_q8_0_wmma_columns_ok(uint64_t m, uint64_t n) {
     return n >= dense_f16coopmat_min_n || (n >= dense_q8_0_wmma_min_n && m >= dense_q8_0_wmma_narrow_min_m);
 }
 
+// Strix Halo runs dense Q8_0 GEMMs of up to 48 columns on a 16-row tile whose waves each sum one part of K. The parts and their
+// order are those of the dense tile, so are the bits (Qwen4 at 28 columns, 8192 x 256: 33 -> 18 us, 12288 x 2048: 189 -> 149 us).
+// GGML_VK_Q8_0_WMMA_FEW_COLS=0 keeps them on the dense tile.
+static constexpr uint32_t dense_q8_0_few_cols_tile = 16;
+static constexpr uint32_t dense_q8_0_few_cols_max_n = dense_q8_0_few_cols_tile * dense_q8_0_few_cols_max_tiles;
+static constexpr size_t dense_q8_0_few_cols_shared_bytes =
+    dense_q8_0_few_cols_max_split_k * dense_q8_0_few_cols_max_n * dense_q8_0_few_cols_tile * sizeof(float);
+
+struct vk_dense_q8_0_few_cols_push_constants {
+    uint32_t m, n, k, stride_b, stride_d;
+};
+
+static bool ggml_vk_dense_q8_0_few_cols_device(const vk_device & device) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_Q8_0_WMMA_FEW_COLS");
+        return value == nullptr || atoi(value) != 0;
+    }();
+    return enabled && ggml_vk_is_gfx1151(device) && ggml_vk_dense_q8_0_wmma_device(device) &&
+           dense_q8_0_few_cols_shared_bytes <= device->properties.limits.maxComputeSharedMemorySize;
+}
+
 static bool ggml_vk_dense_f16coopmat_shape(ggml_type type, uint64_t k, uint64_t n) {
     return ggml_vk_mm_prefetch_type(type) && k >= dense_f16coopmat_min_k && n >= dense_f16coopmat_min_n;
 }
@@ -4716,6 +4737,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     create_mm_pipelines(dense_q8_0_wmma_key, {tile}, "matmul_q8_0_f16_wmma", matmul_q8_0_f16_wmma_cm1_len,
                                         matmul_q8_0_f16_wmma_cm1_data, sizeof(vk_mat_mat_push_constants), 3, fixed,
                                         false, true, wmma_subgroup_size, false);
+                    const uint32_t few_cols_pipelines = ggml_vk_dense_q8_0_few_cols_device(device) ? dense_q8_0_few_cols_max_split_k * dense_q8_0_few_cols_max_tiles : 0;
+                    for (uint32_t i = 0; i < few_cols_pipelines; ++i) {
+                        const uint32_t split_k = i / dense_q8_0_few_cols_max_tiles + 1, tiles = i % dense_q8_0_few_cols_max_tiles + 1;
+                        const std::string name = "matmul_q8_0_f16_wmma_few_cols_k" + std::to_string(split_k) + "_t" + std::to_string(tiles);
+                        ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_few_cols[split_k - 1][tiles - 1], name.c_str(),
+                                                matmul_q8_0_f16_wmma_few_cols_cm1_len, matmul_q8_0_f16_wmma_few_cols_cm1_data, "main", 3,
+                                                sizeof(vk_dense_q8_0_few_cols_push_constants), {dense_q8_0_few_cols_tile, 1, 1},
+                                                {split_k * wmma_subgroup_size, tiles}, 1, false, true, wmma_subgroup_size);
+                    }
                     const char * pack = getenv("GGML_VK_Q8_0_WMMA_PACK");
                     if (pack && atoi(pack) && ggml_vk_is_gfx1151(device)) {
                         const auto & base = device->pipeline_matmul.at(dense_q8_0_wmma_key).front().unaligned;
@@ -14313,6 +14343,36 @@ static void ggml_vk_float_mmv_passes(ggml_backend_vk_context * ctx, vk_context &
     }
 }
 
+// Whether the few-column tile runs this product in place of the dense Q8_0 tile. Batches stay on the dense tile. An HC_PRE after the
+// product runs on its own: the dense tile with its HC_PRE epilogue is slower than both.
+static bool ggml_vk_dense_q8_0_few_cols(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || src1->ne[1] > dense_q8_0_few_cols_max_n ||
+        !ggml_vk_dense_q8_0_few_cols_device(ctx->device) || ctx->num_additional_fused_ops != 0 || ctx->fused_glu_q8_1 == src1) {
+        return false;
+    }
+    const bool plain = ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+                       ggml_is_contiguous(dst) && get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 &&
+                       get_misalign_bytes(ctx, dst) == 0;
+    return plain && ggml_vk_dense_b_route(ctx, src0, src1, dst, GGML_TYPE_F16, false, false).wmma_map != nullptr;
+}
+
+static void ggml_vk_mul_mat_few_cols(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                     const ggml_tensor * dst) {
+    const uint32_t m = src0->ne[1], n = src1->ne[1], k = src0->ne[0];
+    const vk_pipeline & dense_tile = ctx->device->pipeline_matmul.at(dense_q8_0_wmma_key).front().unaligned;
+    const uint32_t split_k = ggml_vk_guess_split_k(ctx, m, n, k, false, dense_tile, false, src0->type);
+    GGML_ASSERT(split_k <= dense_q8_0_few_cols_max_split_k);
+    vk_pipeline pipeline = ctx->device->pipeline_q8_0_wmma_few_cols[split_k - 1][CEIL_DIV(n, dense_q8_0_few_cols_tile) - 1];
+    ctx->dense_q8_0_wmma_count.fetch_add(1, std::memory_order_relaxed);
+    ctx->dense_q8_0_few_cols_count.fetch_add(1, std::memory_order_relaxed);
+
+    const vk_dense_q8_0_few_cols_push_constants pc = { m, n, k, uint32_t(src1->nb[1] / sizeof(float)), uint32_t(dst->nb[1] / sizeof(float)) };
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                              { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, dst) },
+                              pc, { m, 1, 1 });
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -14410,6 +14470,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else if (ggml_vk_use_float_mmv_passes(ctx, src0, src1, dst)) {
         ggml_vk_float_mmv_passes(ctx, subctx, src1, dst);
+    } else if (ggml_vk_dense_q8_0_few_cols(ctx, src0, src1, dst)) {
+        ggml_vk_mul_mat_few_cols(ctx, subctx, src0, src1, dst);
     } else if (const int64_t chunk = ggml_vk_dense_n_chunk_cols(ctx, cgraph, node_idx)) {
         ggml_vk_mul_mat_n_chunked(ctx, subctx, src0, src1, dst, chunk);
     } else {
@@ -34121,6 +34183,17 @@ static bool ggml_backend_vk_f32_weight_f16_b_supported(ggml_backend_t backend) {
     return ggml_vk_f32_weight_f16_b_device(((ggml_backend_vk_context *) backend->context)->device);
 }
 
+static uint64_t ggml_backend_vk_dense_q8_0_few_cols_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_few_cols_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_dense_q8_0_few_cols_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return ggml_vk_dense_q8_0_few_cols_device(device) && device->pipeline_q8_0_wmma_few_cols[0][0] != nullptr;
+}
+
 static uint64_t ggml_backend_vk_dense_n_chunk_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->dense_n_chunk_count.load(std::memory_order_relaxed);
@@ -35083,6 +35156,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_dense_n_chunk_wide_supported") == 0) {
         return (void *) ggml_backend_vk_dense_n_chunk_wide_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_q8_0_few_cols_count") == 0) {
+        return (void *) ggml_backend_vk_dense_q8_0_few_cols_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_q8_0_few_cols_supported") == 0) {
+        return (void *) ggml_backend_vk_dense_q8_0_few_cols_supported;
     }
     if (strcmp(name, "ggml_backend_vk_dense_n_chunk_count") == 0) {
         return (void *) ggml_backend_vk_dense_n_chunk_count;
