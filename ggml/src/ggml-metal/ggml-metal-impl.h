@@ -2285,6 +2285,10 @@ typedef struct {
     uint64_t nb1;      // dst
     uint64_t nb2;
     uint64_t nb3;
+    int32_t  out_type2; // kernel_top_k_rows_sel: the type of a second output (GGML_METAL_FUSION_TOP_K_SEL_PAIR), -1 none
+    uint64_t nbo1;      // the second output
+    uint64_t nbo2;
+    uint64_t nbo3;
 } ggml_metal_kargs_top_k_rows;
 
 typedef struct {

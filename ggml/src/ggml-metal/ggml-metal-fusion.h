@@ -75,6 +75,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_SRT,         // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), one sort of the pairs for both passes
     GGML_METAL_FUSION_KPOOL_ROPE,      // GET_ROWS + ADD x (kpool - 1) or CONT + RMS_NORM + MUL + ROPE + SET_ROWS (qwen4exp's pooled indexer keys)
     GGML_METAL_FUSION_ROUND_GELU_ERF, // BF16 -> F32 + GELU_ERF + F32 -> BF16 -> F32
+    GGML_METAL_FUSION_TOP_K_SEL_PAIR,  // TOP_K_ROWS x 2: the same ggml_top_k_rows_sel in two output types (qwen4exp's list and mask)
 } ggml_metal_fusion_id;
 
 // the most tokens of a GGML_METAL_FUSION_HC_PRE_MM group: on the scalar kernel, and on kernel_hc_pre_mm_mma (4 streams)

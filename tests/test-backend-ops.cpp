@@ -26457,6 +26457,53 @@ struct test_top_k_rows_sel : public test_top_k_rows {
     }
 };
 
+// ggml_top_k_rows_sel twice on the same inputs, an I32 list then a mask (qwen4exp's QSA layers): Metal selects once
+// and writes both (GGML_METAL_FUSION_TOP_K_SEL_PAIR), both outputs are checked
+struct test_top_k_rows_sel_pair : public test_top_k_rows_sel {
+    const ggml_type type_mask;
+    ggml_tensor * rows = nullptr;
+    ggml_tensor * mask = nullptr;
+    mutable bool has_fusion_label = false;
+
+    std::string vars() override {
+        return test_top_k_rows_sel::vars() + ",type_mask=" + ggml_type_name(type_mask);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, "TOP_K_ROWS+TOP_K_ROWS");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override {
+        return has_fusion_label;
+    }
+
+    test_top_k_rows_sel_pair(ggml_type type_mask = GGML_TYPE_F16, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
+            int64_t n_top = 16, int64_t n_extra = 3, int64_t nb = 8, int64_t ns = 1, int64_t n_pad = 5, bool ties = false,
+            bool real = false)
+        : test_top_k_rows_sel(GGML_TYPE_I32, n_kv, n_blk, n_pick, n_top, n_extra, nb, ns, n_pad, ties, real), type_mask(type_mask) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        rows = test_top_k_rows_sel::build_graph(ctx);
+
+        mask = ggml_top_k_rows_sel(ctx, rows->src[0], rows->src[2], rows->src[3], n_top, n_kv, rows->ne[0], type_mask);
+        ggml_set_name(mask, "mask");
+
+        return rows;
+    }
+
+    void prepare_graph(ggml_cgraph * g) override {
+        ggml_build_forward_expand(g, mask);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { rows, mask };
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -28956,6 +29003,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_top_k_rows_sel(type_res, 256, 0, 64, 7, 0, 3, 2, 0, ties));
             test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4096, 4, 1000, 512, 3, 9, 1, 253, ties));
             test_cases.emplace_back(new test_top_k_rows_sel(type_res, 20000, 4, 5000, 512, 3, 1, 2, 253, ties, true));
+        }
+    }
+    // the list and the mask from one select (Metal: GGML_METAL_FUSION_TOP_K_SEL_PAIR)
+    for (ggml_type type_mask : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(type_mask, 256, 4, 64, 60, 3, 8, 1, 5, true));
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(type_mask, 4096, 4, 1000, 512, 3, 9, 1, 253, false));
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(type_mask, 4*65536 + 256, 4, 65536, 2048, 3, 2, 1, 253, true, true));
+    }
+    test_cases.emplace_back(new test_top_k_rows_sel_pair(GGML_TYPE_F16, 256, 0, 64, 7, 0, 3, 2, 0, false));
+
+    // more than 16 chunks of 1024 picks (the picks a thread reads from memory instead of registers), up to the 64
+    // chunks of the Metal kernel, and its largest n_top
+    for (ggml_type type_res : {GGML_TYPE_I32, GGML_TYPE_F16}) {
+        for (bool ties : {false, true}) {
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*16385 + 256, 4, 16385, 512, 3, 3, 1, 253, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*65536 + 256, 4, 65536, 512, 3, 2, 1, 253, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*65536 + 256, 4, 65536, 2048, 3, 2, 1, 253, ties, true));
         }
     }
 
@@ -34836,6 +34900,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k_rows(type_res, 4*n_pool + 256, 4, n_pool, 512, 3, true, 8, 1, 253));
             test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*n_pool + 256, 4, n_pool, 512, 3, 8, 1, 253, false, true));
         }
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(GGML_TYPE_F16, 4*n_pool + 256, 4, n_pool, 512, 3, 8, 1, 253, false, true));
     }
 
     add_dense_q8_projection_cases(test_cases, {32, 64, 128, 256, 512, 1024, 2048});

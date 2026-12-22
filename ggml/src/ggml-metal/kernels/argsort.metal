@@ -863,6 +863,7 @@ kernel void kernel_top_k_rows_sel(
         device const char * blocks,
         device const char * extra,
         device       char * dst,
+        device       char * dst2,
         threadgroup  uint * shmem [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
@@ -1096,26 +1097,34 @@ kernel void kernel_top_k_rows_sel(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // the list: n_blk cells per pick (-1 for a dead pick), the extra cells of the row, then the padding
-    device char * row = dst + (uint64_t) i1*args.nb1 + (uint64_t) i2*args.nb2 + (uint64_t) i3*args.nb3;
+    // the list: n_blk cells per pick (-1 for a dead pick), the extra cells of the row, then the padding. with
+    // out_type2 >= 0 (GGML_METAL_FUSION_TOP_K_SEL_PAIR) the same list also goes to dst2 in its own type
+    device char * row  = dst  + (uint64_t) i1*args.nb1  + (uint64_t) i2*args.nb2  + (uint64_t) i3*args.nb3;
+    device char * row2 = dst2 + (uint64_t) i1*args.nbo1 + (uint64_t) i2*args.nbo2 + (uint64_t) i3*args.nbo3;
+    auto put = [&](device char * r, int type, int e, int c) {
+        if (type == 0) {
+            ((device int *) r)[e] = c;
+        } else if (type == 1) {
+            ((device half *) r)[e] = c >= 0 ? half(0.0f) : half(-INFINITY);
+        } else {
+            ((device float *) r)[e] = c >= 0 ? 0.0f : -INFINITY;
+        }
+    };
     const int n_sel = (int) n_top*n_blk;
     for (int e = tiitg; e < args.n_res; e += ntg) {
         int c = -1;
         if (e < n_sel) {
             const int p = picks[e / n_blk];
-            if (p >= 0) {
+            if (p >= 0 && p < n_pick) {
                 c = args.nbb1 != 0 ? *((device const int *) (blocks + (uint64_t) p*args.nbb1) + e % n_blk) : p;
             }
         } else if (e < n_sel + args.n_extra) {
             c = *((device const int *) (extra + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) + (e - n_sel));
         }
         c = c >= 0 && c < args.n_kv ? c : -1;
-        if (args.out_type == 0) {
-            ((device int *) row)[e] = c;
-        } else if (args.out_type == 1) {
-            ((device half *) row)[e] = c >= 0 ? half(0.0f) : half(-INFINITY);
-        } else {
-            ((device float *) row)[e] = c >= 0 ? 0.0f : -INFINITY;
+        put(row, args.out_type, e, c);
+        if (args.out_type2 >= 0) {
+            put(row2, args.out_type2, e, c);
         }
     }
 }

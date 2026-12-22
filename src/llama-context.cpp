@@ -1017,14 +1017,16 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_top_k_sel = cparams.fused_kv_rows && cparams.fused_top_k_mask;
         resolve(llm_fused_op_top_k_sel_probe, cparams.fused_top_k_sel);
         // the reserve graph sizes the pools for the whole cache, often past what a backend's select takes, and then
-        // holds no select for the probe to place: ask each layer's device about the op of a decode step instead
-        // (1024 pools, 8 tokens), so a backend without it keeps top_k rather than running the select on the CPU. the
-        // graph bounds the pools it gives the select (qwen4exp, LLAMA_TOP_K_SEL_MAXP)
+        // holds no select for the probe to place: ask each layer's device about the op of a decode step instead (at
+        // least 1024 pools, 8 tokens), so a backend without it keeps top_k rather than running the select on the CPU.
+        // the graph bounds the pools it gives the select (qwen4exp, LLAMA_TOP_K_SEL_MAXP). the probe asks for the
+        // model's largest n_top (the top pools of a query once the cache holds that many pools), so a backend that caps
+        // n_top below it (Metal: 2048) turns the select off instead of rejecting it on long contexts
         if (cparams.fused_top_k_sel && model.hparams.indexer_kpool > 0 && model.hparams.indexer_top_k > 0) {
             const int64_t kpool  = model.hparams.indexer_kpool;
-            const int64_t n_pool = 1024;
+            const int64_t n_top  = std::max<int64_t>(1, model.hparams.indexer_top_k / kpool);
+            const int64_t n_pool = std::max<int64_t>(1024, n_top);
             const int64_t n_tok  = 8;
-            const int64_t n_top  = std::min<int64_t>(n_pool, model.hparams.indexer_top_k / kpool);
             const int64_t n_res  = GGML_PAD(kpool*n_top + kpool - 1, 256);
 
             ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };

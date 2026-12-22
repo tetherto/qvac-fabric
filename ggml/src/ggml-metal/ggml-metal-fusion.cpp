@@ -3873,6 +3873,46 @@ static bool ggml_metal_fusion_check_kpool_rope(
     return true;
 }
 
+// ggml_top_k_rows_sel twice on the same inputs (qwen4exp: the I32 list and the attention mask of a QSA layer):
+// kernel_top_k_rows_sel selects once and writes both outputs. Neither reads the other, so the checks live here
+// (unsafe = true); both outputs are live after the group (outs = {0})
+static bool ggml_metal_fusion_check_top_k_sel_pair(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * a = nodes[0];
+    const ggml_tensor * b = nodes[1];
+
+    // the select form: an F32 score in src[0]
+    if (a->src[0]->type != GGML_TYPE_F32 || b->src[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (a->src[s] != b->src[s]) {
+            return false;
+        }
+    }
+
+    if (memcmp(a->op_params, b->op_params, sizeof(a->op_params)) != 0 || !ggml_are_same_shape(a, b) ||
+            b->nb[0] != ggml_type_size(b->type)) {
+        return false;
+    }
+
+    return true;
+}
+
+static const std::vector<ggml_op> ops_top_k_sel_pair = { GGML_OP_TOP_K_ROWS, GGML_OP_TOP_K_ROWS };
+
 static std::vector<ggml_op> ops_kpool_rope(int n_add) {
     std::vector<ggml_op> ops = { GGML_OP_GET_ROWS };
     if (n_add == 0) {
@@ -3895,6 +3935,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(1), {}, true, ggml_metal_fusion_check_kpool_rope },
     { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(0), {}, true, ggml_metal_fusion_check_kpool_rope },
     { GGML_METAL_FUSION_ROUND_GELU_ERF, ops_round_gelu_erf, {}, true, ggml_metal_fusion_check_round_gelu_erf },
+    { GGML_METAL_FUSION_TOP_K_SEL_PAIR, ops_top_k_sel_pair, {0}, true, ggml_metal_fusion_check_top_k_sel_pair },
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },

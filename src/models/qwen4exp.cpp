@@ -1164,6 +1164,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                 inp_kpool->n_kv, n_res, GGML_TYPE_I32); // [n_res, n_q]
         cb(*sel_rows, "indexer_sel_rows", il);
 
+        // the same select as the list: Metal selects once for both (GGML_METAL_FUSION_TOP_K_SEL_PAIR)
         ggml_tensor * sel = ggml_top_k_rows_sel(ctx0, score, inp_kpool->pool_idxs, qry.tail_idxs, n_top_pool,
                 inp_kpool->n_kv, n_res, type_mask); // [n_res, n_q]
         cb(sel, "indexer_sel", il);
