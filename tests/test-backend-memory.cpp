@@ -1,6 +1,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-cpp.h"
 #include "ggml.h"
 
 #include <algorithm>
@@ -275,6 +276,60 @@ void check_runtime_repack(ggml_backend_t backend, ggml_type type,
     ggml_free(ctx);
 }
 
+// Exercise two superblocks per row, padding in the last tile and both scalar
+// and NEON packing. Force a matmul before testing reads of the tiled weights.
+void check_q4_k_readback(ggml_backend_t backend, int64_t rows, int & checks) {
+    constexpr int64_t width = 512;
+    constexpr auto type = GGML_TYPE_Q4_K;
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 2, nullptr, true}));
+    check(ctx != nullptr, "Q4_K context allocation failed");
+    auto * weights = ggml_new_tensor_2d(ctx.get(), type, width, rows);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    check(buffer != nullptr, "Q4_K allocation failed");
+    const size_t bytes = ggml_nbytes(weights);
+    const size_t row = ggml_row_size(type, width);
+    std::vector<float> src(width * rows);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = float(int((i * 13) % 211) - 88) / 53.0f;
+    }
+    std::vector<uint8_t> expected(bytes), actual(bytes);
+    check(ggml_quantize_chunk(type, src.data(), expected.data(), 0, rows, width, nullptr) == bytes,
+          "Q4_K quantization failed");
+    // Zero multipliers make the packed scales non-recoverable from the resulting fp16 values.
+    std::fill_n(expected.begin(), 4, 0);
+    std::fill_n(expected.begin() + 4, 12, 0xd7);
+    ggml_backend_tensor_set(weights, expected.data(), 0, bytes);
+    check_repack_matmul(backend, weights, expected, "Q4_K padded rows", checks);
+    ggml_backend_tensor_get(weights, actual.data(), 0, bytes);
+    check(actual == expected, "Q4_K header or quantized values changed");
+    ++checks;
+    std::vector<uint8_t> unaligned(row + 2, 0xa5);
+    ggml_backend_tensor_get(weights, unaligned.data() + 1, row, row);
+    check(std::memcmp(unaligned.data() + 1, expected.data() + row, row) == 0 &&
+          unaligned.front() == 0xa5 && unaligned.back() == 0xa5, "Q4_K unaligned row readback failed");
+    ++checks;
+
+    std::vector<uint8_t> upload(bytes + 1);
+    std::copy(expected.begin(), expected.end(), upload.begin() + 1);
+    ggml_backend_tensor_set(weights, upload.data() + 1, 0, bytes);
+    ggml_backend_tensor_get(weights, actual.data(), 0, bytes);
+    check(actual == expected, "Q4_K unaligned upload changed bytes");
+    ++checks;
+
+    // Cross a tile boundary and change both quantized values and scale metadata.
+    const size_t offset = 32 * row - 7;
+    ggml_backend_tensor_set(weights, expected.data() + row - 7, offset, 31);
+    std::copy_n(expected.data() + row - 7, 31, expected.data() + offset);
+    ggml_backend_tensor_get_2d(weights, actual.data(), offset, 31, 2, row, 33);
+    for (size_t i = 0; i < 2; ++i) {
+        check(std::memcmp(actual.data() + i * 33, expected.data() + offset + i * row, 31) == 0,
+              "Q4_K strided read changed bytes");
+    }
+    ggml_backend_tensor_get(weights, actual.data(), 0, bytes);
+    check(actual == expected, "Q4_K partial write changed unrelated bytes");
+    ++checks;
+}
+
 void check_computed_float_repack(ggml_backend_t backend, int & checks) {
     constexpr int     graph_capacity = 5;  // three inputs and two computed tensors
     constexpr int64_t tile_size      = 32;
@@ -362,9 +417,16 @@ void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
     const size_t row = ggml_row_size(type, 256);
     if (std::strncmp(ggml_backend_name(backend), "HTP", 3) == 0) {
         const size_t allocated = ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(buffer), overwrite);
-        const bool needs_canonical = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
-        check(needs_canonical ? allocated >= 2 * bytes : allocated < 2 * bytes,
-              "REPACK canonical storage is missing from the buffer allocation or duplicated for a reversible type");
+        if (type == GGML_TYPE_Q4_K) {
+            const char * opt = std::getenv("GGML_HEXAGON_COMPACT_Q4_K");
+            const bool compact = !opt || std::strcmp(opt, "0") != 0;
+            // 32 complete blocks, each with 160 bytes of tiles and a header or full copy.
+            check(allocated == 32 * (160 + (compact ? 16 : 144)), "Unexpected Q4_K storage size");
+        } else {
+            const bool needs_canonical = type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+            check(needs_canonical ? allocated >= 2 * bytes : allocated < 2 * bytes,
+                  "REPACK canonical storage is missing from the buffer allocation or duplicated for a reversible type");
+        }
         ++checks;
     }
     std::vector<float> values(256 * 32);
@@ -471,6 +533,8 @@ void check_repack(const char * name) {
         check_repack_type(backend, type, checks);
     }
     if (std::strncmp(ggml_backend_name(backend), "HTP", 3) == 0) {
+        check_q4_k_readback(backend, 35, checks);
+        check_q4_k_readback(backend, 40, checks);
         Probe probe;
         auto * buft = ggml_backend_dev_buffer_type(dev);
         check(ggml_backend_buft_get_alloc_size(buft, probe.product) == ggml_nbytes(probe.product),

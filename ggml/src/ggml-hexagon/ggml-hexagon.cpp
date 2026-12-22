@@ -155,6 +155,7 @@ int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = 0;    // polling for batch completions
 int    opt_opfusion  = 1;    // enable/disable op fusion
 int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
+static bool opt_compact_q4_k = true;
 
 static std::regex* opt_opfilter = NULL; // regex of ops to not claim
 
@@ -724,6 +725,19 @@ static size_t ggml_hexagon_tiled_alloc_size(const ggml_tensor * tensor) {
     return std::max(tiled_size, ggml_nbytes(tensor));
 }
 
+static bool ggml_hexagon_compact_q4_k(const ggml_tensor * tensor) {
+    return opt_compact_q4_k && tensor->type == GGML_TYPE_Q4_K;
+}
+
+// Tiles preserve the nibbles, but the FP16 scales and minima are rounded.
+// Keep the original block headers for byte-exact reads and incremental writes.
+static size_t ggml_hexagon_canonical_tail_size(const ggml_tensor * tensor) {
+    if (ggml_hexagon_compact_q4_k(tensor)) {
+        return ggml_nbytes(tensor) / sizeof(block_q4_K) * offsetof(block_q4_K, qs);
+    }
+    return ggml_nbytes(tensor);
+}
+
 static uint8_t * ggml_hexagon_canonical_tail(const ggml_tensor * tensor) {
     GGML_ASSERT(tensor->buffer != nullptr);
     auto * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(tensor->buffer));
@@ -735,8 +749,9 @@ static uint8_t * ggml_hexagon_canonical_tail(const ggml_tensor * tensor) {
     const size_t available = buffer_size - (data_addr - base_addr);
     const size_t tiled_size = ggml_hexagon_tiled_alloc_size(tensor);
     const size_t allocated  = ggml_backend_buffer_get_alloc_size(tensor->buffer, tensor);
-    GGML_ASSERT(tiled_size <= allocated && ggml_nbytes(tensor) <= allocated - tiled_size);
-    GGML_ASSERT(tiled_size <= available && ggml_nbytes(tensor) <= available - tiled_size);
+    const size_t tail_size  = ggml_hexagon_canonical_tail_size(tensor);
+    GGML_ASSERT(tiled_size <= allocated && tail_size <= allocated - tiled_size);
+    GGML_ASSERT(tiled_size <= available && tail_size <= available - tiled_size);
     return data + tiled_size;
 }
 
@@ -745,19 +760,21 @@ static void ggml_hexagon_unpack_canonical_range(void * data, const ggml_tensor *
         return;
     }
     const size_t row_size = ggml_row_size(tensor->type, tensor->ne[0]);
-    if (offset % row_size == 0 && size % row_size == 0) {
-        htp_unpack_tensor_tiled(data, tensor, offset, size);
+    const uint8_t * headers = ggml_hexagon_compact_q4_k(tensor) ? ggml_hexagon_canonical_tail(tensor) : nullptr;
+    const bool aligned = !headers || reinterpret_cast<uintptr_t>(data) % alignof(block_q4_K) == 0;
+    if (aligned && offset % row_size == 0 && size % row_size == 0) {
+        htp_unpack_tensor_tiled(data, tensor, offset, size, headers);
         return;
     }
     const size_t start = offset - offset % row_size;
     const size_t end = ((offset + size - 1) / row_size + 1) * row_size;
     std::vector<uint8_t> rows(end - start);
-    htp_unpack_tensor_tiled(rows.data(), tensor, start, rows.size());
+    htp_unpack_tensor_tiled(rows.data(), tensor, start, rows.size(), headers);
     memcpy(data, rows.data() + offset - start, size);
 }
 
 static void ggml_hexagon_get_canonical(const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    if (htp_needs_canonical_tail(tensor->type)) {
+    if (htp_needs_canonical_tail(tensor->type) && !ggml_hexagon_compact_q4_k(tensor)) {
         memcpy(data, ggml_hexagon_canonical_tail(tensor) + offset, size);
     } else {
         ggml_hexagon_unpack_canonical_range(data, tensor, offset, size);
@@ -765,7 +782,9 @@ static void ggml_hexagon_get_canonical(const ggml_tensor * tensor, void * data, 
 }
 
 static void ggml_hexagon_repack_canonical(ggml_tensor * tensor, const void * canonical, size_t size) {
-    if (htp_needs_canonical_tail(tensor->type)) {
+    if (ggml_hexagon_compact_q4_k(tensor)) {
+        htp_repack_tensor_tiled(tensor, canonical, size, ggml_hexagon_canonical_tail(tensor));
+    } else if (htp_needs_canonical_tail(tensor->type)) {
         uint8_t * tail = ggml_hexagon_canonical_tail(tensor);
         if (tail != canonical) {
             memcpy(tail, canonical, size);
@@ -783,6 +802,13 @@ static void ggml_hexagon_set_tiled(ggml_tensor * tensor, const void * data, size
         return;
     }
     if (offset == 0 && size == tensor_size) {
+        if (ggml_hexagon_compact_q4_k(tensor) &&
+                (data == tensor->data || reinterpret_cast<uintptr_t>(data) % alignof(block_q4_K) != 0)) {
+            std::vector<block_q4_K> aligned(size / sizeof(block_q4_K));
+            memcpy(aligned.data(), data, size);
+            ggml_hexagon_repack_canonical(tensor, aligned.data(), size);
+            return;
+        }
         ggml_hexagon_repack_canonical(tensor, data, size);
         return;
     }
@@ -922,7 +948,7 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
         GGML_ASSERT(offset <= tensor_size && size <= tensor_size - offset);
         for (size_t i = 0; i < n_copies; i++) {
             GGML_ASSERT(stride_tensor == 0 || i <= (tensor_size - offset - size) / stride_tensor);
-            memcpy((uint8_t *) data + i * stride_data, ggml_hexagon_canonical_tail(tensor) + offset + i * stride_tensor, size);
+            ggml_hexagon_get_canonical(tensor, (uint8_t *) data + i * stride_data, offset + i * stride_tensor, size);
         }
         return;
     }
@@ -937,7 +963,7 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
     GGML_ASSERT((offset + temp_size) <= ggml_nbytes(tensor));
 
     std::vector<uint8_t> temp_buf(temp_size);
-    htp_unpack_tensor_tiled(temp_buf.data(), tensor, offset, temp_size);
+    htp_unpack_tensor_tiled(temp_buf.data(), tensor, offset, temp_size, nullptr);
 
     for (size_t i = 0; i < n_copies; i++) {
         memcpy((uint8_t *) data + i * stride_data, temp_buf.data() + i * stride_tensor, size);
@@ -1107,8 +1133,9 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
     if (opt_rt_repack != 0 && !ggml_backend_buft_is_host(buft) && ggml_op_is_empty(t->op) && htp_can_store_tiled(t)) {
         const size_t tiled_size = ggml_hexagon_tiled_alloc_size(t);
         if (htp_needs_canonical_tail(t->type)) {
-            GGML_ASSERT(tiled_size <= SIZE_MAX - ggml_nbytes(t));
-            return tiled_size + ggml_nbytes(t);
+            const size_t tail_size = ggml_hexagon_canonical_tail_size(t);
+            GGML_ASSERT(tiled_size <= SIZE_MAX - tail_size);
+            return tiled_size + tail_size;
         }
         return tiled_size;
     }
@@ -3942,6 +3969,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
     const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
     const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
+    const char * str_compact_q4_k = getenv("GGML_HEXAGON_COMPACT_Q4_K");
     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
     const char * str_etm      = getenv("GGML_HEXAGON_ETM");
@@ -4003,6 +4031,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : opt_oppoll;
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
+    opt_compact_q4_k = !str_compact_q4_k || strcmp(str_compact_q4_k, "0") != 0;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
     if (str_power_mode) {

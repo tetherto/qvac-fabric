@@ -334,6 +334,15 @@ on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs 
   are placed in host buffers as well. On older drivers/FW, large models can run out of IOVA space when these are mapped.
   Pass `--no-host` to keep CPU-assigned weights in regular CPU memory (`-ot ...=CPU` alone is not sufficient).
 
+- `GGML_HEXAGON_COMPACT_Q4_K=1` (default: 1, enabled)
+  Reduces storage for Q4_K weights tiled by Hexagon runtime repacking. The backend
+  keeps each original 16-byte block header and reconstructs the 128 bytes of
+  quantized values from the tiles on readback. A full block requires 176 bytes
+  instead of 304 before row padding. Total savings depend on the model's mix of
+  tensor types. Reads and partial updates require extra unpacking work.
+  Set this variable to `0` before starting the process to keep a full copy of
+  each block instead. The DSP tile format is unchanged.
+
 - `GGML_HEXAGON_BF16=1` (default: 1, enabled)
   Enables eligible BF16 matrix weights through cached F16 mirrors, using F16 range and precision. Each mirror adds one F16 copy of the weight plus alignment. Set to `0` to disable this path and its extra allocations; BF16 matrix multiplication then falls back to CPU. Configurable via `--hex-bf16` in `run.py`.
 
