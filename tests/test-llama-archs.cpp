@@ -1974,7 +1974,7 @@ static void append_log_text(ggml_log_level, const char * text, void * user_data)
 // Compare unequal verification widths against equal splits, including a partial
 // prefill and a different rollback length for each active sequence. The next
 // step checks the histories and the deferred base states of returning sequences.
-static int test_qwen4_packed(size_t seed, float stdev) {
+static void compare_qwen4_packed(size_t seed, float stdev, uint32_t n_rs_seq) {
     auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     GGML_ASSERT(cpu != nullptr);
@@ -1986,7 +1986,7 @@ static int test_qwen4_packed(size_t seed, float stdev) {
     cp.n_ctx = 1024;
     cp.n_batch = cp.n_ubatch = 64;
     cp.n_seq_max = 4;
-    cp.n_rs_seq = 7;
+    cp.n_rs_seq = n_rs_seq;
     cp.kv_unified = true;
     cp.n_threads = cp.n_threads_batch = 2;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -2066,8 +2066,19 @@ static int test_qwen4_packed(size_t seed, float stdev) {
         step({ {3, 8, 7}, {0, 2, 1}, {1, 6, 3}, {2, 3, 2} });
         step({ {3, 5, 3}, {1, 5, 2} });
     }
+    if (n_rs_seq > 12) {
+        // more rollback windows than the short drafts of the steps above store
+        step({ {0, 13, 12}, {2, 2, 1}, {3, 9, 8} });
+        step({ {0, 3, 2}, {2, 4, 1}, {3, 2, 1} });
+    }
     step({ {3, 1, 0}, {2, 1, 0}, {1, 1, 0}, {0, 1, 0} });
-    printf("Qwen4 packed rollback compared %d rows with worst NMSE %g\n", compared, worst);
+    printf("Qwen4 packed rollback (n_rs_seq %u) compared %d rows with worst NMSE %g\n", n_rs_seq, compared, worst);
+}
+
+static int test_qwen4_packed(size_t seed, float stdev) {
+    for (uint32_t n_rs_seq : { 7u, 15u }) {
+        compare_qwen4_packed(seed, stdev, n_rs_seq);
+    }
     return 0;
 }
 
