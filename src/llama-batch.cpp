@@ -942,15 +942,20 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep
     // a tree (speculative verify) goes whole into one ubatch: its tokens read their ancestors there
     const bool whole = !tree_parent.empty();
 
-    // a set with more than n_long tokens left (a prompt chunk) takes a ubatch alone, the short sets (decode, verify)
-    // share theirs: a prompt beside other sequences' decode rows pays for all of them in the per-ubatch work, such as
-    // the QSA indexer scoring every pool of the ubatch's sequences for each token (Qwen4-35B-A3B on an M5 Ultra, an
-    // 8192-token chunk of a 64K prompt beside 7 decoding 64K requests: 1.44 s against 1.11 s alone). LLAMA_RAGGED_LONG
-    // sets n_long, 0 mixes them as before
-    static const uint32_t n_long = getenv("LLAMA_RAGGED_LONG") ? (uint32_t) atoi(getenv("LLAMA_RAGGED_LONG")) : 64;
-    int32_t cls = -1; // the ubatch's kind once its first set is in: 1 a long set, 0 short sets
+    // sets with more than n_long tokens in the batch (prompt chunks) and the short sets (decode, verify) do not share a
+    // ubatch: a prompt beside other sequences' decode rows pays for all of them in the per-ubatch work, such as the QSA
+    // indexer scoring every pool of the ubatch's sequences for each token (Qwen4-35B-A3B on an M5 Ultra, an 8192-token
+    // chunk of a 64K prompt beside 7 decoding 64K requests: 1.44 s against 1.11 s alone). Long sets share a ubatch with
+    // each other, and short sets too, so a batch of prompts alone (or of decode rows alone) splits as before. A tree
+    // verify batch keeps its trees together. LLAMA_RAGGED_LONG sets n_long, 0 mixes them all as before
+    static const uint32_t n_long = [] {
+        const char * e = getenv("LLAMA_RAGGED_LONG");
+        return e ? (uint32_t) std::max(0, atoi(e)) : 64u;
+    }();
+    int32_t cls = -1; // the ubatch's kind once its first set is in: 1 long sets, 0 short sets
 
     std::vector<seq_set_t> cur_seq_set;
+    std::vector<seq_set_t> skip_seq_set; // sets left for a later ubatch: not counted again for their other tokens
     std::vector<idx_vec_t> idxs_per_seq;
 
     uint32_t n_added = 0;
@@ -968,7 +973,7 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep
                 break;
             }
         }
-        if (!add) {
+        if (!add || std::find(skip_seq_set.begin(), skip_seq_set.end(), seq_set[i]) != skip_seq_set.end()) {
             continue;
         }
 
@@ -987,13 +992,16 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep
         }
         if (n_take == 0) {
             // the set goes whole into a later ubatch, the tokens of the other sets may still fit
+            skip_seq_set.push_back(seq_set[i]);
             continue;
         }
 
-        if (n_long > 0) {
-            const int32_t cls_i = n_rem > n_long ? 1 : 0;
-            if (cls >= 0 && (cls == 1 || cls_i != cls)) {
-                // a later ubatch: a long set is alone, short sets do not join a long one
+        if (n_long > 0 && !whole) {
+            // by the set's tokens in the batch, so that the last part of a prompt stays with the other prompts
+            const int32_t cls_i = seq_set_map[seq_set[i]].size() > n_long ? 1 : 0;
+            if (cls >= 0 && cls_i != cls) {
+                // the other kind: a later ubatch
+                skip_seq_set.push_back(seq_set[i]);
                 continue;
             }
             cls = cls_i;

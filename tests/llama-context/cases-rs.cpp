@@ -957,7 +957,7 @@ struct case_multi_seq_ragged : ctx_test {
         const auto make_ctx_ragged = [&]() {
             ctx_opts opts;
             opts.n_ctx         = 256;
-            opts.n_batch       = 64;
+            opts.n_batch       = 256;
             opts.n_ubatch      = 16;
             opts.n_seq_max     = 3;
             opts.kv_unified    = 1;
@@ -965,12 +965,14 @@ struct case_multi_seq_ragged : ctx_test {
             return mr.ctx(opts);
         };
 
-        // per step and seq the positions [p0, p1) to decode
+        // per step and seq the positions [p0, p1) to decode; the last step has two sets of more than 64 tokens (the
+        // default LLAMA_RAGGED_LONG) beside a short one, which split_ragged keeps in ubatches of their own
         using range = std::pair<llama_pos, llama_pos>;
         const std::vector<std::vector<range>> steps = {
-            { {  0, 13 }, {  0,  2 }, { 0,  7 } },
-            { { 13, 14 }, {  2, 11 }, { 7,  8 } },
-            { { 14, 20 }, { 11, 12 }, { 8, 30 } },
+            { {  0, 13 }, {  0,  2 }, {  0,   7 } },
+            { { 13, 14 }, {  2, 11 }, {  7,   8 } },
+            { { 14, 20 }, { 11, 12 }, {  8,  30 } },
+            { { 20, 90 }, { 12, 13 }, { 30, 110 } },
         };
 
         // decodes the given ranges of the given seqs in one batch, returns the logits of the last token of each seq
