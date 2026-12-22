@@ -68,6 +68,10 @@ struct vk_mat_vec_push_constants {
     uint32_t broadcast3;
 };
 
+struct vk_head_screen_push_constants {
+    uint32_t rows, cols;
+};
+
 struct vk_hc_up_pre_vec_push_constants {
     vk_mat_vec_push_constants mat_vec;
     uint32_t hx_offset, hx_stride, hd_offset, hd_stride;

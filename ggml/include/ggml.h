@@ -302,6 +302,9 @@ extern "C" {
         // Internal proposal ranking only. The caller rescores shortlisted
         // rows from src0. A backend may approximate this matrix product.
         GGML_HINT_DRAFT_SHORTLIST      = 3,
+        // The caller reads the product through the ARGMAX that follows only. A backend that
+        // computes both at once may leave any values in the product.
+        GGML_HINT_ARGMAX_ONLY          = 4,
     };
 
     // model file types

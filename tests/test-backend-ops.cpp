@@ -18744,6 +18744,88 @@ struct test_ffn_router : test_vk_glue_fusion {
     }
 };
 
+// The screened arg-max of a wide head must name the row that the arg-max of all exact scores names.
+struct test_head_screen : test_vk_glue_fusion {
+    static constexpr int64_t k = 2048, rows = 32768;
+    enum logits_use { unread, unread_output, output, second_reader };
+    const int64_t n;
+    const logits_use use;
+    std::vector<ggml_tensor *> outputs;
+
+    test_head_screen(int64_t n, logits_use use = unread) :
+        test_vk_glue_fusion("GGML_VK_HEAD_SCREEN", "ggml_backend_vk_head_screen_count", n <= 16 && (use == unread || use == unread_output)),
+        n(n), use(use) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HEAD_SCREEN"; }
+    std::string vars() override { return VAR_TO_STR(n) + ",use=" + std::to_string(int(use)); }
+    bool use_weight_context() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * weights) override {
+        ggml_tensor * head = ggml_new_tensor_2d(weights, GGML_TYPE_Q6_K, k, rows);
+        ggml_set_name(head, "head");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * logits = ggml_mul_mat(ctx, head, x);
+        if (use == unread_output || use == output) {
+            ggml_set_output(logits);
+        }
+        if (use == unread_output) {
+            ggml_mul_mat_set_hint(logits, GGML_HINT_ARGMAX_ONLY);
+        }
+        ggml_tensor * best = ggml_argmax(ctx, logits);
+        ggml_set_name(best, "best");
+        outputs = { best };
+        if (gf) {
+            ggml_build_forward_expand(gf, best);
+        }
+        if (use == second_reader) {
+            ggml_tensor * scaled = ggml_scale(ctx, logits, 0.5f);
+            ggml_set_name(scaled, "scaled");
+            if (gf) {
+                ggml_build_forward_expand(gf, scaled);
+            }
+        }
+        return best;
+    }
+
+    // every fourth row is a copy of an earlier one, so that the best score of an input is often a tie
+    void set_head(ggml_tensor * head) const {
+        const size_t row_size = ggml_row_size(head->type, k);
+        std::vector<uint8_t> data(ggml_nbytes(head));
+        init_quantized_rows(head->type, k, rows, row_size, data, 0x3c6ef372);
+        for (int64_t r = rows / 2 + 3; r < rows; r += 4) {
+            std::copy_n(data.begin() + (r - rows / 2) * row_size, row_size, data.begin() + r * row_size);
+        }
+        ggml_backend_tensor_set(head, data.data(), 0, data.size());
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "head") == 0) {
+                set_head(t);
+            } else if (strcmp(t->name, "x") == 0) {
+                std::mt19937 gen(0xa54ff53a);
+                std::normal_distribution<float> dist;
+                std::vector<float> data(ggml_nelements(t));
+                std::generate(data.begin(), data.end(), [&]() { return dist(gen); });
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_head_screen_supported");
+        supported = has && has(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
 // Replay the complete projection and both outputs with gate fusion toggled.
 // A separate reader of the bias sum keeps the ordinary ADD and SOFTPLUS.
 struct test_ssm_gates : test_vk_glue_fusion {
@@ -28827,6 +28909,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_float_mmv_wide(type, m, n, n == 17 && passes == 2 ? 1 : passes));
             }
         }
+    }
+    for (int64_t n : { 1, 2, 6, 7, 8, 9, 16, 17 }) {
+        test_cases.emplace_back(new test_head_screen(n));
+    }
+    for (auto use : { test_head_screen::unread_output, test_head_screen::output, test_head_screen::second_reader }) {
+        test_cases.emplace_back(new test_head_screen(1, use));
     }
     test_cases.emplace_back(new test_ffn_router(1, 256, false, false));
     test_cases.emplace_back(new test_ffn_router(1, 256, false, true));

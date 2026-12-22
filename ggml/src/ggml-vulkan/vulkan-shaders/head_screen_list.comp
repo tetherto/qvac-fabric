@@ -1,0 +1,30 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "head_screen.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly buffer Scores  { float scores[]; };
+layout(binding = 1, std430) readonly buffer Margins { float margins[]; };
+layout(binding = 2, std430)          buffer State   { uint state[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+// Lists the rows of each input whose estimate plus margin reaches the exact score of its best guess
+void main() {
+    [[unroll]] for (uint i = 0; i < HEAD_SCAN_ROWS; i += 256) {
+        const uint row = gl_WorkGroupID.x * HEAD_SCAN_ROWS + i + gl_LocalInvocationID.x;
+        if (row >= p.rows) {
+            return;
+        }
+        const float margin = margins[row];
+        for (uint c = 0; c < p.cols; ++c) {
+            const float tau    = uintBitsToFloat(state[HEAD_TAU + c]);
+            const float factor = uintBitsToFloat(state[HEAD_INFO + c * 4 + 2]);
+            if (scores[c * p.rows + row] + factor * margin >= tau && row != (state[HEAD_KEY + c] & HEAD_ROW_MASK)) {
+                state[HEAD_LIST + atomicAdd(state[HEAD_COUNT], 1)] = (c << HEAD_ROW_BITS) | row;
+            }
+        }
+    }
+}

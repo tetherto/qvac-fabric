@@ -30,7 +30,11 @@ layout (binding = 1) readonly buffer BV2 {B_TYPEV2 data_b_v2[];};
 layout (binding = 1) readonly buffer BV4 {B_TYPEV4 data_b_v4[];};
 #endif
 
+#ifdef HEAD_SCREEN
+layout (binding = 2) buffer D {D_TYPE data_d[];};
+#else
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#endif
 
 layout (binding = 3) readonly buffer Fuse0 {D_TYPE data_fuse0[];};
 layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};

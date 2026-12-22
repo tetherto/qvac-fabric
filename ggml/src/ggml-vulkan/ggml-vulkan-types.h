@@ -1112,6 +1112,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_hc_up_pack;
     vk_pipeline pipeline_hc_down_act;
     vk_pipeline pipeline_ffn_router;
+    // [q8_1 input], [columns - 1], [q8_1 input][best guess]
+    vk_pipeline pipeline_head_screen_pack, pipeline_head_screen_input[2], pipeline_head_screen[mul_mat_vecq_max_cols];
+    vk_pipeline pipeline_head_screen_exact[2][2], pipeline_head_screen_list, pipeline_head_screen_pick;
     vk_pipeline pipeline_ssm_gates;
     vk_pipeline pipeline_ssm_qkvz;
     vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
@@ -2051,6 +2054,14 @@ struct ggml_backend_vk_context {
         uint32_t rows = 0;
     } draft_head[2];
 
+    // the 2-bit copy of a Q6_K head and the state of its arg-max
+    struct {
+        vk_buffer buffer;
+        size_t offset = 0;
+        uint64_t epoch = 0;
+        uint32_t rows = 0;
+    } head_screen;
+
     struct buffer_range {
         vk_buffer buffer;
         size_t base;
@@ -2099,6 +2110,7 @@ struct ggml_backend_vk_context {
     bool fused_attn_gate_pack {};
     bool fused_hc_act {};
     bool fused_ffn_router {};
+    bool fused_head_screen {};
     bool fused_ssm_gates {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
@@ -2282,6 +2294,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> hc_down_act_fusion_count {};
     std::atomic<uint64_t> ffn_router_count {};
+    std::atomic<uint64_t> head_screen_count {};
     std::atomic<uint64_t> mmvq_id_swiglu_count {};
     std::atomic<uint64_t> ssm_gates_count {};
     std::atomic<uint64_t> ssm_qkvz_count {};

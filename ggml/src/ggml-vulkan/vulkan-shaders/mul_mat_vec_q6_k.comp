@@ -131,6 +131,9 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
+#ifdef HEAD_SCREEN
+#include "head_screen_exact.glsl"
+#else
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
@@ -144,5 +147,6 @@ void main() {
         compute_outputs(first_row, p.stride_d - first_row);
     }
 }
+#endif
 #endif
 #include "mul_mat_vec_small_k.glsl"

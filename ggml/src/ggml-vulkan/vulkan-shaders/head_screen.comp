@@ -1,0 +1,106 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "integer_dot.glsl"
+#include "head_screen.glsl"
+
+layout(constant_id = 0) const uint COLS  = 1;
+layout(constant_id = 1) const uint PAIRS = 1; // pairs of rows a workgroup
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly  buffer Codes  { uvec4 codes[]; };
+layout(binding = 1, std430) readonly  buffer Scales { float scales[]; };
+layout(binding = 2, std430)           buffer State  { uint state[]; };
+layout(binding = 2, std430) coherent  buffer Keys   { uint keys[]; };
+layout(binding = 3, std430) writeonly buffer Scores { float scores[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+const uint ROWS   = 2;
+const uint SUMS   = ROWS * (COLS <= 1 ? 1 : COLS <= 2 ? 2 : COLS <= 4 ? 4 : COLS <= 8 ? 8 : 16);
+const uint LANES  = 64;
+
+int part[ROWS * HEAD_COLS];
+
+// One step towards the sums over the lanes: while there are several sums, half the lanes keep each half of them.
+// A macro, as the driver only finds the cheap lane swaps for a literal distance.
+#define SUM_STEP(BIT) \
+    if (SUMS > BIT) { \
+        const bool odd = (lane & BIT) != 0; \
+        [[unroll]] for (uint i = 0; i < SUMS / (2 * BIT); ++i) { \
+            const int a = part[2 * i], b = part[2 * i + 1]; \
+            part[i] = (odd ? b : a) + subgroupShuffleXor(odd ? a : b, BIT); \
+        } \
+    } else { \
+        part[0] += subgroupShuffleXor(part[0], BIT); \
+    }
+
+// The sum of part[i] over all lanes, for lane i: about one swap a sum, where a subgroupAdd each takes six
+int sum_lanes(const uint lane) {
+    SUM_STEP(1)
+    SUM_STEP(2)
+    SUM_STEP(4)
+    SUM_STEP(8)
+    SUM_STEP(16)
+    SUM_STEP(32)
+    return part[0];
+}
+
+// One 64-lane subgroup per workgroup: the estimated scores, and the best row of each input
+void main() {
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint first = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * PAIRS;
+    const uint pairs = p.rows / ROWS;
+    if (first >= pairs) {
+        return;
+    }
+
+    // every load comes first: one behind the sums would stall the workgroup again
+    uvec4 v[PAIRS];
+    float row_scale[PAIRS];
+    [[unroll]] for (uint i = 0; i < PAIRS; ++i) {
+        const uint pair = min(first + i, pairs - 1);
+        v[i]         = codes[pair * LANES + lane];
+        row_scale[i] = scales[pair * ROWS + lane % ROWS];
+    }
+    int x[COLS][8];
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            x[c][i] = int(state[HEAD_X + c * (HEAD_K / 4) + lane * 8 + i]);
+        }
+    }
+    // lane ROWS * col + h finishes the score of row h of a pair and input col
+    const uint  col    = min(lane / ROWS, COLS - 1);
+    const float scale  = uintBitsToFloat(state[HEAD_INFO + col * 4]);
+    const float offset = uintBitsToFloat(state[HEAD_INFO + col * 4 + 1]);
+    const uint  best   = keys[HEAD_KEY + col];
+
+    [[unroll]] for (uint r = 0; r < PAIRS; ++r) {
+        [[unroll]] for (uint i = 0; i < SUMS; ++i) {
+            part[i] = 0;
+        }
+        [[unroll]] for (uint h = 0; h < ROWS; ++h) {
+            const uvec2 w = h == 0 ? v[r].xy : v[r].zw;
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                [[unroll]] for (uint i = 0; i < 8; ++i) {
+                    part[c * ROWS + h] += dotPacked4x8EXT(int((w[i / 4] >> (2 * (i % 4))) & 0x03030303u), x[c][i]);
+                }
+            }
+        }
+        const int sum = sum_lanes(lane);
+
+        if (lane < ROWS * COLS && first + r < pairs) {
+            const uint  row   = (first + r) * ROWS + lane % ROWS;
+            const float score = row_scale[r] * (scale * float(sum) + offset);
+            scores[col * p.rows + row] = score;
+            // the guess may be a little below the best estimate: its exact score is only a threshold
+            const uint key = (head_order_key(score) & ~HEAD_ROW_MASK) | row;
+            if (key > best) { // nearly every row is below the best so far, and all atomics queue for one cache line
+                atomicMax(state[HEAD_KEY + col], key);
+            }
+        }
+    }
+}

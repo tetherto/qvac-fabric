@@ -625,6 +625,7 @@ These routes run on RADV gfx1151 only; other devices keep their routes and ignor
 | Switch | Default | Effect |
 |---|---|---|
 | `GGML_VK_FUSE_FFN_ROUTER` | on | single-token pass for the router, the shared expert gate and the gate and up projections of the shared expert with SwiGLU |
+| `GGML_VK_HEAD_SCREEN` | on | greedy batches of up to 16 output rows find the best token of a Q6_K output head without computing every logit: a 2-bit copy of the head (about 0.6 KB a row) rules out nearly all rows and the usual mat-vec scores the others |
 | `GGML_VK_FUSE_SSM_GATES` | on | merged SSM gate projections |
 | `GGML_VK_FUSE_SSM_QKVZ` | on | the extra SSM QKVZ projection read with the gates |
 | `GGML_VK_FUSE_SSM_DEFERRED` | on | deferred-state SSM fusion |

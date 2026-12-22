@@ -872,6 +872,17 @@ void process_shaders() {
     string_to_spv("ssm_gates", "ssm_gates.comp", {});
     string_to_spv("ssm_qkvz", "ssm_gates.comp", {{"SSM_QKVZ", "1"}});
     string_to_spv("ffn_router", "ffn_router.comp", {});
+    string_to_spv("head_screen_pack", "head_screen_pack.comp", {{"DATA_A_Q6_K", "1"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}});
+    string_to_spv("head_screen_input", "head_screen_input.comp", {});
+    string_to_spv("head_screen_input_q8_1", "head_screen_input.comp", {{"INPUT_Q8_1", "1"}});
+    string_to_spv("head_screen", "head_screen.comp", {});
+    string_to_spv("head_screen_list", "head_screen_list.comp", {});
+    string_to_spv("head_screen_pick", "head_screen_pick.comp", {});
+    const std::map<std::string, std::string> head_screen_exact = {
+        {"HEAD_SCREEN", "1"}, {"DATA_A_Q6_K", "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"},
+    };
+    string_to_spv("head_screen_exact_f32", "mul_mat_vec_q6_k.comp", merge_maps(head_screen_exact, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}));
+    string_to_spv("head_screen_exact_q8_1", "mul_mat_vecq.comp", merge_maps(head_screen_exact, {{"ACC_TYPE", "float"}}));
     string_to_spv("hc_down_act", "hc_down_act.comp", {});
     string_to_spv("hc_up_gate_f32", "hc_up_gate.comp", {{"F32_INPUT", "1"}});
     string_to_spv("hc_up_gate", "hc_up_gate.comp", {});
