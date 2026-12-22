@@ -1273,8 +1273,8 @@ bool common_hexagon_qwen35_defaults(const std::string & path, const std::vector<
         return false;
     }
 
-    // Read metadata only. A renamed model must select the same defaults.
-    gguf_context_ptr meta(gguf_init_from_file(path.c_str(), { true, nullptr }));
+    // A renamed model must select the same defaults. Leave tensor descriptors to the model loader.
+    gguf_context_ptr meta(gguf_init_from_file(path.c_str(), { /* no_alloc */ true, nullptr, /* kv_only */ true }));
     if (!meta) {
         return false;
     }
