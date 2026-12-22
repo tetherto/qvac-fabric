@@ -447,7 +447,10 @@ kernel void kernel_mul_mv_mma_f8(
 
     const short NSG = FC_mul_mv_mma_nsg;
 
-    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, src2, tgpig, tiisg);
+    if (mul_mv_mma_id_exit<NT>(tile, args, src2, dst, tiisg, sgitg)) {
+        return;
+    }
 
     threadgroup half * lut = (threadgroup half *)(shmem + NSG*NT*RT*64*sizeof(float));
     for (int i = sgitg*32 + tiisg; i < 256; i += NSG*32) {
