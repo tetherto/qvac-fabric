@@ -6408,6 +6408,8 @@ struct ggml_tensor * ggml_tree_walk(
     GGML_ASSERT(tv == NULL || (tv->type == GGML_TYPE_I32 && ggml_is_contiguous(tv) && ggml_nelements(tv) == n_rows));
     GGML_ASSERT(hv == NULL || (hv->type == GGML_TYPE_I32 && ggml_is_contiguous(hv)));
     GGML_ASSERT(phase == NULL || (phase->type == GGML_TYPE_I32 && ggml_nelements(phase) >= 1));
+    // phase[1] moves the offset, which only a base result has room for (the result's bounds are checked against base)
+    GGML_ASSERT(base != NULL || phase == NULL || ggml_nelements(phase) == 1);
     GGML_ASSERT(n_steps >= 1 && cnt_m >= 0 && step0 >= 0 && step0 + (int64_t) (n_steps - 1)*step_inc >= 0);
 
     struct ggml_tensor * result;

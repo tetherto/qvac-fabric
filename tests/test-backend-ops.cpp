@@ -10159,6 +10159,10 @@ struct test_ngram_hash : public test_case {
     test_ngram_hash(int32_t n_gram = 3, int32_t per_gram = 4, int64_t n_tokens = 33)
         : n_gram(n_gram), per_gram(per_gram), n_tokens(n_tokens) {}
 
+    // integer rows: exact
+    double max_nmse_err() override { return 0.0; }
+    double err(const float * a, const float * b, size_t n) override { return (double) count_bit_differences(a, b, n); }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * win = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_gram, n_tokens);
         ggml_tensor * hp  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2*n_gram + 2*(n_gram - 1)*per_gram);
@@ -10221,6 +10225,10 @@ struct test_tree_walk : public test_case {
             bool use_tv = true, bool use_hv = true, bool use_base = false, int32_t d_mul = 0)
         : n_rows(n_rows), step0(step0), step_inc(step_inc), n_steps(n_steps), cnt_m(cnt_m), use_tv(use_tv), use_hv(use_hv),
           use_base(use_base), d_mul(d_mul) {}
+
+    // integer tables: exact
+    double max_nmse_err() override { return 0.0; }
+    double err(const float * a, const float * b, size_t n) override { return (double) count_bit_differences(a, b, n); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * parents = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
@@ -10291,6 +10299,10 @@ struct test_tree_mask : public test_case {
     test_tree_mask(ggml_type type = GGML_TYPE_F16, int32_t n_rows = 8, int64_t n_cols = 300, int32_t d_a = 0, int32_t d_m = 0)
         : type(type), n_rows(n_rows), n_cols(n_cols), d_a(d_a), d_m(d_m) {}
 
+    // a copy with 0 / -INF entries: exact
+    double max_nmse_err() override { return 0.0; }
+    double err(const float * a, const float * b, size_t n) override { return (double) count_bit_differences(a, b, n); }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // padded rows, as the attention mask's
         ggml_tensor * mask    = ggml_new_tensor_2d(ctx, type, n_cols, GGML_PAD(n_rows, 8) + 2);
@@ -10340,13 +10352,41 @@ struct test_spec_tree : public test_case {
     const int32_t n_nodes;
     const int32_t n_seq;
     const bool    cal;
+    const bool    bad; // some non-finite scores: a row of NaN, +-INF
 
     std::string vars() override {
-        return VARS_TO_STR5(top_k, n_rows, n_nodes, n_seq, cal);
+        return VARS_TO_STR6(top_k, n_rows, n_nodes, n_seq, cal, bad);
     }
 
-    test_spec_tree(int32_t top_k = 16, int32_t n_rows = 8, int32_t n_nodes = 7, int32_t n_seq = 1, bool cal = true)
-        : top_k(top_k), n_rows(n_rows), n_nodes(n_nodes), n_seq(n_seq), cal(cal) {}
+    test_spec_tree(int32_t top_k = 16, int32_t n_rows = 8, int32_t n_nodes = 7, int32_t n_seq = 1, bool cal = true, bool bad = false)
+        : top_k(top_k), n_rows(n_rows), n_nodes(n_nodes), n_seq(n_seq), cal(cal), bad(bad) {}
+
+    // planes 0-2 and 4-5 (tokens, parents, depths) exact; plane 3 holds F32 estimates as I32 bits, which reach here
+    // converted to float (rounded to 24 bits), so they are compared as floats, to a relative 1e-4 (plus 1e-30)
+    double max_nmse_err() override { return 0.0; }
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t n_out = 1 + (size_t) n_nodes;
+        auto est = [](float v) {
+            const int32_t i = (int32_t) std::llround((double) v);
+            float f;
+            memcpy(&f, &i, sizeof(f));
+            return f;
+        };
+        size_t bad_n = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (memcmp(&a[i], &b[i], sizeof(float)) == 0) {
+                continue; // (also the graph's other tensors, which this sees too)
+            }
+            if ((i / n_out) % 6 == 3) {
+                const float x = est(a[i]);
+                const float y = est(b[i]);
+                bad_n += !(std::fabs(x - y) <= 1e-4f*std::max(std::fabs(x), std::fabs(y)) + 1e-30f);
+            } else {
+                ++bad_n;
+            }
+        }
+        return (double) bad_n;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // rows wider than the candidates and their scores, as the drafter's output rows are
@@ -10372,6 +10412,18 @@ struct test_spec_tree : public test_case {
                     for (int64_t j = 0; j < ne0; ++j) {
                         // candidate tokens, then scores
                         v[r*ne0 + j] = j < top_k ? (float) (1000 + (rng() % 50000)) : nd(rng);
+                    }
+                }
+                if (bad) {
+                    // row 1 at pred 0 all NaN (the root's children), then scattered NaN and +-INF in the other rows
+                    for (int64_t k = 0; k < top_k; ++k) {
+                        v[1*ne0 + top_k + k] = NAN;
+                    }
+                    const float specials[] = { NAN, INFINITY, -INFINITY };
+                    for (int64_t r = 2; r < t->ne[1]*t->ne[2]; ++r) {
+                        for (int32_t c = 0; c < 4; ++c) {
+                            v[r*ne0 + top_k + rng() % (top_k*top_k)] = specials[rng() % 3];
+                        }
                     }
                 }
                 ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
@@ -34442,6 +34494,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_spec_tree(16, 2, 16, 2, true));
     test_cases.emplace_back(new test_spec_tree(8, 16, 8, 1, true));
     test_cases.emplace_back(new test_spec_tree(32, 4, 31, 1, true));
+    test_cases.emplace_back(new test_spec_tree(16, 8, 7, 2, true,  true));
+    test_cases.emplace_back(new test_spec_tree(16, 8, 7, 2, false, true));
     test_cases.emplace_back(new test_ngram_hash(3, 4, 33));
     test_cases.emplace_back(new test_ngram_hash(5, 2, 300));
     test_cases.emplace_back(new test_tree_walk(8,  3, -1, 3));

@@ -2449,6 +2449,21 @@ typedef struct {
 // GGML_OP_SPEC_TREE
 #define GGML_METAL_SPEC_TREE_K_MAX     32
 #define GGML_METAL_SPEC_TREE_NODES_MAX 31
+// the lattice scores are clamped to +-this, non-finite ones mapped to it (the CPU op uses the same value)
+#define GGML_METAL_SPEC_TREE_SCORE_MAX 1e30f
+// the kernel's threadgroup memory limit: below the 32 KiB of every Apple GPU, with room to spare. The LP table
+// (n_rows*K*K floats) dominates, so K = GGML_METAL_SPEC_TREE_K_MAX fits only few rows (K = 32: at most 6); larger
+// lattices are refused in supports_op and run on the CPU
+#define GGML_METAL_SPEC_TREE_SMEM_MAX  (28*1024)
+
+#ifndef __METAL_VERSION__
+// the kernel's threadgroup memory: the LP table [n_rows][K][K], the frontier (K + N*K estimates and keys), the selected
+// nodes (5 values each). Used by supports_op and the encoder
+static inline int64_t ggml_metal_spec_tree_smem(int64_t n_rows, int64_t K, int64_t N) {
+    const int64_t F = K + N*K;
+    return (n_rows*K*K + F)*(int64_t) sizeof(float) + F*(int64_t) sizeof(int32_t) + 5*N*(int64_t) sizeof(int32_t);
+}
+#endif
 
 typedef struct {
     int32_t  top_k;

@@ -12428,10 +12428,8 @@ int ggml_metal_op_spec_tree(ggml_metal_op_t ctx, int idx) {
         args.cal[i] = ggml_get_op_params_f32(op, 3 + i);
     }
 
-    const int64_t K = args.top_k;
-    const int64_t N = args.n_nodes;
-    const int64_t F = K + N*K; // frontier entries
-    const size_t smem = (args.n_rows*K*K + F)*sizeof(float) + F*sizeof(int32_t) + 5*N*sizeof(int32_t);
+    const size_t smem = GGML_PAD(ggml_metal_spec_tree_smem(args.n_rows, args.top_k, args.n_nodes), 16);
+    GGML_ASSERT(smem <= GGML_METAL_SPEC_TREE_SMEM_MAX);
 
     auto pipeline = ggml_metal_library_get_pipeline_spec_tree(lib);
 
@@ -12440,7 +12438,7 @@ int ggml_metal_op_spec_tree(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(smem, 16), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
     ggml_metal_encoder_dispatch_threadgroups(enc, lat->ne[2], 1, 1, 256, 1, 1);
 
     return 1;

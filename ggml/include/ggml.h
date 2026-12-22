@@ -2723,21 +2723,11 @@ extern "C" {
             int                   max_symbols_per_step,
             int                   rnnt);
 
-    // greedy acceptance of speculative token trees (GGML_OP_SPEC_ACCEPT), for a draft context whose next step's inputs
-    // follow a target batch that has not run yet
-    //   argmax: I32 [n_rows]    the target's arg-max at each verified row
-    //   tree:   I32 [2, n_rows] each row's token and its parent row (-1: the root of a sequence)
-    //   seqs:   I32 [2, n_seq]  each sequence's root row and its number of rows
-    //   a, b, c, d: by mode, see enum ggml_spec_accept_mode
-    //     POS:   a = the ubatch positions (I32, n_pos sections of nb*n_seq)
-    //     CELLS: a = the ubatch cells (I64 [nb*n_seq]), b = the inject cells (I32 [k1, n_seq])
-    //     MASK:  a = the mask (F16 [n_kv, nb, 1, n_seq] over cell lists, or [n_kv, nb*n_seq] over the cells),
-    //            b = the inject cells, c = the ubatch cells, d = the cell lists (I32 [n_kv, n_seq]) or NULL
-    // the draft ubatch holds nb rows a sequence, in the order of seqs
     // the best-first tree of n_nodes draft tokens over a DFlash2 selector lattice (GGML_OP_SPEC_TREE), the host's
     // common_speculative_lattice_tree on the device
     //   lattice: F32 [ne0, n_rows, n_seq] a row: top_k candidate tokens (as floats), then top_k x top_k transition scores
-    //            [pred][k] (row 0: the anchor's, read at pred 0)
+    //            [pred][k]. Row i holds the candidates at depth i: row 1 is the anchor's children, read at pred 0;
+    //            row 0 is not read
     //   anchor:  I32 [n_seq] the token before the tree (the tree's root)
     //   cal:     slope, b_1, .., b_n (n_cal values, at most GGML_SPEC_TREE_CAL_MAX): a candidate of draft probability q
     //            at depth d is accepted with sigmoid(slope*logit(q) + b_d), capped by what its higher siblings leave;
@@ -2813,6 +2803,17 @@ extern "C" {
             int32_t               per_gram,
             int32_t               eos);
 
+    // greedy acceptance of speculative token trees (GGML_OP_SPEC_ACCEPT), for a draft context whose next step's inputs
+    // follow a target batch that has not run yet
+    //   argmax: I32 [n_rows]    the target's arg-max at each verified row
+    //   tree:   I32 [2, n_rows] each row's token and its parent row (-1: the root of a sequence)
+    //   seqs:   I32 [2, n_seq]  each sequence's root row and its number of rows
+    //   a, b, c, d: by mode, see enum ggml_spec_accept_mode
+    //     POS:   a = the ubatch positions (I32, n_pos sections of nb*n_seq)
+    //     CELLS: a = the ubatch cells (I64 [nb*n_seq]), b = the inject cells (I32 [k1, n_seq])
+    //     MASK:  a = the mask (F16 [n_kv, nb, 1, n_seq] over cell lists, or [n_kv, nb*n_seq] over the cells),
+    //            b = the inject cells, c = the ubatch cells, d = the cell lists (I32 [n_kv, n_seq]) or NULL
+    // the draft ubatch holds nb rows a sequence, in the order of seqs
     GGML_API struct ggml_tensor * ggml_spec_accept(
             struct ggml_context * ctx,
             struct ggml_tensor  * argmax,

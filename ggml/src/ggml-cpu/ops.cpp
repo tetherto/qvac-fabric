@@ -10079,6 +10079,18 @@ void ggml_compute_forward_tdt_step(
 
 // ggml_compute_forward_spec_tree
 
+// a lattice score with NaN and -INF mapped to -1e30, +INF to +1e30, finite ones clamped to that range, by its bits as
+// the Metal kernel does (GGML_METAL_SPEC_TREE_SCORE_MAX)
+static float spec_tree_score(float x) {
+    static constexpr float score_max = 1e30f;
+    uint32_t b;
+    memcpy(&b, &x, sizeof(b));
+    if ((b & 0x7f800000u) == 0x7f800000u) {
+        return b == 0x7f800000u ? score_max : -score_max;
+    }
+    return std::min(std::max(x, -score_max), score_max);
+}
+
 // common_speculative_lattice_tree (common/speculative.cpp) for one sequence; the Metal kernel follows the same steps
 void ggml_compute_forward_spec_tree(
         const ggml_compute_params * params,
@@ -10112,14 +10124,18 @@ void ggml_compute_forward_spec_tree(
 
         auto log_probs = [&](int32_t i, int32_t pred) {
             const float * sc = row_ptr(i) + top_k + (size_t) pred*top_k;
-            const float m = *std::max_element(sc, sc + top_k);
+            // non-finite scores mapped to finite values, so that every estimate is ordered (as the Metal kernel does)
+            for (int32_t k = 0; k < top_k; ++k) {
+                lp[k] = spec_tree_score(sc[k]);
+            }
+            const float m = *std::max_element(lp.begin(), lp.end());
             float sum = 0.0f;
             for (int32_t k = 0; k < top_k; ++k) {
-                sum += std::exp(sc[k] - m);
+                sum += std::exp(lp[k] - m);
             }
             const float lse = m + std::log(sum);
             for (int32_t k = 0; k < top_k; ++k) {
-                lp[k] = sc[k] - lse;
+                lp[k] = lp[k] - lse;
             }
             if (n_cal < 2) {
                 return;

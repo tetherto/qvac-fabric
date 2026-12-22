@@ -2130,7 +2130,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 const int64_t N = op->op_params[1];
                 const int64_t R = op->src[0]->ne[1];
                 return K <= GGML_METAL_SPEC_TREE_K_MAX && N <= GGML_METAL_SPEC_TREE_NODES_MAX &&
-                       (R*K*K + K + N*K)*(int64_t) sizeof(float) + (K + N*K)*(int64_t) sizeof(int32_t) + 5*N*(int64_t) sizeof(int32_t) <= 28*1024;
+                       GGML_PAD(ggml_metal_spec_tree_smem(R, K, N), 16) <= GGML_METAL_SPEC_TREE_SMEM_MAX;
             }
         case GGML_OP_NORM:
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));

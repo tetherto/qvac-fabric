@@ -1898,6 +1898,16 @@ template [[host_name("kernel_tree_mask_f16")]] kernel void kernel_tree_mask<half
 // (row, predecessor) pair first, a thread a pair summing in the host's order; then the best-first selection in one
 // simdgroup (a frontier array instead of a heap, the same order: path estimate, then row, candidate, parent); then the
 // nodes in depth order
+// a lattice score with NaN and -INF mapped to -GGML_METAL_SPEC_TREE_SCORE_MAX, +INF to +GGML_METAL_SPEC_TREE_SCORE_MAX, by its bits
+// (fast math may fold isnan/isfinite away); ggml_compute_forward_spec_tree does the same
+static inline float spec_tree_score(float x) {
+    const uint b = as_type<uint>(x);
+    if ((b & 0x7f800000u) == 0x7f800000u) {
+        return b == 0x7f800000u ? GGML_METAL_SPEC_TREE_SCORE_MAX : -GGML_METAL_SPEC_TREE_SCORE_MAX;
+    }
+    return clamp(x, -GGML_METAL_SPEC_TREE_SCORE_MAX, GGML_METAL_SPEC_TREE_SCORE_MAX);
+}
+
 static inline bool spec_tree_better(float a, int32_t pa, float b, int32_t pb) {
     return a > b || (a == b && pa > pb);
 }
@@ -1937,23 +1947,31 @@ kernel void kernel_spec_tree(
         const int32_t pred = pair % K;
         device const float * sc = (device const float *) (base + i*args.nb1) + K + pred*K;
 
+        // the scores, non-finite ones mapped to finite values (spec_tree_score), so that every estimate is ordered
         float lp[GGML_METAL_SPEC_TREE_K_MAX];
-        float m = sc[0];
+        for (int32_t k = 0; k < K; ++k) {
+            lp[k] = spec_tree_score(sc[k]);
+        }
+        float m = lp[0];
         for (int32_t k = 1; k < K; ++k) {
-            m = max(m, sc[k]);
+            m = max(m, lp[k]);
         }
         float sum = 0.0f;
         for (int32_t k = 0; k < K; ++k) {
-            sum += precise::exp(sc[k] - m);
+            sum += precise::exp(lp[k] - m);
         }
         const float lse = m + precise::log(sum);
         for (int32_t k = 0; k < K; ++k) {
-            lp[k] = sc[k] - lse;
+            lp[k] = lp[k] - lse;
         }
         if (args.n_cal >= 2) {
             const float b = args.cal[min(i, args.n_cal - 1)];
             // the candidates by estimate, ties by index (a stable sort)
+            // ord starts as the identity, so that it holds candidate indices even if the ranks were not a permutation
             int32_t ord[GGML_METAL_SPEC_TREE_K_MAX];
+            for (int32_t k = 0; k < K; ++k) {
+                ord[k] = k;
+            }
             for (int32_t k = 0; k < K; ++k) {
                 int32_t r = 0;
                 for (int32_t j = 0; j < K; ++j) {
