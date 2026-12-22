@@ -1122,6 +1122,7 @@ private:
     // --spec-draft-n-auto: timing key of the current step (0 = not timed)
     server_spec_n_auto spec_n_auto;
     int32_t spec_n_auto_step = 0;
+    size_t spec_n_auto_replays = 0;
 
     bool add_bos_token = true;
 
@@ -3575,6 +3576,7 @@ private:
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
+            spec_n_auto.observe_ngram_step(0, 0.0, 0, 0);
 
             // the batch is half-built and not rendered, skip now to avoid UB
             return;
@@ -3666,7 +3668,17 @@ private:
         }
 
         // Measure the whole step, including draft, verify, and sampling.
-        if (step_key > 0 && !step_failed) {
+        if (spec_n_auto.ngram_simple) {
+            if (!step_failed && (step_key > 0 || spec_n_auto_replays > 0)) {
+                const size_t pending = std::count_if(slots.begin(), slots.end(), [](const server_slot & slot) {
+                    return slot.spec_is_replay;
+                });
+                spec_n_auto.observe_ngram_step(step_key, 1e-6 * (double) (ggml_time_us() - t_step_start),
+                                               spec_n_auto_replays, pending);
+            } else {
+                spec_n_auto.observe_ngram_step(0, 0.0, 0, 0);
+            }
+        } else if (step_key > 0 && !step_failed) {
             spec_n_auto.observe_step(step_key, 1e-6 * (double) (ggml_time_us() - t_step_start));
         }
     }
@@ -3842,7 +3854,9 @@ private:
         // --spec-draft-n-auto: one draft length for all generating slots
         int32_t n_draft_cap = -1;
         size_t n_auto_seqs = 0;
+        bool n_auto_timed = false;
         spec_n_auto_step = 0;
+        spec_n_auto_replays = 0;
         if (spec && params_base.speculative.draft.n_auto) {
             if (!spec_n_auto.ready()) {
                 spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()),
@@ -3861,6 +3875,7 @@ private:
             if (!seqs.empty()) {
                 n_draft_cap      = spec_n_auto.pick(seqs);
                 n_auto_seqs      = seqs.size();
+                n_auto_timed     = timed;
                 spec_n_auto_step = timed ? spec_n_auto.timing_key((int32_t) n_auto_seqs, n_draft_cap) : 0;
             }
         }
@@ -3943,8 +3958,15 @@ private:
             }
         });
 
-        if (spec_n_auto.ngram_simple && generating.size() != n_auto_seqs) {
-            spec_n_auto_step = 0;
+        if (spec_n_auto.ngram_simple) {
+            if (generating.size() != n_auto_seqs) {
+                spec_n_auto_step = 0;
+            } else if (n_auto_timed && std::all_of(generating.begin(), generating.end(), [](const server_slot * slot) {
+                return slot->spec_is_replay;
+            })) {
+                // A replay batched with fresh generation cannot be attributed to its original cap.
+                spec_n_auto_replays = generating.size();
+            }
         }
 
         // generate the actual drafts (if any)

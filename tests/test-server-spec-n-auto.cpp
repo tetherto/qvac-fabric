@@ -242,6 +242,23 @@ static bool check_ngram_short_draft() {
            sa.p_accept(0, 3) == 0.5 && sa.pick(seqs_of(1)) == 2;
 }
 
+static bool check_ngram_replay_timing() {
+    server_spec_n_auto sa;
+    sa.init(2, 3, 0, true);
+    const int32_t key = sa.timing_key(2, 3);
+    time_rows(sa, key, 0.025);
+    sa.observe_ngram_step(key, 0.020, 0, 2);
+    sa.observe_ngram_step(0, 0.015, 2, 1);
+    if (sa.n_timed[key] != 2) {
+        return false;
+    }
+    sa.observe_ngram_step(0, 0.010, 1, 0);
+    // An interrupted or mixed replay invalidates the entire sample.
+    sa.observe_ngram_step(key, 1.0, 0, 2);
+    sa.observe_ngram_step(0, 1.0, 1, 0);
+    return sa.n_timed[key] == 3 && std::fabs(sa.t_meas(key) - 0.035) < 1e-12;
+}
+
 static bool check_ngram_skip_and_recover() {
     server_spec_n_auto sa;
     sa.init(1, 4, 2, true);
@@ -282,6 +299,7 @@ int main() {
         { check_converges,    "converges on the M3 cost model" },
         { check_ngram_timing,           "ngram-simple averages costs by slot count and requested cap" },
         { check_ngram_short_draft,      "ngram-simple learns where short matches end" },
+        { check_ngram_replay_timing,    "ngram-simple timing includes checkpoint replays" },
         { check_ngram_skip_and_recover, "ngram-simple skips misses and resumes after an n_min probe" },
     };
 

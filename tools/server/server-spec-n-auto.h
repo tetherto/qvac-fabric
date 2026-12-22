@@ -25,6 +25,10 @@ struct server_spec_n_auto {
     std::vector<double>  t_samples; // [n_rows_max + 1][t_window]
     std::vector<int32_t> n_timed;   // [n_rows_max + 1]
 
+    int32_t replay_key     = 0;
+    size_t  replay_count   = 0;
+    double  replay_seconds = 0.0;
+
     // per n_gen: steps taken (for the probe) and the last k picked
     std::vector<int64_t> n_steps;
     std::vector<int32_t> k_last;
@@ -47,6 +51,9 @@ struct server_spec_n_auto {
         k_min      = std::max(1, n_min_);
         n_rows_max = n_seq * (n_max + 1);
         ngram_simple = ngram_simple_;
+        replay_key = 0;
+        replay_count = 0;
+        replay_seconds = 0.0;
         t_samples    .assign((size_t) (n_rows_max + 1) * t_window, 0.0);
         n_timed      .assign((size_t) (n_rows_max + 1), 0);
         n_steps      .assign(n_seq, 0);
@@ -184,6 +191,20 @@ struct server_spec_n_auto {
             return;
         }
         t_samples[(size_t) rows * t_window + (n_timed[rows] - 2) % t_window] = t;
+    }
+
+    // Finish a timing sample only if every checkpoint replay in it can be timed.
+    void observe_ngram_step(int32_t key, double seconds, size_t replayed, size_t pending) {
+        if (replayed > 0 && replayed == replay_count) {
+            key = replay_key;
+            seconds += replay_seconds;
+        }
+        if (key > 0 && pending == 0) {
+            observe_step(key, seconds);
+        }
+        replay_key     = pending > 0 ? key : 0;
+        replay_count   = replay_key > 0 ? pending : 0;
+        replay_seconds = replay_key > 0 ? seconds : 0.0;
     }
 
     // a new task on the slot: its acceptance starts over
