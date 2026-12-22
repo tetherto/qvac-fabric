@@ -1231,6 +1231,11 @@ private:
     bool spec_tree_tgt       = false;
     bool spec_tree_multi_tgt = false;
 
+    // --pp-chunk-gen / --pp-gap-gen: the last step took prompt tokens while slots generated, and when the last such step
+    // ended (the start of the next update)
+    bool    pp_prev   = false;
+    int64_t pp_end_us = 0;
+
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_width spec_width;
     int32_t spec_n_auto_rows = 0;
@@ -2485,6 +2490,11 @@ private:
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
+        }
+
+        if (params_base.pp_chunk_gen > 0 || params_base.pp_gap_gen_ms > 0) {
+            SRV_INF("while slots generate: at most %d prompt tokens per step (0 = n_batch), a step with prompt tokens at most every %d ms\n",
+                    params_base.pp_chunk_gen, params_base.pp_gap_gen_ms);
         }
 
         if (!params_base.model_alias.empty()) {
@@ -5044,16 +5054,14 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // while slots generate, a step takes at most LLAMA_SRV_PP_CHUNK prompt tokens, and a step with prompt tokens
-        // comes at most every LLAMA_SRV_PP_GAP_MS after the last one ended: the generating requests then decode between
-        // the chunks instead of waiting a whole n_batch chunk for each step. 0 (the default) for either: as before
-        static const int32_t pp_chunk  = getenv("LLAMA_SRV_PP_CHUNK")  ? atoi(getenv("LLAMA_SRV_PP_CHUNK"))  : 0;
-        static const int64_t pp_gap_us = getenv("LLAMA_SRV_PP_GAP_MS") ? 1000*atoll(getenv("LLAMA_SRV_PP_GAP_MS")) : 0;
-        static bool    pp_prev   = false; // the last step took prompt tokens
-        static int64_t pp_end_us = 0;     // when the last step with prompt tokens ended (the start of the next update)
+        // while slots generate, a step takes at most --pp-chunk-gen prompt tokens, and a step with prompt tokens comes
+        // at most every --pp-gap-gen ms after the last one ended: the generating requests then decode between the chunks
+        // instead of waiting a whole n_batch chunk for each step. 0 (the default) for either: as before
+        const int32_t pp_chunk  = params_base.pp_chunk_gen;
+        const int64_t pp_gap_us = 1000*(int64_t) params_base.pp_gap_gen_ms;
 
         const bool    pp_gen     = batch.size() > 0;
-        const int32_t n_batch_pp = pp_gen && pp_chunk > 0 ? std::min(n_batch, batch.size() + pp_chunk) : n_batch;
+        const int32_t n_batch_pp = pp_gen && pp_chunk > 0 ? std::min(n_batch, batch.size() + std::min(pp_chunk, n_batch)) : n_batch;
         {
             const int64_t t_now_us = ggml_time_us();
             if (pp_prev) {
@@ -5607,6 +5615,14 @@ private:
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
+                    // --pp-chunk-gen ended this step: near the end of the prompt only the steps that start at a
+                    // checkpoint offset skip the min spacing, as without the cap, not every chunk
+                    const bool pp_capped = n_batch_lim < n_batch && batch.size() >= n_batch_lim &&
+                        slot.prompt.n_tokens() < slot.task->n_tokens();
+                    const int32_t n_left_start = slot.task->n_tokens() - n_tokens_start;
+                    const bool near_end_any = near_prompt_end && (!pp_capped ||
+                        n_left_start == std::min(n_batch, 4 + n_ubatch) || n_left_start == std::min(n_batch, 4));
+
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
@@ -5646,7 +5662,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_end_any ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
