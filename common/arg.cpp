@@ -999,15 +999,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.n_batch = batch;
         if (!supplied.count("-ub"))                     params.n_ubatch = 128;
         if (!supplied.count("-t"))                      params.cpuparams.n_threads = 6;
-        if (!supplied.count("-ngl"))                    params.n_gpu_layers = 99;
         if (!supplied.count("-fa"))                     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         if (!supplied.count("--repack"))                params.no_extra_bufts = true;
         if (!supplied.count("--no-host"))               params.no_host = true;
         if (!supplied.count("--backend-sampling-auto")) params.sampling.backend_sampling_auto = false;
-        // Keep memory fitting for automatic and long contexts.
-        if (params.n_ctx > 0 && params.n_ctx <= 4608 && !supplied.count("-fit")) {
+        // Only pin full offload when the fitter is disabled. An explicit "auto" also requests fitting.
+        const bool fit_requested = supplied.count("-fit") || supplied.count("-fitt") || supplied.count("-fitc") ||
+                                   (supplied.count("-ngl") && params.n_gpu_layers == -1);
+        if (params.n_ctx > 0 && params.n_ctx <= 4608 && !fit_requested) {
             params.fit_params = false;
         }
+        if (!params.fit_params && !supplied.count("-ngl")) params.n_gpu_layers = 99;
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
         if (!supplied.count("--spec-ngram-simple-size-n")) params.speculative.ngram_simple.size_n = 2;
         params.speculative.ngram_simple.size_m = draft_tokens;

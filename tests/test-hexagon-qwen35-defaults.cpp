@@ -30,8 +30,11 @@ int main() {
     gguf_set_val_u32(meta.get(), "qwen35.embedding_length", 2560);
     assert(gguf_write_to_file(meta.get(), path.c_str(), true));
 
-    auto parse = [&](const std::vector<std::string> & extra) {
-        std::vector<std::string> args = { "llama-server", "-m", path.string(), "-c", "1536" };
+    auto parse = [&](const std::vector<std::string> & extra, const char * ctx = "1536") {
+        std::vector<std::string> args = { "llama-server", "-m", path.string() };
+        if (ctx) {
+            args.insert(args.end(), {"-c", ctx});
+        }
         args.insert(args.end(), extra.begin(), extra.end());
         std::vector<char *> argv;
         for (auto & s : args) {
@@ -49,6 +52,20 @@ int main() {
     assert(enabled(p) && p.n_batch == 1024 && p.n_ubatch == 128 && p.n_parallel == 1);
     assert(p.speculative.ngram_simple.size_n == 2 && p.speculative.ngram_simple.size_m == 3);
     assert(p.n_ctx == 1536 && p.no_host && p.no_extra_bufts && !p.sampling.backend_sampling_auto);
+    assert(!p.fit_params && p.n_gpu_layers == 99);
+    auto check_fit = [&](const common_params & fitted) {
+        assert(enabled(fitted) && fitted.fit_params && fitted.n_gpu_layers == -1);
+    };
+    check_fit(parse({"-dev", device}, nullptr));
+    check_fit(parse({"-dev", device}, "4609"));
+    check_fit(parse({"-dev", device}, "8192"));
+    check_fit(parse({"-dev", device, "--fit", "on"}));
+    check_fit(parse({"-dev", device, "--fit-target", "1536"}));
+    check_fit(parse({"-dev", device, "--fit-ctx", "1024"}));
+    check_fit(parse({"-dev", device, "-ngl", "auto"}));
+    assert(!parse({"-dev", device}, "4608").fit_params);
+    assert(parse({"-dev", device, "--fit", "off"}, "8192").n_gpu_layers == 99);
+    assert(parse({"-dev", device, "--fit", "on", "-ngl", "all"}).n_gpu_layers == -2);
     assert(!enabled(parse({"-dev", "none"})));
     assert(!enabled(parse({"-dev", device, "--spec-type", "none"})));
     assert(!enabled(parse({"-dev", device, "-np", "2"})));
@@ -62,6 +79,7 @@ int main() {
     assert(!enabled(parse({"-dev", device, "-b", "5", "--spec-ngram-simple-size-m", "5"})));
     assert(enabled(parse({"-dev", device, "-b", "6", "--spec-ngram-simple-size-m", "5"})));
     assert(!enabled(parse({"-dev", device, "--spec-ngram-simple-size-m", "1024"})));
+    assert(!enabled(parse({"-dev", device, "--spec-ngram-simple-size-m", "512"}, "512")));
 
     setenv("LLAMA_ARG_UBATCH", "256", 1);
     const auto custom = parse({"--device", device, "--batch-size", "2048", "--spec-ngram-simple-size-n", "4",
