@@ -2575,7 +2575,8 @@ static bool ggml_metal_fusion_check_rms_norm_rope(
     if (pos->type != GGML_TYPE_I32 || pos->ne[0] != (multi ? 4 : 1)*rope->ne[2] || !ggml_is_contiguous(pos)) {
         return false;
     }
-    if (ff && (ff->type != GGML_TYPE_F32 || ff->ne[0] < n_dims/2 || !ggml_is_contiguous(ff))) {
+    // nor can the frequency factors be a fused output
+    if (ff && (ff == norm || ff == mul || ff->type != GGML_TYPE_F32 || ff->ne[0] < n_dims/2 || !ggml_is_contiguous(ff))) {
         return false;
     }
 
