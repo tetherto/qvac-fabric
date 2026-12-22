@@ -6142,7 +6142,7 @@ static llama_model_ptr load_offload_model(std::vector<ggml_backend_dev_t> devs, 
     devs.push_back(nullptr);
     mp.devices = devs.data();
     mp.n_gpu_layers = n_gpu_layers;
-    tensor_data_params tensor_params = { 1234, 0.1f };
+    tensor_data_params tensor_params = { 1234, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(model);
     return model;
