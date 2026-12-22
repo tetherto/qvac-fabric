@@ -6997,10 +6997,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (S_V == 128 && lanes_per_column == 8 && use_clustered_reduce && ggml_vk_is_gfx1151(device)) {
                 const char * prefix = getenv("GGML_VK_GDN_DEFERRED_PREFIX");
                 if (!prefix || atoi(prefix) != 0) {
-                    ggml_vk_create_pipeline(device, device->pipeline_gdn_deferred_prefix, "gated_delta_net_deferred_f32_prefix",
-                        gated_delta_net_deferred_f32_prefix_len, gated_delta_net_deferred_f32_prefix_data, "main", 12,
-                        sizeof(vk_op_gated_delta_net_deferred_push_constants), wg_denoms,
-                        { S_V, 0, device->subgroup_size, lanes_per_column }, 1, true, true, device->subgroup_size);
+                    for (uint32_t tree : { 0u, 1u }) {
+                        ggml_vk_create_pipeline(device, device->pipeline_gdn_deferred_prefix[tree],
+                            tree ? "gated_delta_net_deferred_f32_prefix_tree" : "gated_delta_net_deferred_f32_prefix",
+                            gated_delta_net_deferred_f32_prefix_len, gated_delta_net_deferred_f32_prefix_data, "main", 12,
+                            sizeof(vk_op_gated_delta_net_deferred_push_constants), wg_denoms,
+                            { S_V, 0, device->subgroup_size, lanes_per_column, tree }, 1, true, true, device->subgroup_size);
+                    }
                 }
             }
 
@@ -7009,9 +7012,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     gdn_names[si][kda], gdn_len, gdn_data, "main", 8, sizeof(vk_op_gated_delta_net_push_constants),
                     wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column}, 1, true, use_subgroup_ops, gdn_subgroup_size);
 
-                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_deferred[si][kda],
-                    gdn_deferred_names[si][kda], gdn_deferred_len, gdn_deferred_data, "main", 12, sizeof(vk_op_gated_delta_net_deferred_push_constants),
-                    wg_denoms, {S_V, kda, device->subgroup_size, lanes_per_column}, 1, true, use_subgroup_ops, device->subgroup_size);
+                for (uint32_t tree : { 0u, 1u }) {
+                    ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_deferred[si][kda][tree],
+                        (std::string(gdn_deferred_names[si][kda]) + (tree ? "_tree" : "")).c_str(), gdn_deferred_len, gdn_deferred_data, "main", 12,
+                        sizeof(vk_op_gated_delta_net_deferred_push_constants), wg_denoms,
+                        {S_V, kda, device->subgroup_size, lanes_per_column, tree}, 1, true, use_subgroup_ops, device->subgroup_size);
+                }
 
                 if (si != 0) {
                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_back[si-1][kda],
@@ -7024,8 +7030,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     // the conv of the deferred gated delta net commit: one workgroup per head of 128 channels
-    ggml_vk_create_pipeline(device, device->pipeline_gdn_conv_deferred_f32, "gdn_conv_deferred_f32", gdn_conv_deferred_f32_len, gdn_conv_deferred_f32_data,
-        "main", 5, sizeof(vk_op_gdn_conv_deferred_push_constants), {128, 1, 1}, {128}, 1);
+    for (uint32_t tree : { 0u, 1u }) {
+        ggml_vk_create_pipeline(device, device->pipeline_gdn_conv_deferred_f32[tree], tree ? "gdn_conv_deferred_f32_tree" : "gdn_conv_deferred_f32",
+            gdn_conv_deferred_f32_len, gdn_conv_deferred_f32_data, "main", 5, sizeof(vk_op_gdn_conv_deferred_push_constants), {128, 1, 1}, {128, tree}, 1);
+    }
 
     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size}, 1, true, true);
@@ -16899,6 +16907,18 @@ static std::array<uint32_t, 3> ggml_vk_flat_elements(uint32_t ne) {
     return { ne, 1, 1 };
 }
 
+enum gdn_rec_idx_layout { GDN_REC_IDX_CHAIN, GDN_REC_IDX_TREE, GDN_REC_IDX_UNKNOWN };
+
+// The rows of rec_idx of a deferred gated delta net op: {pending, read_row, write_row}, with a tree also {path[K], parents[K]},
+// then {tok_off, n_tok} if ragged.
+static gdn_rec_idx_layout ggml_vk_gdn_rec_idx_layout(const ggml_tensor * op) {
+    const bool conv = op->op == GGML_OP_GDN_CONV_DEFERRED;
+    const bool ragged = ggml_get_op_params_i32(op, conv ? 4 : 2) != 0;
+    const int64_t n_idx = op->src[conv ? 3 : 7]->ne[0] - (ragged ? 2 : 0);
+    const int64_t K = ggml_get_op_params_i32(op, 0);
+    return n_idx == 3 ? GDN_REC_IDX_CHAIN : n_idx == 3 + 2 * K ? GDN_REC_IDX_TREE : GDN_REC_IDX_UNKNOWN;
+}
+
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
@@ -17553,12 +17573,12 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 case 128: si = 3; break;
                 default: return nullptr;
             }
-            return ctx->device->pipeline_gated_delta_net_deferred[si][kda];
+            return ctx->device->pipeline_gated_delta_net_deferred[si][kda][ggml_vk_gdn_rec_idx_layout(dst) == GDN_REC_IDX_TREE];
         }
         return nullptr;
     case GGML_OP_GDN_CONV_DEFERRED:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_get_op_params_i32(dst, 2) == 128) {
-            return ctx->device->pipeline_gdn_conv_deferred_f32;
+            return ctx->device->pipeline_gdn_conv_deferred_f32[ggml_vk_gdn_rec_idx_layout(dst) == GDN_REC_IDX_TREE];
         }
         return nullptr;
     case GGML_OP_GATED_DELTA_NET_BACK:
@@ -19224,10 +19244,10 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
 
     // Keep the tighter decode kernel for short or packed sequences. The
     // prefix kernel expects scalar raw gates and at least one committed row.
-    const bool prefix = ctx->device->pipeline_gdn_deferred_prefix && S_v == 128 && G == 1 && dt && !packed &&
+    vk_pipeline & prefix_pipeline = ctx->device->pipeline_gdn_deferred_prefix[ggml_vk_gdn_rec_idx_layout(dst) == GDN_REC_IDX_TREE];
+    const bool prefix = prefix_pipeline && S_v == 128 && G == 1 && dt && !packed &&
                         n_tokens >= 256 && n_tokens > K;
-    vk_pipeline pipeline = prefix ? ctx->device->pipeline_gdn_deferred_prefix :
-                                    ggml_vk_op_get_pipeline(ctx, q, k, v, dst, dst->op);
+    vk_pipeline pipeline = prefix ? prefix_pipeline : ggml_vk_op_get_pipeline(ctx, q, k, v, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -33190,16 +33210,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 // q and k share strides in the shader; offsets must be whole floats
-                // no tree layout of rec_idx (tree verify) yet: {pending, read_row, write_row}, then {tok_off, n_tok} if ragged
                 return ggml_are_same_stride(op->src[0], op->src[1]) && op->src[0]->nb[0] == sizeof(float) &&
                     op->src[5]->nb[0] == sizeof(float) && op->type == GGML_TYPE_F32 &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) &&
-                    op->src[7]->ne[0] == (ggml_get_op_params_i32(op, 2) != 0 ? 5 : 3);
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && ggml_vk_gdn_rec_idx_layout(op) != GDN_REC_IDX_UNKNOWN;
             }
         case GGML_OP_GDN_CONV_DEFERRED:
             return ggml_get_op_params_i32(op, 2) == 128 && op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                 op->src[0]->ne[0] % 128 == 0 && ggml_backend_dev_supports_inplace_src(dev, op->src[2]) &&
-                op->src[3]->ne[0] == (ggml_get_op_params_i32(op, 4) != 0 ? 5 : 3);
+                ggml_vk_gdn_rec_idx_layout(op) != GDN_REC_IDX_UNKNOWN;
         case GGML_OP_GATED_DELTA_NET:
             {
                 const uint32_t S_v = op->src[2]->ne[0];
