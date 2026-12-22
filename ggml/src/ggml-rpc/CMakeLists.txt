@@ -21,7 +21,11 @@ endif()
 
 if (RDMA_LIB_NAME)
     find_library(RDMA_LIB ${RDMA_LIB_NAME})
-    if (RDMA_LIB)
+    if (NOT APPLE)
+        # the Linux transport also needs librdmacm (see below), so auto-enable only when both are present
+        find_library(RDMACM_LIB rdmacm)
+    endif()
+    if (RDMA_LIB AND (APPLE OR RDMACM_LIB))
         option(GGML_RPC_RDMA "ggml: enable RDMA transport for RPC" ON)
     else()
         option(GGML_RPC_RDMA "ggml: enable RDMA transport for RPC" OFF)
