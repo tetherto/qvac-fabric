@@ -14232,7 +14232,19 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
         g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, v_heads, conv.n);
         beta = ggml_dup_tensor(ctx, g);
         state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, dim, v_heads);
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
         gdn = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, 1);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         ggml_set_name(q, "normalized_q");
         ggml_set_name(k, "normalized_k");
         ggml_set_name(v, "unscaled_v");
