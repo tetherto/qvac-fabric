@@ -764,6 +764,12 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             if (cur_seq_set.size() > n_ubatch) {
                 break;
             }
+
+            // a tree batch: one tree a ubatch. The tree ops (ggml_gated_delta_net_tree, the tree mask of a KV cache
+            // stream) take one sequence; only split_ragged puts several trees in one ubatch
+            if (!tree_parent.empty()) {
+                break;
+            }
         }
     }
 
