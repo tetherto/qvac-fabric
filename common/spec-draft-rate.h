@@ -164,12 +164,11 @@ public:
         double ms;
     };
 
-    // DFlash2 step time (ms) of a packed verification, measured with Qwen4-35B-A3B on Strix Halo for 2, 4 and 8
-    // sequences: it jumps above 8 and 16 rows, where the verifier changes kernels, and is nearly flat between and above.
-    static constexpr double packed_fixed_ms   = 3.4;
-    static constexpr double packed_per_seq_ms = 1.65;
+    // DFlash2 step time (ms) of a packed verification, measured with Qwen4-35B-A3B on Strix Halo for 2, 4 and 8 sequences.
+    static constexpr double packed_fixed_ms   = 3.7;
+    static constexpr double packed_per_seq_ms = 1.75;
     static constexpr std::array<packed_point, 12> packed_verify_ms = {{
-        {4, 21.8}, {8, 28.8}, {10, 37.4}, {12, 39.9}, {16, 44.7}, {18, 51.9}, {20, 53.0}, {24, 55.6}, {32, 60.4}, {40, 65.1}, {48, 68.2}, {64, 73.0},
+        {4, 20.1}, {6, 23.1}, {8, 26.7}, {10, 28.8}, {12, 31.0}, {16, 35.8}, {20, 40.5}, {24, 43.9}, {32, 49.3}, {40, 55.6}, {48, 60.1}, {64, 70.7},
     }};
 
     // Joint packed pricing needs the fixed Strix Halo costs, a packed batch and unrestricted widths;
