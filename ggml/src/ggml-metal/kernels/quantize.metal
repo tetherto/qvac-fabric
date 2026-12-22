@@ -3,6 +3,17 @@
 #include "quantize.h"
 
 #if defined(GGML_METAL_HAS_BF16)
+// f32 -> bf16 bits as ggml_compute_fp32_to_bf16 computes them: round to nearest even, NaN kept
+// (sign and payload) and made quiet, no subnormal flush. bfloat(x) returns one canonical NaN and
+// flushes values that round to a bf16 subnormal.
+static inline ushort fp32_to_bf16_bits(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return ushort((u >> 16) | 64u);
+    }
+    return ushort((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+}
+
 kernel void kernel_round_bf16_f32(
         constant uint64_t & ne,
         device const float * src,
@@ -13,9 +24,21 @@ kernel void kernel_round_bf16_f32(
     for (uint j = 0; j < 4; ++j) {
         const uint64_t i = base + j*256;
         if (i < ne) {
-            dst[i] = float(bfloat(src[i]));
+            dst[i] = as_type<float>(uint(fp32_to_bf16_bits(src[i])) << 16);
         }
     }
+}
+#endif
+
+template<typename T1, typename T0>
+static inline T1 cpy_cast(T0 x) {
+    return (T1) x;
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+template<>
+inline bfloat cpy_cast<bfloat, float>(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
 }
 #endif
 
@@ -47,7 +70,7 @@ kernel void kernel_cpy_t_t(
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
-        *(device T1 *)(dst_data + i00*args.nb0) = (T1) src[0];
+        *(device T1 *)(dst_data + i00*args.nb0) = cpy_cast<T1>(src[0]);
         break;
     }
 }

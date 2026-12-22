@@ -2015,6 +2015,10 @@ void init_iq_shmem(uvec3 wgsize)
 uint32_t fp32_to_bf16(float f)
 {
     uint32_t u = floatBitsToUint(f);
+    if ((u & 0x7fffffff) > 0x7f800000) {
+        // NaN: keep sign and payload, force quiet (rounding could carry into inf or the sign)
+        return (u >> 16) | 64;
+    }
     u = (u + (0x7fff + ((u >> 16) & 1))) >> 16;
     return u;
 }
