@@ -7,6 +7,7 @@
 #include "hvx-base.h"
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
+#include "hvx-repl.h"
 #include "hvx-exp.h"
 #include "dma-queue.h"
 #include "ggml-common.h"
@@ -662,6 +663,53 @@ static inline void gdn_step_kda_f32(
     }
 }
 
+#if __HVX_ARCH__ >= 79
+// A 128-wide state row occupies four HVX registers. Keep four gated
+// rows live until their residuals are ready, avoiding a second VTCM
+// pass over the state and the vector-to-scalar delta round trip.
+static void gdn_step_scalar_128_f32(
+    float * restrict state,
+    float * restrict out,
+    const float * restrict q,
+    const float * restrict k,
+    const float * restrict v,
+    HVX_Vector gate,
+    HVX_Vector beta,
+    HVX_Vector scale
+) {
+    for (int j = 0; j < 128; j += 4) {
+        HVX_Vector rows[4][4];
+        HVX_Vector_x4 pred = { 0 };
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const HVX_Vector key = hvx_vmemu(k + i * 32);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                rows[r][i] = hvx_vec_mul_f32_f32(hvx_vmem(state + (j + r) * 128 + i * 32), gate);
+                pred.v[r] = hvx_vec_add_f32_f32(pred.v[r], hvx_vec_mul_f32_f32(rows[r][i], key));
+            }
+        }
+        // Load the containing 32-value group even for the last four rows.
+        const HVX_Vector values = Q6_V_vror_VR(hvx_vmemu(v + (j & ~31)), (j % 32) * sizeof(float));
+        const HVX_Vector diff = hvx_vec_sub_f32_f32(values, hvx_vec_reduce_sum_f32x4(pred));
+        const HVX_Vector delta = hvx_vec_mul_f32_f32(diff, beta);
+        HVX_Vector_x4 attn = { 0 };
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const HVX_Vector d = hvx_vec_repl_f32(Q6_V_vror_VR(delta, r * sizeof(float)));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const HVX_Vector update = hvx_vec_mul_f32_f32(hvx_vmemu(k + i * 32), d);
+                const HVX_Vector row = hvx_vec_add_f32_f32(rows[r][i], update);
+                hvx_vmem(state + (j + r) * 128 + i * 32) = row;
+                attn.v[r] = hvx_vec_add_f32_f32(attn.v[r], hvx_vec_mul_f32_f32(row, hvx_vmemu(q + i * 32)));
+            }
+        }
+        hvx_vec_store_u(out + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(hvx_vec_reduce_sum_f32x4(attn), scale));
+    }
+}
+#endif
+
 static inline void gdn_step_scalar_f32(
     float * restrict s_work,
     float * restrict attn_out,
@@ -673,6 +721,17 @@ static inline void gdn_step_scalar_f32(
     float scale,
     uint32_t S_v
 ) {
+    const HVX_Vector vgate  = hvx_vec_exp_f32(hvx_vec_splat_f32(g_t[0]));
+    const HVX_Vector vbeta  = hvx_vec_splat_f32(beta_val);
+    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+
+#if __HVX_ARCH__ >= 79
+    if (S_v == 128 && ((uintptr_t) s_work % VLEN) == 0) {
+        gdn_step_scalar_128_f32(s_work, attn_out, q_t, k_t, v_t, vgate, vbeta, vscale);
+        return;
+    }
+#endif
+
     const uint32_t epv  = 128 / sizeof(float);
     const uint32_t nvec = S_v / epv;
     const uint32_t nloe = S_v % epv;
@@ -688,10 +747,6 @@ static inline void gdn_step_scalar_f32(
         vq[nvec] = hvx_vmemu(q_t + nvec * epv);
         vk[nvec] = hvx_vmemu(k_t + nvec * epv);
     }
-
-    const HVX_Vector vgate  = hvx_vec_exp_f32(hvx_vec_splat_f32(g_t[0]));
-    const HVX_Vector vbeta  = hvx_vec_splat_f32(beta_val);
-    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
 
     float delta[8] __attribute__((aligned(128)));
 
@@ -1326,14 +1381,11 @@ static __attribute__((noinline)) void gdn_build_inv_l_blocks(
     __fp16 * restrict neg_a11_tile
 ) {
     const HVX_Vector v_one_f16 = hvx_vec_splat_f16(1.0f);
-    const HVX_VectorPred q_mask64 = Q6_Q_vsetq2_R(64);
-
     uint16_t beta_u16[64] __attribute__((aligned(128)));
-    uint16_t l00[32][32]  __attribute__((aligned(128)));
-    uint16_t l11[32][32]  __attribute__((aligned(128)));
+    // Pair corresponding fp16 coefficients in one word. The two diagonal
+    // blocks have independent triangular solves with identical dependencies.
+    uint32_t diag[32][32] __attribute__((aligned(128)));
 
-    HVX_Vector * restrict p_l00 = (HVX_Vector *) l00;
-    HVX_Vector * restrict p_l11 = (HVX_Vector *) l11;
     HVX_Vector * restrict p_l10_tile = (HVX_Vector *) l10_tile;
 
     HVX_Vector * restrict tile00 = (HVX_Vector *) (inv_row_tiles + 0 * HMX_FP16_TILE_N_ELMS);
@@ -1345,74 +1397,41 @@ static __attribute__((noinline)) void gdn_build_inv_l_blocks(
 
     for (uint32_t r = 0; r < 16; ++r) {
         tile01[r] = Q6_V_vzero();
-    }
-
-    for (uint32_t r = 0; r < 16; ++r) {
-        uint32_t t0 = 2 * r;
-        uint32_t t1 = t0 + 1;
-
-        HVX_Vector v_d0 = hvx_vmem(decay_m + t0 * 64);
-        HVX_Vector v_d1 = hvx_vmem(decay_m + t1 * 64);
-        HVX_Vector v_b0 = Q6_Vh_vsplat_R(beta_u16[t0]);
-        HVX_Vector v_b1 = Q6_Vh_vsplat_R(beta_u16[t1]);
-
-        HVX_Vector r0 = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(rows_kk[t0], v_d0), v_b0);
-        HVX_Vector r1 = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(rows_kk[t1], v_d1), v_b1);
-
-        p_l00[r] = Q6_V_vmux_QVV(q_mask64, r0, Q6_V_vror_VR(r1, 64));
-    }
-
-    for (uint32_t r = 0; r < 16; ++r) {
-        uint32_t t0 = 32 + 2 * r;
-        uint32_t t1 = t0 + 1;
-
-        HVX_Vector v_d0 = hvx_vmem(decay_m + t0 * 64);
-        HVX_Vector v_d1 = hvx_vmem(decay_m + t1 * 64);
-        HVX_Vector v_b0 = Q6_Vh_vsplat_R(beta_u16[t0]);
-        HVX_Vector v_b1 = Q6_Vh_vsplat_R(beta_u16[t1]);
-
-        HVX_Vector r0 = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(rows_kk[t0], v_d0), v_b0);
-        HVX_Vector r1 = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(rows_kk[t1], v_d1), v_b1);
-
-        HVX_VectorPair vp_l10 = Q6_W_vshuff_VVR(r1, r0, -2);
-        p_l10_tile[r] = Q6_V_lo_W(vp_l10);
-        p_l11[r] = Q6_V_vmux_QVV(q_mask64, Q6_V_vror_VR(r0, 64), r1);
+        HVX_Vector lower[2];
+        #pragma unroll
+        for (uint32_t j = 0; j < 2; ++j) {
+            const uint32_t t = 2 * r + j;
+            const HVX_Vector top = hvx_vec_mul_f16_f16(
+                    hvx_vec_mul_f16_f16(rows_kk[t], hvx_vmem(decay_m + t * 64)), Q6_Vh_vsplat_R(beta_u16[t]));
+            lower[j] = hvx_vec_mul_f16_f16(
+                    hvx_vec_mul_f16_f16(rows_kk[t + 32], hvx_vmem(decay_m + (t + 32) * 64)),
+                    Q6_Vh_vsplat_R(beta_u16[t + 32]));
+            // The high half of each bottom row holds L11. Its low half
+            // stays in HMX row-tile order for the off-diagonal product.
+            hvx_vmem(diag[t]) = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(lower[j], 64), top, -2));
+        }
+        p_l10_tile[r] = Q6_V_lo_W(Q6_W_vshuff_VVR(lower[1], lower[0], -2));
     }
 
     HVX_Vector a_rows[32];
     for (uint32_t t = 0; t < 32; ++t) {
-        HVX_Vector v_inv = Q6_V_vzero();
+        HVX_Vector inv = Q6_V_vzero();
         for (uint32_t k = 0; k < t; ++k) {
-            HVX_Vector v_lk = Q6_Vh_vsplat_R(l00[t][k]);
-            v_inv = hvx_vec_sub_f16_f16(v_inv, hvx_vec_mul_f16_f16(v_lk, a_rows[k]));
+            const HVX_Vector lk = Q6_V_vsplat_R(diag[t][k]);
+            inv = hvx_vec_sub_f16_f16(inv, hvx_vec_mul_f16_f16(lk, a_rows[k]));
         }
-        HVX_VectorPred q_diag = (t == 0) ? Q6_Q_vsetq2_R(2) : Q6_Q_and_QQn(Q6_Q_vsetq2_R(2 * (t + 1)), Q6_Q_vsetq2_R(2 * t));
-        a_rows[t] = Q6_V_vand_QV(q_mask64, Q6_V_vmux_QVV(q_diag, v_one_f16, v_inv));
+        const HVX_VectorPred unit = t == 0 ? Q6_Q_vsetq2_R(4)
+                : Q6_Q_and_QQn(Q6_Q_vsetq2_R(4 * (t + 1)), Q6_Q_vsetq2_R(4 * t));
+        a_rows[t] = Q6_V_vmux_QVV(unit, v_one_f16, inv);
     }
 
     for (uint32_t r = 0; r < 16; ++r) {
-        HVX_VectorPair vp = Q6_W_vshuff_VVR(a_rows[2 * r + 1], a_rows[2 * r + 0], -2);
-        tile00[r] = Q6_V_lo_W(vp);
-    }
-
-    for (uint32_t t = 0; t < 32; ++t) {
-        HVX_Vector v_inv = Q6_V_vzero();
-        for (uint32_t k = 0; k < t; ++k) {
-            HVX_Vector v_lk = Q6_Vh_vsplat_R(l11[t][k]);
-            v_inv = hvx_vec_sub_f16_f16(v_inv, hvx_vec_mul_f16_f16(v_lk, a_rows[k]));
-        }
-        HVX_VectorPred q_diag = (t == 0) ? Q6_Q_vsetq2_R(2) : Q6_Q_and_QQn(Q6_Q_vsetq2_R(2 * (t + 1)), Q6_Q_vsetq2_R(2 * t));
-        a_rows[t] = Q6_V_vand_QV(q_mask64, Q6_V_vmux_QVV(q_diag, v_one_f16, v_inv));
-    }
-
-    for (uint32_t r = 0; r < 16; ++r) {
-        HVX_VectorPair vp = Q6_W_vshuff_VVR(a_rows[2 * r + 1], a_rows[2 * r + 0], -2);
-        tile11[r] = Q6_V_lo_W(vp);
-
-        HVX_Vector n0 = hvx_vec_sub_f16_f16(Q6_V_vzero(), a_rows[2 * r + 0]);
-        HVX_Vector n1 = hvx_vec_sub_f16_f16(Q6_V_vzero(), a_rows[2 * r + 1]);
-        HVX_VectorPair vp_neg = Q6_W_vshuff_VVR(n1, n0, -2);
-        p_neg_a11[r] = Q6_V_lo_W(vp_neg);
+        // Split the two solves, then interleave adjacent rows for HMX.
+        const HVX_VectorPair blocks = Q6_W_vdeal_VVR(a_rows[2 * r + 1], a_rows[2 * r], -2);
+        tile00[r] = Q6_Vh_vshuff_Vh(Q6_V_lo_W(blocks));
+        const HVX_Vector a11 = Q6_Vh_vshuff_Vh(Q6_V_hi_W(blocks));
+        tile11[r] = a11;
+        p_neg_a11[r] = hvx_vec_sub_f16_f16(Q6_V_vzero(), a11);
     }
 }
 
