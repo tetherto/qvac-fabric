@@ -3667,6 +3667,19 @@ static bool ggml_metal_fusion_span_closed(const ggml_cgraph * gf, const int * ra
     return true;
 }
 
+// t is one of the first n nodes of the raw span or a view of one. a fused kernel does not write those intermediates, so
+// it must not read them either
+static bool ggml_metal_fusion_reads_span(const ggml_cgraph * gf, const int * raw_idxs, int n, const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * node = gf->nodes[raw_idxs[i]];
+        if (node == t || node == base) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // the shapes of the conv nodes, nodes[0..5]
 static bool ggml_metal_fusion_dflash2_conv_shapes_ok(const ggml_tensor * const * nodes) {
     const ggml_tensor * rep  = nodes[0];
@@ -3797,8 +3810,17 @@ static bool ggml_metal_fusion_check_dflash2_conv_add(
         ggml_metal_fusion_mode         mode) {
     // GGML_METAL_DFLASH2_CONV_ADD=0 leaves the ADD to its own kernel
     static const bool enabled = !getenv("GGML_METAL_DFLASH2_CONV_ADD") || atoi(getenv("GGML_METAL_DFLASH2_CONV_ADD")) != 0;
-    return enabled && ggml_metal_fusion_check_dflash2_conv(fusion, nodes, gf, node_idxs, idx, mode) &&
-        ggml_metal_fusion_dflash2_conv_add_ok(nodes, mode);
+    if (!enabled || !ggml_metal_fusion_check_dflash2_conv(fusion, nodes, gf, node_idxs, idx, mode) ||
+            !ggml_metal_fusion_dflash2_conv_add_ok(nodes, mode)) {
+        return false;
+    }
+
+    // the residual must come from outside the span: a conv intermediate (e.g. one tap's product) is never written
+    const ggml_tensor * add = nodes[6];
+    const ggml_tensor * res = add->src[0] == nodes[5] ? add->src[1] : add->src[0];
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    const int raw_count = ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs);
+    return raw_count != 0 && !ggml_metal_fusion_reads_span(gf, raw_idxs, raw_count - 1, res);
 }
 
 // the conv, the residual ADD and the RMS_NORM + MUL of its sum (the next block's input norm), as one kernel per token:
@@ -3842,6 +3864,12 @@ static bool ggml_metal_fusion_check_dflash2_conv_add_norm(
     int raw_idxs[GGML_METAL_FUSION_MAX];
     const int raw_count = ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs);
     if (raw_count < 3 || !ggml_metal_fusion_span_closed(gf, raw_idxs, raw_count - 2)) {
+        return false;
+    }
+    // the residual and the norm weight must come from outside the span (the conv intermediates are never written)
+    const ggml_tensor * res = add->src[0] == nodes[5] ? add->src[1] : add->src[0];
+    if (ggml_metal_fusion_reads_span(gf, raw_idxs, raw_count - 3, res) ||
+            ggml_metal_fusion_reads_span(gf, raw_idxs, raw_count - 1, w)) {
         return false;
     }
     const ggml_tensor * raw_norm = gf->nodes[raw_idxs[raw_count - 2]];
