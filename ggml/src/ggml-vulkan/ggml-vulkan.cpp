@@ -5884,6 +5884,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_head_screen_pick, "head_screen_pick", head_screen_pick_len, head_screen_pick_data,
                                 "main", 2, pc_size, {1, 1, 1}, {}, 1);
     }
+    const char * hc_down_act = getenv("GGML_VK_FUSE_HC_DOWN_ACT");
+    if (!(hc_down_act && atoi(hc_down_act) == 0) && ggml_vk_is_gfx1151(device) && device->subgroup_basic &&
+        device->subgroup_arithmetic && device->subgroup_size_control && device->subgroup_require_full_support &&
+        device->subgroup_size == 64 && device->subgroup_max_size >= 64) {
+        ggml_vk_create_pipeline(device, device->pipeline_hc_down_act, "hc_down_act",
+                                hc_down_act_len, hc_down_act_data, "main", 4,
+                                sizeof(vk_op_hc_act_push_constants), {1, 1, 1}, {}, 1, false, true, 64);
+    }
     const char * hc_up_pack = getenv("GGML_VK_HC_UP_PACK");
     if (hc_up_pack && atoi(hc_up_pack) != 0 && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
         device->subgroup_basic && device->subgroup_arithmetic && device->subgroup_size_control &&
@@ -5891,11 +5899,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_hc_up_pack, "hc_up_pack",
                                 hc_up_pack_len, hc_up_pack_data, "main", 2,
                                 sizeof(vk_mmvq_tile_push_constants), {128, 1, 1}, {}, 1);
-        if (device->subgroup_size == 64 && device->subgroup_max_size >= 64) {
-            ggml_vk_create_pipeline(device, device->pipeline_hc_down_act, "hc_down_act",
-                                    hc_down_act_len, hc_down_act_data, "main", 4,
-                                    sizeof(vk_op_hc_act_push_constants), {1, 1, 1}, {}, 1, false, true, 64);
-        }
         ggml_vk_create_pipeline(device, device->pipeline_hc_up_gate[0], "hc_up_gate_f32",
                                 hc_up_gate_f32_len, hc_up_gate_f32_data, "main", 4,
                                 sizeof(vk_hc_up_gate_pc), {1, 1, 1}, {1}, 1, true, true, 32);
