@@ -22203,9 +22203,10 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
-// a wide row with a large k takes several tournament passes, where one radix-select pass is faster on RADV RDNA3
+// with a large k, one radix-select pass beats the tournament on RADV RDNA3 as soon as a row needs more than one of its
+// 1024-wide workgroups
 static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_K    = 512;
-static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_COLS = 4096;
+static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_COLS = 1025;
 
 void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t ncols = src0->ne[0];

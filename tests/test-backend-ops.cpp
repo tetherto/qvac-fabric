@@ -32988,6 +32988,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k_nan({4288, 8, 1, 1}, 512));
     test_cases.emplace_back(new test_top_k_nan({1024, 4, 1, 1}, 64));
     test_cases.emplace_back(new test_top_k_inf({4288, 8, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k_nan({1088, 8, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k_inf({1088, 8, 1, 1}, 512));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4288, 64, 1, 1}, 512, true));
 
     for (int i = 0; i < 20; ++i) {
@@ -35011,8 +35013,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     add_single_query_softmax_tests(test_cases, true);
     add_qsa_prefill_tests(test_cases, true);
     // the Qwen4 QSA indexer selection around the radix-select width threshold
-    for (int64_t n_pool : {4032, 4288, 8448}) {
-        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, 512, 1, 1}, 512));
+    for (int64_t n_pool : {1024, 1088, 4288, 8448}) {
+        for (int64_t n_rows : {1, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, n_rows, 1, 1}, 512));
+        }
     }
     // Qwen4 MoE router weights (256 x 2048) over distinct copies, so every read comes from DRAM: read the mat-vec rows from GGML_VK_PERF_LOGGER
     for (ggml_type t : {GGML_TYPE_F32, GGML_TYPE_BF16}) {

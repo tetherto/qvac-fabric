@@ -27,10 +27,14 @@ layout (push_constant) uniform parameter {
 
 #define RADIX_BITS 8
 #define RADIX_SIZE (1 << RADIX_BITS)
+#define GROUP_BINS 16
+#define N_GROUPS   (RADIX_SIZE / GROUP_BINS)
 
 shared uint histo[RADIX_SIZE];
+shared uint group_count[N_GROUPS];
 shared uint sh_bucket;
 shared uint sh_above;
+shared bool sh_whole;
 shared uint out_count;
 
 // order-preserving float -> uint mapping; NaN ranks lowest, like -inf, as in the tournament path
@@ -72,6 +76,37 @@ float load(uint row, uint i, bool first) {
     return scratch[off];
 }
 
+// Find the bucket that holds the desired-th largest value: each bin counts the values above it from the sums of the
+// higher groups and the higher bins of its own group, so no lane walks the histogram.
+void find_bucket(const uint tid, const uint desired) {
+    for (uint g = tid; g < N_GROUPS; g += BLOCK_SIZE) {
+        uint sum = 0;
+        [[unroll]] for (uint i = 0; i < GROUP_BINS; ++i) {
+            sum += histo[g * GROUP_BINS + i];
+        }
+        group_count[g] = sum;
+    }
+    barrier();
+
+    for (uint b = tid; b < RADIX_SIZE; b += BLOCK_SIZE) {
+        const uint group = b / GROUP_BINS;
+        uint above = 0;
+        [[unroll]] for (uint g = 0; g < N_GROUPS; ++g) {
+            above += g > group ? group_count[g] : 0;
+        }
+        [[unroll]] for (uint i = 0; i < GROUP_BINS; ++i) {
+            above += i > b % GROUP_BINS ? histo[group * GROUP_BINS + i] : 0;
+        }
+        const uint count = histo[b];
+        if (above < desired && desired <= above + count) {
+            sh_bucket = b;
+            sh_above  = above;
+            sh_whole  = desired == above + count;
+        }
+    }
+    barrier();
+}
+
 // one workgroup per row: radix-select the K-th largest, then compact it plus enough ties
 void topk(const uint row) {
     const uint tid = gl_LocalInvocationID.x;
@@ -80,8 +115,12 @@ void topk(const uint row) {
 
     uint prefix  = 0;     // fixed high bits of the threshold key
     uint desired = p.k;   // count still needed from the candidate range
+    bool whole   = false; // every key with this prefix is among the K largest
 
     [[unroll]] for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+        if (whole) {
+            break;
+        }
         for (uint i = tid; i < RADIX_SIZE; i += BLOCK_SIZE) {
             histo[i] = 0;
         }
@@ -98,23 +137,10 @@ void topk(const uint row) {
         }
         barrier();
 
-        // top-down scan for the bucket holding the K-th value
-        if (tid == 0) {
-            uint acc = 0;
-            uint b   = 0;
-            for (int bb = RADIX_SIZE - 1; bb >= 0; --bb) {
-                const uint c = histo[bb];
-                if (acc + c >= desired) { b = uint(bb); break; }
-                acc += c;
-            }
-            sh_bucket = b;
-            sh_above  = acc;
-        }
-        barrier();
-
+        find_bucket(tid, desired);
         prefix  |= sh_bucket << uint(shift);
         desired -= sh_above;
-        barrier();
+        whole    = sh_whole;
     }
 
     if (tid == 0) {
@@ -122,16 +148,19 @@ void topk(const uint row) {
     }
     barrier();
 
-    // emit everything above the threshold, then fill the rest from ties
-    const uint threshold = prefix;
+    // emit every key that is certainly in, then fill the rest from the ties at the threshold
+    const uint lowest_sure = whole ? prefix : prefix + 1;
     for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
-        if (f2ui(load(row, i, false)) > threshold) {
+        if (f2ui(load(row, i, false)) >= lowest_sure) {
             data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
         }
     }
+    if (whole) {
+        return;
+    }
     barrier();
     for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
-        if (f2ui(load(row, i, false)) == threshold) {
+        if (f2ui(load(row, i, false)) == prefix) {
             const uint pos = atomicAdd(out_count, 1u);
             if (pos < p.k) {
                 data_d[row_out + pos] = int(i);
