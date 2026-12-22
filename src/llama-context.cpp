@@ -417,6 +417,7 @@ llama_context::llama_context(
                        __func__, cparams.n_rs_seq, n_rs_seq_cap, cparams.n_ubatch);
     }
     cparams.n_rs_seq = std::min(cparams.n_rs_seq, n_rs_seq_cap);
+    cparams.rs_replay = cparams.rs_replay && cparams.n_rs_seq > 0;
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
