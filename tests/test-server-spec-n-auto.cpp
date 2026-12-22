@@ -198,6 +198,75 @@ static bool check_converges() {
     return true;
 }
 
+// One slot with cap 3 and two slots with cap 1 both plan four rows.
+static bool check_ngram_timing() {
+    server_spec_n_auto sa;
+    sa.init(2, 3, 0);
+    if (sa.timing_key(1, 3) != 4 || sa.timing_key(2, 1) != 4) {
+        return false;
+    }
+
+    sa.init(2, 3, 0, true);
+    const int32_t one = sa.timing_key(1, 3);
+    const int32_t two = sa.timing_key(2, 1);
+    sa.observe_step(one, 0.100); // graph setup
+    sa.observe_step(one, 0.020); // miss
+    sa.observe_step(one, 0.040); // verification
+    if (std::fabs(sa.t_meas(one) - 0.030) > 1e-12 || sa.t_meas(two) != 0.0) {
+        return false;
+    }
+    // Two slots still need their own baseline, even with a measured smaller key.
+    if (sa.pick(seqs_of(2)) != 0) {
+        return false;
+    }
+    time_rows(sa, two, 0.060);
+    sa.observe_step(one, 0.020);
+    sa.observe_step(one, 0.040);
+    sa.observe_step(one, 0.040); // evicts the first miss
+    return sa.t_meas(sa.timing_key(2, 0)) == 0.0 && sa.t_meas(two) == 0.060 &&
+           std::fabs(sa.t_meas(one) - 0.035) < 1e-12;
+}
+
+// A fully accepted two-token match for cap 4 still failed to supply position 3.
+static bool check_ngram_short_draft() {
+    server_spec_n_auto sa;
+    sa.init(1, 4, 0, true);
+    time_rows(sa, sa.timing_key(1, 0), 0.025);
+    time_rows(sa, sa.timing_key(1, 2), 0.025);
+    time_rows(sa, sa.timing_key(1, 3), 0.030);
+    for (int i = 0; i < 16; ++i) {
+        sa.observe_step(sa.timing_key(1, 4), 0.030);
+        sa.observe_verify(0, 4, 2);
+    }
+    return sa.p_accept(0, 1) > 0.5 && sa.p_accept(0, 2) < 0.5 &&
+           sa.p_accept(0, 3) == 0.5 && sa.pick(seqs_of(1)) == 2;
+}
+
+static bool check_ngram_skip_and_recover() {
+    server_spec_n_auto sa;
+    sa.init(1, 4, 2, true);
+    const auto seqs = seqs_of(1);
+    time_rows(sa, sa.timing_key(1, 0), 0.025);
+    // Even at baseline cost, repeated empty lookups leave too little expected gain.
+    for (int i = 0; i < 32; ++i) {
+        sa.observe_step(sa.timing_key(1, 4), 0.025);
+        sa.observe_verify(0, 4, 0);
+    }
+    // Probe the shortest allowed cap on both intervals. Only the second probe finds a match.
+    for (int64_t i = 1; i <= 2 * sa.probe_every; ++i) {
+        const int32_t cap = sa.pick(seqs);
+        if (cap != (i % sa.probe_every == 0 ? 2 : 0)) {
+            return false;
+        }
+        sa.observe_step(sa.timing_key(1, cap), 0.025);
+        if (cap > 0) {
+            sa.observe_verify(0, cap, i == 2 * sa.probe_every ? cap : 0);
+        }
+    }
+    const int32_t recovered = sa.pick(seqs);
+    return recovered >= 2 && recovered <= 4;
+}
+
 int main() {
     const struct {
         bool (*fn)();
@@ -211,6 +280,9 @@ int main() {
         { check_hysteresis,   "the last k stays within r_keep of the best" },
         { check_reset_seq,    "a new task drops the slot's acceptance" },
         { check_converges,    "converges on the M3 cost model" },
+        { check_ngram_timing,           "ngram-simple averages costs by slot count and requested cap" },
+        { check_ngram_short_draft,      "ngram-simple learns where short matches end" },
+        { check_ngram_skip_and_recover, "ngram-simple skips misses and resumes after an n_min probe" },
     };
 
     int failures = 0;
