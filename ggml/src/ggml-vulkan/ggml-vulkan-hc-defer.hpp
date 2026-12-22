@@ -381,3 +381,43 @@ static void ggml_vk_order_shared_expert(ggml_cgraph * g, IsSrcOf is_src_of) {
         }
     }
 }
+
+// The nodes that follow the router in ggml_vk_ffn_router_shape: shared gate, gate + up projection, SWIGLU. The down
+// projection comes along, it stays right behind the SWIGLU. Empty unless all are found.
+static std::vector<const ggml_tensor *> ggml_vk_ffn_router_followers(const ggml_cgraph * g, int router) {
+    constexpr int reach = 64;
+    const auto * x = g->nodes[router]->src[1];
+    const ggml_tensor * shared = nullptr, * gate_up = nullptr, * glu = nullptr;
+    for (int j = router + 1; j < std::min(router + reach, g->n_nodes); ++j) {
+        const auto * t = g->nodes[j];
+        if (t->op == GGML_OP_MUL_MAT && t->src[1] == x && t->ne[0] == 1) {
+            shared = t;
+        } else if (t->op == GGML_OP_MUL_MAT && t->src[1] == x && t->ne[0] == 1024) {
+            gate_up = t;
+        } else if (t->op == GGML_OP_GLU && gate_up && t->src[0] == gate_up) {
+            glu = t;
+        } else if (t->op == GGML_OP_MUL_MAT && glu && shared && t->src[1] == glu) {
+            return { shared, gate_up, glu, t };
+        }
+    }
+    return {};
+}
+
+// Structural only: the same order for every token count.
+template<class IsSrcOf>
+static void ggml_vk_order_ffn_router(ggml_cgraph * g, IsSrcOf is_src_of) {
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const auto * router = g->nodes[i];
+        if (router->op != GGML_OP_MUL_MAT || router->ne[0] != 256 || router->src[0]->ne[0] != 2048 || router->src[0]->type != GGML_TYPE_F32) {
+            continue;
+        }
+        int at = i;
+        for (const auto * t : ggml_vk_ffn_router_followers(g, i)) {
+            const int from = ggml_vk_find_node(g, t, ++at, g->n_nodes);
+            if (std::any_of(g->nodes + at, g->nodes + from, [&](const ggml_tensor * n) { return is_src_of(t, n); })) {
+                break;
+            }
+            std::rotate(g->nodes + at, g->nodes + from, g->nodes + from + 1);
+        }
+    }
+}
