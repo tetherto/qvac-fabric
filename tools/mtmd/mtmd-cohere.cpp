@@ -311,9 +311,21 @@ std::string transcribe(llama_context * ctx, const llama_vocab * vocab) {
             return text;
         }
         text += token_piece(vocab, token);
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
         if (llama_decode(ctx, llama_batch_get_one(&token, 1)) != 0) {
             throw std::runtime_error("transcription decoder failed");
         }
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     }
     throw std::runtime_error("transcription decoder reached the token limit");
 }
