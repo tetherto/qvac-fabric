@@ -6195,9 +6195,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // Large workgroup so the per-row KV scan parallelizes; capped to device limits.
         const uint32_t compact_max = std::min({1024u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
 
-        // Fast ballot prefix-sum path when the device supports full subgroups; otherwise
+        // Fast subgroup prefix-sum path when the device supports full subgroups; otherwise
         // a shared-memory prefix-sum fallback. Both emit a deterministic ascending list.
-        device->fa_sparse_compact_use_subgroups = device->subgroup_ballot && device->subgroup_require_full_support;
+        device->fa_sparse_compact_use_subgroups = device->subgroup_basic && device->subgroup_arithmetic && device->subgroup_require_full_support;
         if (device->fa_sparse_compact_use_subgroups) {
             const uint32_t compact_wg = std::max(device->subgroup_size, (compact_max / device->subgroup_size) * device->subgroup_size);
             const uint32_t compact_num_sg = compact_wg / device->subgroup_size;
@@ -6804,17 +6804,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_situ_f32, "situ_f32", situ_f32_len, situ_f32_data, "main", 3, sizeof(vk_op_situ_push_constants), {512, 1, 1}, { 1 }, 1);
 
-    const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
+    // one workgroup fills a mask row as wide as the cache, so it takes as many lanes as the device allows
+    const uint32_t top_k_mask_wg = std::min({1024u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     // select_mask.comp: radix/tie/cell scratch, two prefix tables and cutoff state.
+    constexpr uint32_t select_mask_wg = 256;
     constexpr size_t select_mask_lds = (2048 + 256 + 16 + 3) * sizeof(uint32_t);
     for (size_t i = 0; i < select_mask_capacities.size(); ++i) {
         const uint32_t capacity = select_mask_capacities[i];
-        if (top_k_mask_wg == 256 && select_mask_lds <= device->properties.limits.maxComputeSharedMemorySize) {
+        if (top_k_mask_wg >= select_mask_wg && select_mask_lds <= device->properties.limits.maxComputeSharedMemorySize) {
             ggml_vk_create_pipeline2(device, device->pipeline_select_mask[i], "select_mask_f16_" + std::to_string(capacity),
                                      select_mask_f16_len, select_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants),
-                                     {1, 1, 1}, {top_k_mask_wg, capacity}, 1);
+                                     {1, 1, 1}, {select_mask_wg, capacity}, 1);
         }
     }
 
