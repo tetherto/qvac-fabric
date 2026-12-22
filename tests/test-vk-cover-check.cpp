@@ -295,7 +295,7 @@ bool check_gdn_l2_lifetime(const ggml_vk_cover_test_device & d, int tokens, bool
             dep.x_live |= t == dep.x;
             dep.past_live |= t == dep.past;
         }
-    }, &deps };
+    }, nullptr, &deps };
     d.backend->iface.graph_optimize(d.backend, g.graph, &params);
     bool packed = false;
     for (int i = 0; i + 11 < ggml_graph_n_nodes(g.graph); ++i) {
