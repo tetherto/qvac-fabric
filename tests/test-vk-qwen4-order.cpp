@@ -148,7 +148,7 @@ int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
     dep_set deps;
     ggml_backend_graph_optimize_params params { [](void * deps, ggml_tensor * t, ggml_tensor * until) {
         static_cast<dep_set *>(deps)->emplace(t, until);
-    }, &deps };
+    }, nullptr, &deps };
     order(graph, false, &params);
     const std::vector<ggml_tensor *> off(nodes, nodes + n);
     std::copy(original.begin(), original.end(), nodes);
@@ -399,7 +399,7 @@ int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width,
     bool ok = true;
     for (bool hc_act : { false, true }) {
         trace expected, actual;
-        ggml_backend_graph_optimize_params params { capture, &expected };
+        ggml_backend_graph_optimize_params params { capture, nullptr, &expected };
         reference(graph, hc_act, &params);
         GGML_ASSERT(n == ggml_graph_n_nodes(graph));
         const std::vector<ggml_tensor *> ref(nodes, nodes + n);
@@ -656,7 +656,7 @@ int test_vk_alloc_dep_nodes(ggml_cgraph * graph, const char * label, const char 
             keep.push_back(t);
         }
     };
-    ggml_backend_graph_optimize_params params { capture, &deps };
+    ggml_backend_graph_optimize_params params { capture, nullptr, &deps };
     optimize(graph, true, &params);
     order.clear();
     for (int i = 0; i < n; ++i) {
