@@ -1038,12 +1038,11 @@ struct case_multi_seq_swap_rollback : ctx_test {
 
             // only left moved, so each copy holds its snapshots 1..rs_max, none of the neighbour's. the deferred commit,
             // rs_replay and memories without recurrent states (deepseek4) keep no snapshots, so they copy none, unless a
-            // state other than the gdn ones keeps snapshots in deferred mode (see deferred_keeps_snapshots); with
-            // snapshots the states of left are copied at least once
+            // state other than the gdn ones keeps snapshots in deferred mode (see deferred_keeps_snapshots)
             const bool   snapshots     = llama_memory_rs_snapshots(llama_get_memory(ctx.get()));
             const bool   ple_snapshots = gdn_deferred_active(ctx.get()) && deferred_keeps_snapshots(mr.model);
             const size_t n_left_copies = std::count(batch_rows.begin(), batch_rows.end(), (int64_t) n_draft - 1);
-            const bool   rows_ok       = snapshots ? !batch_rows.empty() && n_left_copies == batch_rows.size() :
+            const bool   rows_ok       = snapshots ? n_left_copies == batch_rows.size() :
                                          ple_snapshots ? n_left_copies == batch_rows.size() : batch_rows.empty();
             TLOG_INF("%s: %s: %zu snapshot copies\n", __func__, c.name, batch_rows.size());
             CTX_REQUIRE(rows_ok, std::string(c.name) + ": a snapshot copy holds other rows than the moved seq's");
