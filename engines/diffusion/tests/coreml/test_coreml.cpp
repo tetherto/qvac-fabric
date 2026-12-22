@@ -12,9 +12,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -23,6 +26,11 @@
 #include "src/coreml_tae.h"
 #include "src/coreml_unet.h"
 #include "src/flux_coreml.h"
+#ifdef GGML_USE_METAL
+#include "ggml-cpp.h"
+#include "ggml-metal.h"
+#include "src/dflow_coreml.h"
+#endif
 #include "src/qwen_image_coreml.h"
 #include "stable-diffusion.h"
 
@@ -85,6 +93,93 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     }
     return m;
 }
+
+#ifdef GGML_USE_METAL
+int64_t round_fusions(ggml_backend_t backend) {
+    auto dev = ggml_backend_get_device(backend);
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    auto get = (void* (*)(ggml_backend_dev_t))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get");
+    auto init = (void (*)(void*))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init");
+    auto stats = (int (*)(void*, const char**, uint64_t*, int))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get");
+    auto info = get ? get(dev) : nullptr;
+    if (!info || !init || !stats)
+        return -1;
+    init(info);
+    const int n = stats(info, nullptr, nullptr, 0);
+    if (n <= 0)
+        return -1;
+    std::vector<const char*> labels(n);
+    std::vector<uint64_t> counts(n);
+    stats(info, labels.data(), counts.data(), n);
+    for (int i = 0; i < n; ++i)
+        if (std::strcmp(labels[i], "CPY+CPY") == 0)
+            return counts[i];
+    return -1;
+}
+
+void test_dflow_prefix(const std::string& dir) {
+    // Match the DFlow fixture in make_fixtures.py.
+    constexpr int chunk_rows = 8, width = 2304, prefix_layers = 6;
+    constexpr int min_rows = 5;
+    ggml_backend_ptr backend(ggml_backend_metal_init());
+    CHECK(backend != nullptr);
+    if (!backend)
+        return;
+    auto prefix = DFlowNative::load_prefix(dir + "/dflow", backend.get());
+    for (int rows : {chunk_rows, 2 * chunk_rows + 3, min_rows}) {
+        ggml_context_ptr ctx(ggml_init({ggml_graph_overhead() + 64 * ggml_tensor_overhead(), nullptr, true}));
+        auto x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, rows);
+        auto down = ggml_cast(ctx.get(), x, GGML_TYPE_BF16);
+        auto up = ggml_cast(ctx.get(), down, GGML_TYPE_F32);
+        const bool bf16 = ggml_backend_supports_op(backend.get(), down) && ggml_backend_supports_op(backend.get(), up);
+        auto y = bf16 ? up : x;
+        std::vector<ggml_tensor*> mlps;
+        for (int layer = 0; layer < prefix_layers; ++layer) {
+            y = ggml_dup(ctx.get(), ggml_scale(ctx.get(), y, 2.f));
+            mlps.push_back(y);
+            if (bf16)
+                y = ggml_cast(ctx.get(), ggml_cast(ctx.get(), y, GGML_TYPE_BF16), GGML_TYPE_F32);
+        }
+        y = ggml_scale(ctx.get(), y, 0.5f);
+        auto graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        CHECK(buffer != nullptr);
+        if (!buffer)
+            return;
+
+        std::vector<float> expected(ggml_nelements(x)), actual(expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = float(i % 3);  // All intermediate integers stay exactly representable in BF16.
+        ggml_backend_tensor_set(x, expected.data(), 0, ggml_nbytes(x));
+        const auto before = round_fusions(backend.get());
+        DFlowNative::compute_prefix(*prefix, backend.get(), graph, mlps);
+        if (bf16 && before >= 0 && !getenv("GGML_METAL_FUSION_DISABLE") && !getenv("GGML_METAL_FUSION_ROUND_BF16_DISABLE")) {
+            const auto fused = round_fusions(backend.get()) - before;
+            printf("  %d rows: %lld round fusions\n", rows, (long long)fused);
+            CHECK(fused == prefix_layers + 1);
+        }
+        ggml_backend_tensor_get(y, actual.data(), 0, ggml_nbytes(y));
+        for (float& v : expected) {
+            for (int layer = 0; layer < prefix_layers; ++layer)
+                v = 2.f * v + float(layer + 1);
+            v *= 0.5f;
+        }
+        CHECK(actual == expected);
+
+        // The additive fixture propagates infinity through the final chunk.
+        const float inf = std::numeric_limits<float>::infinity();
+        ggml_backend_tensor_set(x, &inf, ggml_nbytes(x) - sizeof(inf), sizeof(inf));
+        bool overflow = false;
+        try {
+            DFlowNative::compute_prefix(*prefix, backend.get(), graph, mlps);
+        } catch (const std::overflow_error&) {
+            overflow = true;
+        }
+        CHECK(overflow);
+    }
+}
+#endif
 
 void test_unet_variants(const std::string& dir) {
     const int64_t x_shape[4]   = {1, C, H, W};
@@ -812,6 +907,9 @@ int main(int argc, char** argv) {
     sd_set_log_callback(log_cb, nullptr);
     const std::string dir = argv[1];
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+#ifdef GGML_USE_METAL
+        {"dflow prefix", [&] { test_dflow_prefix(dir); }},
+#endif
         {"unet variants", [&] { test_unet_variants(dir); }},
         {"unet shape rejection", [&] { test_unet_shape_rejection(dir); }},
         {"prediction metadata", [&] { test_prediction_metadata(dir); }},
