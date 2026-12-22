@@ -403,7 +403,9 @@ if(SD_COREML)
     set_source_files_properties(src/flux_coreml.mm src/coreml_unet.mm src/coreml_image_decoder.mm src/qwen_image_coreml.mm src/coreml_te.mm src/coreml_fit.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(${SD_LIB} PRIVATE "-framework CoreML" "-framework Foundation" "-framework Accelerate")
 
-    set_source_files_properties(src/dflow_coreml.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_source_files_properties(src/dflow_coreml.mm PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
+        INCLUDE_DIRECTORIES "${SD_GGML_SOURCE_DIR}/src")
     # The shared-buffer query must be built into the Metal backend as well as declared here.
     if(TARGET ggml-metal AND NOT SD_USE_SYSTEM_GGML AND EXISTS "${sd_ggml_public_include}/ggml-metal.h")
         file(STRINGS "${sd_ggml_public_include}/ggml-metal.h" SD_METAL_SHARED_QUERY REGEX "ggml_backend_metal_tensor_is_shared")

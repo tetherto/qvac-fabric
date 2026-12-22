@@ -6,10 +6,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <mutex>
 #include <stdexcept>
 #include "coreml_utils.h"
-#include "ggml-cpp.h"
+#include "ggml-impl.h"
 #ifdef GGML_USE_METAL
 #include "ggml-metal.h"
 #endif
@@ -28,6 +29,18 @@ namespace DFlowNative {
         std::vector<float> staging;
     };
 
+    static std::string prefix_file(const std::string& path, size_t layer) {
+        return path + "/prefix_layers." + std::to_string(layer) + ".mlmodelc";
+    }
+
+    void validate_prefix(const std::string& path) {
+        for (size_t i = 0; i < kPrefixDepth; ++i) {
+            auto file = prefix_file(path, i);
+            if (!std::filesystem::is_directory(file))
+                throw std::runtime_error("DFlow: missing Core ML model directory: " + file);
+        }
+    }
+
     std::shared_ptr<CoreMLPrefix> load_prefix(const std::string& path, ggml_backend_t backend) {
 #ifdef GGML_USE_METAL
         if (!ggml_backend_is_metal(backend))
@@ -40,7 +53,7 @@ namespace DFlowNative {
             auto units  = sd_coreml::compute_units_from_env();
             auto config = sd_coreml::model_config(units, "", "DFlow");
             for (size_t i = 0; i < prefix->models.size(); ++i) {
-                auto file      = path + "/prefix_layers." + std::to_string(i) + ".mlmodelc";
+                auto file      = prefix_file(path, i);
                 NSURL* url     = [NSURL fileURLWithPath:@(file.c_str())];
                 NSError* error = nil;
                 MLModel* model = [MLModel modelWithContentsOfURL:url configuration:config error:&error];
@@ -90,7 +103,10 @@ namespace DFlowNative {
                 auto input     = sd_coreml::wrap(data, prefix.shape, &error);
                 auto feed      = input ? [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x" : input} error:&error] : nil;
                 auto result    = feed ? [prefix.models[layer] predictionFromFeatures:feed error:&error] : nil;
-                auto y         = [result featureValueForName:@"y"].multiArrayValue;
+                if (!result)
+                    throw std::runtime_error("DFlow: Core ML prediction failed at prefix layer " + std::to_string(layer) + ": " +
+                                             (error.localizedDescription.UTF8String ?: "unknown Core ML error"));
+                auto y = [result featureValueForName:@"y"].multiArrayValue;
                 if (!y || y.dataType != MLMultiArrayDataTypeFloat32 || ![y.shape isEqual:input.shape] ||
                     y.strides[1].longLongValue != kWidth || y.strides[2].longLongValue != 1)
                     throw std::runtime_error("DFlow: invalid Core ML prefix output");
@@ -106,29 +122,26 @@ namespace DFlowNative {
         if (mlps.size() != prefix.models.size())
             throw std::runtime_error("DFlow: unexpected prefix depth");
         const int n = ggml_graph_n_nodes(graph);
-        ggml_context_ptr ctx(ggml_init({ggml_graph_overhead_custom(n, false), nullptr, true}));
-        if (!ctx)
-            throw std::runtime_error("DFlow: graph allocation failed");
-        auto segment = ggml_new_graph_custom(ctx.get(), n, false);
-        auto flush   = [&]() {
-            if (ggml_graph_n_nodes(segment) && ggml_backend_graph_compute(backend, segment) != GGML_STATUS_SUCCESS)
+        // Views preserve the original consumer counts used by Metal fusion checks.
+        auto run_segment = [&](int begin, int end) {
+            if (begin == end)
+                return;
+            auto segment = ggml_graph_view(graph, begin, end);
+            if (ggml_backend_graph_compute(backend, &segment) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("DFlow: Metal graph execution failed");
-            ggml_backend_synchronize(backend);
-            ggml_graph_clear(segment);
         };
-        // Split on explicit MLP edges, independent of the Metal backend's fusion patterns.
+        int begin = 0;
         size_t layer = 0;
-        for (int i = 0; i < n; ++i) {
-            auto node = ggml_graph_node(graph, i);
-            if (layer < mlps.size() && node == mlps[layer]) {
-                flush();
-                predict(prefix, layer++, node);
-            } else {
-                ggml_graph_add_node(segment, node);
-            }
+        for (int i = 0; i < n && layer < mlps.size(); ++i) {
+            if (ggml_graph_node(graph, i) != mlps[layer])
+                continue;
+            run_segment(begin, i);
+            predict(prefix, layer, mlps[layer]);
+            ++layer;
+            begin = i + 1;
         }
         if (layer != mlps.size())
             throw std::runtime_error("DFlow: incomplete prefix graph");
-        flush();
+        run_segment(begin, n);
     }
 }

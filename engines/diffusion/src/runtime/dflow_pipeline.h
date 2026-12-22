@@ -23,6 +23,7 @@ namespace DFlowNative {
     public:
         static bool matches(const sd_ctx_params_t& params);
         explicit Pipeline(const sd_ctx_params_t& params);
+        bool uses_coreml() const { return !coreml_path_.empty(); }
         bool generate(StableDiffusionGGML& engine, const sd_img_gen_params_t& params, sd_image_t** images, int* count, std::vector<nlohmann::json>* infos);
     };
 }
