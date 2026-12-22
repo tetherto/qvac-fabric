@@ -3100,6 +3100,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor ** sel_rows,
                             int   il);
 
+        ggml_tensor * build_qsa_mask(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * top_k,
+                    ggml_tensor * score,
+                    ggml_tensor * tail_idxs,
+                            int   il);
+
         // constants every QSA layer reads, filled once per graph: the indexer head weights and the base of the mask
         ggml_tensor * qsa_idx_weights = nullptr;
         ggml_tensor * qsa_keep        = nullptr;

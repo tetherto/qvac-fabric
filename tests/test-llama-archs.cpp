@@ -231,6 +231,7 @@ static void usage(char ** argv) {
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
     LOG("  --qsa-dense-eval-cb      Run only the test that an eval callback keeps the QSA indexer on dense steps\n");
+    LOG("  --qsa-dense-mask         Compare the QSA mask of dense steps with the scored mask\n");
 #ifdef LLAMA_TEST_INTERNALS
     LOG("  --idx-row-pad            Check indexer row pitch and session compatibility (CPU only)\n");
 #endif
@@ -1971,6 +1972,75 @@ static int test_qsa_output_rows(size_t seed, float stdev) {
 
 static void append_log_text(ggml_log_level, const char * text, void * user_data) {
     static_cast<std::string *>(user_data)->append(text);
+}
+
+// the node counts of the graphs a context allocated, from its log
+static std::vector<int> logged_graph_nodes(const std::string & log) {
+    static const std::string key = "nodes = ";
+    std::vector<int> nodes;
+    for (size_t at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
+        nodes.push_back(std::atoi(log.c_str() + at + key.size()));
+    }
+    return nodes;
+}
+
+static llama_context_ptr qsa_mask_context(llama_model * model, const char * graph_cache_tokens) {
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", graph_cache_tokens);
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    llama_context_params params = llama_context_default_params();
+    params.n_ctx = 128;
+    params.n_batch = params.n_ubatch = 64;
+    params.n_threads = params.n_threads_batch = 2;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    set_env_var("LLAMA_KV_ROWS_DISABLE", nullptr);
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", nullptr);
+    GGML_ASSERT(ctx);
+    return ctx;
+}
+
+// While every token sees no more pools than the indexer picks, the graphs of the graph cache build the QSA mask from the
+// visible pools, once for all layers: same logits and state as the scored mask, before and after the sequence outgrows it.
+static int test_qsa_dense_mask(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    kv_writer writer(LLM_ARCH_QWEN4EXP, gguf.get());
+    writer.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>{ 2, 2 });
+    writer.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(32));
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    auto dense  = qsa_mask_context(model.get(), "64");
+    auto scored = qsa_mask_context(model.get(), "0");
+
+    const std::vector<qsa_rows_step> steps = {
+        { 0, 16, { 15 } }, { 16, 17, { 16 } }, { 17, 21, { 17, 18, 19, 20 } }, { 21, 61, { 60 } }, { 61, 62, { 61 } }, { 62, 66, { 62, 63, 64, 65 } },
+    };
+    static constexpr size_t short_step = 1, long_step = 4; // single tokens on either side of the indexer's budget
+    const auto tokens = get_tokens(steps.back().end, n_vocab, seed);
+    common_batch dense_batch(dense.get()), scored_batch(scored.get());
+    std::vector<int> nodes(steps.size(), 0);
+    for (size_t i = 0; i < steps.size(); ++i) {
+        std::string log;
+        ggml_log_callback log_prev = nullptr;
+        void * log_prev_data = nullptr;
+        llama_log_get(&log_prev, &log_prev_data);
+        llama_log_set(append_log_text, &log);
+        decode_qsa_rows_step(dense.get(), dense_batch, tokens, steps[i]);
+        llama_synchronize(dense.get());
+        llama_log_set(log_prev, log_prev_data);
+        const auto logged = logged_graph_nodes(log);
+        nodes[i] = logged.empty() ? 0 : logged.back();
+
+        decode_qsa_rows_step(scored.get(), scored_batch, tokens, steps[i]);
+        assert_qsa_rows_logits(dense.get(), scored.get(), { steps[i].begin, steps[i].end, steps[i].outputs }, n_vocab);
+        GGML_ASSERT(qsa_seq_state(dense.get()) == qsa_seq_state(scored.get()));
+    }
+    // the short step builds a smaller graph: no indexer query, scores and picks
+    GGML_ASSERT(nodes[short_step] > 0 && nodes[long_step] > nodes[short_step]);
+    printf("QSA dense mask test passed (%d and %d nodes)\n", nodes[short_step], nodes[long_step]);
+    return 0;
 }
 
 // a ubatch below n_rs_seq + 2 lowers the rollback budget and says so
@@ -6233,6 +6303,7 @@ int main(int argc, char ** argv) {
     bool qsa_unified_multiseq = false;
     bool qsa_one_seq_rows     = false;
     bool qsa_dense_eval_cb    = false;
+    bool qsa_dense_mask       = false;
     bool rs_seq_cap           = false;
     bool output_logits_off    = false;
     bool qwen4_packed         = false;
@@ -6251,6 +6322,8 @@ int main(int argc, char ** argv) {
             qsa_one_seq_rows = true;
         } else if (strcmp(argv[i], "--qsa-dense-eval-cb") == 0) {
             qsa_dense_eval_cb = true;
+        } else if (strcmp(argv[i], "--qsa-dense-mask") == 0) {
+            qsa_dense_mask = true;
         } else if (strcmp(argv[i], "--rs-seq-cap") == 0) {
             rs_seq_cap = true;
         } else if (strcmp(argv[i], "--output-logits-off") == 0) {
@@ -6343,6 +6416,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_one_seq_rows) {
             return test_qsa_one_seq_rows(seed, stdev);
+        }
+        if (qsa_dense_mask) {
+            return test_qsa_dense_mask(seed, stdev);
         }
         if (qsa_dense_eval_cb) {
             return test_qsa_dense_eval_cb(seed, stdev);

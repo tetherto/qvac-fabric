@@ -827,18 +827,19 @@ public:
         return n_group == 1 && cparams.kv_view_all ? idx->get_size() : idx->get_n_kv();
     }
 
-    // a dense step: per-token lists (decode-size ubatches) whose tokens each see at most the n_top_pool pools the indexer
-    // picks, as below top_k + kpool - 1 cells of a sequence (2051 for Qwen4-35B-A3B). The indexer would pick every
-    // visible pool whatever its score, so the step skips the indexer query, its scores and the top-k, and takes its lists
-    // from the visible pools (dense_top_k), once for all QSA layers. Reserve graphs are never dense, see
-    // get_n_kpool_seq_max, and only graphs with a scheduler of their own shape are (the graph cache): the main scheduler
-    // plans the worst-case graph of each kind, and a dense graph it planned at its own size would be planned again for
-    // the next larger one. A context with an eval callback (imatrix, llama-eval-callback) keeps the indexer, whose
-    // query projection and scores it may collect. LLAMA_QSA_DENSE=0 never
+    // a dense step: a decode-size ubatch, with per-token lists or the fused mask, whose tokens each see at most the
+    // n_top_pool pools the indexer picks, as below top_k + kpool - 1 cells of a sequence (2051 for Qwen4-35B-A3B). The
+    // indexer would pick every visible pool whatever its score, so the step skips the indexer query, its scores and the
+    // top-k, and takes its lists or its mask from the visible pools (dense_top_k), once for all QSA layers. Reserve
+    // graphs are never dense, see get_n_kpool_seq_max, and only graphs with a scheduler of their own shape are (the graph
+    // cache): the main scheduler plans the worst-case graph of each kind, and a dense graph it planned at its own size
+    // would be planned again for the next larger one. A context with an eval callback (imatrix, llama-eval-callback)
+    // keeps the indexer, whose query projection and scores it may collect. LLAMA_QSA_DENSE=0 never
     static bool is_dense(const llama_cparams & cparams, bool sched_per_shape, const llama_memory_hybrid_idx_context * mctx,
             uint32_t n_group, uint32_t n_top_pool) {
         static const bool enabled = !getenv("LLAMA_QSA_DENSE") || atoi(getenv("LLAMA_QSA_DENSE")) != 0;
-        return enabled && cparams.cb_eval == nullptr && sched_per_shape && n_group == 1 && n_top_pool > 0 &&
+        const bool shared_sel = n_group == 1 || (n_group == 0 && cparams.fused_top_k_mask);
+        return enabled && cparams.cb_eval == nullptr && sched_per_shape && shared_sel && n_top_pool > 0 &&
                mctx->get_n_kpool_seq_max() <= n_top_pool;
     }
 
@@ -992,6 +993,27 @@ llama_model_qwen4exp::graph::qsa_query llama_model_qwen4exp::graph::build_qsa_qu
 // queries per graph up to which the indexer reads its keys through the row list: the tiled prompt kernels start at 64
 static constexpr int64_t indexer_rows_max_queries = 63;
 
+// 0 for the cells of the live picks and the tail, -inf elsewhere: [n_kv, n_q]
+ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+        llm_graph_input_kpool * inp_kpool,
+        ggml_tensor *           top_k,
+        ggml_tensor *           score,
+        ggml_tensor *           tail_idxs,
+        int                     il) {
+    // flash attention requires an f16 mask
+    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    if (!qsa_keep) {
+        qsa_keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+    }
+    GGML_ASSERT(qsa_keep->ne[0] == inp_kpool->n_kv && qsa_keep->type == type_mask);
+    ggml_tensor * sel = ggml_top_k_mask(ctx0, qsa_keep, top_k, score, inp_kpool->pool_idxs, tail_idxs);
+    res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+    cb(sel, "indexer_sel", il);
+
+    return sel;
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
@@ -1068,6 +1090,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // Splash skips its indexer query below 2052 visible tokens too (incoai/splash#1044,
     // https://github.com/incoai/splash/pull/1044, Apache 2.0). The last layer of a graph with output rows has fewer
     // queries than the other layers, so only the full-width lists are shared
+    if (inp_kpool->dense && inp_kpool->n_group == 0) {
+        ggml_tensor * sel = n_q == n_tokens ? qsa_dense_sel : nullptr;
+        if (!sel) {
+            sel = build_qsa_mask(inp_kpool, qry.dense_top_k, nullptr, qry.tail_idxs, il);
+        }
+        if (n_q == n_tokens) {
+            qsa_dense_sel = sel;
+        }
+        return sel;
+    }
     if (inp_kpool->dense) {
         GGML_ASSERT(inp_kpool->n_group == 1);
         GGML_ASSERT(kpool*inp_kpool->n_top_pool + qry.tail_idxs->ne[0] == inp_kpool->n_sel);
@@ -1170,16 +1202,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        if (!qsa_keep) {
-            qsa_keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-        }
-        ggml_tensor * keep = qsa_keep;
-        GGML_ASSERT(keep->ne[0] == inp_kpool->n_kv && keep->type == type_mask);
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, qry.tail_idxs); // [n_kv, n_q]
-        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
-        cb(sel, "indexer_sel", il);
-
-        return sel;
+        return build_qsa_mask(inp_kpool, top_k, score, qry.tail_idxs, il);
     }
 
     // the top blocks, then the incomplete tail with n_kv for missing cells

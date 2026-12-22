@@ -320,6 +320,7 @@ llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-
 llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
 llama_test(test-llama-archs NAME test-qsa-lists-plan ARGS --qsa-lists-plan)
 llama_test(test-llama-archs NAME test-qsa-dense-eval-cb ARGS --qsa-dense-eval-cb)
+llama_test(test-llama-archs NAME test-qsa-dense-mask ARGS --qsa-dense-mask --seed 1)
 llama_test(test-llama-archs NAME test-rs-seq-cap ARGS --rs-seq-cap --seed 1)
 llama_test(test-llama-archs NAME test-output-logits-off ARGS --output-logits-off --seed 1)
 llama_test(test-llama-archs NAME test-qwen4-packed ARGS --qwen4-packed --seed 1)
