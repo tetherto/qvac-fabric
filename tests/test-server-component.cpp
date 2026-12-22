@@ -1346,7 +1346,7 @@ static server_slot_stats run_copy_request(server_context & ctx, const llama_toke
     const auto res = reader.next([&] { return std::chrono::steady_clock::now() > deadline; });
     const auto * result = dynamic_cast<const server_task_result_cmpl_final *>(res.get());
     GGML_ASSERT(result && result->id_slot == slot && result->tokens == expected);
-    GGML_ASSERT(result->stop == STOP_TYPE_LIMIT_TOKEN && result->truncated == (truncated || shifted));
+    GGML_ASSERT(result->stop == (truncated ? STOP_TYPE_LIMIT_CONTEXT : STOP_TYPE_LIMIT_TOKEN) && result->truncated == (truncated || shifted));
     if (n_prob_rows) {
         *n_prob_rows = result->probs_output.size();
     }
