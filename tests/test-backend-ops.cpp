@@ -5825,7 +5825,13 @@ struct test_l2_clip_vk : public test_case {
     }
 };
 
-static size_t count_bit_differences(const float * a, const float * b, size_t n);
+static size_t count_bit_differences(const float * a, const float * b, size_t n) {
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) {
+        d += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+    }
+    return d;
+}
 
 // DSV4_HC_PRE read from the gate GEMM's accumulators (the Q8_0 WMMA tile on RADV GFX11)
 struct test_hc_pre_epilogue : public test_case {
@@ -8433,7 +8439,7 @@ struct test_router_bf16_pair : public test_case {
     bool run_whole_graph() override { return true; }
     bool use_weight_context() override { return true; }
     double max_nmse_err() override { return 0.0; }
-    double err(const float * a, const float * b, size_t count) override { return (double) test_loop_ctrl::count_bit_differences(a, b, count); }
+    double err(const float * a, const float * b, size_t count) override { return (double) test_loop_ctrl_vk::count_bit_differences(a, b, count); }
     std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return { out_buffer, out_graph }; }
 
     bool routes() const { return exact && experts >= min_rows; }
@@ -8479,9 +8485,9 @@ struct test_router_bf16_pair : public test_case {
             init_tensor_uniform(t, -0.5f, 0.5f);
             if (t == w_buffer) {
                 if (exact) {
-                    test_loop_ctrl::round_to_bf16(t);
+                    test_loop_ctrl_vk::round_to_bf16(t);
                 }
-                test_loop_ctrl::copy_values(t, w_graph);
+                test_loop_ctrl_vk::copy_values(t, w_graph);
             }
         }
     }
@@ -20074,7 +20080,6 @@ struct test_dsv4_bit_exact : public test_case {
     }
 };
 
-static size_t count_bit_differences(const float * a, const float * b, size_t n);
 
 #include "test-backend-ops-attn-gate-pack.hpp"
 
@@ -29406,7 +29411,7 @@ struct test_router_cold_chain : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, t->ne[1] == experts ? -bound : -1.0f, t->ne[1] == experts ? bound : 1.0f);
             if (bf16_exact && t->type == GGML_TYPE_F32 && t->ne[1] == experts) {
-                test_loop_ctrl::round_to_bf16(t);
+                test_loop_ctrl_vk::round_to_bf16(t);
             }
         }
     }
