@@ -753,7 +753,8 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     for (int ib = 0; ib < nb; ++ib) {
         const float d0 = GGML_CPU_FP16_TO_FP32(x[ib].d);
-        const uint32_t * GGML_RESTRICT qs32 = (const uint32_t *) x[ib].qs;
+        uint32_t qs32[QK1_0 / 32];
+        memcpy(qs32, x[ib].qs, sizeof(qs32));
         const block_q8_0 * GGML_RESTRICT y_ptr = &y[ib * 4];
 
         __m256 acc_block;
