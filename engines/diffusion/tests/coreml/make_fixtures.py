@@ -307,9 +307,25 @@ def save_multifunction(functions, path):
         ct.utils.save_multifunction(desc, str(path))
 
 
+def dflow_prefix(out):
+    """Six token-wise additions for the segmented Metal/Core ML graph test."""
+    out.mkdir(parents=True, exist_ok=True)
+    for i in range(6):
+        @mb.program(input_specs=[mb.TensorSpec((1, 8, 2304), types.fp32)], opset_version=ct.target.iOS17)
+        def prog(x):
+            return mb.add(x=x, y=float(i + 1), name="y")
+
+        model = ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
+                           minimum_deployment_target=ct.target.iOS17)
+        target = out / f"prefix_layers.{i}.mlmodelc"
+        shutil.copytree(model.get_compiled_model_path(), target, dirs_exist_ok=True)
+
+
 def main():
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        dflow_prefix(out / "dflow")
     fixtures = {
         "unet_b1.mlpackage": unet(1),
         "unet_b1_fp16.mlpackage": unet(1, dtype=types.fp16),
