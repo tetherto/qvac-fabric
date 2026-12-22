@@ -2973,6 +2973,51 @@ static bool ggml_metal_fusion_check_round_bf16(
 
 static const std::vector<ggml_op> ops_round_bf16 = { GGML_OP_CPY, GGML_OP_CPY };
 
+static bool ggml_metal_fusion_check_round_gelu_erf(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    static const bool enabled = getenv("GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE") == nullptr;
+    if (!enabled) {
+        return false;
+    }
+
+    // BF16 input -> F32 -> GELU_ERF -> BF16 -> F32. The final two casts form the round trip.
+    enum { UPCAST, GELU, DOWNCAST };
+    const ggml_tensor * up   = nodes[UPCAST];
+    const ggml_tensor * src  = up->src[0];
+    const ggml_tensor * gelu = nodes[GELU];
+
+    if (!src || src->type != GGML_TYPE_BF16 || up->type != GGML_TYPE_F32 || up->src[1] != up ||
+        up->view_src || !ggml_is_contiguous(src) || !ggml_is_contiguous(up) || !ggml_are_same_shape(src, up)) {
+        return false;
+    }
+
+    if (ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU_ERF || gelu->view_src ||
+        gelu->src[0] != up || nodes[DOWNCAST]->src[0] != gelu || !ggml_are_same_shape(up, gelu)) {
+        return false;
+    }
+
+    // The fused kernel never writes the intermediate F32 tensors.
+    if (!(up->flags & GGML_TENSOR_FLAG_COMPUTE) || !(gelu->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        ((up->flags | gelu->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    // Each intermediate must have one consumer. ggml_cast also counts its own destination in src[1].
+    if (ggml_node_get_use_count(gf, node_idxs[idx + UPCAST]) != 2 ||
+        ggml_node_get_use_count(gf, node_idxs[idx + GELU]) != 1) {
+        return false;
+    }
+
+    return ggml_metal_fusion_check_round_bf16(fusion, nodes + DOWNCAST, gf, node_idxs, idx + DOWNCAST, mode);
+}
+
+static const std::vector<ggml_op> ops_round_gelu_erf = { GGML_OP_CPY, GGML_OP_UNARY, GGML_OP_CPY, GGML_OP_CPY };
+
 static const std::vector<ggml_op> ops_unary_mul = { GGML_OP_UNARY, GGML_OP_MUL };
 
 // UNARY (silu/sigmoid/softplus) + MUL: the fused kernel writes unary(src0) * other
@@ -3849,6 +3894,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(3), {}, true, ggml_metal_fusion_check_kpool_rope },
     { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(1), {}, true, ggml_metal_fusion_check_kpool_rope },
     { GGML_METAL_FUSION_KPOOL_ROPE, ops_kpool_rope(0), {}, true, ggml_metal_fusion_check_kpool_rope },
+    { GGML_METAL_FUSION_ROUND_GELU_ERF, ops_round_gelu_erf, {}, true, ggml_metal_fusion_check_round_gelu_erf },
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },
@@ -4459,7 +4505,8 @@ void ggml_metal_fusion_add_alloc_deps(
             }
             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
                 if (fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV ||
-                    fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV_GLU || fusion.id == GGML_METAL_FUSION_ROUND_BF16) {
+                    fusion.id == GGML_METAL_FUSION_RMS_NORM_MUL_MV_GLU ||
+                    fusion.id == GGML_METAL_FUSION_ROUND_BF16 || fusion.id == GGML_METAL_FUSION_ROUND_GELU_ERF) {
                     const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
                     int idxs[GGML_METAL_FUSION_MAX];
                     for (int j = 0; j < (int) fusion.ops.size(); ++j) {
@@ -4645,6 +4692,10 @@ static bool ggml_metal_fusion_check_memory_ranges(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
         int                            node_count) {
+    if (fusion->id == GGML_METAL_FUSION_ROUND_GELU_ERF) {
+        return !ggml_metal_fusion_overlap(nodes[0]->src[0], nodes[3]);
+    }
+
     if (fusion->id == GGML_METAL_FUSION_ROUND_BF16) {
         const ggml_tensor * src = nodes[0]->src[0];
         const ggml_tensor * dst = nodes[1];
