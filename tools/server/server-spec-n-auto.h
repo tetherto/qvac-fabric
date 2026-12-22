@@ -16,9 +16,11 @@ struct server_spec_n_auto {
     int32_t n_max      = 0;
     int32_t k_min      = 1; // shortest non-empty draft (--spec-draft-n-min), shorter ones come back empty
     int32_t n_rows_max = 0;
+    bool ngram_simple  = false;
 
-    // step times per batch row count: last t_window samples, the first one dropped (graph setup)
-    // the estimate is their minimum, since other server work only makes a step slower
+    // Last t_window samples, dropping the first for graph setup. Use the minimum
+    // for full verify batches and the mean for ngram-simple attempts, which vary
+    // with whether a lookup produced a draft.
     static constexpr int32_t t_window = 4;
     std::vector<double>  t_samples; // [n_rows_max + 1][t_window]
     std::vector<int32_t> n_timed;   // [n_rows_max + 1]
@@ -39,11 +41,12 @@ struct server_spec_n_auto {
     static constexpr double  r_keep      = 0.98; // keep the last k while it gives this fraction of the best rate
     static constexpr int64_t probe_every = 32;   // re-time a neighbor of the best k every this many steps
 
-    void init(int32_t n_seq_, int32_t n_max_, int32_t n_min_) {
+    void init(int32_t n_seq_, int32_t n_max_, int32_t n_min_, bool ngram_simple_ = false) {
         n_seq      = std::max(1, n_seq_);
         n_max      = std::max(0, n_max_);
         k_min      = std::max(1, n_min_);
         n_rows_max = n_seq * (n_max + 1);
+        ngram_simple = ngram_simple_;
         t_samples    .assign((size_t) (n_rows_max + 1) * t_window, 0.0);
         n_timed      .assign((size_t) (n_rows_max + 1), 0);
         n_steps      .assign(n_seq, 0);
@@ -62,6 +65,12 @@ struct server_spec_n_auto {
         return k == 0 || (k >= k_min && k <= n_max);
     }
 
+    int32_t timing_key(int32_t n_gen, int32_t k) const {
+        // Different pairs can have the same planned row count but a different
+        // number of n-gram lookups and actual verification rows.
+        return ngram_simple ? (n_gen - 1) * (n_max + 1) + k + 1 : n_gen * (k + 1);
+    }
+
     // 0 if not measured
     double t_meas(int32_t rows) const {
         if (rows < 1 || rows > n_rows_max) {
@@ -71,15 +80,15 @@ struct server_spec_n_auto {
         double t = 0.0;
         for (int32_t s = 0; s < n; ++s) {
             const double ts = t_samples[(size_t) rows * t_window + s];
-            t = t > 0.0 ? std::min(t, ts) : ts;
+            t = ngram_simple ? t + ts : (t > 0.0 ? std::min(t, ts) : ts);
         }
-        return t;
+        return ngram_simple && n > 0 ? t / n : t;
     }
 
     // unmeasured: the time of the nearest measured step with fewer rows (optimistic, so that it gets tried once)
-    double t_est(int32_t rows) const {
+    double t_est(int32_t rows, int32_t first = 1) const {
         double t = t_meas(rows);
-        for (int32_t r = std::min(rows, n_rows_max + 1) - 1; t <= 0.0 && r >= 1; --r) {
+        for (int32_t r = std::min(rows, n_rows_max + 1) - 1; t <= 0.0 && r >= first; --r) {
             t = t_meas(r);
         }
         return t;
@@ -113,8 +122,11 @@ struct server_spec_n_auto {
             return 0;
         }
 
+        const int32_t first = ngram_simple ? timing_key(n_gen, 0) : 1;
+        const auto step_time = [&](int32_t k) { return t_est(timing_key(n_gen, k), first); };
+
         for (int32_t k = 0; k <= n_max; ++k) {
-            if (allowed(k) && t_est(n_gen * (k + 1)) <= 0.0) {
+            if (allowed(k) && step_time(k) <= 0.0) {
                 return k;
             }
         }
@@ -125,7 +137,7 @@ struct server_spec_n_auto {
             if (!allowed(k)) {
                 continue;
             }
-            const double r = len(seqs, k) / t_est(n_gen * (k + 1));
+            const double r = len(seqs, k) / step_time(k);
             if (r > r_best) {
                 r_best = r;
                 k_best = k;
@@ -134,19 +146,25 @@ struct server_spec_n_auto {
 
         // steps in the same row tiles cost about the same, do not flip between them on noise
         int32_t & k_prev = k_last[n_gen - 1];
-        if (k_prev >= 0 && k_prev != k_best && len(seqs, k_prev) / t_est(n_gen * (k_prev + 1)) >= r_keep * r_best) {
+        // Skip n-gram lookups whenever their estimated gain is within the noise margin.
+        if (ngram_simple && n_gen / step_time(0) >= r_keep * r_best) {
+            k_best = 0;
+        } else if (k_prev >= 0 && k_prev != k_best && len(seqs, k_prev) / step_time(k_prev) >= r_keep * r_best) {
             k_best = k_prev;
         }
         if (k_best != k_prev) {
             SRV_INF("draft length for %d generating slots: %d (%.2f tokens per step in %.1f ms)\n",
-                    n_gen, k_best, len(seqs, k_best), 1e3 * t_est(n_gen * (k_best + 1)));
+                    n_gen, k_best, len(seqs, k_best), 1e3 * step_time(k_best));
             k_prev = k_best;
         }
 
         // the other times go stale as the context grows: time the next allowed k above or below now and then
         const int64_t i = n_steps[n_gen - 1]++;
         if (i % probe_every == probe_every - 1) {
-            const int32_t dir = (i / probe_every) % 2 == 0 ? 1 : -1;
+            int32_t dir = (i / probe_every) % 2 == 0 ? 1 : -1;
+            if (ngram_simple && k_best == 0) {
+                dir = 1;
+            }
             for (int32_t k = k_best + dir; k >= 0 && k <= n_max; k += dir) {
                 if (allowed(k)) {
                     return k;
@@ -157,7 +175,7 @@ struct server_spec_n_auto {
         return k_best;
     }
 
-    // rows: the rows of a step that ran exactly the picked k on every generating slot
+    // The key includes the attempted cap for ngram-simple, even for unsuccessful lookups.
     void observe_step(int32_t rows, double t) {
         if (rows < 1 || rows > n_rows_max) {
             return;

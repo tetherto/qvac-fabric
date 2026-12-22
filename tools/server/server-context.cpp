@@ -1119,9 +1119,9 @@ private:
 
     common_speculative_ptr spec;
 
-    // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
+    // --spec-draft-n-auto: timing key of the current step (0 = not timed)
     server_spec_n_auto spec_n_auto;
-    int32_t spec_n_auto_rows = 0;
+    int32_t spec_n_auto_step = 0;
 
     bool add_bos_token = true;
 
@@ -3598,8 +3598,9 @@ private:
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
-        // a step is timed only when it ran the planned rows (no short drafts, no skipped slots)
-        const int32_t n_step_rows = spec_n_auto_rows > 0 && (int32_t) batch.size() == spec_n_auto_rows ? spec_n_auto_rows : 0;
+        // ngram-simple times the lookup attempt even if it returned a short or empty draft.
+        const int32_t step_key = spec_n_auto.ngram_simple || (int32_t) batch.size() == spec_n_auto_step ?
+            spec_n_auto_step : 0;
         bool          step_failed = false;
 
         if (batch.slot_batched) {
@@ -3643,6 +3644,7 @@ private:
                     n_batch = llama_n_batch(ctx_tgt);
                 } else {
                     // try again with the updated n_batch
+                    step_failed |= spec_n_auto.ngram_simple;
                     continue;
                 }
             } catch (const std::exception & e) {
@@ -3663,9 +3665,9 @@ private:
             }
         }
 
-        // the whole step (draft, verify, sampling) is the cost of its rows
-        if (n_step_rows > 0 && !step_failed) {
-            spec_n_auto.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start));
+        // Measure the whole step, including draft, verify, and sampling.
+        if (step_key > 0 && !step_failed) {
+            spec_n_auto.observe_step(step_key, 1e-6 * (double) (ggml_time_us() - t_step_start));
         }
     }
 
@@ -3839,10 +3841,12 @@ private:
 
         // --spec-draft-n-auto: one draft length for all generating slots
         int32_t n_draft_cap = -1;
-        spec_n_auto_rows = 0;
+        size_t n_auto_seqs = 0;
+        spec_n_auto_step = 0;
         if (spec && params_base.speculative.draft.n_auto) {
             if (!spec_n_auto.ready()) {
-                spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()), params_base.speculative.draft.n_min);
+                spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()),
+                                 params_base.speculative.draft.n_min, common_speculative_is_ngram_simple(spec.get()));
             }
 
             std::vector<int32_t> seqs;
@@ -3856,7 +3860,8 @@ private:
 
             if (!seqs.empty()) {
                 n_draft_cap      = spec_n_auto.pick(seqs);
-                spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
+                n_auto_seqs      = seqs.size();
+                spec_n_auto_step = timed ? spec_n_auto.timing_key((int32_t) n_auto_seqs, n_draft_cap) : 0;
             }
         }
 
@@ -3887,6 +3892,9 @@ private:
 
                 int n_draft_max = slot.get_n_draft_max();
                 if (n_draft_cap >= 0) {
+                    if (spec_n_auto.ngram_simple && (slot.spec_is_replay || n_draft_max < n_draft_cap)) {
+                        spec_n_auto_step = 0;
+                    }
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
 
@@ -3935,6 +3943,10 @@ private:
             }
         });
 
+        if (spec_n_auto.ngram_simple && generating.size() != n_auto_seqs) {
+            spec_n_auto_step = 0;
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
@@ -3948,6 +3960,11 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+
+            if (spec_n_auto.ngram_simple && draft.empty()) {
+                const int32_t requested = common_speculative_get_draft_params(spec.get(), slot.id).n_max;
+                spec_n_auto.observe_verify(slot.id, requested, 0);
+            }
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -5026,7 +5043,9 @@ private:
 
                 // a replay is not a new draft
                 if (params_base.speculative.draft.n_auto && spec_n_auto.ready() && !slot.spec_is_replay) {
-                    spec_n_auto.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1);
+                    const int32_t requested = spec_n_auto.ngram_simple ?
+                        common_speculative_get_draft_params(spec.get(), slot.id).n_max : (int32_t) n_draft;
+                    spec_n_auto.observe_verify(slot.id, requested, (int32_t) accepted.size() - 1);
                 }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
