@@ -27477,7 +27477,7 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     bool has_counter = false;
     bool supported = false;
     bool hc_down = false;
-    // a small-weight GEMM wider than wide_chunk_cols: Q8_0 or F32, run in chunks of that width
+    // a small-weight GEMM wider than wide_chunk_cols: Q8_0, F32 or BF16, run in chunks of that width
     const bool wide;
 
     test_mul_mat_dense_n_chunk(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
@@ -27521,7 +27521,7 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(m, n, k) + (type_a == GGML_TYPE_Q8_0 ? "" : ",type_a=f32") + (wide ? ",n_chunk_wide=1" : "") + ",n_chunk_bit_exact=1";
+        return VARS_TO_STR3(m, n, k) + (type_a == GGML_TYPE_Q8_0 ? "" : std::string(",type_a=") + ggml_type_name(type_a)) + (wide ? ",n_chunk_wide=1" : "") + ",n_chunk_bit_exact=1";
     }
 
     bool run_whole_graph() override { return true; }
@@ -30881,9 +30881,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, k));
         }
     }
-    // wide small-weight GEMMs (the Qwen4-35B-A3B shared-expert and k/v projections at m512 and the f32 router at m256):
+    // wide small-weight GEMMs (the Qwen4-35B-A3B shared-expert and k/v projections at m512, the f32 router at m256 and the bf16 k/v projections at m512):
     // 2048 columns stay whole, wider ones run as 2048-column chunks, with a ragged last chunk, and match the whole GEMM bit for bit
-    for (auto [type_a, m] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_Q8_0, 512}, {GGML_TYPE_F32, 256}}) {
+    for (auto [type_a, m] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_Q8_0, 512}, {GGML_TYPE_F32, 256}, {GGML_TYPE_BF16, 512}}) {
         for (int64_t n : {2048, 2304, 4096, 8192, 8200}) {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, n, 2048, type_a, true));
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));

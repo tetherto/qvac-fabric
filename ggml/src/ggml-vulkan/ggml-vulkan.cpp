@@ -14101,7 +14101,7 @@ static int64_t ggml_vk_dense_n_chunk_cols_for(const ggml_backend_vk_context * ct
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const bool plain = ggml_vk_dense_n_chunk_device(ctx->device) && unfused &&
-                       (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32) && src1->type == GGML_TYPE_F32 &&
+                       (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 &&
                        dst->type == GGML_TYPE_F32 && src1->ne[2] * src1->ne[3] == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
     const bool large_weight = src0->ne[0] * src0->ne[1] >= dense_n_chunk_min_weights;
     const bool reuses_b = src0->ne[1] > wmma_tile_m;
