@@ -177,10 +177,15 @@ A preceding n-gram copy is not capped.
 `--spec-draft-widths 2,4,7` restricts model widths; use ascending unique integers up to
 `--spec-draft-n-max`, or the empty string for all positive widths. If none fits the remaining
 budget, no model token is verified. This rule replaces the greedy `p-min`, `n-min` and `n-short` cuts.
-The rule tracks acceptance separately for each request. A single sequence prices its step from the measured 3, 5 and 7 row steps (21.5, 25.6 and 29.4 ms) and a learned long-run rate. A packed step on RADV gfx1151 (Strix Halo) prices one fixed 17.7 ms plus 1.6 ms per sequence and about 2 ms per row, 0.5 ms more per row above 6 rows and 1.6 ms less per row above 32. The packed costs are not measured on other devices, so joint packed pricing is used only when every layer of the target is offloaded to RADV gfx1151 devices; elsewhere, including a partial `-ngl`, each request in a packed step chooses its own width from its learned rate.
+The rule tracks acceptance separately for each request. A single sequence prices its step from the measured 3, 5 and 7 row steps (21.5, 25.6 and 29.4 ms) and a learned long-run rate. A packed step on RADV gfx1151 (Strix Halo) prices 3.4 ms plus 1.65 ms per sequence plus the time of its rows, interpolated between measured steps of 4 to 64 rows. The packed costs are not measured on other devices, so joint packed pricing is used only when every layer of the target is offloaded to RADV gfx1151 devices; elsewhere, including a partial `-ngl`, each request in a packed step chooses its own width from its learned rate.
 The width is chosen per sequence, without the shared `n-auto` controller, when every generating sequence is a greedy request that qualifies for the rule and either only one sequence is generating, or the verifier is packed (a Qwen4 server with deferred GDN, see below) and `--spec-draft-widths` is empty. On RADV gfx1151 a packed step then chooses the widths of all its sequences together from one row budget, per draft decode call.
 In every other case the shared `n-auto` controller sets one model width: a sampled request, a sequence that does not qualify, several concurrent generators with an equal-width verifier or with `--spec-draft-widths`, or a server started without the confidence flag.
 Without the confidence flag, neither fixed widths nor `n-auto` change.
+
+Greedy requests draft a tree instead of a chain where the target verifies trees: Qwen4 with the deferred GDN commit, on Metal and Vulkan.
+A tree holds the most likely tokens of the block, also second choices, and the target keeps the one path that matches.
+With the confidence flag on a target fully offloaded to RADV gfx1151, the rule above sizes the trees too, also next to an n-gram drafter.
+Otherwise `n-auto` sizes them, and only when DFlash2 is the only drafter. Set `LLAMA_SPEC_TREE=0` to draft chains.
 
 See:
 

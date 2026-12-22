@@ -185,8 +185,31 @@ static void test_packed_fills_the_flat_part() {
     assert(rows >= 24);
 }
 
+// a tree keeps the nodes that pay for their rows, and more of them once the learned rate is lower
+static void test_choose_nodes() {
+    common_spec_draft_rate policy(false);
+    const std::vector<double> values = { 0.9, 0.5, 0.2, 0.17, 0.1 };
+    assert(policy.choose_nodes(values) == 3);
+    assert(policy.choose_nodes({}) == 0);
+    assert(policy.choose_nodes({ 0.05, 0.05 }) == 0);
+    assert(policy.choose_nodes(std::vector<double>(63, 1.0)) == 63);
+    for (int i = 0; i < 100; ++i) {
+        policy.observe_rate(1, 0);
+    }
+    assert(policy.choose_nodes(values) == values.size());
+}
+
+// the trees of a packed step share one row budget
+static void test_packed_rows() {
+    assert(common_spec_draft_rate::packed_rows(2, {}) == 0);
+    assert(common_spec_draft_rate::packed_rows(2, std::vector<double>(4, 0.01)) == 0);
+    assert(common_spec_draft_rate::packed_rows(2, std::vector<double>(6, 1.0)) == 6);
+}
+
 int main() {
     test_packed();
+    test_choose_nodes();
+    test_packed_rows();
     test_packed_step_cost();
     test_packed_skips_weak_drafts();
     test_packed_fills_the_flat_part();

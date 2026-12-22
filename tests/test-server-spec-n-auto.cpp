@@ -449,6 +449,23 @@ static bool check_k_max() {
     return sa.pick(seqs, 7) == 7;
 }
 
+// the rate policy sizes trees only when it sizes every slot; one slot prices with its own rate, several share a row budget
+static bool check_tree_nodes() {
+    common_params_speculative_draft draft;
+    draft.n_auto = draft.n_auto_confidence = true;
+    common_params_sampling sampling;
+    sampling.temp = 0;
+    server_spec_width width(4);
+    width.begin_request(1, draft, sampling, true);
+    if (!width.all_rated({1}) || width.all_rated({1, 3}) || width.all_rated({})) {
+        return false;
+    }
+    width.begin_request(3, draft, sampling, true);
+    const std::vector<double> weak(4, 0.01);
+    return width.all_rated({1, 3}) && width.tree_nodes({1}, weak) == 0 && width.tree_nodes({1, 3}, weak) == 0 &&
+           width.tree_nodes({1}, {0.9, 0.8}) == 2 && width.tree_nodes({1, 3}, {0.9, 0.8}) == 2;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2) {
         llama_backend_init();
@@ -464,6 +481,7 @@ int main(int argc, char ** argv) {
         { check_default_width_stream, "confidence flags unset: byte-identical n_auto width stream" },
         { check_reserved_slots,       "confidence follows the only generating slot" },
         { check_request_width_modes,  "fixed, rate and history request routing" },
+        { check_tree_nodes,   "the rate policy sizes trees" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },
         { check_estimate,     "unmeasured rows take the nearest smaller measured time" },

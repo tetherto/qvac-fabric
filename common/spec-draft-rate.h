@@ -66,7 +66,6 @@ struct common_spec_draft_rate {
         const std::size_t n = policies.size();
         std::vector<candidate> candidates;
         std::vector<std::size_t> widths(n, 0);
-        double mass = double(n);
         for (std::size_t seq = 0; seq < n; ++seq) {
             const auto & policy = *policies[seq];
             double survival = 1.0;
@@ -80,25 +79,50 @@ struct common_spec_draft_rate {
             return a.probability > b.probability;
         });
 
-        const auto step = [n](double rows) { return packed_step_ms(n, rows); };
-        double best_rate = mass / step(n);
+        std::vector<double> values(candidates.size());
+        std::transform(candidates.begin(), candidates.end(), values.begin(), [](const candidate & c) { return c.probability; });
+        const std::size_t best = packed_rows(n, values);
+        for (std::size_t k = 0; k < best; ++k) {
+            ++widths[candidates[k].seq];
+        }
+        return widths;
+    }
+
+    // The draft rows of a packed step of n sequences with the most expected tokens per millisecond: a prefix of values,
+    // the acceptance probabilities of the rows, largest first.
+    static std::size_t packed_rows(std::size_t n, const std::vector<double> & values) {
+        double mass = double(n);
+        double best_rate = mass / packed_step_ms(n, double(n));
         std::size_t best = 0;
-        for (std::size_t k = 1; k <= candidates.size(); ++k) {
-            mass += candidates[k - 1].probability;
+        for (std::size_t k = 1; k <= values.size(); ++k) {
+            mass += values[k - 1];
             // Prefer a small set of reusable graph sizes. Always consider the full batch.
-            if ((n + k) % 2 && k != candidates.size()) {
+            if ((n + k) % 2 && k != values.size()) {
                 continue;
             }
-            const double rate = mass / step(n + k);
+            const double rate = mass / packed_step_ms(n, double(n + k));
             if (rate > best_rate) {
                 best = k;
                 best_rate = rate;
             }
         }
-        for (std::size_t k = 0; k < best; ++k) {
-            ++widths[candidates[k].seq];
+        return best;
+    }
+
+    // The nodes of one sequence's draft tree that pay for their rows at the learned rate: a prefix of values, the
+    // acceptance probabilities of the nodes, largest first.
+    std::size_t choose_nodes(const std::vector<double> & values) const {
+        double gain = 0.0;
+        double best_gain = 0.0;
+        std::size_t best = 0;
+        for (std::size_t k = 1; k <= values.size(); ++k) {
+            gain += values[k - 1] - rate * (verify_ms(double(k + 1)) - verify_ms(double(k)));
+            if (gain > best_gain) {
+                best_gain = gain;
+                best = k;
+            }
         }
-        return widths;
+        return best;
     }
 
     void observe(std::size_t kept) {
@@ -113,8 +137,12 @@ struct common_spec_draft_rate {
                 hits[b] *= 0.5;
             }
         }
-        rate += 0.05 * ((1.0 + kept) / step_ms(probs.size()) - rate);
+        observe_rate(probs.size(), kept);
         probs.clear();
+    }
+
+    void observe_rate(std::size_t drafted, std::size_t kept) {
+        rate += 0.05 * ((1.0 + kept) / step_ms(drafted) - rate);
     }
 
 private:
