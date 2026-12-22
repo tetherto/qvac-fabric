@@ -30959,11 +30959,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // Four verification rows, including a partial 32-channel tile and
-    // the 4+2+1 split in the Hexagon tiled projection kernels.
+    // Three- and four-row verification, including a partial 32-channel
+    // tile and the one-, two- and three-row tails after a full group.
     for (ggml_type type : { GGML_TYPE_Q4_1, GGML_TYPE_Q4_K }) {
-        for (int n : { 4, 7 }) {
+        for (int n : { 3, 4, 5, 6, 7 }) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, n, 2560, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
+    // Q8_0 pairs adjacent K tiles on Hexagon. Cover the unpaired fallback
+    // as well as one pair and a full projection with a partial output tile.
+    for (int k : { 64, 96, 2560 }) {
+        for (int n : { 1, 2, 3, 4 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1000, n, k, { 1, 1 }, { 1, 1 }));
         }
     }
 
@@ -31615,9 +31623,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  512, 384, 1024, {2, 3}, {1, 1}));
     }
     // MMQ quantizes a shared src1 once per Q8_1 layout (Q8_0, Q6_K: D4; Q4_K: DS4); 96 rows take the bounds-checked kernel
-    for (int n : { 4, 7 }) {
+    for (int n : { 3, 4, 7 }) {
         test_cases.emplace_back(new test_mul_mat_shared_src1(
                 { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { 512, 256, 128 }, n, 2560));
+    }
+    for (int n : { 1, 3, 4 }) {
+        test_cases.emplace_back(new test_mul_mat_shared_src1(
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { 512, 256, 128 }, n, 2560));
     }
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {256, 96, 512}));
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}, {256, 128, 512}, 200));
