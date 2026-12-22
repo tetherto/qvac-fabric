@@ -1756,8 +1756,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_m
     // only the tensor kernel takes a split K
     GGML_ASSERT(use_tensor || nsplit == 1);
 
-    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d_ns=%d",
-             base, bc_inp, bc_out, ne12, ne13, r2, r3, nsplit);
+    // nsplit is a kernel argument (ggml_metal_kargs_mul_mm), not part of the pipeline
+    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
+             base, bc_inp, bc_out, ne12, ne13, r2, r3);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1769,9 +1770,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_m
         ggml_metal_cv_set_int16(cv, ne13,  FC_MUL_MM + 3);
         ggml_metal_cv_set_int16(cv, r2,    FC_MUL_MM + 4);
         ggml_metal_cv_set_int16(cv, r3,    FC_MUL_MM + 5);
-        if (use_tensor) {
-            ggml_metal_cv_set_int16(cv, (int16_t) nsplit, FC_MUL_MM + 8);
-        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

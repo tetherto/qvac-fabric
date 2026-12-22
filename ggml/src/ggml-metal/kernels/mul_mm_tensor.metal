@@ -10,7 +10,6 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
-constant short   FC_mul_mm_nsplit       [[function_constant(FC_MUL_MM + 8)]]; // K slices of kernel_mul_mm_tensor
 
 // each block_q contains 16*nl weights
 template<
@@ -63,8 +62,8 @@ kernel void kernel_mul_mm_tensor(
     const int N = args.ne1;
 
     // Batch dimension handling; with a split K, z also carries the K slice
-    const int im = tgpig.z / FC_mul_mm_nsplit;
-    const int is = tgpig.z % FC_mul_mm_nsplit;
+    const int im = tgpig.z / args.nsplit;
+    const int is = tgpig.z % args.nsplit;
     const int i12 = im % FC_mul_mm_ne12;
     const int i13 = im / FC_mul_mm_ne12;
 
@@ -121,7 +120,7 @@ kernel void kernel_mul_mm_tensor(
     auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
     const int k_steps = (K + N_MM_NK_TOTAL - 1)/N_MM_NK_TOTAL;
-    const int k_per   = (k_steps + FC_mul_mm_nsplit - 1)/FC_mul_mm_nsplit;
+    const int k_per   = (k_steps + args.nsplit - 1)/args.nsplit;
     const int k_begin = is*k_per*N_MM_NK_TOTAL;
     const int k_end   = min(K, k_begin + k_per*N_MM_NK_TOTAL);
 
