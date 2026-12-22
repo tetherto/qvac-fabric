@@ -432,6 +432,8 @@ static constexpr int64_t dense_n_chunk_min_weights = 2097152;
 // ... while a Q8_0 or F32 GEMM with a smaller weight and more than one row tile (Qwen4's shared-expert and k/v
 // projections, its MoE router) runs as chunks of this width, since past 4096 columns it slows down per column
 static constexpr int64_t dense_n_chunk_wide_cols_radv_rdna3 = 2048;
+// an F32 B from this size is rounded to f16 before the GEMM of an F32 weight: half of the 32 MiB cache of gfx1151
+static constexpr size_t f32_weight_f16_b_min_bytes = 16 * 1024 * 1024;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -2213,6 +2215,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> gdn_l2_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
+    std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<uint64_t> mmvq_wmma_wide_f16_count {};  // mat-vecs of 9 to 48 columns that ran on the f16 WMMA pipelines
     std::atomic<uint64_t> mmvq_wmma_wide_count {};  // mat-vecs of 9 to 48 columns that ran on the int8 wide WMMA pipelines
