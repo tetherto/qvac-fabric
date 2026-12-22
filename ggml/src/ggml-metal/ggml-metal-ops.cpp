@@ -4821,6 +4821,21 @@ int ggml_metal_op_set(ggml_metal_op_t ctx, int idx) {
 
 static int ggml_metal_op_cont_fwht(ggml_metal_op_t ctx, int idx);
 
+static void ggml_metal_op_transpose_f32(ggml_metal_op_t ctx, const ggml_tensor * src, const ggml_tensor * dst,
+                                        uint32_t width, uint32_t height, int batches) {
+    const char * name = dst->type == GGML_TYPE_F16 ? "kernel_cpy_transpose_f32_f16" : "kernel_cpy_transpose_f32_f32";
+    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    }
+    uint32_t shape[] = { width, height };
+    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+    ggml_metal_encoder_set_bytes(ctx->enc, shape, sizeof(shape), 0);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(src), 1);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(dst), 2);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (width + 15)/16, (height + 15)/16, batches, 16, 16, 1);
+}
+
 int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -11099,6 +11114,13 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
     const int32_t OW =         op->ne[1];
 
     const int32_t CHW = IC * KH * KW;
+
+    // A unit-stride 1x1 convolution only transposes spatial positions and channels.
+    if (is_2D && KH == 1 && KW == 1 && s0 == 1 && s1 == 1 && p0 == 0 && p1 == 0 &&
+            IC >= 16 && int64_t(IW)*IH <= INT32_MAX && ggml_is_contiguous(op->src[1])) {
+        ggml_metal_op_transpose_f32(ctx, op->src[1], op, IW*IH, IC, N);
+        return 1;
+    }
 
     const uint64_t ofs0 = op->src[1]->nb[is_2D ? 3 : 2] / 4;
     const uint64_t ofs1 = op->src[1]->nb[is_2D ? 2 : 1] / 4;

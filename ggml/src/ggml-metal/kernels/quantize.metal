@@ -19,6 +19,33 @@ kernel void kernel_round_bf16_f32(
 }
 #endif
 
+template<typename T>
+kernel void kernel_cpy_transpose(
+        constant uint2 & shape,
+        device const float * src,
+        device char * dst,
+        uint3 group [[threadgroup_position_in_grid]],
+        uint3 tid [[thread_position_in_threadgroup]]) {
+    threadgroup T tile[16][17];
+    const ulong base = ulong(group.z)*shape.x*shape.y;
+    const uint x = group.x*16 + tid.x;
+    const uint y = group.y*16 + tid.y;
+    if (x < shape.x && y < shape.y) {
+        tile[tid.y][tid.x] = T(src[base + ulong(y)*shape.x + x]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row = group.x*16 + tid.y;
+    const uint col = group.y*16 + tid.x;
+    if (row < shape.x && col < shape.y) {
+        ((device T *) dst)[base + ulong(row)*shape.y + col] = tile[tid.x][tid.y];
+    }
+}
+
+typedef decltype(kernel_cpy_transpose<float>) kernel_cpy_transpose_t;
+template [[host_name("kernel_cpy_transpose_f32_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose<half>;
+template [[host_name("kernel_cpy_transpose_f32_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose<float>;
+
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
         constant ggml_metal_kargs_cpy & args,
