@@ -9161,6 +9161,18 @@ struct test_merged_gates : public test_gdn_two_outputs {
     }
 };
 
+// A non-output concat near the end of a graph must bypass the six-node SSM matcher.
+struct test_concat_silu : public test_case {
+    std::string op_desc(ggml_tensor *) override { return "CONCAT_SILU"; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 32);
+        auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 32);
+        return ggml_silu(ctx, ggml_concat(ctx, a, b, 0));
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET
 // CONCAT(state, transpose(x)) -> SSM_CONV -> SILU, plus the recurrent conv-state copies of the last 3 columns
 // (one per rollback slot, slot s ending s tokens earlier), as the GDN layers build it. Vulkan runs the conv
@@ -33965,6 +33977,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_swiglu(1056, n, 2560));
     }
     test_cases.emplace_back(new test_mul_mat_swiglu(1056, 64, 2560, true));
+
+    test_cases.emplace_back(new test_concat_silu());
 
     // Adjacent state update and convolution, as in single-sequence Qwen3.5 prefill.
     // Verify both outputs, including tails, an extra reader and a padded input.

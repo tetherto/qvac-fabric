@@ -2796,7 +2796,8 @@ static void ggml_backend_hexagon_free(ggml_backend_t backend) {
 // samples and the activated convolution are the only observable results.
 static bool ggml_hexagon_direct_ssm_prefill(ggml_hexagon_session * sess, ggml_cgraph * graph, int i,
                                             std::vector<htp_opnode> & nodes) {
-    if (opt_arch != 79 || sess->mdev.count != 1 || !htp_fusion_enabled(HTP_FUSE_SSM_CONV_SILU)) {
+    // The non-contiguous matcher inspects later nodes while counting uses.
+    if (graph->n_nodes - i < 6 || opt_arch != 79 || sess->mdev.count != 1 || !htp_fusion_enabled(HTP_FUSE_SSM_CONV_SILU)) {
         return false;
     }
 
