@@ -744,8 +744,36 @@ static void test_reallocation() {
         bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
         GGML_ASSERT(result);
         check_all_allocated(graph);
-        GGML_ASSERT(backend.context->allocated_total() == 40);
+        GGML_ASSERT(backend.context->allocated_total() == 44); // the chunks of 24 and 20 bytes
     }
+}
+
+static void alloc_two_inputs(ggml_gallocr_t galloc, size_t size_a, size_t size_b) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * a   = make_input_with_size(ctx, size_a);
+    ggml_tensor * b   = make_input_with_size(ctx, size_b);
+    ggml_tensor * out = ggml_add(ctx, ggml_view_1d(ctx, a, 4, 0), ggml_view_1d(ctx, b, 4, 0));
+    assign_names(ctx);
+    ggml_build_forward_expand(graph, out);
+    GGML_ASSERT(ggml_gallocr_reserve(galloc, graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, graph));
+    check_all_allocated(graph);
+}
+
+// graphs that split the same total differently over the chunks take turns on one allocator: once each chunk is as large
+// as either graph needs, no buffer is allocated again
+static void test_alternating_chunk_sizes_settle() {
+    dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    alloc_two_inputs(galloc.get(), 28, 16);
+    alloc_two_inputs(galloc.get(), 20, 24);
+    const size_t n_alloc = backend.context->n_alloc;
+    for (int i = 0; i < 3; ++i) {
+        alloc_two_inputs(galloc.get(), 28, 16);
+        alloc_two_inputs(galloc.get(), 20, 24);
+    }
+    GGML_ASSERT(backend.context->n_alloc == n_alloc);
 }
 
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
@@ -2276,6 +2304,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_alternating_chunk_sizes_settle", test_alternating_chunk_sizes_settle);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_device_alloc_deps_keep_tensor_alive", test_device_alloc_deps_keep_tensor_alive);
     run("test_device_alloc_deps_checked_before_layout_reuse", test_device_alloc_deps_checked_before_layout_reuse);
