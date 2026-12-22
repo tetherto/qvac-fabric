@@ -54,6 +54,15 @@ int main() {
     assert(!enabled(parse({"-dev", device, "-np", "2"})));
     assert(!enabled(parse({"-dev", device, "-ngl", "0"})));
 
+    for (const char * batch : {"1", "2", "3"}) {
+        const auto small = parse({"-dev", device, "-b", batch});
+        assert(!enabled(small) && small.n_batch == std::atoi(batch));
+    }
+    assert(enabled(parse({"-dev", device, "-b", "4"})));
+    assert(!enabled(parse({"-dev", device, "-b", "5", "--spec-ngram-simple-size-m", "5"})));
+    assert(enabled(parse({"-dev", device, "-b", "6", "--spec-ngram-simple-size-m", "5"})));
+    assert(!enabled(parse({"-dev", device, "--spec-ngram-simple-size-m", "1024"})));
+
     setenv("LLAMA_ARG_UBATCH", "256", 1);
     const auto custom = parse({"--device", device, "--batch-size", "2048", "--spec-ngram-simple-size-n", "4",
                                "--spec-ngram-simple-size-m", "5", "--repack", "--backend-sampling-auto"});

@@ -984,15 +984,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
 #if defined(__ANDROID__) && defined(GGML_USE_HEXAGON)
     // Preserve explicit options, even when their value matches the generic default.
+    const int32_t batch = supplied.count("-b") ? params.n_batch : 1024;
+    const uint16_t draft_tokens = supplied.count("--spec-ngram-simple-size-m") ? params.speculative.ngram_simple.size_m : 3;
     if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.embedding &&
             !params.usage && !params.completion && !params.model.path.empty() &&
             params.model.hf_repo.empty() && params.model.url.empty() &&
             (params.n_parallel == 1 || (params.n_parallel < 0 && !supplied.count("-np"))) &&
             (params.n_gpu_layers < 0 || params.n_gpu_layers >= 33) &&
             !params.speculative.has_dft() && spec_types_is_default(params) && !supplied.count("--spec-type") &&
+            // Verification needs one sampled token and the entire draft in the same batch.
+            batch > draft_tokens && (params.n_ctx == 0 || params.n_ctx > draft_tokens) &&
             common_hexagon_qwen35_defaults(params.model.path, params.devices)) {
         params.n_parallel = 1;
-        if (!supplied.count("-b"))                      params.n_batch = 1024;
+        params.n_batch = batch;
         if (!supplied.count("-ub"))                     params.n_ubatch = 128;
         if (!supplied.count("-t"))                      params.cpuparams.n_threads = 6;
         if (!supplied.count("-ngl"))                    params.n_gpu_layers = 99;
@@ -1006,7 +1010,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
         if (!supplied.count("--spec-ngram-simple-size-n")) params.speculative.ngram_simple.size_n = 2;
-        if (!supplied.count("--spec-ngram-simple-size-m")) params.speculative.ngram_simple.size_m = 3;
+        params.speculative.ngram_simple.size_m = draft_tokens;
         LOG_INF("Hexagon v79 Qwen3.5-4B defaults: batch %d, ubatch %d, ngram-simple %d/%d\n",
                 params.n_batch, params.n_ubatch, params.speculative.ngram_simple.size_n, params.speculative.ngram_simple.size_m);
     }
