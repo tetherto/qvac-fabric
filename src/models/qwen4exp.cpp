@@ -1713,16 +1713,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         hparams.swiglu_clamp_shexp[il] <= 1e-6f && hparams.swiglu_clamp_exp[il] <= 1e-6f;
 
     // otherwise a shared expert of another type than the routed experts' (UD-Q4_K_M: q8_0 vs q4_K/q5_K/iq4_xs) runs in
-    // the routed passes too, read in its own type (ggml_mul_mat_id_x, cparams.fused_moe_x: the Metal expert tiles of
-    // 5-256 tokens). Qwen4-35B-A3B UD-Q4_K_M, M5 Ultra, DFlash2 8-row verify at 16k: see the commit
-    const bool moe_x = !shexp_slot && cparams.fused_moe_x && layer.ffn_up_shexp && layer.ffn_gate_shexp &&
-        layer.ffn_down_shexp && layer.ffn_up_exps && layer.ffn_gate_exps && layer.ffn_down_exps && !layer.ffn_gate_up_exps &&
+    // the routed passes too, read in its own type (ggml_mul_mat_id_x, cparams.fused_moe_x: the Metal expert tiles, for
+    // the ubatch sizes the devices report, 5-256 tokens by default). Qwen4-35B-A3B UD-Q4_K_M, M5 Ultra, DFlash2 8-row
+    // verify at 16k: see the commit. The op runs only as the fused gate, up, GLU and down, so: no eval callback (the
+    // scheduler would compute up to each node it asks for, splitting the group), and gate and up of one type (the fused
+    // kernel reads both with one dequantizer; supports_op sees one node at a time)
+    const bool moe_x = !shexp_slot && cparams.fused_moe_x && cparams.cb_eval == nullptr && layer.ffn_up_shexp &&
+        layer.ffn_gate_shexp && layer.ffn_down_shexp && layer.ffn_up_exps && layer.ffn_gate_exps && layer.ffn_down_exps &&
+        !layer.ffn_gate_up_exps && layer.ffn_gate_exps->type == layer.ffn_up_exps->type &&
         layer.ffn_up_exps->ne[2] == n_expert + 1 && layer.ffn_gate_exps->ne[2] == n_expert + 1 &&
         layer.ffn_down_exps->ne[2] == n_expert + 1 && moe_cache == nullptr && (!loras || loras->empty()) &&
         !layer.ffn_up_exps_s && !layer.ffn_gate_exps_s && !layer.ffn_down_exps_s &&
         !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s &&
         hparams.swiglu_clamp_shexp[il] <= 1e-6f && hparams.swiglu_clamp_exp[il] <= 1e-6f &&
-        cur->ne[1] >= 5 && cur->ne[1] <= 256;
+        cur->ne[1] >= cparams.moe_x_min && cur->ne[1] <= cparams.moe_x_max;
 
     if ((shexp_slot || moe_x) && shexp_ids == nullptr) {
         auto inp = std::make_unique<llm_graph_input_qwen4exp_const_i32>((int32_t) n_expert);

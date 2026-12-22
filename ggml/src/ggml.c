@@ -3542,6 +3542,7 @@ bool ggml_prec_set_acc(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             {
                 const int32_t prec_i32 = (int32_t) prec;
                 ggml_set_op_params_i32(a, 0, prec_i32);
@@ -3569,6 +3570,7 @@ bool ggml_prec_set_src(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             {
                 if (idx != 1) {
                     return false;
@@ -3590,6 +3592,7 @@ enum ggml_prec ggml_prec_get_acc(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 0);
         case GGML_OP_FLASH_ATTN_EXT:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 3);
@@ -3606,6 +3609,7 @@ enum ggml_prec ggml_prec_get_src(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             if (idx != 1) {
                 return GGML_PREC_UNDEFINED;
             }

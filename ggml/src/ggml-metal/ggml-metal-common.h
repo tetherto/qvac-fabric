@@ -97,6 +97,8 @@ bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct
 bool   ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down);
 bool   ggml_metal_op_moe_sp_x_ok(const struct ggml_tensor * op);
 bool   ggml_metal_op_moe_sp_x_supported(const struct ggml_tensor * op);
+// GGML_METAL_MOE_SP (returned) and the token range of kernel_moe_sp, GGML_METAL_MOE_SP_MIN/_MAX
+bool   ggml_metal_op_moe_sp_range(int64_t * mn, int64_t * mx);
 // tokens from which kernel_mul_mm_id_map's whole-GPU map runs instead of the one-threadgroup map0
 // (GGML_METAL_MMID_MAP_GPU_MIN, 256)
 int64_t ggml_metal_op_mmid_map_gpu_min(void);

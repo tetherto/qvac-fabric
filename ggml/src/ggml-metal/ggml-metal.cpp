@@ -1695,6 +1695,24 @@ static int32_t ggml_backend_metal_fa_rows_sg(ggml_backend_dev_t dev, const struc
     return n_grp;
 }
 
+// the token counts (ubatch rows) for which this device runs GGML_OP_MUL_MAT_ID_X, reached via proc_address: llama builds
+// the op only inside this range, the one ggml_metal_op_moe_sp_x_supported and the fusion read (GGML_METAL_MOE_SP_MIN,
+// _MAX). false where the device never runs it (no tensor MUL_MAT_ID kernels, GGML_METAL_MOE_SP=0, fusion disabled)
+static bool ggml_backend_metal_moe_x_range(ggml_backend_dev_t dev, int64_t * n_min, int64_t * n_max) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    int64_t mn = 0;
+    int64_t mx = 0;
+    const bool on = ggml_metal_op_moe_sp_range(&mn, &mx);
+    mn = std::max<int64_t>(mn, 1);
+
+    *n_min = mn;
+    *n_max = mx;
+
+    return on && mn <= mx && ggml_metal_device_get_props(ctx_dev)->has_tensor_mmid &&
+        ggml_metal_fusion_info_enabled(ggml_metal_device_get_fusion_info(ctx_dev));
+}
+
 // test/tune-only override for the FA vec (Q, NE) selection, reached via proc_address.
 static void ggml_backend_metal_tuning_set_fa_vec_override(int Q, int NE) {
     ggml_metal_tuning::fa_vec_set_override({ (int8_t) Q, (int8_t) NE });
@@ -1847,6 +1865,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_fa_rows_sg") == 0) {
         return (void *)ggml_backend_metal_fa_rows_sg;
+    }
+    if (strcmp(name, "ggml_backend_metal_moe_x_range") == 0) {
+        return (void *)ggml_backend_metal_moe_x_range;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

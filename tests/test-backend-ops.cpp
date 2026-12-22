@@ -16046,7 +16046,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                     ggml_tensor * gate = ggml_mul_mat_id_x(ctx, as, b, ids, ax_gate, x_id);
                     ggml_tensor * up   = ggml_mul_mat_id_x(ctx, as_up, b, ids, ax_up, x_id);
                     out = ggml_swiglu_split(ctx, gate, up);
-                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_a, m, k, n_mats);
+                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_down, m, k, n_mats);
                     ggml_set_name(as_down, "as_down");
                     out = ggml_mul_mat_id_x(ctx, as_down, out, ids, ax_down, x_id);
                 } break;
@@ -32195,8 +32195,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_x,
                     false, true, GGML_TYPE_Q4_K));
     }
-    test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 16, 2048, mmid_repack_variant::glu_split_down_x,
-                false, true, GGML_TYPE_IQ4_XS));
+    // q5_K experts, a q6_K down of q4_K gate/up (UD-Q4_K_M's mix), and iq4_xs past the chained kernel's 64 tokens
+    for (int64_t n : { 8, 65 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_x,
+                    false, true, GGML_TYPE_Q5_K));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_x,
+                    false, true, GGML_TYPE_Q4_K, 0, false, 1.0f, GGML_TYPE_Q6_K));
+    }
+    for (int64_t n : { 16, 65 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, n, 2048, mmid_repack_variant::glu_split_down_x,
+                    false, true, GGML_TYPE_IQ4_XS));
+    }
     // q4_K, q5_K, q6_K and iq4_xs experts in tiles (unsloth's UD-Q4_K_M of Qwen4-35B-A3B): the tile mat-vec and its GLU (1-11 tokens),
     // the grouped and sorted matrix-unit kernels (6-8192), with the routing weights and the whole expert FFN
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {

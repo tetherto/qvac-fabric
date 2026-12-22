@@ -67,6 +67,8 @@ struct llama_cparams {
     bool auto_ftks;
     bool fused_moe_x;        // a shared expert of its own type run by the routed experts' pass (ggml_mul_mat_id_x)
     bool auto_fmx;
+    int32_t moe_x_min;       // with fused_moe_x: the ubatch tokens the devices run ggml_mul_mat_id_x for (empty
+    int32_t moe_x_max;       // until resolved)
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of kv_rows_grp_n tokens for prompt-size
                              // ubatches, else those take the dense mask (Metal's vec kernel is compute-bound there)
