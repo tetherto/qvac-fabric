@@ -29775,6 +29775,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8, 9, 70, 2}, false, {1, 2, 0, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {16, 16, 320, 2}, false, {1, 2, 0, 3}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {1280, 375, 1, 1}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {70, 96, 3, 2}, false, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {320, 256, 2, 1}, false, {1, 0, 2, 3}));
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32 }) {

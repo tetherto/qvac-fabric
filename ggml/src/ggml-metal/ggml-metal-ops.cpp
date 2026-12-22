@@ -4875,6 +4875,13 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    if (op->op == GGML_OP_CONT && op->type == GGML_TYPE_F32 && ggml_is_matrix(op) &&
+            ne00 >= 16 && ne01 >= 16 && nb01 == sizeof(float) && nb00 == ne01*sizeof(float) &&
+            ggml_are_same_shape(op->src[0], op)) {
+        ggml_metal_op_transpose_f32(ctx, op->src[0], op, ne01, ne00, 1);
+        return 1;
+    }
+
     auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
 
     GGML_ASSERT(ne00 % ggml_blck_size(op->src[0]->type) == 0);
