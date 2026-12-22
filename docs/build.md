@@ -785,7 +785,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSION_DEBUG` | Set: log at debug level why a direct SSM conv fusion did not match |
 | `GGML_VK_GDN_GATED_NORM` | 0: disable the gated-delta-net gated-norm fusion; default on |
 | `GGML_VK_GDN_OUT_F16B` | 0: keep the gated norm output in f32 for the GEMM to convert; default on |
-| `GGML_VK_GDN_REF` | 0: disable the reference gated-delta-net kernel, used from a minimum token count; default on |
+| `GGML_VK_GDN_REF` | 0: disable the reference gated-delta-net kernel (deferred commit included), used from a minimum token count; default on |
 | `GGML_VK_GDN_WIDE` | 0: disable the wide gated-delta-net kernel; default on |
 | `GGML_VK_GET_ROWS_BCAST` | 0: disable the GET_ROWS broadcast fusion; default on |
 | `GGML_VK_HC_DEFER_POST` | 0: do not fuse the hyper-connection post step with the RMS norm after it; default on |

@@ -7025,6 +7025,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             "gdn_gated_norm_ref_f16out", gdn_gated_norm_ref_f16out_len, gdn_gated_norm_ref_f16out_data, "main", 10,
                             sizeof(vk_op_gdn_gated_norm_push_constants), {1, 1, 1}, {}, 1, true, true, gdn_ref_subgroup_size);
                     }
+                    ggml_vk_create_pipeline(device, device->pipeline_gdn_gated_norm_ref_deferred[0],
+                        "gdn_gated_norm_ref_deferred_f32", gdn_gated_norm_ref_deferred_f32_len, gdn_gated_norm_ref_deferred_f32_data, "main", 12,
+                        sizeof(vk_op_gdn_gated_norm_push_constants), {1, 1, 1}, {}, 1, true, true, gdn_ref_subgroup_size);
+                    if (device->fp16) {
+                        ggml_vk_create_pipeline(device, device->pipeline_gdn_gated_norm_ref_deferred[1],
+                            "gdn_gated_norm_ref_deferred_f16out", gdn_gated_norm_ref_deferred_f16out_len, gdn_gated_norm_ref_deferred_f16out_data,
+                            "main", 12, sizeof(vk_op_gdn_gated_norm_push_constants), {1, 1, 1}, {}, 1, true, true, gdn_ref_subgroup_size);
+                    }
+                    ggml_vk_create_pipeline(device, device->pipeline_gdn_record, "gdn_record_f32", gdn_record_f32_len, gdn_record_f32_data,
+                        "main", 8, sizeof(vk_op_gdn_record_push_constants), {1, 1, 1}, {}, 1);
                 }
             }
 
@@ -19111,8 +19121,10 @@ static bool ggml_vk_gdn_ref_usable(ggml_backend_vk_context * ctx, bool f16b, uin
            ggml_vk_gdn_ref_aligned(pc, src, z, state_out);
 }
 
+// raw_gates: dt and a of a GATED_DELTA_NET_DEFERRED, whose shape and alignment ggml_vk_gdn_norm_deferred_ok checked
 static void ggml_vk_gdn_gated_norm(ggml_backend_vk_context * ctx, vk_context & subctx, const vk_subbuffer (&src)[6],
-                                   const vk_subbuffer & state_out, const vk_op_gated_delta_net_push_constants & gdn) {
+                                   const vk_subbuffer & state_out, const vk_op_gated_delta_net_push_constants & gdn,
+                                   const std::vector<vk_subbuffer> & raw_gates = {}) {
     const ggml_tensor * z = ctx->fused_gdn_z;
     const ggml_tensor * gamma = ctx->fused_gdn_gamma;
     const ggml_tensor * out = ctx->fused_gdn_output;
@@ -19129,8 +19141,10 @@ static void ggml_vk_gdn_gated_norm(ggml_backend_vk_context * ctx, vk_context & s
         };
     };
     // The reference kernel does not read the padded layout, and its alignment check does not depend on the output offset.
-    const bool ref = ggml_vk_gdn_ref_usable(ctx, f16b, gdn.n_tokens, make_pc(out_off), src, z_buf, state_out);
-    vk_pipeline & pipeline = ref ? ggml_vk_gdn_ref_pipeline(ctx, f16b) : ggml_vk_choose_gdn_gated_norm_pipeline(ctx, f16b, gdn.n_tokens);
+    const bool deferred = !raw_gates.empty();
+    const bool ref = deferred || ggml_vk_gdn_ref_usable(ctx, f16b, gdn.n_tokens, make_pc(out_off), src, z_buf, state_out);
+    vk_pipeline & pipeline = deferred ? ctx->device->pipeline_gdn_gated_norm_ref_deferred[f16b] :
+                             ref      ? ggml_vk_gdn_ref_pipeline(ctx, f16b) : ggml_vk_choose_gdn_gated_norm_pipeline(ctx, f16b, gdn.n_tokens);
     if (f16b) {
         // Break the 8 KiB row stride for 32 heads on Strix Halo. All chunks
         // use the same layout, including the short final chunk.
@@ -19160,9 +19174,15 @@ static void ggml_vk_gdn_gated_norm(ggml_backend_vk_context * ctx, vk_context & s
     }
     const vk_op_gdn_gated_norm_push_constants pc = make_pc(out_off);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {src[0], src[1], src[2], src[3], src[4], src[5], out_buf, state_out,
-         z_buf, ggml_vk_tensor_subbuffer(ctx, gamma, true)}, pc, {gdn.H, gdn.n_seqs, 1});
+    const vk_subbuffer gamma_buf = ggml_vk_tensor_subbuffer(ctx, gamma, true);
+    const std::array<uint32_t, 3> elements = { gdn.H, gdn.n_seqs, 1 };
+    if (deferred) {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {src[0], src[1], src[2], src[3], src[4], src[5], out_buf, state_out, z_buf, gamma_buf, raw_gates[0], raw_gates[1]}, pc, elements);
+    } else {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {src[0], src[1], src[2], src[3], src[4], src[5], out_buf, state_out, z_buf, gamma_buf}, pc, elements);
+    }
     if (ref) {
         ctx->gdn_ref_count.fetch_add(1, std::memory_order_relaxed);
         if (f16b) {
@@ -19258,6 +19278,41 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
 static bool ggml_vk_is_gdn_cache_slot0(const ggml_tensor * state, const ggml_tensor * cache);
 
+// A block of more tokens than the record holds, with its gated norm: commit the pending rows, then record the last rows and
+// run the recurrence from the committed state (see ggml_vk_gdn_norm_deferred_ok).
+static void ggml_vk_gdn_deferred_gated_norm(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst, const vk_subbuffer (&buf)[10],
+                                            const vk_subbuffer & cache, const vk_op_gated_delta_net_deferred_push_constants & pc) {
+    const uint32_t n_seqs = (uint32_t) dst->src[5]->ne[3];
+
+    vk_pipeline commit = ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
+    vk_op_gated_delta_net_deferred_push_constants commit_pc = pc;
+    commit_pc.n_tokens = 0;
+    ggml_pipeline_request_descriptor_sets(ctx, commit, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, commit,
+        {buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], ggml_vk_tensor_subbuffer(ctx, dst), cache},
+        commit_pc, { pc.H, n_seqs, (uint32_t) dst->src[2]->ne[0] });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    const vk_op_gdn_record_push_constants record_pc = {
+        pc.H, pc.H_k, pc.n_tokens - pc.K,
+        pc.sq1, pc.sq2, pc.sq3, pc.sv1, pc.sv2, pc.sv3, pc.sb1, pc.sb2, pc.sb3,
+        pc.s_rec, pc.rec_v, pc.rec_g, pc.rec_b,
+        (uint32_t) dst->src[7]->ne[0],
+    };
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_gdn_record, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_gdn_record,
+        {buf[1], buf[2], buf[3], buf[4], buf[6], buf[7], buf[8], buf[9]}, record_pc, { pc.H, pc.K, n_seqs });
+
+    const vk_op_gated_delta_net_push_constants gdn = {
+        pc.H, pc.n_tokens, n_seqs, /*state_off=*/ 0,
+        pc.sq1, pc.sq2, pc.sq3, pc.sv1, pc.sv2, pc.sv3, pc.sb1, pc.sb2, pc.sb3,
+        pc.H_k, /*rq3=*/ 1,
+        pc.scale,
+        pc.K, /*state_slot_stride=*/ 0,
+    };
+    ggml_vk_gdn_gated_norm(ctx, subctx, { buf[0], buf[1], buf[2], buf[3], buf[4], cache }, cache, gdn, { buf[8], buf[9] });
+}
+
 static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
@@ -19331,6 +19386,11 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
         1.0f / sqrtf((float) S_v),
         off(q), off(k), off(v), off(g), off(beta), off(state),
     };
+
+    if (ctx->fused_gdn_output) {
+        ggml_vk_gdn_deferred_gated_norm(ctx, subctx, dst, buf, base_out_buf, pc);
+        return;
+    }
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], dst_buf, base_out_buf},

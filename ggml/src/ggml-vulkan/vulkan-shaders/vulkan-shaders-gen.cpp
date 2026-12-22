@@ -1743,6 +1743,9 @@ void process_shaders() {
     string_to_spv("gdn_gated_norm_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_GATED_NORM", "1"}}));
     string_to_spv("gdn_gated_norm_ref_f32", "gdn_gated_norm_ref.comp", base_dict);
     string_to_spv("gdn_gated_norm_ref_f16out", "gdn_gated_norm_ref.comp", merge_maps(base_dict, {{"GDN_OUT_F16", "1"}}));
+    string_to_spv("gdn_gated_norm_ref_deferred_f32", "gdn_gated_norm_ref.comp", merge_maps(base_dict, {{"GDN_DEFERRED", "1"}}));
+    string_to_spv("gdn_gated_norm_ref_deferred_f16out", "gdn_gated_norm_ref.comp", merge_maps(base_dict, {{"GDN_DEFERRED", "1"}, {"GDN_OUT_F16", "1"}}));
+    string_to_spv("gdn_record_f32", "gdn_record.comp", base_dict);
     string_to_spv("gdn_gated_norm_token_ahead_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_GATED_NORM", "1"}, {"GDN_TOKEN_AHEAD", "1"}}));
     string_to_spv("gdn_gated_norm_token_ahead_f16out", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_GATED_NORM", "1"}, {"GDN_OUT_F16", "1"}, {"GDN_TOKEN_AHEAD", "1"}}));
     for (const std::string output : {"f32", "f16out"}) {

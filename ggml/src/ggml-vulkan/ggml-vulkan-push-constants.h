@@ -988,6 +988,16 @@ struct vk_op_gated_delta_net_deferred_push_constants {
 
 static_assert(sizeof(vk_op_gated_delta_net_deferred_push_constants) <= 128);
 
+struct vk_op_gdn_record_push_constants {
+    uint32_t H, H_k;
+    uint32_t first;
+    uint32_t sk1, sk2, sk3;
+    uint32_t sv1, sv2, sv3;
+    uint32_t sb1, sb2, sb3;
+    uint32_t s_rec, rec_v, rec_g, rec_b;
+    uint32_t n_idx;
+};
+
 struct vk_op_gdn_conv_deferred_push_constants {
     uint32_t C, n_tokens, K, n_norm;
     float    eps;

@@ -34673,6 +34673,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 8, 1, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 1, 4, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 2, 8, 8));
+    // long blocks with the gated norm (Vulkan: one kernel from 512 tokens), the commit falling anywhere in its 4-token windows
+    for (bool tree : { false, true }) {
+        for (int64_t n : { 511, 512, 513, 1030 }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 1, 2, false, 8, true, true,
+                GDN_STATE_IN_PLACE, tree, {}, true));
+        }
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 515, 2, 2, false, 5, true, true,
+            GDN_STATE_IN_PLACE, tree, {}, true));
+    }
     // the base stays: read in place from the cache (nothing to write), or copied to the output
     for (gdn_cache_state_src src : { GDN_STATE_IN_PLACE, GDN_STATE_SEPARATE }) {
         for (int64_t n : { 1, 5 }) {
