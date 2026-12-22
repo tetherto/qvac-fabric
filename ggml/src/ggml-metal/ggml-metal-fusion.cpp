@@ -1045,6 +1045,19 @@ static bool ggml_metal_fusion_row_bias(const ggml_tensor * add, ggml_metal_fusio
            (mode != GGML_METAL_FUSION_FULL || (ggml_metal_fusion_float4_rows(x) && ggml_metal_fusion_float4_rows(b)));
 }
 
+static bool ggml_metal_fusion_check_bias_half_resid(
+        const ggml_metal_fusion *, const ggml_tensor * const * nodes, const ggml_cgraph *,
+        const int *, int, ggml_metal_fusion_mode mode) {
+    const auto * scale = nodes[1];
+    const auto * out = nodes[2];
+    const auto * res = out->src[0];
+    return ggml_metal_fusion_row_bias(nodes[0], mode) && scale->src[0] == nodes[0] &&
+           ggml_get_op_params_f32(scale, 0) == 0.5f && ggml_get_op_params_f32(scale, 1) == 0.0f &&
+           out->src[1] == scale && res != scale && res != nodes[0] && ggml_are_same_shape(res, scale) &&
+           res->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32 && ggml_is_contiguous(res) && ggml_is_contiguous(out) &&
+           (mode != GGML_METAL_FUSION_FULL || (ggml_metal_fusion_float4_rows(res) && ggml_metal_fusion_float4_rows(out)));
+}
+
 static bool ggml_metal_fusion_check_bias_swiglu(
         const ggml_metal_fusion * fusion, const ggml_tensor * const * nodes, const ggml_cgraph * gf,
         const int * node_idxs, int idx, ggml_metal_fusion_mode mode) {
@@ -3611,6 +3624,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_vv_gate, {}, true,  ggml_metal_fusion_check_rms_norm_gate },
 
     { GGML_METAL_FUSION_BIAS_SWIGLU, { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_GLU }, {}, true, ggml_metal_fusion_check_bias_swiglu },
+    { GGML_METAL_FUSION_BIAS_HALF_RESID, { GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD }, {}, false, ggml_metal_fusion_check_bias_half_resid },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_2, {}, false, ggml_metal_fusion_check_add_chain },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_3, {}, false, ggml_metal_fusion_check_add_chain },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_4, {}, false, ggml_metal_fusion_check_add_chain },

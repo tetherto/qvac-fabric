@@ -16255,6 +16255,34 @@ struct test_rms_norm_rope : public test_case {
     }
 };
 
+struct test_bias_half_resid : public test_case {
+    const float scale;
+    const float offset;
+    const bool reuse;
+    mutable bool has_counter = false;
+
+    test_bias_half_resid(float scale, float offset, bool reuse) : scale(scale), offset(offset), reuse(reuse) {}
+
+    std::string vars() override { return VARS_TO_STR3(scale, offset, reuse); }
+    std::string op_desc(ggml_tensor *) override { return "BIAS_HALF_RESID"; }
+    bool run_whole_graph() override { return true; }
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto count = backend_fusion_label_count(backend, "ADD+SCALE+ADD");
+        has_counter = count >= 0;
+        return has_counter ? count : 0;
+    }
+    bool expect_fusion() override { return has_counter && !reuse && scale == 0.5f && offset == 0.0f; }
+    bool expect_no_fusion() override { return has_counter && !expect_fusion(); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1280, 17);
+        auto * res = ggml_dup_tensor(ctx, x);
+        auto * add = ggml_add(ctx, x, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1280));
+        auto * out = ggml_add(ctx, res, ggml_scale_bias(ctx, add, scale, offset));
+        return reuse ? ggml_add(ctx, out, add) : out;
+    }
+};
+
 struct test_bias_swiglu : public test_case {
     const int64_t width;
     const bool reverse;
@@ -22624,6 +22652,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         test_cases.emplace_back(new test_swiglu_mul_mat(type_a, 1000, 64, 1024, true, true, false));
     }
+
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, false));
+    test_cases.emplace_back(new test_bias_half_resid(0.25f, 0.0f, false));
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 1.0f, false));
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, true));
 
     test_cases.emplace_back(new test_bias_swiglu(3840, false, false));
     test_cases.emplace_back(new test_bias_swiglu(3840, true, false));

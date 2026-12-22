@@ -496,6 +496,20 @@ kernel void kernel_swiglu(
     }
 }
 
+kernel void kernel_bias_half_resid_f32(
+        constant uint & width,
+        device const float4 * x,
+        device const float4 * bias,
+        device const float4 * residual,
+        device float4 * dst,
+        uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= width) {
+        return;
+    }
+    const ulong i = ulong(pos.y)*width + pos.x;
+    dst[i] = residual[i] + (x[i] + bias[pos.x])*0.5f;
+}
+
 kernel void kernel_bias_swiglu_f32(
         constant uint & width,
         device const float4 * gate,

@@ -73,6 +73,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_GLU_MUL_MAT,     // GLU(swiglu, one [gate | up] tensor) + MUL_MAT (silu(gate)*up made in the mat-mul's loads)
     GGML_METAL_FUSION_MOE_SRT,         // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), one sort of the pairs for both passes
     GGML_METAL_FUSION_BIAS_SWIGLU,     // ADD + ADD + split SWIGLU
+    GGML_METAL_FUSION_BIAS_HALF_RESID, // ADD + SCALE(0.5) + ADD
 } ggml_metal_fusion_id;
 
 // the most tokens of a GGML_METAL_FUSION_HC_PRE_MM group: on the scalar kernel, and on kernel_hc_pre_mm_mma (4 streams)
