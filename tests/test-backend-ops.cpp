@@ -16255,6 +16255,39 @@ struct test_rms_norm_rope : public test_case {
     }
 };
 
+struct test_bias_swiglu : public test_case {
+    const int64_t width;
+    const bool reverse;
+    const bool reuse;
+    mutable bool has_counter = false;
+
+    test_bias_swiglu(int64_t width, bool reverse, bool reuse) : width(width), reverse(reverse), reuse(reuse) {}
+
+    std::string vars() override { return VARS_TO_STR3(width, reverse, reuse); }
+    std::string op_desc(ggml_tensor *) override { return "BIAS_SWIGLU"; }
+    bool run_whole_graph() override { return true; }
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto count = backend_fusion_label_count(backend, "ADD+ADD+GLU");
+        has_counter = count >= 0;
+        return has_counter ? count : 0;
+    }
+    bool expect_fusion() override { return has_counter && !reuse && width % 4 == 0; }
+    bool expect_no_fusion() override { return has_counter && !expect_fusion(); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto biased = [&]() {
+            return ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 17), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width));
+        };
+        auto * gate = biased();
+        auto * up = biased();
+        if (reverse && gf) {
+            ggml_build_forward_expand(gf, up);
+        }
+        auto * out = ggml_swiglu_split(ctx, gate, up);
+        return reuse ? ggml_add(ctx, out, gate) : out;
+    }
+};
+
 // SWIGLU(split) feeding a MUL_MAT; f16_b asks for F16 precision of the GLU operand, so it is not quantized.
 // fuses: the Vulkan backend runs the pair as one GLU_MUL_MAT group.
 struct test_swiglu_mul_mat : public test_case {
@@ -22591,6 +22624,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         test_cases.emplace_back(new test_swiglu_mul_mat(type_a, 1000, 64, 1024, true, true, false));
     }
+
+    test_cases.emplace_back(new test_bias_swiglu(3840, false, false));
+    test_cases.emplace_back(new test_bias_swiglu(3840, true, false));
+    test_cases.emplace_back(new test_bias_swiglu(3840, false, true));
+    test_cases.emplace_back(new test_bias_swiglu(127, false, false));
 
     // SWIGLU into MUL_MAT that fuses: a long-K down projection, partial tiles, a min-term type, the smallest batch past the mat-vec limit.
     test_cases.emplace_back(new test_swiglu_mul_mat(GGML_TYPE_Q8_0, 512, 512, 12288, false, true, true));
