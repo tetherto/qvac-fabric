@@ -1383,6 +1383,9 @@ struct ggml_backend_sched {
     // the gallocr plan comes from a scheduler reserve, the only plan that promises the worst case
     bool plan_from_reserve;
 
+    // the plan in effect is not a reserve's (ggml_backend_sched_set_plan_on_demand): its reallocations are expected
+    bool plan_on_demand;
+
     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
@@ -2502,7 +2505,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             // only a graph of the planned structure that outgrows a reserve's plan shows an under-sized reserve;
             // a plan made here was sized for the graph of that time, and a same-size graph may be another graph
             const bool plan_differs = !backend_ids_changed && ggml_gallocr_plan_differs(sched->galloc);
-            const bool unexpected = sched->plan_from_reserve && !backend_ids_changed && !graph_size_changed && !plan_differs;
+            const bool unexpected = sched->plan_from_reserve && !backend_ids_changed && !graph_size_changed && !plan_differs &&
+                                    !sched->plan_on_demand;
 
             if (unexpected || sched->debug_realloc > 1) {
                 GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
@@ -3120,6 +3124,8 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     }
     sched->plan_from_reserve = true;
 
+    sched->plan_on_demand = false;
+
     ggml_backend_sched_reset(sched);
 
     return true;
@@ -3210,6 +3216,11 @@ void ggml_backend_sched_set_replan_shrink(ggml_backend_sched_t sched, bool enabl
     GGML_ASSERT(sched);
     // a graph that grows again after a shrunk plan reallocates, which the reallocation checks would report
     ggml_gallocr_set_replan_shrink(sched->galloc, enabled && sched->debug_realloc == 0);
+}
+
+void ggml_backend_sched_set_plan_on_demand(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    sched->plan_on_demand = true;
 }
 
 void ggml_backend_sched_set_prefetch_weights(ggml_backend_sched_t sched, bool enabled) {
