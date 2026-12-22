@@ -454,6 +454,8 @@ struct vk_queue {
 };
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
+// F32 and BF16 weights: the mat-vec column limit where ggml_vk_float_mmv_max_cols() allows it past mul_mat_vec_max_cols.
+static constexpr uint32_t mul_mat_vec_float_max_cols = 16;
 // Integer-dot mat-vec column limit where ggml_vk_mmvq_wide() allows it past mul_mat_vec_max_cols.
 static constexpr uint32_t mul_mat_vecq_max_cols = 16;
 // The WMMA mat-vecs of RADV RDNA3 run up to three 16-column activation tiles.
@@ -1165,8 +1167,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_fa_kv_rows_copy;
     vk_pipeline pipeline_dequant_f16_transpose_vt; // f16 V -> per-head V^T for the coopmat1 FA (V_TRANSPOSED)
-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_bf16_f32_order[mul_mat_vec_max_cols];  // BF16 weights in the F32 one-subgroup mat-vec layout
+    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_float_max_cols];
+    vk_pipeline pipeline_bf16_f32_order[mul_mat_vec_float_max_cols];  // BF16 weights in the F32 one-subgroup mat-vec layout
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_pipeline pipeline_swiglu_matvec_q8_0[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
@@ -2324,6 +2326,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmid_prefetch_k_high_rows_count {};
     std::atomic<uint64_t> loop_ctrl_bf16_count {};
     std::atomic<uint64_t> bf16_copy_count {};  // BF16 weight copies this context allocated
+    std::atomic<uint64_t> float_mmv_wide_count {};   // mat-vecs of an F32 or BF16 weight past mul_mat_vec_max_cols columns
     std::atomic<uint64_t> mmv_bf16_weight_count {};  // mat-vecs that read an exactly-BF16 F32 weight through its BF16 copy
     std::atomic<uint64_t> dense_n_chunk_wide_count {}; // wide GEMMs of a small weight run as column chunks
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
