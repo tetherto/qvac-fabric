@@ -141,7 +141,7 @@ sd-cli -m sdxs-f16.gguf --coreml-diffusion sdxs_unet_fp16.mlmodelc --coreml-tae 
 
 The two options are independent. `-m` still has to point at the full model: the text encoder and VAE come from it, and the UNet tensors in it are skipped. `--coreml-tae` needs the image tiny autoencoder (SDXS, or `--taesd` with an SD, SDXL or FLUX.2 model); with `--vae-tiling` the decoder falls back to ggml, because the CoreML decoder has one fixed latent shape. `SD_COREML_COMPUTE_UNITS` picks where CoreML runs: `cpu_ne` (default), `all`, `cpu_gpu` or `cpu`.
 
-FLUX.2 [klein] uses the regular GGML pipeline when the denoiser bundle has no function for the requested output and reference shapes. This includes rectangular sizes with the square exports and reference editing with the text-to-image exports. Multiple references also use GGML. A compatible request on the same context can use Core ML again. Keep the regular denoiser, text encoder and autoencoder weights available for fallback.
+FLUX.2 [klein] uses the regular GGML pipeline when the denoiser bundle has no function for the requested output and reference shapes. This includes rectangular sizes with the square exports and reference editing with the text-to-image exports. The unified export supports up to four matching reference latents at 512x512 and one at 768x768. A compatible request on the same context can use Core ML again. Keep the regular denoiser, text encoder and autoencoder weights available for fallback.
 
 For FLUX.2, pass the complete image request to `sd_fit_params` so that resolution and reference checks match generation. The dry run inspects compiled denoiser metadata and measures the GGML graph without loading Core ML weights. If the selected bundle cannot be inspected without loading or compiling it, the fit check reports an error.
 
@@ -308,11 +308,30 @@ sd-cli --diffusion-model flux-2-klein-4b-Q8_0.gguf --vae flux2-vae.safetensors -
        -W 512 -H 512 --steps 4 --cfg-scale 1 -p "a lovely cat sitting on a wooden bench in a sunny garden"
 ```
 
-Each chunk loads only the weights it uses; converting one peaks at 9-12 GB of memory and takes about 3 minutes on an M2. `--diffusion-model` is still needed for the model's metadata, but its weights are not loaded. The first load on a device compiles the chunks for the ANE (one to two minutes on an M2); later loads take about 2 s. LoRAs and sizes the chunks were not exported for fail with an error.
+Each chunk loads only the weights it uses; converting one peaks at 9-12 GB of memory and takes about 3 minutes on an M2. `--diffusion-model` is still needed for the model's metadata, but its weights are not loaded. The first load on a device compiles the chunks for the ANE (one to two minutes on an M2); later loads take about 2 s. LoRAs are unsupported on the Core ML path.
 
-For `--ref-image` editing, add `--reference` to the export command for all five chunks and write them to a separate directory. Point `--coreml-diffusion` at that directory and pass one reference image the same size as the output. This export supports fixed or increasing reference positions and requires `--img-cfg-scale 1` (the default). A hires pass must keep the original resolution. For outputs above the default reference VAE area limit of 1024×1024, use `--ref-image-args resize_vae_to_target=true` to keep the reference latent at the exported size. The original export supports text-to-image and `--init-img` generation.
+#### Unified generation and reference editing
 
-On macOS 15 or later, FLUX.2 denoisers select Core ML CPU + GPU by default at 64×64 output latent tokens (1024×1024 pixels) or larger. Reference exports also select CPU + GPU at 48×48 reference latent tokens (768×768 pixels) or larger. Set `SD_COREML_COMPUTE_UNITS` to select the compute units explicitly. The text encoder and decoder use the existing Core ML defaults.
+On macOS 15+ and iOS 18+, use `--unified` for all five chunks to build one `klein4b_mf` folder. Each chunk merges eight functions and deduplicates shared weights. Check the reported size against a single-function export before publishing. The exporter warns if a merged package exceeds the largest individual package by more than 10%.
+
+```sh
+for k in 1 2 3 4 5; do
+  python script/export_flux2_klein_coreml.py chunk --source flux2-official --weights flux-2-klein-4b.safetensors \
+      --fixture fixture-512/call-1 --chunk "$k" --unified --output klein4b_mf || exit 1
+done
+```
+
+| Output | Text-to-image and SDEdit | Reference editing |
+| --- | --- | --- |
+| 512x512 | `flux_512x512` | `flux_512x512_ref1`, `flux_512x512_ref2`, `flux_512x512_ref3`, `flux_512x512_ref4` |
+| 768x768 | `flux_768x768` | `flux_768x768_ref1` |
+| 1024x1024 | `flux_1024x1024` | GGML |
+
+Keep `--coreml-diffusion klein4b_mf` for all operations. Pass `--init-img` for SDEdit or repeat `--ref-image` in prompt order for reference editing. The runtime matches output and reference shapes, including reference count, and keeps one function active per chunk. The SDK uses the same denoiser configuration.
+
+Each reference must encode to the output latent size. To resize different aspect ratios to the target, use `--ref-image-args resize_vae_to_target=true`. Keep image CFG at 1. Unsupported shapes, decreasing reference positions, image guidance that needs an unconditioned pass, and changes in hires resolution during editing select GGML. Existing `--reference` exports accept one reference. Use `--unified` without `--reference` or `--sizes`.
+
+On macOS 15 or later, FLUX.2 denoisers select Core ML CPU + GPU by default at 64×64 output latent tokens (1024×1024 pixels) or larger. Reference exports also select CPU + GPU at 2304 or more total reference tokens (one 768x768 or at least three 512x512 references). Set `SD_COREML_COMPUTE_UNITS` to select the compute units explicitly. The text encoder and decoder use the existing Core ML defaults.
 
 `--sizes 512x512,1024x1024` (multiples of 16) exports every chunk with one function per size (`flux_<W>x<H>`), as for the UNet [below](#several-sizes-in-one-file): the sizes share one copy of the weights, so the folder stays about the same size. Only the first chunk reads the fixture, for its example values at the fixture's size; the text length (512 tokens) is the same at every size. sd-cli picks the function that matches `-W`/`-H`, loads it when a generation at that size starts and releases the one used before, so one size's ANE programs are resident at a time; each size costs its own ANE compile on first use. Give the TAEF2 decoder the same sizes (`convert_tae_decoder.py --size 512x512,1024x1024`). coremltools' `save_multifunction` cannot merge iOS 17 palettized models as it is, so the script merges them with a patched copy of its loader and writer (see `save_multifunction` in the script).
 

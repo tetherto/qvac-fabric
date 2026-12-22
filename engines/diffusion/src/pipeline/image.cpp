@@ -63,21 +63,25 @@ namespace sd::pipeline {
                 latent_shape(request.hires.target_width, request.hires.target_height), std::nullopt};
         }
         if (has_reference) {
-            compatible = params.ref_images_count == 1 && params.ref_images &&
+            compatible = params.ref_images_count <= 4 && params.ref_images &&
                          ref_params.ref_index_mode != Rope::RefIndexMode::DECREASE && !request.use_img_uncond &&
                          (!hires_inputs || hires_inputs->latent == inputs.latent);
-            if (compatible) {
-                const auto& image = params.ref_images[0];
+            for (int i = 0; compatible && i < params.ref_images_count; ++i) {
+                const auto& image = params.ref_images[i];
                 if (image.width == 0 || image.height == 0)
                     return false;
                 const auto size = ref_params.resize_before_vae
-                                      ? reference_vae_size(sd.version, request, ref_params, image.width, image.height, 1)
+                                      ? reference_vae_size(sd.version, request, ref_params, image.width, image.height, params.ref_images_count)
                                       : std::make_pair(static_cast<int>(image.width), static_cast<int>(image.height));
-                inputs.reference = latent_shape(size.first, size.second);
-                if (hires_inputs)
-                    hires_inputs->reference = inputs.reference;
+                auto shape       = latent_shape(size.first, size.second);
+                shape[3]         = params.ref_images_count;
+                compatible       = (!inputs.reference || *inputs.reference == shape) &&
+                                   size.first % request.vae_scale_factor == 0 && size.second % request.vae_scale_factor == 0;
+                inputs.reference = shape;
             }
         }
+        if (hires_inputs)
+            hires_inputs->reference = inputs.reference;
         return sd.select_flux2_image_backend(inputs, hires_inputs, compatible);
     }
 

@@ -132,12 +132,13 @@ def flux():
                       minimum_deployment_target=ct.target.iOS17)
 
 
-def flux_reference():
-    shapes = [*FLUX_SPECS.values(), FLUX_SPECS["latent"]]
+def flux_reference(count=1):
+    shapes = [*FLUX_SPECS.values(), (count, C, H, W)]
 
     @mb.program(input_specs=[mb.TensorSpec(s, types.fp32) for s in shapes], opset_version=ct.target.iOS17)
     def prog(latent, timesteps, context, reference_latent):
-        return flux_body(latent, timesteps, context, reference_latent)
+        refs = mb.reduce_sum(x=reference_latent, axes=[0], keep_dims=True)
+        return flux_body(latent, timesteps, context, refs)
 
     return ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
                       minimum_deployment_target=ct.target.iOS17)
@@ -325,6 +326,10 @@ def main():
         fixtures[f"unet_chunks/unet_chunk{i + 1}.mlpackage"] = model
     fixtures["flux.mlpackage"] = flux()
     fixtures["flux_reference.mlpackage"] = flux_reference()
+    fixtures["flux_unified.mlpackage"] = {
+        "flux_128x128": flux(),
+        **{f"flux_128x128_ref{n}": flux_reference(n) for n in range(1, 5)},
+    }
     sizes = {"flux_128x128": (H, W), "flux_256x128": (H, 2 * W)}
     multi = [flux_chunks(h, w) for h, w in sizes.values()]
     for i, model in enumerate(multi[0]):

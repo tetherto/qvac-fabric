@@ -3,7 +3,7 @@
 import unittest
 
 from export_flux2_klein_coreml import (DEFAULT_CUTS, chunk_bounds, chunk_io, chunk_weight_filter, fixture_shapes,
-                                       parse_sizes)
+                                       UNIFIED_FUNCTIONS, function_name, parse_sizes, position_ids)
 
 
 def manifest(latent=(64, 64, 128, 1), context=(7680, 512, 1, 1)):
@@ -36,6 +36,25 @@ class FixtureShapeTests(unittest.TestCase):
 
 
 class SizeTests(unittest.TestCase):
+    def test_unified_functions(self):
+        self.assertEqual([function_name(*spec) for spec in UNIFIED_FUNCTIONS], [
+            "flux_512x512", "flux_768x768", "flux_1024x1024", "flux_512x512_ref1",
+            "flux_768x768_ref1", "flux_512x512_ref2", "flux_512x512_ref3", "flux_512x512_ref4",
+        ])
+        for _, _, count in UNIFIED_FUNCTIONS:
+            self.assertEqual("reference_latent" in chunk_io(0, 3, count)[0], count > 0)
+            self.assertNotIn("reference_latent", chunk_io(3, 6, count)[0])
+
+    def test_reference_positions(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires torch")
+        image, text = position_ids(2, 3, 4, torch, "cpu", 4)
+        self.assertEqual(image.tolist()[0], [[10 * n, y, x, 0] for n in range(5)
+                                             for y in range(2) for x in range(3)])
+        self.assertEqual(text.tolist()[0], [[0, 0, 0, i] for i in range(4)])
+
     def test_sizes(self):
         self.assertEqual(parse_sizes("512x512,768X1024"), [(512, 512), (768, 1024)])
 

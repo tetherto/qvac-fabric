@@ -20,7 +20,7 @@
 #include "core/util.h"
 #include "coreml_utils.h"
 
-// One fixed-shape denoiser. A multifunction model has one per resolution, all sharing the same weights.
+// One fixed-shape denoiser. A multifunction model has one per input shape, all sharing the same weights.
 struct FluxFunction {
     std::string name;
     NSArray<NSNumber*>* __strong latent    = nil;
@@ -168,6 +168,12 @@ namespace flux_coreml_detail {
                                  : "?";
     }
 
+    std::string function_label(const FluxFunction& f) {
+        if (!f.name.empty())
+            return f.name;
+        return size_name(f.latent) + (f.reference ? "+reference:" + size_name(f.reference) : "");
+    }
+
     struct FluxInputShapes {
         NSArray<NSNumber*>* __strong latent    = nil;
         NSArray<NSNumber*>* __strong reference = nil;
@@ -199,7 +205,7 @@ namespace flux_coreml_detail {
 
 #if TARGET_OS_OSX
     static bool has_at_least_tokens(NSArray<NSNumber*>* shape, int tokens) {
-        return shape.count == 4 && shape[2].doubleValue * shape[3].doubleValue >= tokens;
+        return shape.count == 4 && shape[0].doubleValue * shape[2].doubleValue * shape[3].doubleValue >= tokens;
     }
 
     static MLComputeUnits function_compute_units(const FluxCoreMLModel& model, const FluxFunction& f) {
@@ -298,7 +304,7 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
             }
             result->urls.push_back(url);
         }
-        // A multifunction model (export_flux2_klein_coreml.py --sizes) has one function per resolution in
+        // A multifunction model (export_flux2_klein_coreml.py --sizes or --unified) has one function per input shape in
         // every chunk. Each is checked from its description here and loaded when a latent of its size arrives.
         std::vector<std::map<std::string, MLModelDescription*>> listed(result->urls.size());
         for (size_t i = 0; i < result->urls.size(); ++i) {
@@ -336,8 +342,8 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
         }
         std::string sizes;
         for (const FluxFunction& f : result->functions)
-            sizes += " " + flux_coreml_detail::size_name(f.latent);
-        LOG_INFO("coreml flux: %zu stage(s), %zu function(s), WxH:%s, base compute units %s", paths.size(),
+            sizes += " " + flux_coreml_detail::function_label(f);
+        LOG_INFO("coreml flux: %zu stage(s), %zu function(s):%s, base compute units %s", paths.size(),
                  result->functions.size(), sizes.c_str(), sd_coreml::compute_units_name(result->compute_units));
         return result.release();
     }
@@ -408,14 +414,11 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
             *error = "no Core ML function for a " + std::to_string(latent.ne[0] * 16) + "x" +
                      std::to_string(latent.ne[1] * 16) + " image";
             if (reference)
-                *error += " and a " + std::to_string(reference->ne[0] * 16) + "x" +
+                *error += " and " + std::to_string(reference->ne[3]) + " x " + std::to_string(reference->ne[0] * 16) + "x" +
                           std::to_string(reference->ne[1] * 16) + " reference";
             *error += "; the model has:";
-            for (const FluxFunction& f : model->functions) {
-                *error += " " + flux_coreml_detail::size_name(f.latent);
-                if (f.reference)
-                    *error += "+reference:" + flux_coreml_detail::size_name(f.reference);
-            }
+            for (const FluxFunction& f : model->functions)
+                *error += " " + flux_coreml_detail::function_label(f);
             return false;
         }
         if (!function->stages && !flux_coreml_detail::load_function(model, *function, error))
