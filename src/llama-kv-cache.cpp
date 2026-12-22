@@ -1047,6 +1047,12 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // and the tree records: apply_ubatch() below records the trees of the ubatches it places, and only the apply of the
+    // committed ubatches may replace a sequence's verified tree (a later ubatch may find no space)
+    auto tree_cells_old = tree_cells;
+    auto tree_strms_old = tree_strms;
+    auto tree_seqs_old  = tree_seqs;
+
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
@@ -1091,6 +1097,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             head = it->v_heads_old[s];
         }
     }
+
+    tree_cells = std::move(tree_cells_old);
+    tree_strms = std::move(tree_strms_old);
+    tree_seqs  = std::move(tree_seqs_old);
 
     if (!success) {
         return {};

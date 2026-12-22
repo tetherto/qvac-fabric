@@ -245,6 +245,7 @@ static void usage(char ** argv) {
     LOG("  --qsa-lists-plan         Run only the test of the compute buffer plans of the QSA row lists\n");
     LOG("  --shexp-gate-up-repack   Run only the qwen4exp shared expert gate/up test on CPU-repacked weights and -sm tensor\n");
     LOG("  --tree-verify-streams    Run only the test of trees of several sequences with and without a unified KV cache\n");
+    LOG("  --tree-verify-failed-prepare  Run only the test of a tree verify followed by a batch that finds no KV space\n");
     LOG("  --cohere-cross-attention-reuse  Compare decoder logits with and without graph reuse\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n");
@@ -4691,6 +4692,143 @@ static int test_tree_verify_streams() {
     return 0;
 }
 
+// a tree verify of sequence 1 without a unified KV cache, then a batch that fails to find space: a new tree of sequence 1
+// (its own ubatch, placed) and a tree of sequence 2, whose stream is full. The failed batch must not replace the verified
+// tree's records with those of the tree it never committed: accepting the verified tree still works, and the next token's
+// logits match a context that decoded the accepted path as plain tokens
+static int test_tree_verify_failed_prepare() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { cpu });
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(256, n_vocab, seed);
+
+    // 256 cells a stream
+    auto new_ctx = [&]() {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 3*256;
+        cparams.n_batch         = 256;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 3;
+        cparams.n_rs_seq        = 3;
+        cparams.kv_unified      = false;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        return ctx;
+    };
+
+    // sequence 1: a prompt of 4 tokens, then a root and two children, the second child accepted
+    const std::vector<llama_token> tok  = { tokens[12], tokens[13], tokens[14] };
+    const std::vector<int32_t>     par  = { -1, 0, 0 };
+    const std::vector<int32_t>     dep  = { 0, 1, 1 };
+    const bool                     keep[3] = { true, false, true };
+    const int32_t                  n_acc   = 2;
+
+    auto next = [&](llama_context * ctx, std::vector<float> & logits) {
+        common_batch batch(ctx);
+        batch.add(tokens[0], 4 + n_acc, 1, true);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            return false;
+        }
+        const float * row = llama_get_logits_ith(ctx, 0);
+        logits.assign(row, row + n_vocab);
+        return true;
+    };
+
+    std::vector<float> ref;
+    {
+        llama_context_ptr ctx = new_ctx();
+        common_batch batch(ctx.get());
+        for (llama_pos p = 0; p < 4; ++p) {
+            batch.add(tokens[4 + p], p, 1, false);
+        }
+        for (size_t i = 0; i < tok.size(); ++i) {
+            if (keep[i]) {
+                batch.add(tok[i], 4 + dep[i], 1, false);
+            }
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !next(ctx.get(), ref)) {
+            printf("FAIL: tree verify failed prepare: the reference did not decode\n");
+            return 1;
+        }
+    }
+
+    llama_context_ptr ctx = new_ctx();
+    llama_memory_t mem = llama_get_memory(ctx.get());
+    bool ok = llama_tree_verify_supported(ctx.get());
+
+    // the prompts: 4 tokens of sequence 1, 254 of sequence 2 (2 cells of its stream left)
+    const int32_t n_seq2 = 254;
+    {
+        common_batch batch(ctx.get());
+        for (llama_pos p = 0; p < 4; ++p) {
+            batch.add(tokens[4 + p], p, 1, false);
+        }
+        ok = ok && llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        batch.clear();
+        for (llama_pos p = 0; p < n_seq2; ++p) {
+            batch.add(tokens[p], p, 2, false);
+        }
+        ok = ok && llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+    }
+    if (!ok) {
+        printf("FAIL: tree verify failed prepare: the prompts did not decode\n");
+        return 1;
+    }
+
+    // the verified tree of sequence 1
+    {
+        common_batch batch(ctx.get());
+        for (size_t i = 0; i < tok.size(); ++i) {
+            batch.add(tok[i], 4 + dep[i], 1, true);
+            batch.tokens.back().tree_parent = par[i];
+        }
+        ok = ok && llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+    }
+
+    // a tree of 4 entries of sequence 1 and one of 3 of sequence 2, which does not fit: the batch fails
+    bool failed = false;
+    {
+        const std::vector<int32_t> par1 = { -1, 0, 0, 1 };
+        const std::vector<int32_t> dep1 = { 0, 1, 1, 2 };
+        common_batch batch(ctx.get());
+        for (size_t i = 0; i < par1.size(); ++i) {
+            batch.add(tokens[20 + i], 4 + 2 + dep1[i], 1, true);
+            batch.tokens.back().tree_parent = par1[i];
+        }
+        for (size_t i = 0; i < par.size(); ++i) {
+            batch.add(tokens[30 + i], n_seq2 + dep[i], 2, true);
+            batch.tokens.back().tree_parent = par[i] < 0 ? -1 : (int32_t) par1.size() + par[i];
+        }
+        failed = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0;
+    }
+    if (ok && !failed) {
+        printf("FAIL: tree verify failed prepare: the batch with a full stream did decode\n");
+        return 1;
+    }
+
+    // accept the verified tree, then the next token
+    const bool acc = ok && llama_memory_tree_accept(mem, 1, keep, (int32_t) tok.size(), 4 + n_acc - 1);
+    ok = acc && llama_memory_seq_rm(mem, 1, 4 + n_acc, -1);
+
+    std::vector<float> logits;
+    ok = ok && next(ctx.get(), logits);
+    const double err = ok ? nmse(ref, logits) : 1.0;
+    ok = ok && err < 1e-6;
+
+    printf("%s: tree verify failed prepare: accept of the verified tree %s, next logits nmse %.3g\n",
+           ok ? "ok" : "FAIL", acc ? "ok" : "failed", err);
+    return ok ? 0 : 1;
+}
+
 // removes the files on every return from the test
 struct temp_files {
     std::vector<std::string> paths;
@@ -6286,6 +6424,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--tree-verify-streams") == 0) {
         return test_tree_verify_streams();
+    }
+    if (argc == 2 && strcmp(argv[1], "--tree-verify-failed-prepare") == 0) {
+        return test_tree_verify_failed_prepare();
     }
     if (argc == 2 && strcmp(argv[1], "--shexp-gate-up-repack") == 0) {
 #ifdef LLAMA_TEST_INTERNALS

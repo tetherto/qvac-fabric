@@ -335,6 +335,7 @@ llama_test(test-llama-archs NAME test-tree-verify-streams ARGS --tree-verify-str
 # the decode of two sequences after a tree verify re-plans at the tree graph's node count, which
 # GGML_SCHED_NO_REALLOC builds take for an unexpected reallocation; the test checks the trees
 set_tests_properties(test-tree-verify-streams PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=0)
+llama_test(test-llama-archs NAME test-tree-verify-failed-prepare ARGS --tree-verify-failed-prepare)
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
