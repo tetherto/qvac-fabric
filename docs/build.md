@@ -162,6 +162,13 @@ To disable the Metal build at compile time use the `-DGGML_METAL=OFF` cmake opti
 
 When built with Metal support, you can explicitly disable GPU inference with the `--n-gpu-layers 0` command-line argument.
 
+Metal fusion controls (set before starting the process):
+
+| Variable | Default | Effect when set |
+| --- | --- | --- |
+| `GGML_METAL_FUSION_ROUND_BF16_DISABLE` | unset | Disable F32 -> BF16 -> F32 fusion and the GELU_ERF fusion that contains it. |
+| `GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE` | unset | Disable only BF16 -> F32 -> GELU_ERF -> BF16 -> F32 fusion; keep standalone round-trip fusion enabled. |
+
 ## Core ML embeddings
 
 On macOS 15 / iOS 18, enable EmbeddingGemma 2 Core ML support with `-DLLAMA_COREML=ON`. The runtime is part of the `llama` library and can use CPU + Neural Engine; it requires a matching exported sidecar with raw pooled output. The embedding CLI and server select it with `--coreml-model DIR` and retain ggml fallback. See the [Core ML guide](../examples/embedding-coreml/README.md) for export, public API configuration, and validation.
