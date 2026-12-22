@@ -2681,7 +2681,12 @@ if (PARAKEET_BUILD_TESTS)
         # its end-of-utterance boundaries at the same chunks (one may differ);
         # with a reference transcript, its word error rate is within 0.1 of
         # ggml's.
-        add_executable(test-parakeet-coreml-stream-window-gate test/test_coreml_stream_window_gate.cpp)
+        # load_wav_mono_f32 is internal: a shared qvac-parakeet (umbrella
+        # build, CXX_VISIBILITY_PRESET hidden) does not export it, so the
+        # wav reader and the log it writes to are compiled in.
+        add_executable(test-parakeet-coreml-stream-window-gate test/test_coreml_stream_window_gate.cpp
+            src/mel_preprocess.cpp
+            src/parakeet_log.cpp)
         target_link_libraries(test-parakeet-coreml-stream-window-gate PRIVATE qvac-parakeet)
         target_include_directories(test-parakeet-coreml-stream-window-gate PRIVATE include src
             ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
