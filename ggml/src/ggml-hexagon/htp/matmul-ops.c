@@ -99,6 +99,9 @@ struct htp_mm_context {
          const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
          const float * restrict sz0, const float * restrict sz1);
 
+    void (*vec_dot_32x4)(uint32_t n, uint8_t * restrict dst, size_t dst_stride,
+         const uint8_t * restrict weights, const uint8_t * restrict act, size_t act_stride, uint32_t valid_rows);
+
     // Precomputed values
     uint32_t src0_nrows_per_hvx;
     uint32_t src0_row_start;
@@ -324,6 +327,12 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
         uint32_t ir1 = 0;
+        if (mmctx->vec_dot_32x4 && !src2) {
+            for (; ir1 + 3 < act_nrows; ir1 += 4) {
+                uint8_t * out = (uint8_t *) dst->data + (cur_m_start + ir1) * dst_row_size + ct * 32 * sizeof(float);
+                mmctx->vec_dot_32x4(ne10, out, dst_row_size, w_tile, act_data + ir1 * act_stride, act_stride, valid_rows);
+            }
+        }
         for (; ir1 + 1 < act_nrows; ir1 += 2) {
             const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (ir1+0) * act_stride);
             const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1+1) * act_stride);
@@ -529,6 +538,12 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
             uint32_t ir1 = 0;
+            if (mmctx->vec_dot_32x4) {
+                for (; ir1 + 3 < act_nrows; ir1 += 4) {
+                    uint8_t * out = (uint8_t *) dst->data + ir1 * dst_row_size + ct * 32 * sizeof(float);
+                    mmctx->vec_dot_32x4(ne10, out, dst_row_size, w_tile, act_data + ir1 * act_stride, act_stride, valid_rows);
+                }
+            }
             for (; ir1 + 1 < act_nrows; ir1 += 2) {
                 const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (ir1+0) * act_stride);
                 const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1+1) * act_stride);
@@ -1666,6 +1681,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
 }
 
 static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_data_type type) {
+    mmctx->vec_dot_32x4 = NULL;
     switch (type) {
         case HTP_TYPE_Q4_0:
             mmctx->type         = "q4_0_tiled-f32";
@@ -1677,6 +1693,7 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->type         = "q4_1_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q4_1_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q4_1_32x2;
+            mmctx->vec_dot_32x4 = tiled_vec_dot_q4_1_32x4;
             return 0;
         case HTP_TYPE_Q8_0:
             mmctx->type         = "q8_0_tiled-f32";

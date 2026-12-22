@@ -20909,6 +20909,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Four verification rows, including a partial 32-channel tile and
+    // the 4+2+1 split in the Hexagon tiled projection kernels.
+    for (ggml_type type : { GGML_TYPE_Q4_1, GGML_TYPE_Q4_K }) {
+        for (int n : { 4, 7 }) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, n, 2560, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
     // Narrow matmuls with a long k, which the Vulkan backend splits along k on RDNA3 and RDNA4.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 2,   4,  2304, { 1, 1 }, { 4, 1 }));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 16, 4096, { 1, 1 }, { 1, 1 }));
@@ -21347,6 +21355,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // MMQ quantizes a shared src1 once per Q8_1 layout (Q8_0, Q6_K: D4; Q4_K: DS4); 96 rows take the bounds-checked kernel
+    for (int n : { 4, 7 }) {
+        test_cases.emplace_back(new test_mul_mat_shared_src1(
+                { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { 512, 256, 128 }, n, 2560));
+    }
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {256, 96, 512}));
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}, {256, 128, 512}, 200));
 
@@ -23466,6 +23478,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv_state(2304, 1, ns, inplace, false, 0, 128, true, true));
         }
         test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace, false, 0, 128, true, true)); // two new columns: no fusion
+    }
+
+    // Scalar gates with grouped value heads. Exercise the 128-wide
+    // recurrent update and both sides of a 64-token HMX chunk boundary.
+    for (int n : { 4, 63, 64, 65 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n, 1, 2));
     }
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
