@@ -3254,8 +3254,11 @@ static ggml_metal_sk_mix ggml_metal_op_sk_mix_check(ggml_metal_op_t ctx, int idx
             return res;
         }
     } else {
+        // kernel_mul_mm_skh has bf16 and q8_0 instances only (the skinny tile itself also takes q4_0)
+        const ggml_type tdown = down->src[0]->type;
         if (!enabled || !props->has_tensor_mmid || ctx->gdn_cnt.metal == nullptr || K > GGML_METAL_SK_XH_LD_MAX ||
-            T < mint || T > GGML_METAL_SK_XH_ROWS || !ggml_metal_op_mul_mat_sk_shape(down)) {
+            T < mint || T > GGML_METAL_SK_XH_ROWS || (tdown != GGML_TYPE_BF16 && tdown != GGML_TYPE_Q8_0) ||
+            !ggml_metal_op_mul_mat_sk_shape(down)) {
             return res;
         }
         res.n_down = 1;
