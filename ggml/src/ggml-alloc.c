@@ -421,14 +421,23 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+static void ggml_vbuffer_get_chunk_sizes(const struct vbuffer * buf, size_t sizes[GGML_VBUFFER_MAX_CHUNKS]) {
+    for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
+        sizes[i] = buf && buf->chunks[i] ? ggml_backend_buffer_get_size(buf->chunks[i]) : 0;
+    }
+}
+
+// no chunk is smaller than min_sizes: graphs that alternate on one allocator would otherwise take turns growing its chunks
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc,
+        const size_t min_sizes[GGML_VBUFFER_MAX_CHUNKS], enum ggml_backend_buffer_usage usage) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
     }
 
-    for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
+    for (int n = 0; n < GGML_VBUFFER_MAX_CHUNKS && (n < talloc->n_chunks || min_sizes[n] > 0); n++) {
+        const size_t plan_size  = n < talloc->n_chunks ? talloc->chunks[n]->max_size : 0;
+        const size_t chunk_size = MAX(plan_size, min_sizes[n]);
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -1389,11 +1398,13 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            size_t prev_sizes[GGML_VBUFFER_MAX_CHUNKS];
+            ggml_vbuffer_get_chunk_sizes(galloc->buffers[i], prev_sizes);
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], prev_sizes, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
