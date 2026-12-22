@@ -682,7 +682,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
-    GGML_ASSERT(op->op == GGML_OP_TOP_K_ROWS);
+    GGML_ASSERT(ggml_internal_op_id(op) != nullptr && strcmp(ggml_internal_op_id(op), "ggml_internal_top_k_rows") == 0);
 
     const char * name = "kernel_top_k_rows";
 

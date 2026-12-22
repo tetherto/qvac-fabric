@@ -449,7 +449,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
             } break;
-        case GGML_OP_TOP_K_ROWS:
+        case GGML_OP_CUSTOM:
             {
                 n_fuse = ggml_metal_op_top_k_rows(ctx, idx);
             } break;
@@ -2663,8 +2663,8 @@ int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * blocks = op->src[2];
     const ggml_tensor * extra  = op->src[3];
 
-    const int32_t n_kv    = ggml_get_op_params_i32(op, 0);
-    const int32_t n_group = ggml_get_op_params_i32(op, 1);
+    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
     const int32_t n_top   = (int32_t) top_k->ne[0];
 
     int32_t n_sort = 1;

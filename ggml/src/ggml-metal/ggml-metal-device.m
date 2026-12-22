@@ -2576,10 +2576,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]) &&
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
-        case GGML_OP_TOP_K_ROWS:
+        case GGML_OP_CUSTOM:
             {
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
                 // kernel_top_k_rows sorts the picks of a group in threadgroup memory
-                const int64_t n_group = ggml_get_op_params_i32(op, 1);
+                const int64_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
                 int64_t n_sort = 1;
                 while (n_sort < n_group*op->src[0]->ne[0]) {
                     n_sort *= 2;
