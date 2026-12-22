@@ -5298,6 +5298,12 @@ static int test_qsa_lists_plan() {
 
     auto mp = llama_model_default_params();
     mp.progress_callback = silent_model_load_progress;
+    // OpenVINO cannot write the indexer cache (a SET_ROWS into a non-contiguous view): check the CPU plans there
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    if (ggml_backend_reg_by_name("OPENVINO") != nullptr) {
+        mp.devices      = cpu_only;
+        mp.n_gpu_layers = 0;
+    }
     tensor_data_params tensor_params = { seed, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(model);
