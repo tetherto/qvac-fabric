@@ -415,6 +415,7 @@ struct ggml_backend_hexagon_device_context {
     int                        dev_id;
     ggml_hexagon_device_config config;
     ggml_backend_dev_t         dev = nullptr;
+    std::atomic<bool>          poll_completions{opt_oppoll != 0};
 
     ggml_backend_buffer_type buffer_type       = {};
     ggml_backend_buffer_type host_buffer_type  = {};
@@ -2024,6 +2025,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
         }
     }
 
+    const uint32_t timeo = dev_ctx->poll_completions.load(std::memory_order_relaxed) ? 0 : DSPQUEUE_TIMEOUT;
     while (this->batch_rsp_seq < this->batch_req_seq) {
         struct htp_opbatch_rsp rsp;
         uint32_t               rsp_size;
@@ -2033,8 +2035,6 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         // Read response packet from queue
-        const uint32_t timeo = opt_oppoll ? 0 : DSPQUEUE_TIMEOUT;
-
         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
         if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
             continue;
@@ -3968,6 +3968,17 @@ bool ggml_backend_hexagon_get_runtime_info_v1(ggml_backend_t backend, uint64_t m
 }
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
+        return (void *) +[]() { return opt_arch; };
+    }
+    if (strcmp(name, "ggml_backend_hexagon_set_default_oppoll") == 0) {
+        return (void *) +[](ggml_backend_dev_t dev, bool enable) {
+            if (getenv("GGML_HEXAGON_OPPOLL") == nullptr) {
+                auto * ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
+                ctx->poll_completions.store(enable, std::memory_order_relaxed);
+            }
+        };
+    }
 #if defined(_OPENMP)
     if (strcmp(name, "ggml_backend_hexagon_upload_experts_v1") == 0) {
         const char * enabled = getenv("GGML_HEXAGON_BATCH_EXPERT_UPLOAD");

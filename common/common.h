@@ -1082,6 +1082,11 @@ struct common_gguf_info {
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
 
+#if defined(__ANDROID__) && defined(GGML_USE_HEXAGON)
+// Apply the device defaults shared by the native benchmark and single-slot server.
+bool common_hexagon_qwen35_defaults(const std::string & path, const std::vector<ggml_backend_dev_t> & devices);
+#endif
+
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
     common_init_result(common_params & params, bool model_only = false);

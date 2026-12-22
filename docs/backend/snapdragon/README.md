@@ -137,6 +137,28 @@ You can select which backend(s) to run the model on using the `--device` option 
 
 Hexagon NPU behaves as a "GPU" device when it comes to `-ngl` and other offload-related options.
 
+### Qwen3.5-4B on Android Hexagon v79
+
+The native `llama-server` and `llama-bench` tools recognize a local Qwen3.5-4B Q4_K_M model by its GGUF metadata.
+Select one v79 HTP device for full offload. After setting the library paths, run either command directly on Android.
+
+```sh
+./llama-bench -m "$MODEL" -dev HTP0:0 -p 1024 -n 0 -r 1
+./llama-server -m "$MODEL" -dev HTP0:0 -c 1536
+```
+
+Both tools use six threads, a 1,024-token batch, Flash Attention, completion polling and the Hexagon weight layout.
+The benchmark uses mmap and a 512-token microbatch. The server defaults to one slot, a 128-token microbatch and
+`ngram-simple` with a two-token lookup and up to three proposed tokens. Acceptance depends on the prompt.
+The example context leaves 512 slots beyond a 1,024-token prompt. Set the generation length in the request.
+
+Explicit options take precedence. Use `--spec-type none` for the ordinary server defaults or
+`GGML_HEXAGON_OPPOLL=0` to disable polling. Multiple server slots and separate draft models keep the ordinary defaults.
+The Snapdragon Python launcher supplies its own microbatch size, so pass `-ub 512` for the benchmark or
+`-ub 128` for the server when using that launcher.
+
+### Other examples
+
 Here are some examples of running various llama.cpp tools.
 
 Generating a completion with Gemma on Android (relying on default `HTP0:0` device and default thread count `-t 6`):
