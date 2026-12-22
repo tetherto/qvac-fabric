@@ -1,3 +1,5 @@
+#include <cmath>
+#include <stdexcept>
 #include "models.h"
 #include "llama-coreml-ffn-impl.h"
 #include "llama-memory-recurrent.h"
@@ -21,6 +23,25 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
             hparams.is_recr_impl[i] = (i < hparams.n_layer()) && ((i + 1) % full_attn_interval != 0);
         }
+    }
+
+    // Adapted from ACE Music V1 Flash (Apache-2.0). See engines/speech/audiogen/src/flash/NOTICE.
+    if (arch == LLM_ARCH_QWEN35 && ml.get_key(LLM_KV_LOOP_DEPTH, loop_depth, false)) {
+        ml.get_key(LLM_KV_LOOP_START, loop_start);
+        ml.get_key(LLM_KV_LOOP_LENGTH, loop_length);
+        ml.get_key(LLM_KV_LOOP_ORTHO_EPSILON, loop_ortho_eps, false);
+        if (loop_depth < 1 || loop_depth > 3 || loop_length == 0 ||
+            loop_start >= hparams.n_layer() || loop_length > (hparams.n_layer() - loop_start - 1) / loop_depth ||
+            !std::isfinite(loop_ortho_eps) || loop_ortho_eps < 0.0f) {
+            throw std::runtime_error("invalid Qwen3.5 loop metadata");
+        }
+        for (uint32_t i = loop_length; i < loop_length * loop_depth; ++i) {
+            if (hparams.is_recr(loop_start + i) != hparams.is_recr(loop_start + i % loop_length)) {
+                throw std::runtime_error("inconsistent recurrent layers in Qwen3.5 loop");
+            }
+        }
+        // The official Flash converter reserves three visits. The checkpoint uses two.
+        loop_visits = std::min(loop_depth, 2u);
     }
 
     switch (hparams.n_layer()) {
@@ -47,6 +68,13 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // optional projection of the embeddings output
     cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
     cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
+
+    if (loop_depth > 0) {
+        loop_projection = create_tensor(tn(LLM_TENSOR_LOOP_PROJECTION), { n_embd, n_embd }, 0);
+        loop_scale      = create_tensor(tn(LLM_TENSOR_LOOP_SCALE),      { n_embd }, 0);
+        loop_decay      = create_tensor(tn(LLM_TENSOR_LOOP_DECAY),      { n_embd }, 0);
+        pos_embd        = create_tensor(tn(LLM_TENSOR_LOOP_INITIAL),    { n_embd, hparams.n_ctx_train }, 0);
+    }
 
     // if output is NULL, init from the input tok embed
     if (output == NULL) {
@@ -127,7 +155,14 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
     };
 
+    const int first = (int) loop_start, length = (int) loop_length;
     for (int i = 0; i < n_layer; ++i) {
+        if (loop_depth > 1 && i >= first + length && i < first + length * (int) loop_depth) {
+            // a later visit of the looped core: the same weights as the first visit, which is
+            // the only one stored
+            layers[i] = layers[first + (i - first) % length];
+            continue;
+        }
         load_block_trunk(i, trunk_flags);
     }
     for (int i = n_layer; i < n_layer_all; ++i) {
@@ -160,10 +195,42 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const auto & flash = static_cast<const llama_model_qwen35 &>(model);
+    // Each visit needs its own cache slots. Keep suffix weights at their original GGUF indices.
+    const int active_end = flash.loop_start + flash.loop_length * flash.loop_visits;
+    const int stored_end = flash.loop_start + flash.loop_length * flash.loop_depth;
+    // looped core: the write vector of the first visit, added again at every later visit
+    ggml_tensor * loop_write = nullptr;
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = inpL;
+        if (il >= active_end && il < stored_end) {
+            res->t_layer_inp[il] = inpL;
+            continue;
+        }
 
+        if (flash.loop_depth > 0 && il >= (int) flash.loop_start &&
+                il < active_end &&
+                (il - flash.loop_start) % flash.loop_length == 0) {
+            if (il == (int) flash.loop_start) {
+                // first visit: the core starts from a fixed per-position state; the prelude's
+                // output enters only through the write vector
+                loop_write = ggml_mul(ctx0, build_lora_mm(flash.loop_projection, inpL), flash.loop_scale);
+                ggml_tensor * positions = ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
+                inpL = ggml_get_rows(ctx0, flash.pos_embd, positions);
+            }
+            ggml_tensor * retained = ggml_mul(ctx0, inpL, flash.loop_decay);
+            if (flash.loop_ortho_eps > 0.0f) {
+                ggml_tensor * dot = ggml_sum_rows(ctx0, ggml_mul(ctx0, retained, loop_write));
+                ggml_tensor * norm = ggml_sum_rows(ctx0, ggml_sqr(ctx0, loop_write));
+                norm = ggml_scale_bias(ctx0, norm, 1.0f, flash.loop_ortho_eps);
+                retained = ggml_sub(ctx0, retained, ggml_mul(ctx0, loop_write, ggml_div(ctx0, dot, norm)));
+            }
+            inpL = ggml_add(ctx0, retained, loop_write);
+            cb(inpL, "loop_boundary", il);
+        }
+
+        res->t_layer_inp[il] = inpL;
         ggml_tensor * inpSA = inpL;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);

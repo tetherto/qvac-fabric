@@ -2875,6 +2875,17 @@ struct llama_model_qwen35 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // looped core (ACE Music V1 Flash): logical layers [loop_start, loop_start + loop_length * loop_depth)
+    // are loop_depth visits of the same loop_length weights; see llama_model_qwen35::graph
+    struct ggml_tensor * loop_projection = nullptr; // [n_embd, n_embd]
+    struct ggml_tensor * loop_scale      = nullptr; // [n_embd]
+    struct ggml_tensor * loop_decay      = nullptr; // [n_embd]
+    uint32_t loop_start  = 0;
+    uint32_t loop_length = 0;
+    uint32_t loop_depth  = 0; // number of cache slots baked into the GGUF
+    uint32_t loop_visits = 0; // selected number of visits for this loaded model
+    float loop_ortho_eps = 0.0f;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     private:
