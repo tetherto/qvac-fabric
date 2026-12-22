@@ -28953,9 +28953,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
         for (int64_t m : { 1, 128, 256, 2048 }) {
-            for (int64_t n : { 9, 16, 17, 27, 32, 33 }) {
-                const bool two_passes = type == GGML_TYPE_F32 || m >= 2048;
-                const int passes = m < 128 || n > 32 ? 0 : n <= 16 ? 1 : two_passes ? 2 : 0;
+            for (int64_t n : { 9, 16, 17, 27, 32, 33, 48, 49 }) {
+                const bool many_passes = type == GGML_TYPE_F32 || m >= 2048;
+                const int passes = m < 128 || n > 48 ? 0 : n <= 16 ? 1 : many_passes ? int(n + 15)/16 : 0;
                 // 17 columns are a pass of 9 and one of 8, which is not a wide one
                 test_cases.emplace_back(new test_float_mmv_wide(type, m, n, n == 17 && passes == 2 ? 1 : passes));
             }

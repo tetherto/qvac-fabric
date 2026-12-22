@@ -638,7 +638,7 @@ These routes run on RADV gfx1151 only; other devices keep their routes and ignor
 | `GGML_VK_SSM_IN_CONV_PACK` | on | packed SSM input convolution |
 | `GGML_VK_GDN_WINDOW` | on | 8-token gated delta net windows |
 | `GGML_VK_GDN_DEFERRED_PREFIX` | on | prefix kernel of the deferred gated delta net |
-| `GGML_VK_FLOAT_MMV_MAX_COLS` | 16 | column limit of one mat-vec pass with an F32 or BF16 weight of at least 2048 columns, from 8 to 16; two passes cover twice as many columns, `8` keeps the GEMM from 9 columns on |
+| `GGML_VK_FLOAT_MMV_MAX_COLS` | 16 | column limit of one mat-vec pass with an F32 or BF16 weight of at least 2048 columns, from 8 to 16; up to three passes cover three times as many columns, `8` keeps the GEMM from 9 columns on |
 | `GGML_VK_MMID_VEC_MAX` | 31 | token limit of the `MUL_MAT_ID` mat-vec route, from 16 to 32 |
 | `GGML_VK_MMID_GROUPS` | on | Q4_K and Q5_K `MUL_MAT_ID` mat-vecs of 9 to 31 tokens read an expert once for up to four of the tokens that chose it; `1` also groups Q6_K |
 | `GGML_VK_MMVQ_Q8_0_PACK` | off | packed Q8_0 tiles for the mat-vec |

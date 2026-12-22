@@ -14314,9 +14314,9 @@ static void ggml_vk_mul_mat_gdn_f16b(ggml_backend_vk_context * ctx, vk_context &
     ctx->gdn_out_f16b_count.fetch_add(1, std::memory_order_relaxed);
 }
 
-static constexpr int64_t float_mmv_max_passes = 2;
+static constexpr int64_t float_mmv_max_passes = 3;
 
-// Two mat-vec passes still beat the GEMM of an F32 weight, and of a BF16 weight with many rows.
+// A few mat-vec passes still beat the GEMM of an F32 weight, and of a BF16 weight with many rows.
 static bool ggml_vk_use_float_mmv_passes(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     static constexpr int64_t bf16_min_rows = 2048;
     const int64_t cols = ggml_vk_float_mmv_max_cols(ctx, src0, src1);
@@ -14324,9 +14324,10 @@ static bool ggml_vk_use_float_mmv_passes(ggml_backend_vk_context * ctx, const gg
            (src0->type == GGML_TYPE_F32 || src0->ne[1] >= bf16_min_rows) && dst->ne[1] > cols && dst->ne[1] <= float_mmv_max_passes * cols;
 }
 
-// Every pass writes its own half of the columns of dst. No pass has a single column: that mat-vec sums in another order.
+// Every pass writes its own columns of dst. No pass has a single column: that mat-vec sums in another order.
 static void ggml_vk_float_mmv_passes(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src1, ggml_tensor * dst) {
-    const int64_t cols = CEIL_DIV(dst->ne[1], float_mmv_max_passes);
+    const int64_t passes = CEIL_DIV(dst->ne[1], int64_t(ggml_vk_float_mmv_max_cols(ctx, dst->src[0], src1)));
+    const int64_t cols = CEIL_DIV(dst->ne[1], passes);
     for (int64_t n0 = 0; n0 < dst->ne[1]; n0 += cols) {
         ggml_tensor src1_pass = *src1, dst_pass = *dst;
         src1_pass.view_src = src1->view_src ? src1->view_src : src1;
