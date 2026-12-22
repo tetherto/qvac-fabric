@@ -3507,6 +3507,11 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     return n_max;
 }
 
+bool common_speculative_is_ngram_simple(const common_speculative * spec) {
+    return spec && spec->impls.size() == 1 && spec->synth_probs.empty() &&
+           spec->impls.front()->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+}
+
 void common_speculative_set_default_n_max(common_params_speculative & spec) {
     const auto has_type = [&](common_speculative_type type) {
         return std::find(spec.types.begin(), spec.types.end(), type) != spec.types.end();
