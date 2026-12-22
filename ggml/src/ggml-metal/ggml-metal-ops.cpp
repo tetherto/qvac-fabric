@@ -8332,7 +8332,7 @@ bool ggml_metal_op_flash_attn_ext_use_rows_sg(const ggml_tensor * op, const ggml
     static const bool enabled = getenv("GGML_METAL_FA_ROWS_SG") == nullptr || atoi(getenv("GGML_METAL_FA_ROWS_SG")) != 0;
 
     if (!enabled || props->has_tensor || !props->has_simdgroup_mm || op->op != GGML_OP_FLASH_ATTN_EXT ||
-        op->src[5] == nullptr || op->src[3] == nullptr || op->src[4] != nullptr || ggml_flash_attn_ext_has_indexed_bias(op)) {
+        op->src[5] == nullptr || op->src[3] == nullptr || op->src[4] != nullptr || ggml_flash_attn_ext_bias_is_indexed(op)) {
         return false;
     }
 
