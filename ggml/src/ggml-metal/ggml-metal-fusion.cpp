@@ -2984,17 +2984,36 @@ static bool ggml_metal_fusion_check_round_gelu_erf(
     if (!enabled) {
         return false;
     }
-    const ggml_tensor * up   = nodes[0];
+
+    // BF16 input -> F32 -> GELU_ERF -> BF16 -> F32. The final two casts form the round trip.
+    enum { UPCAST, GELU, DOWNCAST };
+    const ggml_tensor * up   = nodes[UPCAST];
     const ggml_tensor * src  = up->src[0];
-    const ggml_tensor * gelu = nodes[1];
-    return src && src->type == GGML_TYPE_BF16 && up->type == GGML_TYPE_F32 && up->src[1] == up &&
-           !up->view_src && ggml_is_contiguous(src) && ggml_is_contiguous(up) && ggml_are_same_shape(src, up) &&
-           ggml_get_unary_op(gelu) == GGML_UNARY_OP_GELU_ERF && !gelu->view_src &&
-           gelu->src[0] == up && nodes[2]->src[0] == gelu && ggml_are_same_shape(up, gelu) &&
-           (up->flags & GGML_TENSOR_FLAG_COMPUTE) && (gelu->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-           !((up->flags | gelu->flags) & GGML_TENSOR_FLAG_OUTPUT) &&
-           ggml_node_get_use_count(gf, node_idxs[idx]) == 2 && ggml_node_get_use_count(gf, node_idxs[idx + 1]) == 1 &&
-           ggml_metal_fusion_check_round_bf16(fusion, nodes + 2, gf, node_idxs, idx + 2, mode);
+    const ggml_tensor * gelu = nodes[GELU];
+
+    if (!src || src->type != GGML_TYPE_BF16 || up->type != GGML_TYPE_F32 || up->src[1] != up ||
+        up->view_src || !ggml_is_contiguous(src) || !ggml_is_contiguous(up) || !ggml_are_same_shape(src, up)) {
+        return false;
+    }
+
+    if (ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU_ERF || gelu->view_src ||
+        gelu->src[0] != up || nodes[DOWNCAST]->src[0] != gelu || !ggml_are_same_shape(up, gelu)) {
+        return false;
+    }
+
+    // The fused kernel never writes the intermediate F32 tensors.
+    if (!(up->flags & GGML_TENSOR_FLAG_COMPUTE) || !(gelu->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        ((up->flags | gelu->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    // Each intermediate must have one consumer. ggml_cast also counts its own destination in src[1].
+    if (ggml_node_get_use_count(gf, node_idxs[idx + UPCAST]) != 2 ||
+        ggml_node_get_use_count(gf, node_idxs[idx + GELU]) != 1) {
+        return false;
+    }
+
+    return ggml_metal_fusion_check_round_bf16(fusion, nodes + DOWNCAST, gf, node_idxs, idx + DOWNCAST, mode);
 }
 
 static const std::vector<ggml_op> ops_round_gelu_erf = { GGML_OP_CPY, GGML_OP_UNARY, GGML_OP_CPY, GGML_OP_CPY };
