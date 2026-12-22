@@ -31347,6 +31347,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_rope(256,  2, 8, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 64));
         test_cases.emplace_back(new test_rms_norm_rope(128,  2, 8, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 64));
         test_cases.emplace_back(new test_rms_norm_rope(128,  2, 3, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 128));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  2, 4, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 256));
         test_cases.emplace_back(new test_rms_norm_rope(256,  2, 5, mode, true,  GGML_TYPE_F32, GGML_TYPE_I32, true,  0.0f, 64));
         test_cases.emplace_back(new test_rms_norm_rope(256,  2, 4, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 32));        // keep
     }
