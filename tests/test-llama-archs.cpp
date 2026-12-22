@@ -2050,7 +2050,7 @@ static void compare_qwen4_packed(size_t seed, float stdev, uint32_t n_rs_seq) {
             ++compared;
         }
         for (const auto & req : requests) {
-            if (req.rollback) {
+            if (req.rollback && n_rs_seq > 0) {
                 pos[req.seq] -= req.rollback;
                 const llama_pos start = pos[req.seq];
                 GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(packed.get()), req.seq, start, -1));
@@ -2079,7 +2079,7 @@ static void compare_qwen4_packed(size_t seed, float stdev, uint32_t n_rs_seq) {
 }
 
 static int test_qwen4_packed(size_t seed, float stdev) {
-    for (uint32_t n_rs_seq : { 7u, 15u }) {
+    for (uint32_t n_rs_seq : { 0u, 7u, 15u }) { // 0: plain decoding, nothing is rolled back
         compare_qwen4_packed(seed, stdev, n_rs_seq);
     }
     return 0;

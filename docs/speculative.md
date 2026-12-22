@@ -401,7 +401,7 @@ Unsupported samplers and device layouts fall back to CPU sampling. Tensor split 
 
 ### Qwen4 Packed Sequences
 
-A Qwen4 server with the deferred gated delta net commit (on by default where every layer runs on Metal, `LLAMA_GDN_DEFERRED=1` elsewhere) and more than one slot verifies sequences of different lengths in one packed step instead of equal splits. `LLAMA_RS_RAGGED=0` turns packed steps off.
+A Qwen4 server with the deferred gated delta net commit (on by default where every layer runs on Metal, `LLAMA_GDN_DEFERRED=1` elsewhere) and more than one slot runs sequences of different lengths, such as prompts or speculative verifications, in one packed step instead of equal splits. `LLAMA_RS_RAGGED=0` turns packed steps off.
 
 On CPU and Vulkan the deferred commit also writes the states only once every few tokens, for plain decoding too: a step whose rows fit within `LLAMA_GDN_APPEND_ROWS` (default 8) is only recorded, and the next steps replay it. The results are the same as with `LLAMA_GDN_APPEND_ROWS=0`, which commits every step.
 

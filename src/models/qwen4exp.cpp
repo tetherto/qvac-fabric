@@ -2187,8 +2187,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_conv_ragged(
     const bool    tree     = ubatch.is_tree();
     const int64_t size     = (int64_t) mctx_cur->get_size();
 
-    GGML_ASSERT(cparams.n_rs_seq > 0);
-
     ggml_tensor * conv_states_all = mctx_cur->get_p_l(il);
     GGML_ASSERT(hist * channels == conv_states_all->ne[0]);
 

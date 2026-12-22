@@ -225,7 +225,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     {
         const char * env = getenv("LLAMA_RS_RAGGED");
         const bool arch_ok  = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
-        const bool deferred = model.arch == LLM_ARCH_QWEN4EXP && gdn_deferred && n_rs_seq > 0;
+        const bool deferred = model.arch == LLM_ARCH_QWEN4EXP && gdn_deferred;
         rs_ragged = ((n_rs_seq == 0 && arch_ok) || deferred) && !(env && atoi(env) == 0);
         for (int32_t il = 0; rs_ragged && il < n_layer; ++il) {
             if (filter && !filter(il)) {
