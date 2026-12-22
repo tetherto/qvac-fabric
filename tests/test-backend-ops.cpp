@@ -12269,7 +12269,10 @@ struct test_hc_gemm : public test_case {
         if (gf) {
             ggml_build_forward_expand(gf, low);
         }
-        verify = {mm, low, inject}; // check all four inject rows separately from the 256 low rows
+        verify = {low, inject}; // check all four inject rows separately from the 256 low rows
+        if (n_tokens > 1) {
+            verify.push_back(mm); // Vulkan folds the projection of a single token into its activations
+        }
         return inject;
     }
 
