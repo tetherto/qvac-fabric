@@ -4205,7 +4205,9 @@ uint32_t common_params_speculative::need_n_rs_seq() const {
     const common_spec_tree_env & tree = common_spec_tree_env_get();
     const int32_t n_tree = tree.mode != 0 ? tree.n : 0;
 
-    return (uint32_t) std::max({ limits.model, std::min(limits.ngram, ngram_rs_max), n_tree });
+    // the server's prompt-lookup chain adds up to LLAMA_SPEC_LOOKUP_N nodes to a tree (common_spec_lookup_n)
+    return (uint32_t) (std::max({ limits.model, std::min(limits.ngram, ngram_rs_max), n_tree }) +
+                       (tree.mode != 0 ? common_spec_lookup_n() : 0));
 }
 
 int32_t common_speculative_n_max(const common_params_speculative * spec, bool include_prompt_copy) {
