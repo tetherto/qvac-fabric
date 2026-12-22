@@ -141,8 +141,10 @@ Hexagon NPU behaves as a "GPU" device when it comes to `-ngl` and other offload-
 
 The native `llama-server` and `llama-bench` tools recognize a local Qwen3.5-4B Q4_K_M model by its GGUF metadata.
 Select one v79 HTP device for full offload. After setting the library paths, run either command directly on Android.
+Set the device name before launching either process. Without this export the default name is `HTP0`.
 
 ```sh
+export GGML_HEXAGON_DEVICES=HTP0:0
 ./llama-bench -m "$MODEL" -dev HTP0:0 -p 1024 -n 0 -r 1
 ./llama-server -m "$MODEL" -dev HTP0:0 -c 1536
 ```
@@ -154,8 +156,22 @@ The example context leaves 512 slots beyond a 1,024-token prompt. Set the genera
 
 Explicit options take precedence. Use `--spec-type none` for the ordinary server defaults or
 `GGML_HEXAGON_OPPOLL=0` to disable polling. Multiple server slots and separate draft models keep the ordinary defaults.
+The server also keeps the ordinary defaults if the batch or context cannot hold one sampled token plus the entire
+draft (four tokens with the default settings).
+
+For explicit contexts up to 4,608 tokens, the server disables memory fitting and requests full offload by default.
+Automatic and larger contexts keep memory fitting. Use `--fit on`, `--fit-target`, `--fit-ctx` or `-ngl auto`
+to keep fitting enabled for a short context. The fitter can adjust the layer count unless you pin it explicitly.
 The Snapdragon Python launcher supplies its own microbatch size, so pass `-ub 512` for the benchmark or
 `-ub 128` for the server when using that launcher.
+
+To check the kernels on a v79 phone with HMX, copy `tests/test-hexagon-qwen35-fusions.sh` next to
+`test-backend-ops` and run the following from that directory. The script compares results with the CPU and
+checks each operator profile for the expected fused or fallback path. Its overrides apply only to the test.
+
+```sh
+sh ./test-hexagon-qwen35-fusions.sh
+```
 
 ### Other examples
 
