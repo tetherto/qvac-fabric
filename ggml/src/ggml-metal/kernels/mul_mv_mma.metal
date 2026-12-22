@@ -484,7 +484,7 @@ kernel void kernel_mul_mv_mma_f8(
         device const ushort * qs = x[t] + ib0*us_blk;
         q[t] = Q::load(qs);
     }
-    load_mma_blk_b<Q, RT>(y, ib0, b0, b1);
+    load_mma_blk_b<Q, RT>(y, ib0, b0, b1, FC_mul_mv_mma_ne00/2);
 
     for (int ib = sgitg; ib < nb; ib += NSG) {
         Q::quants qc[NT];
@@ -506,7 +506,7 @@ kernel void kernel_mul_mv_mma_f8(
             device const ushort * qs = x[t] + ibn*us_blk;
             q[t] = Q::load(qs);
         }
-        load_mma_blk_b<Q, RT>(y, ibn, b0, b1);
+        load_mma_blk_b<Q, RT>(y, ibn, b0, b1, FC_mul_mv_mma_ne00/2);
 
         simdgroup_float8x8 mp[RT][NT];
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
