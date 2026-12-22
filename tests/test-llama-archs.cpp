@@ -3,6 +3,7 @@
 #include "speculative.h"
 #include "../src/llama-context.h"
 #include "../ggml/src/ggml-backend-impl.h"
+#include "../ggml/src/ggml-impl.h"
 #include <set>
 #include "log.h"
 #include "ggml-backend.h"
@@ -1989,7 +1990,8 @@ static bool observe_qsa_indexer(ggml_tensor * tensor, bool ask, void * data) {
         if (std::strncmp(tensor->name, "indexer_sel-", 12) == 0) {
             nodes.selection = tensor->op;
         }
-        if (tensor->op == GGML_OP_TOP_K_ROWS && tensor->type == GGML_TYPE_I32) {
+        const char * id = ggml_internal_op_id(tensor);
+        if (id && std::strcmp(id, "ggml_internal_top_k_rows") == 0 && tensor->type == GGML_TYPE_I32) {
             nodes.grouped |= tensor->ne[1] < tensor->src[0]->ne[1];
         }
     }
@@ -2107,7 +2109,7 @@ static std::vector<qsa_rows_step> qsa_rows_steps(uint32_t n_ubatch) {
 
 static void test_qsa_rows_selection(llama_model * model, uint32_t n_ubatch, ggml_op selection,
         const std::vector<llama_token> & tokens, const std::string & last_attn, uint32_t n_vocab) {
-    set_env_var("LLAMA_KV_ROWS_DISABLE", selection == GGML_OP_TOP_K_ROWS ? nullptr : "1");
+    set_env_var("LLAMA_KV_ROWS_DISABLE", selection == GGML_OP_CUSTOM ? nullptr : "1");
     set_env_var("LLAMA_TOP_K_MASK_DISABLE", selection == GGML_OP_CONT ? "1" : nullptr);
 
     llama_context_params params = llama_context_default_params();
@@ -2149,7 +2151,7 @@ static int test_qsa_output_rows(size_t seed, float stdev) {
     const uint32_t ubatches[] = { 32, 64 };
     const auto tokens = get_tokens(3*ubatches[1], n_vocab, seed);
     for (const uint32_t n_ubatch : ubatches) {
-        for (ggml_op selection : { GGML_OP_TOP_K_ROWS, GGML_OP_TOP_K_MASK, GGML_OP_CONT }) {
+        for (ggml_op selection : { GGML_OP_CUSTOM, GGML_OP_TOP_K_MASK, GGML_OP_CONT }) {
             test_qsa_rows_selection(model.get(), n_ubatch, selection, tokens, last_attn, n_vocab);
         }
     }
@@ -5593,7 +5595,7 @@ static int test_conv_slot_order() {
     ggml_backend_dev_t cpu_only[] = { nullptr };
     mp.devices = cpu_only;
     mp.n_gpu_layers = 0;
-    tensor_data_params tensor_params = { SLOT_ORDER_SEED, 0.1f };
+    tensor_data_params tensor_params = { SLOT_ORDER_SEED, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(model);
 
@@ -5688,7 +5690,7 @@ static int test_qwen4_rs_inplace(const char * dump_path) {
     mp.devices = cpu_only;
     mp.n_gpu_layers = 0;
     mp.progress_callback = silent_model_load_progress;
-    tensor_data_params tensor_params = { seed, stdev };
+    tensor_data_params tensor_params = { seed, stdev, false };
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(model);
 

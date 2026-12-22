@@ -358,12 +358,6 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
-// Read the recurrent states in place only without partial rollback: each rollback changes the moved range of an
-// in-place graph, which rebuilds it (one mode per context keeps the reserved graphs covering every ubatch).
-static bool rs_reads_in_place(const llama_cparams & cparams) {
-    return cparams.n_rs_seq == 0;
-}
-
 // DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_embd = x->ne[0];
@@ -1701,8 +1695,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
                 conv_kernel_size - 1, conv_channels, il);
 
         if (inp) {
-            state = rs_reads_in_place(cparams) ? build_rs_ssm(inp, ssm_states_all, n_seqs) :
-                                                 build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+            state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
         } else {
             state = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, hparams.n_embd_s()*n_seqs), 0.0f);
         }
@@ -2140,13 +2133,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     const int64_t n_seqs    = ubatch.n_seqs;
     const int64_t row_total = conv_states_all->ne[0];
 
-    // Only the layer's own GDN conv row is read in place; PLE gathers.
+    // the row is exactly this convolution's state, so the gather is reused as a whole
     GGML_ASSERT(state_cols * channels == row_total);
 
     auto it = rs_rows.find(conv_states_all);
     if (it == rs_rows.end()) {
-        const bool in_place = conv_states_all == inp->mctx->get_r_l(il) && rs_reads_in_place(cparams);
-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs, nullptr, in_place)).first;
+        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
     }
     ggml_tensor * rows = it->second;
 
