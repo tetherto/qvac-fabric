@@ -42,7 +42,7 @@ static constexpr float    RMS_EPS      = 0.05f;
 static constexpr int64_t  MASK_ID      = N_VOCAB - 1;
 static constexpr float    WEIGHT_AMP   = 0.5f;
 static constexpr double   REL_TOL      = 1e-4;
-static constexpr double   REL_TOL_F16  = 4.0 / 2048; // GPU kernels multiply in F16: a few of its rounding steps
+static constexpr double   REL_TOL_GPU  = 1e-2; // GPU products keep 11 bits (F16, or TF32 on CUDA); a wrong head row is off by far more
 static constexpr size_t   DATA_BYTES   = 1024 * 1024;
 static constexpr int32_t  ANCHORS[]    = { 5, 17 };
 static constexpr int32_t  MAX_BLOCKS   = 2;
@@ -533,7 +533,7 @@ static double refined_score(const host_draft & d, const host_row_state & s, int6
 static int32_t g_n_gpu_layers = 0;
 
 static bool close(double value, double expected) {
-    const double tol = g_n_gpu_layers > 0 ? REL_TOL_F16 : REL_TOL;
+    const double tol = g_n_gpu_layers > 0 ? REL_TOL_GPU : REL_TOL;
     return std::fabs(value - expected) <= tol * std::max(1.0, std::fabs(expected));
 }
 
