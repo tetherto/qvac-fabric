@@ -3079,7 +3079,7 @@ static bool ggml_vk_gfx11_wmma_f16_device(const vk_device & device) {
 
 static constexpr uint32_t indexer_keys = 64;
 static constexpr uint32_t indexer_cm1_queries = 32;
-static constexpr uint32_t indexer_rows_keys = 32, indexer_rows_queries = 4;
+static constexpr uint32_t indexer_rows_keys = 16, indexer_rows_queries = 4, indexer_rows_wave = 64;
 
 // The rows-fast kernel was measured on RADV GFX11 only; its fp16 dot and FMA codegen differs from the plain kernel on other drivers
 static bool ggml_vk_indexer_rows_fast_device(const vk_device & device) {
@@ -6918,9 +6918,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::string rows_name = "lightning_indexer_rows_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_f32[k_type], rows_name.c_str(), lightning_indexer_rows_f32_len, lightning_indexer_rows_f32_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
-    ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_fast, "lightning_indexer_rows_fast",
-                            lightning_indexer_rows_fast_len, lightning_indexer_rows_fast_data, "main", 6,
-                            sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true);
+    if (ggml_vk_indexer_rows_fast_device(device)) {
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_fast, "lightning_indexer_rows_fast",
+                                lightning_indexer_rows_fast_len, lightning_indexer_rows_fast_data, "main", 6,
+                                sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true, true, indexer_rows_wave);
+    }
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     {
         static const bool enabled = [] {
