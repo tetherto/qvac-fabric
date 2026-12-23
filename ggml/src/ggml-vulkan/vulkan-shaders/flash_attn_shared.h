@@ -11,5 +11,7 @@
 #define FA_SHARED_FLAG_MR_GROUPS     4194304
 // with MR_GROUPS: binding 2 holds V rows, staged per tile into LDS (no V^T scratch)
 #define FA_SHARED_FLAG_MR_VSTAGE     262144
+// with MR_PREP: binding 3 holds one bit per mask cell (set: 0, clear: -inf), rows padded to whole words
+#define FA_SHARED_FLAG_MR_BITS       33554432
 
 #endif

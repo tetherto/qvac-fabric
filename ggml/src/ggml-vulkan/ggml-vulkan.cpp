@@ -3088,6 +3088,15 @@ static constexpr uint32_t select_list_lanes    = 1024;
 static constexpr uint32_t select_list_blk      = 4;  // cells a pool
 static constexpr uint32_t select_list_word     = 32; // cells a lane writes at once
 
+// GGML_VK_SELECT_BITS=0 writes the whole mask for the attention of a prompt. Measured on Strix Halo only.
+static bool ggml_vk_select_bits_device(const vk_device & device) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_SELECT_BITS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on && ggml_vk_is_gfx1151(device);
+}
+
 // GGML_VK_SELECT_LIST=0 keeps TOP_K, TOP_K_MASK and the attention's mask compaction apart. Measured on Strix Halo only.
 static bool ggml_vk_select_list_device(const vk_device & device) {
     static const bool on = [] {
@@ -6879,7 +6888,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_select_mask[i], "select_mask_f16_" + std::to_string(capacity),
                                      select_mask_f16_len, select_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants),
                                      {1, 1, 1}, {select_mask_wg, capacity}, 1);
+            if (ggml_vk_select_bits_device(device)) {
+                ggml_vk_create_pipeline2(device, device->pipeline_select_bits[i], "select_bits_" + std::to_string(capacity),
+                                         select_bits_len, select_bits_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants),
+                                         {1, 1, 1}, {select_mask_wg, capacity}, 1);
+            }
         }
+    }
+    if (ggml_vk_select_bits_device(device)) {
+        ggml_vk_create_pipeline(device, device->pipeline_key_bits_mask, "key_bits_mask", key_bits_mask_len, key_bits_mask_data, "main", 2,
+                                sizeof(vk_op_key_bits_mask_push_constants), {1, 1, 1}, {}, 1);
     }
     if (ggml_vk_select_list_device(device)) {
         for (size_t i = 0; i < select_list_capacities.size(); ++i) {
@@ -13748,11 +13766,10 @@ static bool ggml_vk_has_rows_of(const ggml_tensor * t, const ggml_tensor * mask)
     return t && mask && (t == mask || (t->op == GGML_OP_RESHAPE && t->view_src == mask && t->view_offs == 0 && t->ne[0] == mask->ne[0]));
 }
 
-// The list the attention over this mask reads: one row per mask row, as wide as the cells the picks can name.
-static vk_subbuffer ggml_vk_begin_key_list(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * mask) {
-    ctx->key_list_mask  = mask;
-    ctx->key_list_width = mask->src[1]->ne[0] * mask->src[3]->ne[0] + (mask->src[4] ? mask->src[4]->ne[0] : 0);
-    const size_t bytes = ctx->key_list_width * ggml_nrows(mask) * sizeof(int32_t);
+// The buffer a selection fills for the attention over its mask. Its last content is gone.
+static vk_subbuffer ggml_vk_begin_key_buffer(ggml_backend_vk_context * ctx, vk_context & subctx, size_t bytes) {
+    ctx->key_list_mask = nullptr;
+    ctx->key_bits_mask = nullptr;
     if (ctx->key_list_bytes < bytes) {
         ctx->key_list_bytes = bytes;
         ggml_vk_preallocate_buffers(ctx, subctx);
@@ -13762,6 +13779,55 @@ static vk_subbuffer ggml_vk_begin_key_list(ggml_backend_vk_context * ctx, vk_con
     }
     ctx->key_list_need_sync = true;
     return { ctx->key_list, 0, bytes };
+}
+
+// The list the attention over this mask reads: one row per mask row, as wide as the cells the picks can name.
+static vk_subbuffer ggml_vk_begin_key_list(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * mask) {
+    ctx->key_list_width = mask->src[1]->ne[0] * mask->src[3]->ne[0] + (mask->src[4] ? mask->src[4]->ne[0] : 0);
+    const vk_subbuffer list = ggml_vk_begin_key_buffer(ctx, subctx, ctx->key_list_width * ggml_nrows(mask) * sizeof(int32_t));
+    ctx->key_list_mask = mask;
+    return list;
+}
+
+static uint32_t ggml_vk_key_bits_row_words(const ggml_tensor * mask) {
+    return CEIL_DIV((uint32_t) mask->ne[0], 32u);
+}
+
+static vk_subbuffer ggml_vk_key_bits_subbuffer(ggml_backend_vk_context * ctx, const ggml_tensor * mask) {
+    return { ctx->key_list, 0, ggml_vk_key_bits_row_words(mask) * ggml_nrows(mask) * sizeof(uint32_t) };
+}
+
+// The cell bits the attention over this mask reads: one bit per cell, rows padded to whole words.
+static vk_subbuffer ggml_vk_begin_key_bits(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * mask) {
+    const vk_subbuffer bits = ggml_vk_begin_key_buffer(ctx, subctx, ggml_vk_key_bits_row_words(mask) * ggml_nrows(mask) * sizeof(uint32_t));
+    ctx->key_bits_mask = mask;
+    return bits;
+}
+
+// Writes the mask that SELECT_BITS left out, for an attention kernel that does not read bits.
+static void ggml_vk_expand_key_bits(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    const ggml_tensor * mask = ctx->key_bits_mask;
+    vk_pipeline pipeline = ctx->device->pipeline_key_bits_mask;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    const vk_op_key_bits_mask_push_constants pc = {
+        (uint32_t) mask->ne[0], ggml_vk_key_bits_row_words(mask), ggml_vk_nb_elem(mask, 1),
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_key_bits_subbuffer(ctx, mask), ggml_vk_tensor_subbuffer(ctx, mask) }, pc,
+                              { (uint32_t) mask->ne[1], 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+    ctx->key_bits_mask = nullptr;
+    ctx->key_bits_mask_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Binding 1 of the selection shaders: the output for the attention, or the picks.
+static vk_subbuffer ggml_vk_selection_buffer(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * mask) {
+    if (ctx->fused_select_list) {
+        return ggml_vk_begin_key_list(ctx, subctx, mask);
+    }
+    if (ctx->fused_select_bits) {
+        return ggml_vk_begin_key_bits(ctx, subctx, mask);
+    }
+    return ggml_vk_tensor_subbuffer(ctx, mask->src[1], true);
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -13785,7 +13851,7 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_subbuffer m_buf = ggml_vk_tensor_subbuffer(ctx, mask,  true);
-    const vk_subbuffer k_buf = ctx->fused_select_list ? ggml_vk_begin_key_list(ctx, subctx, dst) : ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    const vk_subbuffer k_buf = ggml_vk_selection_buffer(ctx, subctx, dst);
     const vk_subbuffer s_buf = score  ? ggml_vk_tensor_subbuffer(ctx, score,  true) : k_buf;
     const vk_subbuffer b_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : k_buf;
     const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
@@ -16483,6 +16549,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool use_mr_prep = ctx->fa_prep_fuse_enabled && use_mr_lb && radv_rdna3 && neq3 == 1 &&
                              neq2 <= 2 * mr_h && nem0 == KV && nem1 == N && KV <= 65536;
     const bool external_mr_groups = use_mr_groups && !use_mr_prep;
+    const bool has_key_bits = ggml_vk_has_rows_of(mask, ctx->key_bits_mask);
+    const bool use_key_bits = use_mr_prep && has_key_bits;
     const bool use_vt = vt_ok && (use_mr || fa_vt_env > 0 || radv_rdna3);
     const bool use_vt_pass = use_vt && !use_mr_vstage;
     if (use_vt && tuning_params.flip) {
@@ -16565,6 +16633,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     if (use_mr_prep) {
         fa_pipeline_state.flags |= FA_FLAG_MR_PREP;
+    }
+    if (use_key_bits) {
+        fa_pipeline_state.flags |= FA_FLAG_MR_BITS;
     }
     if (bias_subtrahend) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_SUB;
@@ -16894,7 +16965,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k);
     vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v);
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
-    vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
+    if (has_key_bits && !use_key_bits) {
+        ggml_vk_expand_key_bits(ctx, subctx);
+    }
+    vk_subbuffer mask_buf = use_key_bits ? ggml_vk_key_bits_subbuffer(ctx, mask) : mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
+    if (use_key_bits) {
+        ctx->key_bits_count.fetch_add(1, std::memory_order_relaxed);
+        ctx->key_list_need_sync = true;
+    }
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     vk_subbuffer bias_table_buf = use_bias_fold ? ggml_vk_tensor_subbuffer(ctx, bias_fold->src[0]) :
                                   bias_table    ? ggml_vk_tensor_subbuffer(ctx, bias_table) : q_buf;
@@ -27578,6 +27656,37 @@ static vk_pipeline ggml_vk_select_mask_route(ggml_backend_vk_context * ctx, cons
     return ggml_vk_select_mask_pipeline(ctx->device, graph->nodes[i]->src[0]->ne[0]);
 }
 
+// Whether an attention is the only reader of the mask at graph->nodes[i], directly or through one reshape, and no other
+// selection, which would take the buffer, comes first.
+static bool ggml_vk_only_attention_reads(const ggml_cgraph * graph, int i) {
+    if (!ggml_node_has_n_uses(graph, i, 1)) {
+        return false;
+    }
+    const ggml_tensor * mask = graph->nodes[i];
+    for (int j = i + 1; j < graph->n_nodes && graph->nodes[j]->op != GGML_OP_TOP_K; ++j) {
+        const ggml_tensor * node = graph->nodes[j];
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_vk_has_rows_of(node->src[3], mask)) {
+            return true;
+        }
+        if (ggml_vk_has_rows_of(node, mask) && ggml_node_get_use_count(graph, j) != 1) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Cell bits stand for the mask when its base is all zeros and the prompt attention, which reads them, is its only reader.
+static vk_pipeline ggml_vk_select_bits_route(const ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    const ggml_tensor * mask = graph->nodes[i + 1];
+    const ggml_tensor * base = mask->src[0];
+    if (!ctx->select_bits_enabled || !ctx->fa_prep_fuse_enabled || base->op != GGML_OP_FILL || ggml_get_op_params_f32(base, 0) != 0.0f ||
+        mask->ne[2] != 1 || mask->ne[3] != 1 || !ggml_vk_only_attention_reads(graph, i + 1)) {
+        return nullptr;
+    }
+    const auto it = std::lower_bound(select_mask_capacities.begin(), select_mask_capacities.end(), graph->nodes[i]->src[0]->ne[0]);
+    return it == select_mask_capacities.end() ? nullptr : ctx->device->pipeline_select_bits[it - select_mask_capacities.begin()];
+}
+
 // the shader moves two cells a word
 static bool ggml_vk_select_list_aligned(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
     return ((ggml_vk_tensor_buffer_offset(ctx, t) | t->nb[1] | t->nb[2] | t->nb[3]) % sizeof(uint32_t)) == 0;
@@ -30069,6 +30178,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
     ctx->hc_residual = nullptr;
     ctx->key_list_mask = nullptr;
+    ctx->key_bits_mask = nullptr;
     const uint64_t graph_flops = ggml_vk_current_graph_flops(ctx, cgraph);
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = graph_flops < 1'000'000'000ULL ? 0 :
@@ -30137,6 +30247,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_select_mask.reset();
+        ctx->fused_select_bits = false;
         ctx->fused_select_list.reset();
         ctx->fused_attn_gate_pack = false;
         ctx->fused_hc_act = false;
@@ -30579,6 +30690,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             } else if ((ctx->fused_select_mask = ggml_vk_select_mask_route(ctx, cgraph, i))) {
                 ctx->num_additional_fused_ops = 1;
                 fusion_string = "FUSE_SELECT_MASK";
+                if (vk_pipeline bits = ggml_vk_select_bits_route(ctx, cgraph, i)) {
+                    ctx->fused_select_mask = bits;
+                    ctx->fused_select_bits = true;
+                    fusion_string = "SELECT_BITS";
+                }
                 std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if ((ctx->fused_select_list = ggml_vk_select_list_route(ctx, cgraph, i))) {
                 ctx->num_additional_fused_ops = 1;
@@ -30687,6 +30803,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_select_mask.reset();
+                ctx->fused_select_bits = false;
                 ctx->fused_select_list.reset();
                 ctx->fused_attn_gate_pack = false;
                 ctx->fused_hc_act = false;
@@ -35247,6 +35364,27 @@ static bool ggml_backend_vk_set_select_list(ggml_backend_t backend, bool enabled
     return std::exchange(((ggml_backend_vk_context *) backend->context)->select_list_enabled, enabled);
 }
 
+static uint64_t ggml_backend_vk_key_bits_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->key_bits_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_key_bits_mask_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->key_bits_mask_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_select_bits_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = (ggml_backend_vk_context *) backend->context;
+    return !ctx->device->disable_fusion && ctx->device->pipeline_select_bits[0] != nullptr;
+}
+
+static bool ggml_backend_vk_set_select_bits(ggml_backend_t backend, bool enabled) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return std::exchange(((ggml_backend_vk_context *) backend->context)->select_bits_enabled, enabled);
+}
+
 static bool ggml_backend_vk_set_select_mask(ggml_backend_t backend, bool enabled) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     auto * ctx = (ggml_backend_vk_context *) backend->context;
@@ -35991,6 +36129,18 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_key_list_count") == 0) {
         return (void *) ggml_backend_vk_key_list_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_key_bits_count") == 0) {
+        return (void *) ggml_backend_vk_key_bits_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_key_bits_mask_count") == 0) {
+        return (void *) ggml_backend_vk_key_bits_mask_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_select_bits_supported") == 0) {
+        return (void *) ggml_backend_vk_select_bits_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_select_bits") == 0) {
+        return (void *) ggml_backend_vk_set_select_bits;
     }
     if (strcmp(name, "ggml_backend_vk_select_list_supported") == 0) {
         return (void *) ggml_backend_vk_select_list_supported;

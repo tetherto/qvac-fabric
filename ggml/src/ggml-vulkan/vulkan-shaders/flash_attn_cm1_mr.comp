@@ -243,11 +243,18 @@ vec4 mr_add_tile_bias(vec4 m, const ivec4 bv, const uint32_t row, const uint32_t
 #ifdef MR_PREP
 // The mask base need only be dword-aligned; read each four-key group as two packed f16 pairs.
 layout (binding = 3) readonly buffer MP {uint32_t data_mp[];};
+const bool MR_BITS = (Flags & FA_SHARED_FLAG_MR_BITS) != 0;
 const uint32_t PREP_WIDTH = 256;
 const uint32_t GROUPS_PER_TILE = FA_SHARED_MR_GROUPS_PER_TILE;
 shared uint32_t prep_keys_sh[PREP_WIDTH + GROUPS_PER_TILE];
 shared uint32_t prep_members_sh[PREP_WIDTH + GROUPS_PER_TILE];
 shared uint32_t prep_counts_sh[NSG];
+
+// the kept keys of four-key group g in a mask row, one bit per key
+uint32_t mr_key_bits(const uint32_t row, const uint32_t g) {
+    const uint32_t word = data_mp[row * CEIL_DIV(p.KV, 32) + g / (32 / GK)];
+    return (word >> (g % (32 / GK) * GK)) & 0xfu;
+}
 
 uint32_t mr_prepare_batch(const uint32_t tok0, const uint32_t base, const uint32_t prev_count) {
     const uint32_t lane = gl_SubgroupInvocationID;
@@ -260,7 +267,9 @@ uint32_t mr_prepare_batch(const uint32_t tok0, const uint32_t base, const uint32
     uint32_t noncanonical = 0u;
     if (g < n_groups) {
         [[unroll]] for (uint32_t r = 0; r < TOKS; ++r) {
-            if (tok0 + r < p.nem1) {
+            if (tok0 + r < p.nem1 && MR_BITS) {
+                members |= mr_key_bits(tok0 + r, g) << (GK * r);
+            } else if (tok0 + r < p.nem1) {
                 const uint32_t o = (tok0 + r) * (p.KV / 2) + g * 2;
                 const uvec2 raw = uvec2(data_mp[o], data_mp[o + 1]);
                 const vec4 m = vec4(unpackFloat2x16(raw.x), unpackFloat2x16(raw.y));
@@ -274,6 +283,7 @@ uint32_t mr_prepare_batch(const uint32_t tok0, const uint32_t base, const uint32
                 members |= nibble << (GK * r);
             }
         }
+        live = live || (MR_BITS && members != 0u);
     }
     const uint32_t incl = subgroupInclusiveAdd(live ? 1u : 0u);
     if (lane == gl_SubgroupSize - 1) {
@@ -315,7 +325,7 @@ uint32_t mr_prepare_batch(const uint32_t tok0, const uint32_t base, const uint32
 
 vec4 mr_prepared_mask(const uint32_t slot, const uint32_t row, const uint32_t mo, const bool pad) {
     const uint32_t members = prep_members_sh[slot];
-    if (members == 0u && !pad) {
+    if (!MR_BITS && members == 0u && !pad) {
         return vec4(data_m[mo], data_m[mo + 1], data_m[mo + 2], data_m[mo + 3]);
     }
     const uint32_t nibble = members >> (GK * row);

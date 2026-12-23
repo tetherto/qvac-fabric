@@ -521,6 +521,7 @@ static constexpr uint32_t FA_FLAG_MR_GROUPS    = FA_SHARED_FLAG_MR_GROUPS; // mu
 static constexpr uint32_t FA_FLAG_MR_VSTAGE    = FA_SHARED_FLAG_MR_VSTAGE; // multi-row groups: V rows staged per tile in LDS
 static constexpr uint32_t FA_FLAG_MR_LB        = 524288; // host only: the staged-V group-list route from its own module (MR_LB)
 static constexpr uint32_t FA_FLAG_MR_PREP      = 1u << 23; // host only: build the group list inside MR_LB
+static constexpr uint32_t FA_FLAG_MR_BITS      = FA_SHARED_FLAG_MR_BITS; // with MR_PREP: the mask is read as cell bits
 static constexpr uint32_t FA_FLAG_DIRECT       = 1u << 24; // host only: build the pipeline from flash_attn_cm1_direct
 
 struct vk_fa_pipeline_state {
@@ -1359,6 +1360,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
+    std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_bits;
+    vk_pipeline pipeline_key_bits_mask;
     std::array<vk_pipeline, select_list_capacities.size()> pipeline_select_list;
     vk_pipeline pipeline_hc_act_f32;
     vk_pipeline pipeline_hc_act_q8_f32;
@@ -2015,6 +2018,8 @@ struct ggml_backend_vk_context {
     size_t key_list_bytes = 0;
     const ggml_tensor * key_list_mask = nullptr;
     int64_t key_list_width = 0;
+    // SELECT_BITS writes one bit per cell to key_list for this mask, and nothing to the mask itself.
+    const ggml_tensor * key_bits_mask = nullptr;
     bool key_list_need_sync = false;
     // Optional, private inter-layer activation buffer for wide HC prefill.
     vk_buffer hc_residual_buffer;
@@ -2047,6 +2052,7 @@ struct ggml_backend_vk_context {
     bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     bool select_mask_enabled = true;
     bool select_list_enabled = true;
+    bool select_bits_enabled = true;
     bool fa_mr_vstage_enabled = true; // test switch: off makes the group-list kernel read the V^T scratch
     bool fa_mr_list4_enabled = true;  // test switch: off keeps 8-token lists at every KV length
     bool fa_direct_enabled = true;    // test switch: off keeps grouped-query attention on flash_attn_cm1
@@ -2150,6 +2156,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     vk_pipeline fused_select_mask;
+    bool fused_select_bits {}; // fused_select_mask writes cell bits
     vk_pipeline fused_select_list;
     bool fused_attn_gate_pack {};
     bool fused_hc_act {};
@@ -2341,6 +2348,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> select_mask_count {};
     std::atomic<uint64_t> select_list_count {};
     std::atomic<uint64_t> key_list_count {}; // attentions that read the list of a SELECT_LIST
+    std::atomic<uint64_t> key_bits_count {}; // attentions that read the bits of a SELECT_BITS
+    std::atomic<uint64_t> key_bits_mask_count {}; // masks expanded from bits for another attention kernel
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> hc_down_act_fusion_count {};

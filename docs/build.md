@@ -831,6 +831,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_Q8_0_WMMA_FEW_COLS` | 0: keep Q8_0 GEMMs of up to 48 columns on the dense and int8 tiles on Strix Halo; same bits; default on |
 | `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
 | `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
+| `GGML_VK_SELECT_BITS` | 0: write the whole f16 mask of the picked keys for the attention of a prompt; default: on Strix Halo one bit per cell; same bits in the output |
 | `GGML_VK_SELECT_LIST` | 0: pick the top keys, build their mask and list the visible cells for the attention in separate passes; default: on Strix Halo one pass does all three for fewer than 512 rows; same bits |
 | `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
 | `GGML_VK_SHARED_AVAIL_REWRITE` | 0: keep the per-access shared availability operations on Mesa before 25.3; default on |

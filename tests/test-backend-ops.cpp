@@ -26360,9 +26360,12 @@ struct test_fuse_select_mask : public test_case {
         return true;
     }
 
+    virtual ggml_tensor * new_mask_base(ggml_context * ctx) {
+        return ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells + (kind == offset_view));
+    }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pools, queries);
-        mask_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells + (kind == offset_view));
+        mask_base = new_mask_base(ctx);
         auto * mask = kind == offset_view ? ggml_view_1d(ctx, mask_base, cells, sizeof(ggml_fp16_t)) : mask_base;
         blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, pools);
         tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, queries);
@@ -26617,6 +26620,86 @@ struct test_select_list : public test_fuse_select_mask {
         error = check_counts(backend, 0);
         if (!error.empty()) { return "replay: " + error; }
         if (tensor_bytes(out) != mask_bytes) { return "the replay changed mask bytes"; }
+        return tensor_bytes(attn) == attn_bytes ? "" : "the replay changed attention bytes";
+    }
+};
+
+// The pass that hands the prompt attention one bit per cell instead of the mask (GGML_VK_SELECT_BITS). A replay over the
+// whole mask must give the same attention bytes.
+struct test_select_bits : public test_select_list {
+    enum setup { bits_read, bits_expanded, nonzero_base, mask_read_twice, reshape_read_twice };
+    const setup how;
+    ggml_tensor * mask_copy = nullptr;
+    backend_dispatch_counter masks{"ggml_backend_vk_select_mask_count"};
+    backend_dispatch_counter read{"ggml_backend_vk_key_bits_count"};
+    backend_dispatch_counter expanded{"ggml_backend_vk_key_bits_mask_count"};
+
+    test_select_bits(int pools, int queries, setup how = bits_read, variant kind = unique) :
+        test_select_list(pools, queries, kind), how(how) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SELECT_BITS"; }
+    std::string vars() override {
+        static const char * const names[] = {"bits_read", "bits_expanded", "nonzero_base", "mask_read_twice", "reshape_read_twice"};
+        return test_select_list::vars() + ",setup=" + names[how];
+    }
+    bool skip_backend(ggml_backend_t backend) override {
+        auto bits = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_select_bits_supported");
+        auto prep = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_prep_fuse_supported");
+        return test_fuse_select_mask::skip_backend(backend) || !vulkan || !bits || !bits(backend) || !prep || !prep(backend);
+    }
+
+    ggml_tensor * new_mask_base(ggml_context * ctx) override {
+        return ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells), how == nonzero_base ? -0.5f : 0.0f);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * attention = test_select_list::build_graph(ctx);
+        mask_copy = how == mask_read_twice ? ggml_dup(ctx, out) : how == reshape_read_twice ? ggml_dup(ctx, shown) : nullptr;
+        return attention;
+    }
+    void prepare_graph(ggml_cgraph * graph) override {
+        if (mask_copy) { ggml_build_forward_expand(graph, mask_copy); }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        masks.sample(backend);
+        read.sample(backend);
+        expanded.sample(backend);
+        return masks.before;
+    }
+    std::string check_bit_counts(ggml_backend_t backend, bool bits) {
+        const uint64_t n_masks = masks.read(backend) - masks.before;
+        const uint64_t n_read  = read.read(backend) - read.before;
+        const uint64_t n_exp   = expanded.read(backend) - expanded.before;
+        const bool ok = n_masks == 1 && n_read == uint64_t(bits && how == bits_read) && n_exp == uint64_t(bits && how == bits_expanded);
+        return ok ? "" : "selections " + std::to_string(n_masks) + ", bits read " + std::to_string(n_read) + ", expanded " + std::to_string(n_exp);
+    }
+
+    // without staged V rows another attention kernel runs, which needs the mask
+    ggml_status compute_with(ggml_backend_t backend, bool bits) {
+        const auto set_bits   = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_select_bits");
+        const auto set_vstage = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_vstage");
+        const bool had_bits   = set_bits(backend, bits);
+        const bool had_vstage = set_vstage(backend, how != bits_expanded);
+        poison_outputs();
+        ggml_backend_tensor_memset(attn, 0xff, 0, ggml_nbytes(attn));
+        begin_fusion_check(backend);
+        const auto status = ggml_backend_graph_compute(backend, gf);
+        set_bits(backend, had_bits);
+        set_vstage(backend, had_vstage);
+        return status;
+    }
+    ggml_status compute_test_graph(ggml_backend_t backend) override { return compute_with(backend, true); }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        const auto fusions = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
+        if (!masks.read || !read.read || !expanded.read || !fusions) { return "missing Vulkan select-bits test proc"; }
+        if (!fusions(backend)) { return {}; }
+        std::string error = check_bit_counts(backend, true);
+        if (!error.empty()) { return error; }
+        const auto attn_bytes = tensor_bytes(attn);
+        if (compute_with(backend, false) != GGML_STATUS_SUCCESS) { return "replay failed"; }
+        error = check_bit_counts(backend, false);
+        if (!error.empty()) { return "replay: " + error; }
         return tensor_bytes(attn) == attn_bytes ? "" : "the replay changed attention bytes";
     }
 };
@@ -29466,6 +29549,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_select_list(pools, 2, test_fuse_select_mask::cutoff_tie));
     }
     test_cases.emplace_back(new test_select_list(4352, 16));
+    for (int pools : {2048, 4352, 8192}) {
+        test_cases.emplace_back(new test_select_bits(pools, 512));
+    }
+    test_cases.emplace_back(new test_select_bits(4352, 1033));
+    test_cases.emplace_back(new test_select_bits(4352, 512, test_select_bits::bits_read, test_fuse_select_mask::cutoff_tie));
+    for (auto how : {test_select_bits::bits_expanded, test_select_bits::nonzero_base, test_select_bits::mask_read_twice,
+                     test_select_bits::reshape_read_twice}) {
+        test_cases.emplace_back(new test_select_bits(4352, 512, how));
+    }
     test_cases.emplace_back(new test_select_list(4352, 2, test_fuse_select_mask::offset_view));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

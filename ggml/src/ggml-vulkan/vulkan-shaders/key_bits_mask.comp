@@ -1,0 +1,26 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+
+// Expands the cell bits of SELECT_BITS into the f16 mask they stand for: 0 for a set bit, -inf otherwise.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_kv;
+    uint row_words;  // words of bits per row
+    uint row_stride; // mask row stride in elements
+} p;
+
+layout(binding = 0, std430) readonly buffer B { uint data_b[]; };
+layout(binding = 1, std430) writeonly buffer D { uint16_t data_d[]; };
+
+const uint F16_NEG_INF = 0xfc00u;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    for (uint c = gl_LocalInvocationIndex; c < p.n_kv; c += gl_WorkGroupSize.x) {
+        const bool kept = ((data_b[row * p.row_words + c / 32u] >> (c % 32u)) & 1u) != 0u;
+        data_d[row * p.row_stride + c] = uint16_t(kept ? 0u : F16_NEG_INF);
+    }
+}

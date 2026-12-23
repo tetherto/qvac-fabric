@@ -388,6 +388,12 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_key_bits_mask_push_constants {
+    uint32_t n_kv;
+    uint32_t row_words;
+    uint32_t row_stride;
+};
+
 struct vk_op_count_experts_push_constants {
     uint32_t ne00;
     uint32_t ne01;
