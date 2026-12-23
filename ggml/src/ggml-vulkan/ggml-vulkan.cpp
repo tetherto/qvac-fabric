@@ -1596,6 +1596,7 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
         if (!transfer_queue) {
             ctx->hc_producer_need_sync = false;
             ctx->gdn_f16b_need_sync = false;
+            ctx->hc_pre_f16_need_sync = false;
             ctx->key_list_need_sync = false;
         }
     }
@@ -2919,6 +2920,7 @@ struct vk_hc_up_gate_pc {
 struct vk_hc_up_pc {
     uint32_t n, a_offset, x_offset, x_stride, d_offset, d_stride;
     float scale;
+    uint32_t half_offset, half_stride;
 };
 }
 
@@ -4876,10 +4878,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             const bool norm_q8 = ggml_vk_hc_norm_q8_enabled();
                             if (norm_q8) {
                                 create(device->pipeline_hc_up_norm_f16, "hc_up_q8_0_norm_q8", hc_up_q8_0_norm_q8_cm1_len,
-                                       hc_up_q8_0_norm_q8_cm1_data, 4, sizeof(vk_hc_up_pc));
+                                       hc_up_q8_0_norm_q8_cm1_data, 5, sizeof(vk_hc_up_pc));
                             } else {
                                 create(device->pipeline_hc_up_norm_f16, "hc_up_q8_0_norm_f16", hc_up_q8_0_norm_f16_cm1_len,
-                                       hc_up_q8_0_norm_f16_cm1_data, 4, sizeof(vk_hc_up_pc));
+                                       hc_up_q8_0_norm_f16_cm1_data, 5, sizeof(vk_hc_up_pc));
                             }
                             const auto & limits = device->properties.limits;
                             const uint32_t bindings = std::min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers);
@@ -10697,6 +10699,57 @@ static void ggml_vk_narrow_rows(ggml_backend_vk_context * ctx, vk_context & subc
     ctx->row_padding_count.fetch_add(1, std::memory_order_relaxed);
 }
 
+// GGML_VK_HC_PRE_F16=0 lets every GEMM convert the F32 output of a DSV4_HC_PRE on its own
+static bool ggml_vk_hc_pre_f16_enabled() {
+    const char * value = getenv("GGML_VK_HC_PRE_F16");
+    return value == nullptr || atoi(value) != 0;
+}
+
+// Whether a GEMM soon after node i reads its output
+static bool ggml_vk_feeds_gemm(const ggml_cgraph * graph, int i) {
+    constexpr int window = 32;
+    const ggml_tensor * t = graph->nodes[i];
+    return std::any_of(graph->nodes + i + 1, graph->nodes + std::min(graph->n_nodes, i + window), [t](const ggml_tensor * node) {
+        return (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && (node->src[1] == t || node->src[1]->view_src == t);
+    });
+}
+
+// Makes room for the f16 rows of a DSV4_HC_PRE and returns their stride, or 0 to store none. The GEMMs read them from
+// memory, so only rows with a gap between them are faster than a conversion per GEMM.
+static uint32_t ggml_vk_reserve_hc_pre_f16(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i) {
+    const ggml_tensor * out = graph->nodes[i];
+    const uint32_t padding = ggml_vk_f16_row_padding(ctx->device, out->ne[0], out->ne[1]);
+    const uint32_t stride = uint32_t(out->ne[0]) + padding;
+    const size_t bytes = size_t(out->ne[1]) * stride * sizeof(ggml_fp16_t);
+    ctx->hc_pre_f16 = nullptr;
+    if (padding == 0 || bytes > ctx->device->properties.limits.maxStorageBufferRange || !ggml_vk_hc_pre_f16_enabled() || !ggml_vk_feeds_gemm(graph, i)) {
+        return 0;
+    }
+    if (ctx->hc_pre_f16_bytes < bytes) {
+        ctx->hc_pre_f16_bytes = bytes;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    if (ctx->hc_pre_f16_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    ctx->hc_pre_f16 = out;
+    ctx->hc_pre_f16_padding = padding;
+    return stride;
+}
+
+// Whether the rows of t are stored as f16. The hazard check of t covers them: the same dispatch wrote both.
+static bool ggml_vk_has_f16_rows(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
+    const ggml_tensor * out = ctx->hc_pre_f16;
+    return out != nullptr && (t == out || (t->view_src == out && t->view_offs == 0 && t->type == out->type && ggml_is_contiguous(t) &&
+                                           t->ne[0] == out->ne[0] && ggml_nelements(t) == ggml_nelements(out)));
+}
+
+static vk_subbuffer ggml_vk_read_f16_rows(ggml_backend_vk_context * ctx) {
+    ctx->hc_pre_f16_need_sync = true; // the next DSV4_HC_PRE waits for this read
+    const uint64_t row = (ctx->hc_pre_f16->ne[0] + ctx->hc_pre_f16_padding) * sizeof(ggml_fp16_t);
+    return { ctx->hc_pre_f16_buf, 0, ctx->hc_pre_f16->ne[1] * row };
+}
+
 static void ggml_vk_cpy_to_strided(
         ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline pipeline, const ggml_tensor * tensor,
         const vk_subbuffer & in, const vk_subbuffer & out,
@@ -11131,6 +11184,7 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_dense_q8_0_wmma_map(
 struct vk_dense_b_route {
     ggml_type type;
     const std::vector<vk_matmul_pipeline_pair> * wmma_map;
+    bool f32_weight = false; // an F32 weight whose wide F32 B is read as f16
 };
 
 static bool ggml_vk_bf16_f16_eligible(const ggml_backend_vk_context * ctx, const ggml_tensor * w);
@@ -11169,6 +11223,18 @@ static ggml_tensor ggml_vk_f32_columns(const ggml_tensor & b, int64_t columns) {
     return f32;
 }
 
+// the same columns as b, stored as f16 rows with a gap of padding elements between them
+static ggml_tensor ggml_vk_f16_columns(const ggml_tensor & b, int64_t columns, uint32_t padding) {
+    ggml_tensor f16 = b;
+    f16.type  = GGML_TYPE_F16;
+    f16.ne[1] = columns;
+    f16.nb[0] = sizeof(ggml_fp16_t);
+    f16.nb[1] = (b.ne[0] + padding) * sizeof(ggml_fp16_t);
+    f16.nb[2] = f16.nb[1] * columns;
+    f16.nb[3] = f16.nb[2] * b.ne[2];
+    return f16;
+}
+
 // GGML_VK_F32_WEIGHT_F16_B=0 keeps the wide F32 B of an F32 weight as F32
 static bool ggml_vk_f32_weight_f16_b_device(const vk_device & device) {
     static const bool on = [] {
@@ -11188,10 +11254,10 @@ static bool ggml_vk_f32_weight_takes_f16_b(const vk_device & device, const ggml_
 
 static vk_dense_b_route ggml_vk_dense_b_route(ggml_backend_vk_context * ctx, const ggml_tensor * w, const ggml_tensor * b,
                                               const ggml_tensor * dst, ggml_type f16_type, bool x_non_contig, bool glu_pair) {
-    if (ctx->gdn_f16b_forced && b->type == GGML_TYPE_F16) {
+    if (ctx->private_f16_b && b->type == GGML_TYPE_F16) {
         const ggml_tensor f32 = ggml_vk_f32_columns(*b, b->ne[1]);
         const vk_dense_b_route route = ggml_vk_dense_b_route(ctx, w, &f32, dst, f16_type, x_non_contig, glu_pair);
-        GGML_ASSERT(route.wmma_map != nullptr);
+        GGML_ASSERT(route.type == GGML_TYPE_F16);
         return route;
     }
     const bool f16coopmat = ggml_vk_dense_f16coopmat_route(ctx->device, w->type, w->ne[1], b->ne[1], b->ne[0], glu_pair);
@@ -11201,11 +11267,15 @@ static vk_dense_b_route ggml_vk_dense_b_route(ggml_backend_vk_context * ctx, con
     const bool prefer_f16 = f32_weight || ((ctx->device->coopmat_support || ctx->device->coopmat2) && ggml_is_quantized(w->type) && b->type == GGML_TYPE_F32);
     const auto type = w->type == GGML_TYPE_BF16 ? ggml_vk_bf16_b_type(ctx, w, b, ggml_prec_get_acc(dst)) :
         ggml_vk_mul_mat_b_type(ctx, w->type, b, f16_type, ggml_prec_get_acc(dst), false, quantize, prefer_f16);
-    if (f32_weight && type == GGML_TYPE_F16) {
-        ctx->f32_weight_f16_b_count.fetch_add(1, std::memory_order_relaxed);
-    }
     const auto * map = type == GGML_TYPE_Q8_1 && !glu_pair ? ggml_vk_dense_q8_0_wmma_map(ctx->device, w, b) : nullptr;
-    return {map ? GGML_TYPE_F16 : type, map};
+    return {map ? GGML_TYPE_F16 : type, map, f32_weight && type == GGML_TYPE_F16};
+}
+
+// Whether this product converts its F32 b to f16 first, so that it can take f16 rows in place of b
+static bool ggml_vk_converts_b_to_f16(ggml_backend_vk_context * ctx, const ggml_tensor * w, const ggml_tensor * b, const ggml_tensor * dst) {
+    const ggml_type f16_type = w->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+    return b->type == GGML_TYPE_F32 && !ggml_vk_mul_mat_requests_full_f32(w, b, dst) && ggml_vk_dim01_contiguous(w) &&
+           ggml_vk_dense_b_route(ctx, w, b, dst, f16_type, false, false).type == GGML_TYPE_F16;
 }
 
 static bool ggml_vk_convrot_gemm_prefers_split_k(const vk_device & device, int64_t rows, int64_t columns, int64_t depth) {
@@ -11317,13 +11387,16 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ggml_vk_dense_b_route(ctx, src0, src1, dst, f16_type, x_non_contig, fused_glu != nullptr);
     const auto * wmma_map = b_route.wmma_map;
     const ggml_type y_kernel_type = b_route.type;
+    if (b_route.f32_weight) {
+        ctx->f32_weight_f16_b_count.fetch_add(1, std::memory_order_relaxed);
+    }
 
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
-    // The private GDN input has a dense K dimension. Its WMMA consumer
-    // can index padded rows directly, without copying them back to dense storage.
-    const bool padded_b = ctx->gdn_f16b_forced && ctx->gdn_f16b_padding != 0;
-    GGML_ASSERT(!padded_b || (wmma_map && src1_override && src1->type == GGML_TYPE_F16 && !quantize_y));
+    // A private input has a dense K dimension. The GEMMs index its padded rows
+    // directly, without copying them back to dense storage.
+    const bool padded_b = ctx->private_f16_b && src1->nb[1] != ne10 * sizeof(ggml_fp16_t);
+    GGML_ASSERT(!padded_b || (src1_override && src1->type == GGML_TYPE_F16 && y_kernel_type == GGML_TYPE_F16));
     const bool y_needs_reformat = !quantize_y && ((!padded_b && !ggml_vk_dim01_contiguous(src1)) || y_kernel_type != src1->type);
 
     ggml_type mmp_type_a = src0->type;
@@ -14213,9 +14286,10 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
     const ggml_tensor * w = deferred ? out->src[1] : graph->nodes[i + 4]->src[1];
     const ggml_tensor * cc = deferred ? nullptr : graph->nodes[i + 3];
     const bool l2 = ctx->fused_gdn_l2;
+    const bool stored = ggml_vk_has_f16_rows(ctx, x);
     const vk_ssm_in_conv_push_constants pc {
         uint32_t(mm->ne[0]), uint32_t(mm->ne[1]), uint32_t(x->ne[0]), uint32_t(w->ne[1]), ctx->ssm_in_conv_tail_from,
-        uint32_t(x->ne[0]) + ggml_vk_converted_row_padding(ctx, x)
+        uint32_t(x->ne[0]) + (stored ? ctx->hc_pre_f16_padding : ggml_vk_converted_row_padding(ctx, x))
     };
     // Mode 2 retains F16 tiles for repeated prefill. If the weight is
     // mutable or the cache is full, keep using the shared 48 MiB scratch
@@ -14234,7 +14308,7 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
     }
     const bool stage = eligible && !cached && pc.n >= 3072;
     const size_t weight_bytes = stage ? packed_bytes : 0;
-    const size_t bytes = size_t(pc.n) * pc.x_stride * sizeof(ggml_fp16_t);
+    const size_t bytes = stored ? 0 : size_t(pc.n) * pc.x_stride * sizeof(ggml_fp16_t);
     if (ctx->prealloc_size_y < bytes || ctx->prealloc_size_x < weight_bytes) {
         ctx->prealloc_size_y = std::max(ctx->prealloc_size_y, bytes);
         ctx->prealloc_size_x = std::max(ctx->prealloc_size_x, weight_bytes);
@@ -14252,9 +14326,14 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
         ggml_vk_dispatch_pipeline(ctx, subctx, pre, {weights, tiles}, pc, {pc.m * (pc.k / 64), 1, 1});
         weights = tiles;
         // The activation conversion below ends with a barrier over both buffers.
+        if (stored) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
     }
-    const vk_subbuffer half {ctx->prealloc_y, 0, bytes};
-    if (pc.x_stride != pc.k) {
+    const vk_subbuffer half = stored ? ggml_vk_read_f16_rows(ctx) : vk_subbuffer{ctx->prealloc_y, 0, bytes};
+    if (stored) {
+        ctx->hc_pre_f16_count.fetch_add(1, std::memory_order_relaxed);
+    } else if (pc.x_stride != pc.k) {
         ggml_vk_narrow_rows(ctx, subctx, x, half, pc.x_stride);
     } else {
         vk_pipeline & pack = ctx->device->pipeline_contig_cpy_f32_f16;
@@ -14407,16 +14486,18 @@ static vk_subbuffer ggml_vk_hc_low_half(ggml_backend_vk_context * ctx, vk_contex
 }
 
 static void ggml_vk_hc_up_slice(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & gemm, const vk_subbuffer & w,
-                                const vk_subbuffer & half, const vk_subbuffer & out, const vk_subbuffer & x, vk_hc_up_pc pc,
-                                const vk_hc_slice & slice) {
+                                const vk_subbuffer & half, const vk_subbuffer & out, const vk_subbuffer & x, const vk_subbuffer & out_f16,
+                                vk_hc_up_pc pc, const vk_hc_slice & slice) {
     const size_t half_row = size_t(hc_rank) * sizeof(ggml_fp16_t);
     const vk_subbuffer half_slice {half.buffer, half.offset + slice.start * half_row, slice.width * half_row};
     pc.n = slice.width;
     pc.x_offset += slice.start * pc.x_stride;
     pc.d_offset += slice.start * pc.d_stride;
+    pc.half_offset += slice.start * pc.half_stride;
     ggml_pipeline_request_descriptor_sets(ctx, gemm, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, gemm, {w, half_slice, out, x}, pc,
-                              {hc_width / 256, CEIL_DIV(slice.width, hc_tile_tokens), 1});
+    const vk::DescriptorBufferInfo bindings[] = {w, half_slice, out, x, out_f16};
+    ggml_vk_dispatch_pipeline_bindings(ctx, subctx, gemm, {gemm->parameter_count, bindings}, pc,
+                                       {hc_width / 256, CEIL_DIV(slice.width, hc_tile_tokens), 1});
 }
 
 static bool ggml_vk_hc_gemm(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i) {
@@ -14440,12 +14521,13 @@ static bool ggml_vk_hc_gemm(ggml_backend_vk_context * ctx, vk_context & subctx, 
             return false;
         }
         const uint32_t n = uint32_t(mm->ne[1]);
+        const uint32_t f16_stride = packed ? ggml_vk_reserve_hc_pre_f16(ctx, subctx, graph, hc.node) : 0;
         const auto half = ggml_vk_hc_low_half(ctx, subctx, b);
         const bool norm_q8 = packed && ggml_vk_hc_norm_q8_enabled();
         // Q8 tiles are addressed by absolute token: the slice start is added to x_offset in tokens.
         const vk_hc_up_pc pc {n, get_misalign_bytes(ctx, a),
                               packed ? 0u : get_misalign_bytes(ctx, hc.x) / 4u, norm_q8 ? 1u : uint32_t(hc.x->nb[2] / 4),
-                              get_misalign_bytes(ctx, hc.out) / 4u, uint32_t(hc.out->nb[1] / 4), hc.scale};
+                              get_misalign_bytes(ctx, hc.out) / 4u, uint32_t(hc.out->nb[1] / 4), hc.scale, 0, f16_stride};
         const auto x = norm_q8 ? vk_subbuffer{ctx->hc_producer_tiles, 0, ggml_vk_hc_tile_bytes(n)} :
                        packed  ? vk_subbuffer{ctx->hc_producer_tiles, ctx->hc_norm_offset, ggml_nbytes(hc.x) / 2} :
                                  ggml_vk_tensor_subbuffer(ctx, hc.x, true);
@@ -14453,8 +14535,9 @@ static bool ggml_vk_hc_gemm(ggml_backend_vk_context * ctx, vk_context & subctx, 
         ggml_vk_hc_pre_sync(ctx, subctx, x, out);
         auto & gemm = packed ? ctx->device->pipeline_hc_up_norm_f16 : ctx->device->pipeline_hc_up;
         const auto w = ggml_vk_tensor_subbuffer(ctx, a, true);
+        const auto out_f16 = f16_stride ? vk_subbuffer{ctx->hc_pre_f16_buf, 0, ctx->hc_pre_f16_bytes} : out; // bound, but not written without a stride
         for (const vk_hc_slice & slice : ggml_vk_hc_slices(n)) {
-            ggml_vk_hc_up_slice(ctx, subctx, gemm, w, half, out, x, pc, slice);
+            ggml_vk_hc_up_slice(ctx, subctx, gemm, w, half, out, x, out_f16, pc, slice);
         }
         ctx->prealloc_y_need_sync = true;
         ggml_vk_hc_pre_written(ctx, hc.node, x, out);
@@ -14530,7 +14613,8 @@ static int64_t ggml_vk_dense_row_block(const ggml_tensor * weight) {
 
 // One GEMM per block of weight rows. They share the converted B of src1 and split K as a GEMM of split_n columns would.
 static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src0,
-                                       const ggml_tensor * src1, const ggml_tensor * dst, int64_t block, int64_t split_n) {
+                                       const ggml_tensor * src1, const ggml_tensor * dst, int64_t block, int64_t split_n,
+                                       vk_buffer b = nullptr, uint64_t b_offset = 0) {
     for (int64_t m0 = 0; m0 < src0->ne[1]; m0 += block) {
         ggml_tensor src0_block = *src0;
         ggml_tensor dst_block  = *dst;
@@ -14538,9 +14622,20 @@ static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context
         src0_block.view_offs += m0 * src0->nb[1];
         dst_block.view_offs  += m0 * dst->nb[0];
         src0_block.ne[1] = dst_block.ne[0] = std::min(block, src0->ne[1] - m0);
-        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, false, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
+        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, false, nullptr, 0, nullptr, b, nullptr, 0, b_offset,
                               split_n);
     }
+}
+
+// The same columns as src1_chunk of a product whose src1 has f16 rows.
+static void ggml_vk_mul_mat_f16_columns(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst,
+                                        const ggml_tensor * dst_chunk, const ggml_tensor * src1_chunk, int64_t n0) {
+    const ggml_tensor b = ggml_vk_f16_columns(*src1_chunk, src1_chunk->ne[1], ctx->hc_pre_f16_padding);
+    ctx->private_f16_b = true;
+    ggml_vk_mul_mat_row_blocks(ctx, subctx, dst->src[0], &b, dst_chunk, ggml_vk_dense_row_block(dst->src[0]), dst->ne[1],
+                               ggml_vk_read_f16_rows(ctx).buffer, n0 * b.nb[1]);
+    ctx->private_f16_b = false;
+    ctx->hc_pre_f16_count.fetch_add(n0 == 0, std::memory_order_relaxed);
 }
 
 // The n0..n0+width columns of a product with src1_chunk, those columns of its src1.
@@ -14550,6 +14645,10 @@ static void ggml_vk_mul_mat_columns(ggml_backend_vk_context * ctx, vk_context & 
     dst_chunk.view_src = dst->view_src ? dst->view_src : dst;
     dst_chunk.view_offs += n0 * dst->nb[1];
     dst_chunk.ne[1] = src1_chunk->ne[1];
+    if (dst->ne[0] > 1 && ggml_vk_has_f16_rows(ctx, dst->src[1]) && ggml_vk_converts_b_to_f16(ctx, dst->src[0], src1_chunk, &dst_chunk)) {
+        ggml_vk_mul_mat_f16_columns(ctx, subctx, dst, &dst_chunk, src1_chunk, n0);
+        return;
+    }
     if (dst->ne[0] > 1) {
         ggml_vk_mul_mat_row_blocks(ctx, subctx, dst->src[0], src1_chunk, &dst_chunk, ggml_vk_dense_row_block(dst->src[0]), dst->ne[1]);
         return;
@@ -14571,7 +14670,7 @@ static bool ggml_vk_shared_b_enabled() {
     return on;
 }
 
-// A one-row F32 product, which reads its activations as they are: they are still in the cache after their conversion.
+// A one-row F32 product, which reads its activations as they are
 static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
     return dst->ne[0] == 1 && dst->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(dst) && ggml_is_contiguous(dst) &&
            ggml_is_vector(dst->src[0]) && get_misalign_bytes(ctx, dst->src[0]) == 0 && get_misalign_bytes(ctx, dst->src[1]) == 0 &&
@@ -14655,24 +14754,19 @@ static void ggml_vk_mul_mat_gdn_f16b(ggml_backend_vk_context * ctx, vk_context &
         GGML_LOG_INFO("ggml_vulkan: GDN gated norm stores the f16 B of its output GEMM (%s m=%lld n=%lld k=%lld)\n",
                       ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
     }
-    ctx->gdn_f16b_forced = true;
+    ctx->private_f16_b = true;
     for (int64_t n0 = 0, width = 0; n0 < src1->ne[1]; n0 += width) {
         width = ggml_vk_dense_n_chunk_width(src1->ne[1] - n0, chunk);
-        ggml_tensor src1_chunk = *src1;
-        ggml_tensor dst_chunk  = *dst;
+        const ggml_tensor src1_chunk = ggml_vk_f16_columns(*src1, width, ctx->gdn_f16b_padding);
+        ggml_tensor dst_chunk = *dst;
         dst_chunk.view_src = dst->view_src ? dst->view_src : dst;
         dst_chunk.view_offs += n0 * dst->nb[1];
-        src1_chunk.type  = GGML_TYPE_F16;
-        src1_chunk.ne[1] = dst_chunk.ne[1] = width;
-        src1_chunk.nb[0] = sizeof(ggml_fp16_t);
-        src1_chunk.nb[1] = (src1->ne[0] + ctx->gdn_f16b_padding) * sizeof(ggml_fp16_t);
-        src1_chunk.nb[2] = src1_chunk.nb[1] * width;
-        src1_chunk.nb[3] = src1_chunk.nb[2] * src1->ne[2];
+        dst_chunk.ne[1] = width;
         ctx->prealloc_y_last_tensor_used = nullptr;
         ggml_vk_mul_mat_q_f16(ctx, subctx, src0, &src1_chunk, &dst_chunk, false, nullptr, 0, nullptr, ctx->gdn_f16b_buf, nullptr, 0,
                               n0 * src1_chunk.nb[1], src1->ne[1]);
     }
-    ctx->gdn_f16b_forced = false;
+    ctx->private_f16_b = false;
     ctx->prealloc_y_last_tensor_used = nullptr;
     ctx->gdn_f16b_need_sync = true;
     ctx->gdn_out_f16b_count.fetch_add(1, std::memory_order_relaxed);
@@ -15755,8 +15849,9 @@ static void ggml_vk_mmid_routed_pair(ggml_backend_vk_context * ctx, vk_context &
     const uint32_t row_ids_offset = 1 + 2 * tiles;
     const size_t map_size = ggml_vk_count_routed_map_size(ctx, ids, experts,
                                 (row_ids_offset + size_t(tiles) * MMID_ROUTED_BN) * sizeof(uint32_t));
-    const uint32_t b_row = k + ggml_vk_converted_row_padding(ctx, b);
-    const size_t x_size = b->type == GGML_TYPE_F32 ? size_t(ggml_nrows(b)) * b_row * sizeof(ggml_fp16_t) : 0;
+    const bool stored = ggml_vk_has_f16_rows(ctx, b);
+    const uint32_t b_row = k + (stored ? ctx->hc_pre_f16_padding : ggml_vk_converted_row_padding(ctx, b));
+    const size_t x_size = b->type == GGML_TYPE_F32 && !stored ? size_t(ggml_nrows(b)) * b_row * sizeof(ggml_fp16_t) : 0;
     const size_t y_size = half ? ggml_nelements(glu) * sizeof(ggml_fp16_t) : 0;
     if (ctx->prealloc_size_x < x_size || ctx->prealloc_size_y < y_size || ctx->prealloc_size_split_k < map_size) {
         ctx->prealloc_size_x = std::max(ctx->prealloc_size_x, x_size);
@@ -15782,7 +15877,11 @@ static void ggml_vk_mmid_routed_pair(ggml_backend_vk_context * ctx, vk_context &
     ggml_vk_perf_mark_subop(ctx, subctx, "MMID_PAIR_COUNT (sub-op)");
 
     vk_subbuffer activation = ggml_vk_tensor_subbuffer(ctx, b);
-    if (b_row != k) {
+    if (stored) {
+        ggml_vk_sync_buffers(ctx, subctx);
+        activation = ggml_vk_read_f16_rows(ctx);
+        ctx->hc_pre_f16_count.fetch_add(1, std::memory_order_relaxed);
+    } else if (b_row != k) {
         activation = vk_subbuffer{ctx->prealloc_x, 0, x_size};
         ggml_vk_narrow_rows(ctx, subctx, b, activation, b_row);
     } else if (x_size) {
@@ -23669,6 +23768,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     ggml_vk_ensure_device_buffer(ctx, ctx->key_list, ctx->key_list_bytes);
     ggml_vk_ensure_device_buffer(ctx, ctx->hc_residual_buffer, ctx->hc_residual_bytes);
     ggml_vk_ensure_device_buffer(ctx, ctx->gdn_f16b_buf, ctx->gdn_f16b_bytes);
+    ggml_vk_ensure_device_buffer(ctx, ctx->hc_pre_f16_buf, ctx->hc_pre_f16_bytes);
     ggml_vk_preallocate_convrot_buffers(ctx);
 }
 
@@ -24680,6 +24780,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->key_list);
     ggml_vk_destroy_buffer(ctx->hc_residual_buffer);
     ggml_vk_destroy_buffer(ctx->gdn_f16b_buf);
+    ggml_vk_destroy_buffer(ctx->hc_pre_f16_buf);
     ggml_vk_destroy_buffer(ctx->prealloc_convrot_w);
     ggml_vk_destroy_buffer(ctx->prealloc_convrot_a);
     ggml_vk_destroy_buffer(ctx->prealloc_convrot_low_a);
@@ -30193,6 +30294,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->routed_map_down = nullptr;
     ctx->hc_producer_consumer = nullptr;
     ctx->gdn_f16b_consumer = nullptr;
+    ctx->hc_pre_f16 = nullptr;
     ctx->hc_norm = {};
 
     if (ctx->prealloc_size_add_rms_partials) {
@@ -35420,6 +35522,12 @@ static uint64_t ggml_backend_vk_key_bits_mask_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->key_bits_mask_count.load(std::memory_order_relaxed);
 }
 
+// GEMMs that read the f16 rows of a DSV4_HC_PRE; a group of GEMMs counts each of its products once
+static uint64_t ggml_backend_vk_hc_pre_f16_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->hc_pre_f16_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_row_padding_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto * ctx = (const ggml_backend_vk_context *) backend->context;
@@ -36192,6 +36300,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_key_bits_mask_count") == 0) {
         return (void *) ggml_backend_vk_key_bits_mask_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_hc_pre_f16_count") == 0) {
+        return (void *) ggml_backend_vk_hc_pre_f16_count;
     }
     if (strcmp(name, "ggml_backend_vk_row_padding_supported") == 0) {
         return (void *) ggml_backend_vk_row_padding_supported;

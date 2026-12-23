@@ -2038,7 +2038,13 @@ struct ggml_backend_vk_context {
     uint32_t gdn_f16b_padding = 0; // extra half elements between rows of the private B matrix
     const ggml_tensor * gdn_f16b_consumer = nullptr;
     bool gdn_f16b_need_sync = false;
-    bool gdn_f16b_forced = false;
+    // The f16 rows a DSV4_HC_PRE kernel stored beside its F32 output, for the GEMMs that would each convert that output.
+    vk_buffer hc_pre_f16_buf;
+    size_t hc_pre_f16_bytes = 0;
+    const ggml_tensor * hc_pre_f16 = nullptr; // the output the rows were stored for
+    uint32_t hc_pre_f16_padding = 0;          // extra half elements between them
+    bool hc_pre_f16_need_sync = false;
+    bool private_f16_b = false; // the src1 of the GEMM being recorded stands for an F32 tensor, its rows are nb[1] apart
     struct hc_norm_plan {
         const ggml_tensor * up = nullptr;
         int pre = -1;
@@ -2291,6 +2297,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> float_wmma_count {};  // BF16 and F32 weight GEMMs on the tile of the dense Q8_0 GEMMs
     std::atomic<uint64_t> shared_b_count {};  // GEMMs that ran on the converted chunks of the GEMM before them
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
+    std::atomic<uint64_t> hc_pre_f16_count {};  // GEMMs and GEMM groups that read the f16 rows of a DSV4_HC_PRE
     std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<uint64_t> mmvq_wmma_wide_f16_count {};  // mat-vecs of 9 to 48 columns that ran on the f16 WMMA pipelines

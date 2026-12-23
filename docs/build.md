@@ -794,6 +794,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_HC_GEMM` | 0: disable the hyper-connection GEMM path; default on |
 | `GGML_VK_HC_NORM_F16` | 0: do not use the f16 hyper-connection norm pipeline; default on |
 | `GGML_VK_HC_NORM_Q8` | 0: HC_PRE keeps a private F16 copy of the normalized input instead of reading the Q8 tiles; default on |
+| `GGML_VK_HC_PRE_F16` | 0: every matrix product that reads a wide HC_PRE output converts it to f16 itself; default: on Strix Halo HC_PRE stores its output as f16 rows too (34 MB for 8192 tokens), unless `GGML_VK_ROW_PADDING` is 0; same bits in the output |
 | `GGML_VK_HC_PRODUCER_Q8` | 0: disable the hyper-connection producer Q8 route, which also needs HC_GEMM; default on |
 | `GGML_VK_HC_Q8_FOLD` | 0: disable the Q8 fold of the hyper-connection route; default on |
 | `GGML_VK_HC_SHARED_GATE` | 0: disable the shared-gate hyper-connection MoE fusion; default on |
