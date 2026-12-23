@@ -42,6 +42,7 @@ static constexpr float    RMS_EPS      = 0.05f;
 static constexpr int64_t  MASK_ID      = N_VOCAB - 1;
 static constexpr float    WEIGHT_AMP   = 0.5f;
 static constexpr double   REL_TOL      = 1e-4;
+static constexpr double   REL_TOL_F16  = 4.0 / 2048; // GPU kernels multiply in F16: a few of its rounding steps
 static constexpr size_t   DATA_BYTES   = 1024 * 1024;
 static constexpr int32_t  ANCHORS[]    = { 5, 17 };
 static constexpr int32_t  MAX_BLOCKS   = 2;
@@ -528,8 +529,12 @@ static double refined_score(const host_draft & d, const host_row_state & s, int6
     return dot(row_of(d.head, cand, N_EMBD), output_norm(d, refined));
 }
 
+// the layers offloaded by load_model: 0, except in check_gpu_q8_0_head
+static int32_t g_n_gpu_layers = 0;
+
 static bool close(double value, double expected) {
-    return std::fabs(value - expected) <= REL_TOL * std::max(1.0, std::fabs(expected));
+    const double tol = g_n_gpu_layers > 0 ? REL_TOL_F16 : REL_TOL;
+    return std::fabs(value - expected) <= tol * std::max(1.0, std::fabs(expected));
 }
 
 static std::vector<int64_t> row_candidates(const float * row) {
@@ -628,9 +633,6 @@ static llama_context_params block_context_params(int32_t n_ubatch, llama_context
     cparams.ctx_other = ctx_other;
     return cparams;
 }
-
-// the layers offloaded by load_model: 0, except in check_gpu_q8_0_head
-static int32_t g_n_gpu_layers = 0;
 
 static llama_model * load_model(const char * path, bool use_extra_bufts) {
     llama_model_params mparams = llama_model_default_params();
