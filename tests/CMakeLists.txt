@@ -338,6 +338,7 @@ llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draf
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-cohere-cross-attention-reuse ARGS --cohere-cross-attention-reuse)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+llama_test(test-llama-archs NAME test-graph-cache-kv-pad ARGS --graph-cache-kv-pad)
 # -ngl 0 and a partial -ngl do not count as RADV gfx1151; the device cases run only on a Radeon 8060S
 llama_test(test-llama-archs NAME test-radv-gfx1151-offload ARGS --radv-gfx1151-offload)
 if (LLAMA_BUILD_TOOLS AND GGML_CPU AND NOT CMAKE_CROSSCOMPILING)

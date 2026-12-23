@@ -59,6 +59,18 @@ static bool llama_has_graph_cache_layer(const llama_model & model) {
     return false;
 }
 
+uint32_t llama_graph_cache_tokens(const llama_model & model) {
+    const char * LLAMA_GRAPH_CACHE_TOKENS = getenv("LLAMA_GRAPH_CACHE_TOKENS");
+    if (LLAMA_GRAPH_CACHE_TOKENS) {
+        return (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE_TOKENS));
+    }
+    // on by default on desktops with layers on a backend where it was measured: drafts change the verify size from step
+    // to step, and each change rebuilt the graph
+    // not on mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's node budget, which
+    // there can exhaust the memory of the process
+    return !llama_mobile_target() && llama_has_graph_cache_layer(model) ? LLAMA_GRAPH_CACHE_TOKENS_DEFAULT : 0;
+}
+
 //
 // llama_context
 //
@@ -508,19 +520,9 @@ llama_context::llama_context(
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
 
-        const char * LLAMA_GRAPH_CACHE_TOKENS = getenv("LLAMA_GRAPH_CACHE_TOKENS");
-        const char * LLAMA_GRAPH_CACHE_N      = getenv("LLAMA_GRAPH_CACHE_N");
-        if (LLAMA_GRAPH_CACHE_TOKENS) {
-            graph_cache_tokens = (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE_TOKENS));
-        } else {
-            // on by default on desktops with layers on a backend where it was measured: drafts change the verify size from step
-            // to step, and each change rebuilt the graph
-            // not on mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's node budget, which
-            // there can exhaust the memory of the process
-            if (!llama_mobile_target() && llama_has_graph_cache_layer(model)) {
-                graph_cache_tokens = graph_cache_tokens_default;
-            }
-        }
+        graph_cache_tokens = llama_graph_cache_tokens(model);
+
+        const char * LLAMA_GRAPH_CACHE_N = getenv("LLAMA_GRAPH_CACHE_N");
         if (LLAMA_GRAPH_CACHE_N) {
             graph_cache_n = (uint32_t) std::max(1, atoi(LLAMA_GRAPH_CACHE_N));
         }

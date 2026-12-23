@@ -59,6 +59,13 @@ struct llama_compute_state {
     uint64_t generation = 0;
 };
 
+// verify batches: tree or chain drafts of up to 8 slots at the sizes n-auto picks there
+static constexpr uint32_t LLAMA_GRAPH_CACHE_TOKENS_DEFAULT = 64;
+
+// the largest ubatch, in tokens, that runs from the graph cache of a context (0: no graph cache)
+// env: LLAMA_GRAPH_CACHE_TOKENS
+uint32_t llama_graph_cache_tokens(const llama_model & model);
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -667,11 +674,8 @@ private:
         }
     };
 
-    // defaults: ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
-    // sizes n-auto picks there), 16 shapes (the decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near
-    // a round's end)
-    static constexpr uint32_t graph_cache_tokens_default = 64;
-    static constexpr uint32_t graph_cache_n_default      = 16;
+    // 16 shapes: the decode shapes at 8 requests (5 tree sizes, ragged or not, fewer slots near a round's end)
+    static constexpr uint32_t graph_cache_n_default = 16;
 
     struct graph_cache_entry {
         graph_cache_key        key;

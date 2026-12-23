@@ -5011,6 +5011,67 @@ static int test_fit_borrowing_draft() {
     return ok ? 0 : 1;
 }
 
+static constexpr uint32_t KV_PAD_N_STEPS  = 600; // crosses two multiples of 256 and none of 1024
+static constexpr uint32_t KV_PAD_N_BATCH  = 128; // larger than a cached ubatch
+static constexpr size_t   KV_PAD_SEED     = 1234;
+static constexpr double   KV_PAD_MAX_NMSE = 1e-6;
+
+struct kv_pad_result {
+    int32_t            n_reused;
+    std::vector<float> logits;
+};
+
+// decodes the tokens in ubatches of n_batch tokens with a graph cache of up to cache_tokens tokens
+static kv_pad_result kv_pad_decode(llama_model * model, const std::vector<llama_token> & tokens, uint32_t n_batch, const char * cache_tokens) {
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", cache_tokens);
+    auto params = llama_context_default_params();
+    params.n_ctx     = 2048;
+    params.n_batch   = params.n_ubatch = KV_PAD_N_BATCH;
+    params.n_threads = params.n_threads_batch = 2;
+    params.no_perf   = false;
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", nullptr);
+    GGML_ASSERT(ctx);
+
+    for (size_t pos = 0; pos < tokens.size(); pos += n_batch) {
+        common_batch batch(ctx.get());
+        for (size_t i = pos; i < pos + n_batch; ++i) {
+            batch.add(tokens[i], (llama_pos) i, 0, i + 1 == pos + n_batch);
+        }
+        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    }
+
+    const float * logits = llama_get_logits_ith(ctx.get(), -1);
+    GGML_ASSERT(logits != nullptr);
+    return { llama_perf_context(ctx.get()).n_reused,
+             std::vector<float>(logits, logits + llama_vocab_n_tokens(llama_model_get_vocab(model))) };
+}
+
+// a growing context rebuilds the graph of a small ubatch once per 1024 cells with the graph cache, else once per 256
+static int test_graph_cache_kv_pad() {
+    init_normal_pool(KV_PAD_SEED, 0.1f);
+    auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto model    = get_model(metadata.get(), nullptr, KV_PAD_SEED, 0.1f, { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) });
+
+    const auto tokens = get_tokens(5*KV_PAD_N_BATCH, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), KV_PAD_SEED);
+    const std::vector<llama_token> steps(tokens.begin(), tokens.begin() + KV_PAD_N_STEPS);
+
+    const auto cached   = kv_pad_decode(model.get(), steps, 1, "64");
+    const auto uncached = kv_pad_decode(model.get(), steps, 1, "0");
+    const auto prompt   = kv_pad_decode(model.get(), tokens, KV_PAD_N_BATCH, "64");
+
+    // the first ubatch builds the graph; the prompt has 256, 256, 512, 512 and 768 cells
+    const bool   reused = cached.n_reused == (int32_t) KV_PAD_N_STEPS - 1 && uncached.n_reused == (int32_t) KV_PAD_N_STEPS - 3 && prompt.n_reused == 2;
+    const double err    = nmse(uncached.logits, cached.logits);
+    if (!reused || !(err <= KV_PAD_MAX_NMSE)) {
+        fprintf(stderr, "%s: graphs reused: %d cached, %d uncached, %d prompt; nmse %g\n", __func__,
+                cached.n_reused, uncached.n_reused, prompt.n_reused, err);
+        return 1;
+    }
+    printf("graph cache KV padding test passed\n");
+    return 0;
+}
+
 static constexpr uint32_t NO_OUTPUT_N_UBATCH      = 256; // n_kv is padded to 256, so every ubatch grows the KQ mask
 static constexpr uint32_t NO_OUTPUT_N_UBATCHES    = 3;
 static constexpr uint32_t NO_OUTPUT_N_EXPERT_USED = 2;   // the CUDA MoE weighted-reduction fusion needs at least 2
@@ -6275,6 +6336,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--fit-mapped-ranges") == 0) {
         return test_fit_mapped_ranges();
+    }
+    if (argc == 2 && strcmp(argv[1], "--graph-cache-kv-pad") == 0) {
+        return test_graph_cache_kv_pad();
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
