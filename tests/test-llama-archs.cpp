@@ -227,6 +227,9 @@ static void usage(char ** argv) {
     LOG("  --mtp-shared[-cpu]       Run only the shared native-MTP buffer test (must be the sole argument)\n");
     LOG("  --hadamard-contracts     Run only the Hadamard GGUF contract test (must be the sole argument)\n");
     LOG("  --glm5-kpool-sequences   Run only the GLM5 k-pool sequence edit and shared-token test\n");
+#ifdef LLAMA_TEST_INTERNALS
+    LOG("  --kpool-reserve-bound    Run only the test that k-pool graphs fit the reserve (decode pads, shared prefixes)\n");
+#endif
     LOG("  --glm5-invalid-metadata  Run only the GLM5 invalid-metadata rejection test\n");
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
@@ -3825,6 +3828,153 @@ static int test_hadamard_contracts() {
     return 0;
 }
 
+#ifdef LLAMA_TEST_INTERNALS
+// The reserve sizes the k-pool indexer for get_kpool_n_graph_max pools, and every later graph must fit in it: under
+// GGML_SCHED_NO_REALLOC a larger one aborts, otherwise the compute buffers grow while serving. Two cases outgrew it:
+// - the pad of the decode-size ubatches (kpool_pad), which stepped to 256 pools past the reserve
+// - sequences that share a prefix, whose pools the list held once per sequence
+// Each graph's pool count is the indexer score row; a shared sequence must also decode like the same tokens alone.
+static int test_kpool_reserve_bound() {
+    init_normal_pool(1234, 0.1f);
+    struct observed {
+        int64_t n_pool_max = 0;
+        int64_t n_graphs   = 0;
+    } obs;
+    auto observe = [](ggml_tensor * tensor, bool ask, void * data) {
+        if (std::strcmp(tensor->name, "indexer_score-0") != 0) {
+            return false;
+        }
+        if (!ask) {
+            auto * o = static_cast<observed *>(data);
+            o->n_pool_max = std::max(o->n_pool_max, tensor->ne[0]);
+            o->n_graphs++;
+        }
+        return true;
+    };
+    auto metadata = get_gguf_ctx(LLM_ARCH_GLM5_NEXT, true);
+    gguf_set_val_u32(metadata.get(), "glm5-next.attention.indexer.top_k", 12);
+    auto loaded = get_model_and_ctx(metadata.get(), nullptr, 1234, 0.1f, {}, LLAMA_SPLIT_MODE_LAYER,
+            false, nullptr, 0, 1, true, observe, &obs);
+    llama_model * model = loaded.first.get();
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    constexpr uint32_t n_seq = 4;
+    constexpr uint32_t n_ctx = 256;
+    auto new_ctx = [&](uint32_t n_seq_max) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = n_ctx;
+        cp.n_threads = cp.n_threads_batch = 4;
+        cp.n_seq_max = n_seq_max;
+        cp.kv_unified = true;
+        cp.n_batch = cp.n_ubatch = 64;
+        cp.cb_eval = observe;
+        cp.cb_eval_user_data = &obs;
+        llama_context_ptr ctx(llama_init_from_model(model, cp));
+        GGML_ASSERT(ctx);
+        return ctx;
+    };
+    auto decode = [&](llama_context * ctx, const std::vector<std::pair<llama_pos, std::vector<llama_seq_id>>> & entries,
+            llama_token tok0) {
+        common_batch batch(ctx);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            batch.add(tok0 + (llama_token) ((entries[i].first*7 + entries[i].second[0]*13) % 97), entries[i].first,
+                    entries[i].second, true);
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    };
+    auto logits_of = [&](llama_context * ctx, int32_t i) {
+        const float * logits = llama_get_logits_ith(ctx, i);
+        return std::vector<float>(logits, logits + n_vocab);
+    };
+    // the reserve's pool count, as llama_memory_hybrid_idx_context reserves it
+    auto reserved = [](llama_context * ctx) {
+        const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+        GGML_ASSERT(mem != nullptr && mem->get_kpool() > 0);
+        return (int64_t) std::max<uint32_t>(64u, GGML_PAD(mem->get_kpool_n_graph_max() + 1, 64u));
+    };
+
+    bool ok = true;
+    auto check_fit = [&](llama_context * ctx, const char * what) {
+        const int64_t res = reserved(ctx);
+        if (obs.n_graphs == 0 || obs.n_pool_max > res) {
+            printf("FAIL: k-pool reserve bound, %s: %" PRId64 " graphs, up to %" PRId64 " pools, %" PRId64 " reserved\n",
+                    what, obs.n_graphs, obs.n_pool_max, res);
+            ok = false;
+        }
+        obs = {};
+    };
+
+    // decode pads: four sequences of their own, then one token each per step at an almost full cache
+    {
+        auto ctx = new_ctx(n_seq);
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            std::vector<std::pair<llama_pos, std::vector<llama_seq_id>>> prompt;
+            for (llama_pos p = 0; p < 56; ++p) {
+                prompt.push_back({ p, { s } });
+            }
+            decode(ctx.get(), prompt, 10);
+        }
+        for (llama_pos p = 56; p < 62; ++p) {
+            std::vector<std::pair<llama_pos, std::vector<llama_seq_id>>> step;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                step.push_back({ p, { s } });
+            }
+            decode(ctx.get(), step, 10);
+        }
+        check_fit(ctx.get(), "decode pads");
+    }
+
+    // shared prefix: 192 cells of all four sequences, then each its own tokens, four times the cells in pools per sequence
+    {
+        constexpr llama_pos n_prefix = 192;
+        constexpr llama_pos n_end    = 204;
+        const std::vector<llama_seq_id> all = { 0, 1, 2, 3 };
+
+        auto ctx = new_ctx(n_seq);
+        for (llama_pos p0 = 0; p0 < n_prefix; p0 += 64) {
+            std::vector<std::pair<llama_pos, std::vector<llama_seq_id>>> prompt;
+            for (llama_pos p = p0; p < p0 + 64; ++p) {
+                prompt.push_back({ p, all });
+            }
+            decode(ctx.get(), prompt, 10);
+        }
+        for (llama_pos p = n_prefix; p < n_end; ++p) {
+            std::vector<std::pair<llama_pos, std::vector<llama_seq_id>>> step;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                step.push_back({ p, { s } });
+            }
+            decode(ctx.get(), step, 10);
+        }
+        const auto shared = logits_of(ctx.get(), 2);
+        check_fit(ctx.get(), "shared prefix");
+
+        // sequence 2 alone: the same tokens at the same positions
+        auto ref = new_ctx(1);
+        for (llama_pos p0 = 0; p0 < n_prefix; p0 += 64) {
+            std::vector<std::pair<llama_pos, std::vector<llama_seq_id>>> prompt;
+            for (llama_pos p = p0; p < p0 + 64; ++p) {
+                prompt.push_back({ p, { 0 } });
+            }
+            decode(ref.get(), prompt, 10);
+        }
+        for (llama_pos p = n_prefix; p < n_end; ++p) {
+            // the token of sequence 2 at p, see decode
+            common_batch batch(ref.get());
+            batch.add(10 + (llama_token) ((p*7 + 2*13) % 97), p, (llama_seq_id) 0, true);
+            GGML_ASSERT(llama_process(ref.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        }
+        const double error = nmse(logits_of(ref.get(), -1), shared);
+        if (!(error < 1e-6)) {
+            printf("FAIL: k-pool reserve bound, shared prefix: sequence 2 logits differ from the sequence alone, nmse %.3e\n", error);
+            ok = false;
+        }
+    }
+
+    printf("k-pool reserve bound: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif // LLAMA_TEST_INTERNALS
+
 static int test_glm5_kpool_sequences() {
     init_normal_pool(1234, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
     // Last row of the layer-0 selection mask (finite = the cell is visible) and indexer score.
@@ -6540,6 +6690,11 @@ int main(int argc, char ** argv) {
     if (argc == 2 && strcmp(argv[1], "--glm5-kpool-sequences") == 0) {
         return test_glm5_kpool_sequences();
     }
+#ifdef LLAMA_TEST_INTERNALS
+    if (argc == 2 && strcmp(argv[1], "--kpool-reserve-bound") == 0) {
+        return test_kpool_reserve_bound();
+    }
+#endif
     if (argc == 2 && strcmp(argv[1], "--glm5-invalid-metadata") == 0) {
         return test_glm5_invalid_metadata();
     }
