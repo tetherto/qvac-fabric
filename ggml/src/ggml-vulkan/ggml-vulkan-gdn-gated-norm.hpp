@@ -123,10 +123,15 @@ static bool ggml_vk_gdn_out_f16b_route_ok(ggml_backend_vk_context * ctx, const g
     return true;
 }
 
-// Measured on RADV RDNA3: below this width the f16 B route loses to the f32 B route at 993 columns and ties at 2049; from 3071
-// every measured width gains. 3072 is a multiple of the 512-column chunk.
+// Measured on RADV RDNA3 without a gap between the rows: below this width the f16 B route loses to the f32 B route at 993
+// columns and ties at 2049; from 3071 every measured width gains. 3072 is a multiple of the 512-column chunk.
 static constexpr int64_t gdn_out_f16b_min_cols = 3072;
 static_assert(gdn_token_ahead_min_tokens <= gdn_out_f16b_min_cols, "the f16 output variant always runs above the token-ahead threshold");
+
+// Rows with a gap gain at every width that runs in chunks.
+static int64_t ggml_vk_gdn_out_f16b_min_cols(const ggml_backend_vk_context * ctx, const ggml_tensor * b) {
+    return ggml_vk_f16_row_padding(ctx->device, b->ne[0], b->ne[1]) ? f16_row_padding_min_rows : gdn_out_f16b_min_cols;
+}
 
 // The node of the GEMM that reads the gated norm output at out_idx through one reshape, when that GEMM can read the output as
 // f16 from the side buffer instead; -1 otherwise.
@@ -146,7 +151,7 @@ static int ggml_vk_gdn_out_f16b_consumer(ggml_backend_vk_context * ctx, const gg
     }
     const ggml_tensor * mm = g->nodes[mm_idx];
     const int64_t chunk = ggml_vk_dense_n_chunk_cols_for(ctx, g, mm_idx, true);
-    if (chunk == 0 || mm->src[1]->ne[1] < gdn_out_f16b_min_cols || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->ne[0] != mm->src[0]->ne[0] ||
+    if (chunk == 0 || mm->src[1]->ne[1] < ggml_vk_gdn_out_f16b_min_cols(ctx, mm->src[1]) || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->ne[0] != mm->src[0]->ne[0] ||
         ggml_vk_hc_gemm_shape(mm) || ctx->fused_glu_q8_1 == mm->src[1] ||
         ggml_vk_can_fuse(ctx, g, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD }) ||
         ggml_vk_can_fuse(ctx, g, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {

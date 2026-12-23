@@ -11664,12 +11664,12 @@ struct test_gdn_gated_norm_cpu : test_gdn_gated_norm {
     std::string vars() override { return test_gdn_gated_norm::vars() + ",cpu_reference=1"; }
 };
 
-// GDN gated norm -> reshape -> Q8_0 MUL_MAT, the GDN output projection. On RADV RDNA3 with at least 3072 columns, the
-// gated norm stores its rows as the GEMM's f16 B and the f32 tensor is never written. The replay reads the same GEMM with the
+// GDN gated norm -> reshape -> Q8_0 MUL_MAT, the GDN output projection. On RADV RDNA3 with at least 3072 columns, or with
+// more than one 512-column chunk where the rows get a gap, the gated norm stores its rows as the GEMM's f16 B and the f32 tensor is never written. The replay reads the same GEMM with the
 // switch toggled, so the f16 B route is held to the bytes of the f32 B route. reader / output_flag give the norm output a second
 // reader / a requested output, which must decline the route.
 struct test_gdn_out_f16b : test_vk_glue_fusion {
-    static constexpr int64_t dim = 128, k_heads = 16, heads = 2 * k_heads, rows = 2048, min_cols = 3072;
+    static constexpr int64_t dim = 128, k_heads = 16, heads = 2 * k_heads, rows = 2048, min_cols = 3072, min_cols_with_gap = 513;
     const int64_t n_tokens;
     const bool reader, output_flag, split;
     ggml_tensor * qkv, * projection, * g, * beta, * gamma, * cache, * weight, * output, * mm;
@@ -11679,7 +11679,7 @@ struct test_gdn_out_f16b : test_vk_glue_fusion {
 
     test_gdn_out_f16b(int64_t n_tokens, bool reader = false, bool output_flag = false, bool split = false) :
         test_vk_glue_fusion("GGML_VK_GDN_OUT_F16B", "ggml_backend_vk_gdn_out_f16b_count",
-                            n_tokens >= min_cols && !reader && !output_flag),
+                            0),
         n_tokens(n_tokens), reader(reader), output_flag(output_flag), split(split) {}
 
     std::string op_desc(ggml_tensor *) override { return "GDN_OUT_F16B"; }
@@ -11756,7 +11756,9 @@ struct test_gdn_out_f16b : test_vk_glue_fusion {
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         auto f16b = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_gdn_out_f16b_supported");
         auto norm = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_gdn_gated_norm_supported");
+        auto gap  = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_row_padding_supported");
         supported = f16b && norm && f16b(backend) && norm(backend);
+        hits = n_tokens >= (gap && gap(backend) ? min_cols_with_gap : min_cols) && !reader && !output_flag;
         counter.sample(backend);
         ref.sample(backend);
         return counter.before;
