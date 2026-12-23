@@ -24509,6 +24509,59 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// Grouped-query attention cases that Vulkan runs from flash_attn_cm1_direct.comp (GGML_VK_FA_DIRECT). A replay from
+// flash_attn_cm1.comp over the same inputs must give the same output bytes.
+template <typename Base>
+struct test_fa_direct : public Base {
+    using Base::Base;
+    using switch_fn = bool (*)(ggml_backend_t, bool);
+
+    ggml_tensor * out_node = nullptr;
+    bool has_counter = false;
+    bool supported = false;
+
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT_DIRECT"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_direct_supported");
+        return support == nullptr || !support(backend);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        out_node = Base::build_graph(ctx);
+        return out_node;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_fa_direct_count", "ggml_backend_vk_fa_direct_supported", has_counter, supported);
+    }
+
+    bool expect_fusion() override { return has_counter && supported; }
+
+    std::vector<uint8_t> output_bytes() const {
+        std::vector<uint8_t> bytes(ggml_nbytes(out_node));
+        ggml_backend_tensor_get(out_node, bytes.data(), 0, bytes.size());
+        return bytes;
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        const std::vector<uint8_t> direct = output_bytes();
+        ggml_backend_tensor_memset(out_node, 0xff, 0, direct.size());
+        const auto set_direct = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_direct");
+        const uint64_t before = fusion_count(backend);
+        const bool enabled = set_direct(backend, false);
+        const bool replay_ok = ggml_backend_graph_compute(backend, this->gf) == GGML_STATUS_SUCCESS;
+        set_direct(backend, enabled);
+        if (!replay_ok) {
+            return "replay failed";
+        }
+        if (fusion_count(backend) != before) {
+            return "the replay took the direct kernel too";
+        }
+        return output_bytes() == direct ? "" : "flash_attn_cm1 and flash_attn_cm1_direct differ in output bytes";
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += table[indices[key, query], head, query]
 struct test_flash_attn_ext_indexed_bias : public test_case {
     const int64_t hs;
@@ -33701,6 +33754,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+
+    // Qwen4-35B-A3B decode: heads of 256, a GQA of 8 over 2 KV heads, 1 to 8 tokens; whole caches, short gathered lists, several streams
+    using fa_direct      = test_fa_direct<test_flash_attn_ext>;
+    using fa_direct_rows = test_fa_direct<test_flash_attn_ext_kv_rows>;
+    const auto add_fa_direct = [&](int64_t kv, int64_t nb, int64_t n_kv_max, std::array<int64_t, 2> nr23 = {8, 1}, bool mask = true) {
+        test_cases.emplace_back(new fa_direct(256, 256, 2, nr23, kv, nb, mask, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                                              std::array<int32_t, 4>{0, 1, 2, 3}, true, false, n_kv_max));
+    };
+    for (int64_t nb : {1, 4, 8}) {
+        for (int64_t kv : {64, 1024, 2048}) {
+            add_fa_direct(kv, nb, 0);
+        }
+        for (int64_t kv : {8192, 32768}) {
+            add_fa_direct(kv, nb, 2304);
+        }
+        test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 4));
+        test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 2, GGML_TYPE_F16, 0, 0.0f, false, GGML_TYPE_COUNT, 0, false, 96));
+    }
+    add_fa_direct(1024, 1, 0, {8, 1}, false);
+    add_fa_direct(1024, 2, 0, {8, 4});
+    add_fa_direct(1024, 2, 0, {4, 1});
+    add_fa_direct(8192, 2, 512, {16, 1});
+    // large scores rescale the partial sums from block to block
+    for (int64_t n_kv_max : {0, 2304}) {
+        test_cases.emplace_back(new test_fa_direct<test_flash_attn_ext_large_logits>(
+            256, 256, 2, std::array<int64_t, 2>{8, 1}, n_kv_max ? 8192 : 2048, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+            std::array<int32_t, 4>{0, 1, 2, 3}, true, false, n_kv_max));
+    }
 
     // flash attention over a list of K/V rows per slice (unified KV cache)
     for (int64_t nb : {1, 3, 8, 64, 512}) {

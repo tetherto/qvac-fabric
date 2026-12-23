@@ -997,8 +997,11 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
-                // multi-row prefill flash attention (GGML_VK_FA_MR): f32 accumulation only
                 if (!f16acc) {
+                    // single tokens of grouped-query attention (GGML_VK_FA_DIRECT)
+                    string_to_spv("flash_attn_f32_f16_direct", "flash_attn_cm1_direct.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                    // multi-row prefill flash attention (GGML_VK_FA_MR): f32 accumulation only
                     string_to_spv("flash_attn_f32_f16_mr", "flash_attn_cm1_mr.comp",
                         merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
                     // its group-list route with staged V, built apart so the other multi-row variants keep their code

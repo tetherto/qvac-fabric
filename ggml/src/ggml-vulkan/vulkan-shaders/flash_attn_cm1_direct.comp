@@ -1,0 +1,282 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+
+#include "types.glsl"
+#include "flash_attn_base.glsl"
+
+// Grouped-query attention of single tokens on f16 K/V: the arithmetic of flash_attn_cm1.comp at 64 lanes, bit for bit.
+// Four wave32 load K and V fragments straight into RADV's GFX11 layout: lane l holds row / column l % 16, element i = K i.
+
+layout(binding = 0) readonly buffer QV4 { vec4 data_qv4[]; };
+layout(binding = 1) readonly buffer KU4 { uvec4 data_ku4[]; };
+layout(binding = 2) readonly buffer VU16 { uint16_t data_vu16[]; };
+layout(binding = 3) readonly buffer M { float16_t data_m[]; };
+
+const uint WAVE = 32;
+const uint WAVES = 4;
+const uint TILE = 16;
+const uint KEYS = Bc;
+const uint KEY_TILES = KEYS / TILE;
+const uint WAVE_ROWS = Br / WAVES;
+const uint Q_VECS = HSK / 4;
+const uint Q_LOADS = Br * Q_VECS / (WAVE * WAVES);
+const uint K_LOADS = HSK / 8;                          // f16 values come eight to a uvec4
+const uint WAVE_V_TILES = HSV / TILE / WAVES;
+const uint O_VECS = HSV / 4;
+const uint LANE_O_VECS = O_VECS / WAVE;
+const uint SH_PAD = 2;                                 // keeps consecutive rows on different shared memory banks
+const uint Q_STRIDE = Q_VECS + SH_PAD;
+const uint P_STRIDE = KEYS / 4 + SH_PAD;
+
+#define NEG_INF uintBitsToFloat(0xFF800000u)
+#define A_FRAG coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA>
+#define B_FRAG coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB>
+#define S_FRAG coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+#define O_FRAG coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+
+shared f16vec4 q_sh[Br * Q_STRIDE];
+shared vec4 s_sh[KEYS * Br / 4];
+shared f16vec4 p_sh[Br * P_STRIDE];
+shared f16vec4 o_sh[Br * O_VECS];
+
+uint lane, wave, tid;
+uint m_offset;
+f16vec4 q_raw[Q_LOADS];
+uvec4 k_raw[K_LOADS];
+uint v_pair[WAVE_V_TILES * KEYS / 2];
+vec4 row_max;                                          // softmax state of the four rows of the wave
+vec4 row_scale;
+vec4 row_sum[KEYS / WAVE];
+f16vec4 row_out[WAVE_ROWS * LANE_O_VECS];
+
+int key_row(const uint j, const uint c) {
+    uint row;
+    return fa_kv_index(j * KEYS + c, row) ? int(row) : -1;
+}
+
+// padding entries of a list are hidden, whatever their mask says
+float key_mask(const uint j, const uint c) {
+    uint col;
+    if (key_row(j, c) < 0 || !fa_mask_index(j * KEYS + c, col)) {
+        return NEG_INF;
+    }
+    return MASK_ENABLE ? float(data_m[m_offset + col]) : 0.0;
+}
+
+void init_state() {
+    lane = gl_SubgroupInvocationID;
+    wave = gl_SubgroupID;
+    tid = wave * WAVE + lane;
+    m_offset = gqa_iq1 * KV;
+    if (p.nem2 != 1 || p.nem3 != 1) {
+        m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;
+    }
+    row_max = vec4(NEG_FLT_MAX_OVER_2);
+    [[unroll]] for (uint n = 0; n < row_sum.length(); ++n) { row_sum[n] = vec4(0); }
+    [[unroll]] for (uint n = 0; n < row_out.length(); ++n) { row_out[n] = f16vec4(0); }
+}
+
+// The branches around the requests are always taken: they keep the driver from moving the loads down to their uses.
+void request_queries() {
+    const uint q_offset = (gqa_iq1 * p.nb01 + (iq2 * p.nb02 + iq3 * p.nb03) / 4) / 4;
+    [[unroll]] for (uint n = 0; n < Q_LOADS; ++n) { q_raw[n] = f16vec4(0); }
+    [[dont_flatten]] if (p.KV != 0) {
+        [[unroll]] for (uint n = 0; n < Q_LOADS; ++n) {
+            const uint at = n * WAVE * WAVES + tid;
+            q_raw[n] = f16vec4(data_qv4[q_offset + min(at / Q_VECS, N - 1) * q_stride / 4 + at % Q_VECS] * p.scale);
+        }
+    }
+}
+
+void stage_queries() {
+    [[unroll]] for (uint n = 0; n < Q_LOADS; ++n) {
+        const uint at = n * WAVE * WAVES + tid;
+        q_sh[at / Q_VECS * Q_STRIDE + at % Q_VECS] = q_raw[n];
+    }
+}
+
+void request_keys(const uint j) {
+    const uint row = uint(max(key_row(j, wave * TILE + lane % TILE), 0));
+    const uint first = ((ik2 * p.nb12 + ik3 * p.nb13) / 2 + row * k_stride) / 8;
+    [[unroll]] for (uint n = 0; n < K_LOADS; ++n) { k_raw[n] = uvec4(0); }
+    [[dont_flatten]] if (p.KV != 0) {
+        [[unroll]] for (uint n = 0; n < K_LOADS; ++n) { k_raw[n] = data_ku4[first + n]; }
+    }
+}
+
+// two keys share a dword; this wave writes output columns (t * 4 + wave) * 16 + lane % 16
+void request_values(const uint j) {
+    const uint v_offset = (iv2 * p.nb22 + iv3 * p.nb23) / 2;
+    [[unroll]] for (uint n = 0; n < v_pair.length(); ++n) { v_pair[n] = 0; }
+    [[dont_flatten]] if (p.KV != 0) {
+        [[unroll]] for (uint c = 0; c < KEYS; c += 2) {
+            const uint r0 = v_offset + uint(max(key_row(j, c), 0)) * v_stride;
+            const uint r1 = v_offset + uint(max(key_row(j, c + 1), 0)) * v_stride;
+            [[unroll]] for (uint t = 0; t < WAVE_V_TILES; ++t) {
+                const uint col = (t * WAVES + wave) * TILE + lane % TILE;
+                v_pair[(t * KEYS + c) / 2] = pack32(u16vec2(data_vu16[r0 + col], data_vu16[r1 + col]));
+            }
+        }
+    }
+}
+
+S_FRAG score_keys() {
+    S_FRAG s = S_FRAG(0);
+    [[unroll]] for (uint d = 0; d < HSK / TILE; ++d) {
+        A_FRAG k_frag;
+        B_FRAG q_frag;
+        [[unroll]] for (uint e = 0; e < TILE / 2; ++e) {
+            const f16vec2 v = unpackFloat2x16(k_raw[2 * d + e / 4][e % 4]);
+            k_frag[2 * e] = v.x;
+            k_frag[2 * e + 1] = v.y;
+        }
+        coopMatLoad(q_frag, q_sh, d * TILE / 4, Q_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        s = coopMatMulAdd(k_frag, q_frag, s);
+    }
+    return s;
+}
+
+// Softmax of the four rows of the wave over its 32-key columns; returns one bit per visible key
+uvec2 weigh_keys(const uint j) {
+    vec4 s[KEYS / WAVE];
+    uvec2 visible;
+    vec4 top = vec4(NEG_FLT_MAX_OVER_2);
+    [[unroll]] for (uint n = 0; n < KEYS / WAVE; ++n) {
+        const uint c = n * WAVE + lane;
+        const float mask = key_mask(j, c);
+        visible[n] = subgroupBallot(mask > NEG_FLT_MAX_OVER_2).x;
+        s[n] = s_sh[c * Br / 4 + wave] + mask;
+        top = max(top, s[n]);
+    }
+    const vec4 old_max = row_max;
+    row_max = max(subgroupMax(top + FATTN_KQ_MAX_OFFSET), old_max);
+    row_scale = exp(old_max - row_max);
+    [[unroll]] for (uint n = 0; n < KEYS / WAVE; ++n) {
+        const uint c = n * WAVE + lane;
+        const f16vec4 prob = f16vec4(exp(s[n] - row_max));
+        row_sum[n] = row_scale * row_sum[n];
+        row_sum[n] += prob;
+        [[unroll]] for (uint r = 0; r < WAVE_ROWS; ++r) {
+            p_sh[(wave * WAVE_ROWS + r) * P_STRIDE + c / 4][c % 4] = prob[r];
+        }
+    }
+    return visible;
+}
+
+// hidden keys take part as zeros
+B_FRAG value_fragment(const uint t, const uint b, const uvec2 visible) {
+    B_FRAG v_frag;
+    [[unroll]] for (uint e = 0; e < TILE; e += 2) {
+        const uint c = b * TILE + e;
+        const uint bits = visible[c / WAVE] >> (c % WAVE);
+        const uint keep = ((bits & 1) != 0 ? 0xFFFFu : 0u) | ((bits & 2) != 0 ? 0xFFFF0000u : 0u);
+        const f16vec2 v = unpackFloat2x16(v_pair[(t * KEYS + c) / 2] & keep);
+        v_frag[e] = v.x;
+        v_frag[e + 1] = v.y;
+    }
+    return v_frag;
+}
+
+void sum_values(const uvec2 visible) {
+    A_FRAG p_frag[KEY_TILES];
+    [[unroll]] for (uint b = 0; b < KEY_TILES; ++b) {
+        coopMatLoad(p_frag[b], p_sh, b * TILE / 4, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    [[unroll]] for (uint t = 0; t < WAVE_V_TILES; ++t) {
+        O_FRAG o = O_FRAG(0);
+        [[unroll]] for (uint b = 0; b < KEY_TILES; ++b) {
+            o = coopMatMulAdd(p_frag[b], value_fragment(t, b, visible), o);
+        }
+        coopMatStore(o, o_sh, (t * WAVES + wave) * TILE / 4, O_VECS, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
+
+// flash_attn_cm1.comp compiles to one rounding for its first tile of output columns and to two for the others and for kv_rows
+const uint FUSED_VECS = USE_KV_ROWS ? 0 : WAVES * TILE / 4;
+
+f16vec4 scale_and_add(const uint col_vec, const float16_t scale, const f16vec4 sum, const f16vec4 block) {
+    precise f16vec4 scaled = scale * sum;
+    return col_vec < FUSED_VECS ? fma(f16vec4(scale), sum, block) : scaled + block;
+}
+
+void add_block_output() {
+    [[unroll]] for (uint r = 0; r < WAVE_ROWS; ++r) {
+        [[unroll]] for (uint n = 0; n < LANE_O_VECS; ++n) {
+            const uint v = n * WAVE + lane;
+            const uint at = r * LANE_O_VECS + n;
+            row_out[at] = scale_and_add(v, float16_t(row_scale[r]), row_out[at], o_sh[(wave * WAVE_ROWS + r) * O_VECS + v]);
+        }
+    }
+}
+
+void store_output(const uint o_offset) {
+    [[unroll]] for (uint r = 0; r < WAVE_ROWS; ++r) {
+        if (wave * WAVE_ROWS + r < N) {
+            [[unroll]] for (uint n = 0; n < LANE_O_VECS; ++n) {
+                gqaStore(wave * WAVE_ROWS + r, n * WAVE + lane, row_out[r * LANE_O_VECS + n], o_offset, iq2, N);
+            }
+        }
+    }
+}
+
+// The split_k reduce divides by the sums; a single split does it here
+void store_split(const vec4 sum) {
+    store_output(HSV * p.ne1 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3)) / 4);
+    const uint lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3));
+    if (lane < WAVE_ROWS) {
+        perElemOpStoreCol0(wave * WAVE_ROWS + lane, 0u, sum[lane], lm_offset, iq2, N);
+        perElemOpStoreCol0(wave * WAVE_ROWS + lane, 0u, row_max[lane], lm_offset + p.ne1, iq2, N);
+    }
+}
+
+void store_whole(const vec4 sum) {
+    [[unroll]] for (uint r = 0; r < WAVE_ROWS; ++r) {
+        const float rcp = sum[r] == 0.0 ? 0.0 : 1.0 / sum[r];
+        [[unroll]] for (uint n = 0; n < LANE_O_VECS; ++n) {
+            row_out[r * LANE_O_VECS + n] *= float16_t(rcp);
+            row_out[r * LANE_O_VECS + n] = clamp(row_out[r * LANE_O_VECS + n], -FLOAT_TYPE_MAX, FLOAT_TYPE_MAX);
+        }
+    }
+    store_output((gqa_iq1 * p.ne1 * HSV + iq3 * p.ne2 * p.ne1 * HSV) / 4);
+}
+
+void main() {
+    init_indices();
+    init_state();
+
+    [[dont_unroll]] for (uint j = start_j; j < end_j; ++j) {
+        const bool first = j == start_j;
+        [[dont_flatten]] if (first) { request_queries(); }
+        request_keys(j);
+        [[dont_flatten]] if (first) { stage_queries(); }
+        barrier();
+        S_FRAG s = score_keys();
+        request_values(j);
+        coopMatStore(s, s_sh, wave * TILE * Br / 4, Br / 4, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        const uvec2 visible = weigh_keys(j);
+        barrier();
+        sum_values(visible);
+        barrier();
+        add_block_output();
+        barrier();
+    }
+
+    // the order of a sum over 64 lanes
+    const vec4 sum = subgroupAdd(row_sum[0]) + subgroupAdd(row_sum[1]);
+    if (p.k_num > 1) {
+        store_split(sum);
+    } else {
+        store_whole(sum);
+    }
+}

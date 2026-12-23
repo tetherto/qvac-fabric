@@ -728,6 +728,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FA_DEBUG` | Set: print the flash-attention override and tuning state |
 | `GGML_VK_FA_DEQUANT` | 1: always dequantize quantized K and V once per layer for flash attention; 0: never; unset: by shape |
 | `GGML_VK_FA_DEQUANT_RESERVE_MB` | Memory in MiB kept free when deciding to dequantize K and V; default 1024 |
+| `GGML_VK_FA_DIRECT` | 0: grouped-query attention stages K and V in shared memory; default on for Strix Halo loads them straight into the products |
 | `GGML_VK_FA_DSPLIT` | Flash-attention split override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FA_F16ACC` | 1: force f16 accumulation in flash attention |
 | `GGML_VK_FA_F32_KV_FP16` | Set: allow f16 staging for F32 K and V with f32 accumulation |

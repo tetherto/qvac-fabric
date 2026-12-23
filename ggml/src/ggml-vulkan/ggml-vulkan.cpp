@@ -4003,6 +4003,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (f32acc) { spv_data = flash_attn_f32_f16_cm1_data;        spv_size = flash_attn_f32_f16_cm1_len; }
                 else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
                 name = aligned ? "flash_attn_f32_f16_aligned_cm1" : "flash_attn_f32_f16_cm1";
+                if (fa.first.flags & FA_FLAG_DIRECT) {
+                    GGML_ASSERT(f32acc);
+                    spv_data = flash_attn_f32_f16_direct_cm1_data;
+                    spv_size = flash_attn_f32_f16_direct_cm1_len;
+                    name = "flash_attn_f32_f16_direct_cm1";
+                }
                 if (fa.first.flags & FA_FLAG_MULTI_ROW) {
                     // multi-row prefill flash attention (GGML_VK_FA_MR): f32 accumulation, aligned only
                     GGML_ASSERT(f32acc && aligned);
@@ -15965,6 +15971,31 @@ static bool ggml_vk_fa_mr_vstage_env() {
     return env;
 }
 
+// GGML_VK_FA_DIRECT, read once: 0 = grouped-query attention stages K and V in shared memory (flash_attn_cm1)
+static bool ggml_vk_fa_direct_env() {
+    static const bool env = [] {
+        const char * e = getenv("GGML_VK_FA_DIRECT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return env;
+}
+
+// Measured on Strix Halo only; the shader builds its fragments in RADV's GFX11 wave32 layout.
+static bool ggml_vk_fa_direct_device(const vk_device & device) {
+    return ggml_vk_fa_direct_env() && ggml_vk_is_gfx1151(device) && ggml_vk_gfx11_wmma_f16_device(device) &&
+           device->coopmat1_fa_support && device->fp16 && device->subgroup_ballot;
+}
+
+static constexpr uint32_t GGML_VK_FA_DIRECT_HEAD = 256;
+static constexpr uint32_t GGML_VK_FA_DIRECT_ROWS = 16;
+static constexpr uint32_t GGML_VK_FA_DIRECT_KEYS = 64;
+
+// the tile flash_attn_cm1_direct.comp is written for, which flash_attn_cm1.comp also takes for these shapes
+static bool ggml_vk_fa_direct_tile(const vk_fa_tuning_params & params) {
+    return params.path == FA_COOPMAT1 && !params.flip && !params.shmem_staging && !params.disable_subgroups && !params.q_in_regs &&
+           params.limit_occupancy_shmem == 0 && params.block_rows == GGML_VK_FA_DIRECT_ROWS && params.block_cols == GGML_VK_FA_DIRECT_KEYS;
+}
+
 // whole V^T tiles, with the key tiles inside the device's workgroup count limit (the transpose's y dimension)
 static bool ggml_vk_fa_vt_kv_ok(const vk_device & device, int64_t kv) {
     return kv % GGML_VK_FA_VT_TILE == 0 && kv / GGML_VK_FA_VT_TILE <= device->properties.limits.maxComputeWorkGroupCount[1];
@@ -16439,6 +16470,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    // grouped-query attention over f16 rows, each a run of 16-byte loads: K and V go straight from memory into the products
+    const bool use_direct = ctx->fa_direct_enabled && ggml_vk_fa_direct_device(ctx->device) && ggml_vk_fa_direct_tile(tuning_params) &&
+                            gqa_ratio > 1 && aligned && !use_mr && !use_vt && !use_dequant_kv && !use_mask_opt && !has_bias && f32acc &&
+                            sinks == nullptr && max_bias == 0.0f && logit_softcap == 0.0f &&
+                            HSK == GGML_VK_FA_DIRECT_HEAD && HSV == GGML_VK_FA_DIRECT_HEAD &&
+                            k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && (k_stride % 8) == 0 &&
+                            (nbk2_eff % 16) == 0 && (nbk3_eff % 16) == 0 && ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0;
+    if (use_direct) {
+        tuning_params.subgroup_size = wmma_subgroup_size;
+        tuning_params.workgroup_size = tuning_params.row_split * wmma_subgroup_size;
+    }
+
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff,
                                                                    bias_bins);
@@ -16446,6 +16489,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool kv_rows_in_shader = kv_rows && !use_dequant_kv;
     if (kv_rows_in_shader) {
         fa_pipeline_state.flags |= FA_FLAG_KV_ROWS;
+    }
+    if (use_direct) {
+        fa_pipeline_state.flags |= FA_FLAG_DIRECT;
+        ctx->fa_direct_count.fetch_add(1, std::memory_order_relaxed);
     }
     if (use_vt_pass) {
         fa_pipeline_state.flags |= FA_FLAG_V_TRANSPOSED;
@@ -35017,6 +35064,22 @@ static uint32_t ggml_backend_vk_fa_mr_list4_min_kv(ggml_backend_t) {
     return ggml_vk_fa_mr_list4_min_kv();
 }
 
+// whether grouped-query attention over an f16 cache with head size 256 skips the shared memory staging
+static bool ggml_backend_vk_fa_direct_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_fa_direct_device(((ggml_backend_vk_context *) backend->context)->device) && !ggml_vk_fa_force_f16acc();
+}
+
+static uint64_t ggml_backend_vk_fa_direct_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->fa_direct_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_set_fa_direct(ggml_backend_t backend, bool enabled) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return std::exchange(((ggml_backend_vk_context *) backend->context)->fa_direct_enabled, enabled);
+}
+
 static uint64_t ggml_backend_vk_fa_mr_list4_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->fa_mr_list4_count.load(std::memory_order_relaxed);
@@ -35763,6 +35826,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_mr_groups_supported") == 0) {
         return (void *) ggml_backend_vk_fa_mr_groups_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_direct_supported") == 0) {
+        return (void *) ggml_backend_vk_fa_direct_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_direct_count") == 0) {
+        return (void *) ggml_backend_vk_fa_direct_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_fa_direct") == 0) {
+        return (void *) ggml_backend_vk_set_fa_direct;
     }
     if (strcmp(name, "ggml_backend_vk_fa_mr_list4_supported") == 0) {
         return (void *) ggml_backend_vk_fa_mr_list4_supported;
