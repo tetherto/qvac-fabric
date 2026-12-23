@@ -174,7 +174,8 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     // count, see ggml_metal_op_mul_mat_id_use_srt, else on the tile mat-vec)
     const bool r32_ok = !ggml_metal_tensor_is_r32(op->src[0]) || op->src[0]->type == GGML_TYPE_Q8_0;
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20) && r32_ok;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20) && r32_ok &&
+           !(ne21 == 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32"));
 }
 
 // fewest tokens of q8_0 experts on the few-row MMA kernels
@@ -210,6 +211,9 @@ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt)
 }
 
 int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
+    if (op->src[1]->ne[1] > GGML_METAL_MMA_TILE_ROWS && op->src[1]->ne[1] <= 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32")) {
+        return 1;
+    }
     return op->src[1]->ne[1] > GGML_METAL_MMA_TILE_ROWS ? 2 : 1;
 }
 
@@ -317,9 +321,10 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
-
     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
-        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= ggml_metal_mul_mv_mma_rows_max(src0->type) &&
+        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) &&
+        (src1->ne[1] <= ggml_metal_mul_mv_mma_rows_max(src0->type) ||
+         (src1->ne[1] <= 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32"))) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }
