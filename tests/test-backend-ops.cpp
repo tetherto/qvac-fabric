@@ -31132,7 +31132,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(8192, 512, k));
     }
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{12288, 2048}, {8192, 256}, {260, 8192}}) {
-        for (int64_t n : {37, 512}) {
+        for (int64_t n : {37, 96, 512}) {
             test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(m, n, k));
         }
     }
