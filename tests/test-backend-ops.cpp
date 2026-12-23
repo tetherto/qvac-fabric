@@ -9247,6 +9247,7 @@ struct test_ssm_conv_direct : public test_case {
     bool expect_fusion()    override { return has_fusion_label &&  direct_expected(); }
     bool expect_no_fusion() override { return has_fusion_label && !direct_expected(); }
     int  expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
+    bool serial_test() override { return true; } // all workers share the fusion counter
 
     test_ssm_conv_direct(int64_t channels = 64, int64_t n_t = 7, int64_t n_s = 1, int64_t n_slots = 1, bool extra_reader = false,
                          int64_t row_pad = 0)
