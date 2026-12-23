@@ -2,11 +2,6 @@
 #include "dequantize.h"
 #include "quantize.h"
 
-template<typename T1, typename T0>
-static inline T1 cpy_cast(T0 x) {
-    return (T1) x;
-}
-
 #if defined(GGML_METAL_HAS_BF16)
 // f32 -> bf16 bits as ggml_compute_fp32_to_bf16 computes them: round to nearest even, NaN kept
 // (sign and payload) and made quiet, no subnormal flush. bfloat(x) returns one canonical NaN and
@@ -19,14 +14,12 @@ static inline ushort fp32_to_bf16_bits(float f) {
     return ushort((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
 }
 
-template<>
-inline bfloat cpy_cast<bfloat, float>(float x) {
+static inline bfloat round_to_bf16(float x) {
     return as_type<bfloat>(fp32_to_bf16_bits(x));
 }
 
-template<>
-inline float cpy_cast<float, bfloat>(bfloat x) {
-    return as_type<float>(uint(as_type<ushort>(x)) << 16);
+static inline bfloat round_to_bf16(bfloat x) {
+    return x;
 }
 
 template<typename T0, typename T1, bool gelu_erf>
@@ -42,9 +35,9 @@ kernel void kernel_round_bf16(
         if (i < ne) {
             if (gelu_erf) {
                 const float x = float(src[i]);
-                dst[i] = T1(bfloat(0.5f*x*(1.0f + erf_approx(SQRT_2_INV*x))));
+                dst[i] = T1(round_to_bf16(0.5f*x*(1.0f + erf_approx(SQRT_2_INV*x))));
             } else {
-                dst[i] = cpy_cast<T1>(cpy_cast<bfloat>(src[i]));
+                dst[i] = T1(round_to_bf16(src[i]));
             }
         }
     }
@@ -54,6 +47,18 @@ template [[host_name("kernel_round_bf16_f32")]]          kernel decltype(kernel_
 template [[host_name("kernel_round_bf16_gelu_erf_f32")]] kernel decltype(kernel_round_bf16<bfloat, float,  true>)  kernel_round_bf16<bfloat, float,  true>;
 template [[host_name("kernel_cast_f32_bf16")]]           kernel decltype(kernel_round_bf16<float,  bfloat, false>) kernel_round_bf16<float,  bfloat, false>;
 template [[host_name("kernel_cast_bf16_f32")]]           kernel decltype(kernel_round_bf16<bfloat, float,  false>) kernel_round_bf16<bfloat, float,  false>;
+#endif
+
+template<typename T1, typename T0>
+static inline T1 cpy_cast(T0 x) {
+    return (T1) x;
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+template<>
+inline bfloat cpy_cast<bfloat, float>(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
+}
 #endif
 
 template<typename T0, typename T1>
