@@ -242,6 +242,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     rec_slot.assign(mem_size, 0);
     rec_rows.assign(mem_size, 0);
+    rec_last.assign(mem_size, 0);
     if (gdn_tree) {
         rec_tree.assign(mem_size, 0);
         rec_plen.assign(mem_size, -1);
@@ -401,6 +402,7 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
     std::fill(rec_slot.begin(), rec_slot.end(), 0);
     std::fill(rec_rows.begin(), rec_rows.end(), 0);
+    std::fill(rec_last.begin(), rec_last.end(), 0);
     std::fill(rec_tree.begin(), rec_tree.end(), 0);
     std::fill(rec_plen.begin(), rec_plen.end(), -1);
 }
@@ -537,7 +539,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 // after an accepted tree only the rollback that tree_accept() set up keeps the PLE window and the replayed
                 // path on the same token
                 bool in_bound = gdn_deferred
-                    ? rollback <= (llama_pos) rec_rows[tail_id] && rollback <= (llama_pos) n_rs_seq
+                    ? rollback <= (llama_pos) rec_last[tail_id] && rollback <= (llama_pos) n_rs_seq
                     : rollback <= (llama_pos) cell.rs_max;
                 if (gdn_deferred && ple_planes) {
                     in_bound = in_bound && rollback <= (llama_pos) cell.rs_max;
@@ -1201,6 +1203,7 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
     // read everything before the metadata moves on: a cell can be both a source and a destination
     std::vector<uint8_t>  slot_new(n_rs);
     std::vector<uint32_t> rows_new(n_rs);
+    std::vector<uint32_t> last_new(n_rs);
     std::vector<uint8_t>  tree_new(n_rs, 0);
     std::vector<int32_t>  plen_new(n_rs, -1);
     std::vector<int32_t>  path_new(gdn_tree ? (size_t) n_rs * K : 0, 0);
@@ -1264,13 +1267,15 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
             }
 
             slot_new[i] = append ? rec_slot[cell_id] : 1 - rec_slot[cell_id];
-            rows_new[i] = append ? (uint32_t) replay.size() + n_tok : std::min(n_tok, K);
+            last_new[i] = std::min(n_tok, K);
+            rows_new[i] = append ? (uint32_t) replay.size() + n_tok : last_new[i];
             tree_new[i] = tree_parent != nullptr;
         } else if (src_tree) {
             // extra cells get a copy of both record slots of their source (see build_conv_deferred and build_recurrent_attn),
             // and of the tree whose accepted path is still to be replayed
             slot_new[i] = rec_slot[src0];
             rows_new[i] = rows;
+            last_new[i] = rec_last[src0];
             tree_new[i] = 1;
             plen_new[i] = rec_plen[src0];
             std::copy_n(rec_path.data() + (size_t) src0 * K, K, path_new.data() + (size_t) i * K);
@@ -1278,12 +1283,14 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
         } else {
             slot_new[i] = rec_slot[src0];
             rows_new[i] = rows - rollback;
+            last_new[i] = fresh ? 0 : rec_last[src0] - std::min(rollback, rec_last[src0]);
         }
     }
 
     for (uint32_t i = 0; i < n_rs; ++i) {
         rec_slot[head + i] = slot_new[i];
         rec_rows[head + i] = rows_new[i];
+        rec_last[head + i] = last_new[i];
         if (gdn_tree) {
             rec_tree[head + i] = tree_new[i];
             rec_plen[head + i] = plen_new[i];
@@ -1525,6 +1532,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         // the restored states are fully committed
         for (uint32_t i = head; i < head + cell_count && i < size; ++i) {
             rec_rows[i] = 0;
+            rec_last[i] = 0;
             if (gdn_tree) {
                 rec_tree[i] = 0;
                 rec_plen[i] = -1;

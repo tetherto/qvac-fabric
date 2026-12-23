@@ -122,6 +122,7 @@ public:
 
     std::vector<uint8_t>  rec_slot; // per cell: the record slot holding the current rows
     std::vector<uint32_t> rec_rows; // per cell: rows recorded since its base was committed
+    std::vector<uint32_t> rec_last; // per cell: rows of these that the last ubatch recorded, the most a rollback drops
 
     // gdn_tree only (empty otherwise), per cell: the rows of the last ubatch form a tree, its parents, and the accepted
     // path that tree_accept() keeps of it (rec_plen rows of rec_path, -1 before tree_accept())
