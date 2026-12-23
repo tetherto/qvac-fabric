@@ -202,7 +202,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                 // Metal takes trees of up to 16 tokens; the server then verifies chains (LLAMA_GDN_DEFERRED=0 keeps the
                 // snapshots, which verify trees of any size)
                 LLAMA_LOG_WARN("%s: no tree verify on the deferred commit: %s does not support its tree layout for "
-                        "trees of %u tokens (n_rs_seq + 1)\n",
+                        "trees of %u tokens\n",
                         __func__, ggml_backend_dev_name(model.dev_layer(il)), gdn_k);
                 gdn_tree = false;
             }

@@ -278,8 +278,8 @@ public:
 
     bool    get_gdn_deferred() const;
     int64_t get_gdn_n_idx() const; // the rec_idx row (see llama_memory_recurrent::gdn_n_idx)
-    int64_t get_gdn_k() const;
-    bool    get_gdn_append() const; // record rows per slot (n_rs_seq + 1)
+    int64_t get_gdn_k() const;     // record rows per slot (see llama_memory_recurrent::gdn_k)
+    bool    get_gdn_append() const; // gdn_append_rows > 0
 
     int32_t s_copy(int i) const;
 
