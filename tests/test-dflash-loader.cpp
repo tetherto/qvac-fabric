@@ -1417,8 +1417,12 @@ static std::vector<tree_draft> draft_after_paths(llama_context * draft, common_s
     return res;
 }
 
+// how the device accepts: right behind the verify, or once the host has waited for the verify
+enum class accept_mode { host, device, device_after_wait };
+
 // the trees drafted after the accepted paths of VERIFIED_CHAINS, empty when the device cannot take the acceptance
-static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_model * draft_model, bool on_device) {
+static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_model * draft_model, accept_mode mode) {
+    const bool on_device = mode != accept_mode::host;
     auto cp = llama_context_default_params();
     cp.n_ctx = 4 * N_EMBD;
     cp.n_batch = cp.n_ubatch = N_EMBD;
@@ -1448,6 +1452,9 @@ static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_mo
 
     chain_verify verify = make_chain_verify(target.get());
     GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, verify.batch.get()) == 0);
+    if (mode == accept_mode::device_after_wait) {
+        llama_synchronize(target.get());
+    }
     if (on_device) {
         GGML_ASSERT(llama_argmax_dev_rows(target.get()) == verify.batch.size());
         GGML_ASSERT(common_speculative_draft_deferred(spec.get(), verify.seqs, verify.tree, params.draft.n_max));
@@ -1480,6 +1487,28 @@ static bool same_drafts(const std::vector<tree_draft> & a, const std::vector<tre
     return std::equal(a.begin(), a.end(), b.begin(), b.end(), same_draft);
 }
 
+static void print_drafts(const char * name, const std::vector<tree_draft> & drafts) {
+    for (const auto & d : drafts) {
+        printf("  %s:", name);
+        for (size_t i = 0; i < d.tokens.size(); ++i) {
+            printf(" %d<%d (%.4f)", d.tokens[i], d.parents[i], i < d.est.size() ? d.est[i] : 0.0f);
+        }
+        printf("; lattice %g %g %g\n", d.lattice[0], d.lattice[N_EMBD], d.lattice[2 * N_EMBD]);
+    }
+}
+
+// which step a wrong deferred draft comes from: the order of the two GPU streams, the concurrency inside one, or an op
+static void explain_deferred_draft(llama_model * target, llama_model * draft, const std::vector<tree_draft> & deferred,
+        const std::vector<tree_draft> & expected) {
+    print_drafts("host accept", expected);
+    print_drafts("device accept", deferred);
+    print_drafts("device accept after a wait", draft_chains(target, draft, accept_mode::device_after_wait));
+    set_env("GGML_METAL_CONCURRENCY_DISABLE", "1");
+    print_drafts("device accept without concurrency", draft_chains(target, draft, accept_mode::device));
+    set_env("GGML_METAL_CONCURRENCY_DISABLE", nullptr);
+    print_drafts("device accept again", draft_chains(target, draft, accept_mode::device));
+}
+
 // the drafts queued behind a verify, from the paths the device accepts, are those drafted after the host accepts them
 static bool check_deferred_draft(ggml_backend_dev_t dev) {
     if (!write_model(case_type::deferred_draft, true)) {
@@ -1494,9 +1523,13 @@ static bool check_deferred_draft(ggml_backend_dev_t dev) {
     if (!target || !draft) {
         return false;
     }
-    const auto deferred = draft_chains(target.get(), draft.get(), true);
+    const auto deferred = draft_chains(target.get(), draft.get(), accept_mode::device);
     const bool skipped = deferred.empty();
-    const bool ok = skipped || same_drafts(deferred, draft_chains(target.get(), draft.get(), false));
+    const auto expected = skipped ? deferred : draft_chains(target.get(), draft.get(), accept_mode::host);
+    const bool ok = skipped || same_drafts(deferred, expected);
+    if (!ok) {
+        explain_deferred_draft(target.get(), draft.get(), deferred, expected);
+    }
     printf("DFlash2 deferred draft on %s: %s\n", ggml_backend_dev_name(dev), skipped ? "skipped (not supported)" : ok ? "OK" : "FAIL");
     return ok;
 }
