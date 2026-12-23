@@ -318,7 +318,9 @@ This implementation looks for the most recent occurrence of the current n-gram i
 Only on a target with every layer offloaded to RADV gfx1151 (Strix Halo), if the two occurrences overlap or are adjacent, they contain at least two complete periods of a repeated suffix.
 For a suffix of at least six tokens, the drafter then extends that period up to m tokens even if the history holds fewer than m tokens after the match, and it also accepts matches at distance 1 and at the start of the history.
 On every other device the original lookup is used: it needs more than n + m + 1 tokens of history, skips such matches, and drafts only when the matched n-gram is followed by at least n tokens.
-The period extension changes the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
+There a draft also grows with the evidence: up to 47 tokens after a short match, then up to twice the number of tokens that have matched so far, and never more than m.
+A larger m (`--spec-ngram-simple-size-m 255`) therefore only costs time where a long copy ends. Next to a model drafter, raise `--spec-ngram-rs-max` to the same value.
+The period extension and the growing length change the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
 `--spec-ngram-simple-series` additionally lets it propose a repeated pattern whose decimal fields grow in an arithmetic progression (for example numbered lines). It is off by default.
 The target verifies each proposed token.
 

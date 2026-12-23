@@ -1,11 +1,12 @@
 #include "ngram-map.h"
 
 #include <algorithm>
+#include <numeric>
 
 #undef NDEBUG
 #include <cassert>
 
-// the lookup of the original ngram-simple, kept as the reference for strix_period = false
+// the lookup of the original ngram-simple, kept as the reference for strix_lookup = false
 static llama_tokens original_ngram_simple_draft(uint16_t size_ngram, uint16_t size_mgram,
         const llama_tokens & tokens, llama_token sampled) {
     const size_t cur_len = tokens.size();
@@ -48,7 +49,7 @@ static llama_tokens original_ngram_simple_draft(uint16_t size_ngram, uint16_t si
 }
 
 static llama_tokens strix_draft(common_ngram_simple_config config, const llama_tokens & tokens, llama_token sampled) {
-    config.strix_period = true;
+    config.strix_lookup = true;
     return common_ngram_simple_draft(config, tokens, sampled);
 }
 
@@ -77,7 +78,39 @@ static void test_original_lookup_off_strix() {
     assert(common_ngram_simple_draft({4, 7}, {1, 2, 1, 2, 1}, 2).empty());
     assert(common_ngram_simple_draft({3, 5}, {7, 1, 2, 7, 1}, 2).empty());
     assert(common_ngram_simple_draft({3, 1}, {1, 2, 3, 9, 9, 9, 1, 2}, 3).empty());
-    assert(!common_ngram_simple_config{}.strix_period);
+    assert(!common_ngram_simple_config{}.strix_lookup);
+}
+
+// draft length after the first n_copied tokens of a source of distinct tokens were repeated, token n_wrong of them wrong
+static size_t copy_draft_size(common_ngram_simple_config config, int n_copied, int n_wrong = -1) {
+    constexpr int n_source = 1000, separator = 5000, wrong = 6000;
+    llama_tokens history(n_source);
+    std::iota(history.begin(), history.end(), 0);
+    history.push_back(separator);
+    for (int i = 0; i < n_copied - 1; ++i) {
+        history.push_back(i == n_wrong ? wrong : i);
+    }
+    const auto draft = strix_draft(config, history, n_copied - 1);
+    for (size_t j = 0; j < draft.size(); ++j) {
+        assert(draft[j] == llama_token(n_copied + j));
+    }
+    return draft.size();
+}
+
+// A young copy drafts 47 tokens, a longer one twice what it has matched, up to m. A wrong token starts it over.
+static void test_draft_grows_with_the_match() {
+    assert(copy_draft_size({12, 255}, 11) == 0);
+    assert(copy_draft_size({12, 255}, 12) == 47);
+    assert(copy_draft_size({12, 255}, 23) == 47);
+    assert(copy_draft_size({12, 255}, 24) == 48);
+    assert(copy_draft_size({12, 255}, 60) == 120);
+    assert(copy_draft_size({12, 255}, 127) == 254);
+    assert(copy_draft_size({12, 255}, 400) == 255);
+    assert(copy_draft_size({12, 255}, 400, 370) == 58);
+    assert(copy_draft_size({12, 255}, 400, 380) == 47);
+    assert(copy_draft_size({12, 63}, 12) == 47);
+    assert(copy_draft_size({12, 63}, 60) == 63);
+    assert(copy_draft_size({12, 15}, 12) == 15);
 }
 
 static void test_series() {
@@ -119,6 +152,7 @@ static void test_series() {
 
 int main() {
     test_series();
+    test_draft_grows_with_the_match();
     test_original_lookup_off_strix();
     // The last token of the lookup is supplied separately.
     assert(strix_draft({0, 8}, {1, 2, 3}, 1).empty());
@@ -147,7 +181,8 @@ int main() {
                 if (k + 1 < (size_t) config.size_ngram + period) {
                     assert(draft.empty());
                 } else {
-                    assert(draft.size() == config.size_mgram);
+                    const size_t matched = k + 1 - period;
+                    assert(draft.size() == std::min<size_t>(config.size_mgram, std::max<size_t>(47, 2 * matched)));
                     for (size_t j = 0; j < draft.size(); ++j) {
                         assert(draft[j] == llama_token((k + 1 + j) % period));
                     }
