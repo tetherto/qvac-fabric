@@ -966,7 +966,9 @@ struct case_multi_seq_ragged : ctx_test {
         };
 
         // per step and seq the positions [p0, p1) to decode; the last step has two sets of more than 64 tokens (the
-        // default LLAMA_RAGGED_LONG) beside a short one, which split_ragged keeps in ubatches of their own
+        // default LLAMA_RAGGED_LONG) beside a short one: split_ragged keeps the long sets apart from the short one. This
+        // case checks the results against a context per seq; test-batch-alloc (split_ragged_long_short) checks the
+        // ubatches of that step: the two long sets share one, the short one has its own
         using range = std::pair<llama_pos, llama_pos>;
         const std::vector<std::vector<range>> steps = {
             { {  0, 13 }, {  0,  2 }, {  0,   7 } },
