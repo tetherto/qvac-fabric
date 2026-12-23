@@ -765,6 +765,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
         /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
@@ -786,6 +787,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
         /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
