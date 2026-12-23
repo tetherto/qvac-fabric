@@ -26547,7 +26547,7 @@ struct test_select_list : public test_fuse_select_mask {
     static constexpr int head = 256, kv_heads = 2, gqa = 8, list_width = 4*k + 3;
     using switch_fn = bool (*)(ggml_backend_t, bool);
 
-    ggml_tensor * query, * key, * value, * attn;
+    ggml_tensor * query, * key, * value, * shown, * attn;
     backend_dispatch_counter selections{"ggml_backend_vk_select_list_count"};
     backend_dispatch_counter lists_read{"ggml_backend_vk_key_list_count"};
 
@@ -26565,7 +26565,9 @@ struct test_select_list : public test_fuse_select_mask {
         query = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head, queries, kv_heads*gqa);
         key   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head, cells, kv_heads);
         value = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head, cells, kv_heads);
-        attn  = ggml_flash_attn_ext(ctx, query, key, value, mask, 1.0f/16, 0.0f, 0.0f);
+        // the attention reads the mask through a reshape, as in the model
+        shown = ggml_reshape_4d(ctx, mask, cells, queries, 1, 1);
+        attn  = ggml_flash_attn_ext(ctx, query, key, value, shown, 1.0f/16, 0.0f, 0.0f);
         ggml_flash_attn_ext_set_n_kv_max(attn, list_width);
         ggml_prec_set_acc(attn, GGML_PREC_F32);
         return attn;

@@ -13743,6 +13743,11 @@ static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & s
     }
 }
 
+// Whether t is mask, or a reshape of it that keeps its rows (the attention takes a 4D mask).
+static bool ggml_vk_has_rows_of(const ggml_tensor * t, const ggml_tensor * mask) {
+    return t && mask && (t == mask || (t->op == GGML_OP_RESHAPE && t->view_src == mask && t->view_offs == 0 && t->ne[0] == mask->ne[0]));
+}
+
 // The list the attention over this mask reads: one row per mask row, as wide as the cells the picks can name.
 static vk_subbuffer ggml_vk_begin_key_list(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * mask) {
     ctx->key_list_mask  = mask;
@@ -16836,7 +16841,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
     // the selection that made the mask left the list behind
-    const bool use_key_list = use_sparse && ctx->key_list_mask == mask && ctx->key_list_width == n_kv_max;
+    const bool use_key_list = use_sparse && ggml_vk_has_rows_of(mask, ctx->key_list_mask) && ctx->key_list_width == n_kv_max;
     const bool compact_mask = use_sparse && !use_key_list;
     if (compact_mask) {
         ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
