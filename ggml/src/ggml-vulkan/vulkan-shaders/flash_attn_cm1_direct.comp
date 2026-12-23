@@ -7,6 +7,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : enable
@@ -58,6 +59,8 @@ vec4 row_max;                                          // softmax state of the f
 vec4 row_scale;
 vec4 row_sum[KEYS / WAVE];
 f16vec4 row_out[WAVE_ROWS * LANE_O_VECS];
+float block_mask[KEYS / WAVE];                          // masks of the keys lane, WAVE + lane, .. of the block
+float next_mask[KEYS / WAVE];
 
 int key_row(const uint j, const uint c) {
     uint row;
@@ -146,14 +149,35 @@ S_FRAG score_keys() {
     return s;
 }
 
+// Requested while the block before it is computed
+void request_masks(const uint j) {
+    [[unroll]] for (uint n = 0; n < KEYS / WAVE; ++n) {
+        block_mask[n] = next_mask[n];
+        next_mask[n] = j < end_j ? key_mask(j, n * WAVE + lane) : NEG_INF;
+    }
+}
+
+// A hidden block leaves the state as it is. Every wave has all masks of the block, so the waves agree without a barrier.
+// The keys of a sparse list are visible by construction.
+bool block_visible() {
+    if (USE_SPARSE || !MASK_ENABLE) {
+        return true;
+    }
+    float top = NEG_INF;
+    [[unroll]] for (uint n = 0; n < KEYS / WAVE; ++n) {
+        top = max(top, block_mask[n]);
+    }
+    return subgroupAny(top > NEG_FLT_MAX_OVER_2);
+}
+
 // Softmax of the four rows of the wave over its 32-key columns; returns one bit per visible key
-uvec2 weigh_keys(const uint j) {
+uvec2 weigh_keys() {
     vec4 s[KEYS / WAVE];
     uvec2 visible;
     vec4 top = vec4(NEG_FLT_MAX_OVER_2);
     [[unroll]] for (uint n = 0; n < KEYS / WAVE; ++n) {
         const uint c = n * WAVE + lane;
-        const float mask = key_mask(j, c);
+        const float mask = block_mask[n];
         visible[n] = subgroupBallot(mask > NEG_FLT_MAX_OVER_2).x;
         s[n] = s_sh[c * Br / 4 + wave] + mask;
         top = max(top, s[n]);
@@ -254,9 +278,15 @@ void main() {
     init_indices();
     init_state();
 
+    request_masks(start_j);
     [[dont_unroll]] for (uint j = start_j; j < end_j; ++j) {
         const bool first = j == start_j;
         [[dont_flatten]] if (first) { request_queries(); }
+        request_masks(j + 1);
+        [[dont_flatten]] if (!block_visible()) {
+            [[dont_flatten]] if (first) { stage_queries(); }
+            continue;
+        }
         request_keys(j);
         [[dont_flatten]] if (first) { stage_queries(); }
         barrier();
@@ -264,7 +294,7 @@ void main() {
         request_values(j);
         coopMatStore(s, s_sh, wave * TILE * Br / 4, Br / 4, gl_CooperativeMatrixLayoutRowMajor);
         barrier();
-        const uvec2 visible = weigh_keys(j);
+        const uvec2 visible = weigh_keys();
         barrier();
         sum_values(visible);
         barrier();

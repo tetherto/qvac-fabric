@@ -24509,6 +24509,26 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// each query sees a third of the cells, a window that starts further on for every query: whole blocks of keys are hidden
+struct test_flash_attn_ext_hidden_blocks : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+    static constexpr int64_t window_step = 97;
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",hidden_blocks=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        for (size_t i = 0; i < data.size(); ++i) {
+            const int64_t first = window_step*(int64_t(i)/kv + 1) % kv;
+            const int64_t cell  = int64_t(i) % kv;
+            data[i] = ggml_fp32_to_fp16(cell >= first && cell < first + kv/3 ? 0.0f : -INFINITY);
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, ggml_nbytes(m));
+    }
+};
+
 // Grouped-query attention cases that Vulkan runs from flash_attn_cm1_direct.comp (GGML_VK_FA_DIRECT). A replay from
 // flash_attn_cm1.comp over the same inputs must give the same output bytes.
 template <typename Base>
@@ -33771,6 +33791,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 4));
         test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 2, GGML_TYPE_F16, 0, 0.0f, false, GGML_TYPE_COUNT, 0, false, 96));
+    }
+    for (int64_t nb : {1, 4, 8}) {
+        for (int64_t kv : {1024, 2048}) {
+            test_cases.emplace_back(new test_fa_direct<test_flash_attn_ext_hidden_blocks>(
+                256, 256, 2, std::array<int64_t, 2>{8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
     }
     add_fa_direct(1024, 1, 0, {8, 1}, false);
     add_fa_direct(1024, 2, 0, {8, 4});
