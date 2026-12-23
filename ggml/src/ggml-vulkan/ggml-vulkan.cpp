@@ -14295,7 +14295,7 @@ static bool ggml_vk_dense_n_chunk_device(const vk_device & device) {
     return ggml_vk_dense_n_chunk_enabled() && ggml_vk_is_radv_rdna3(device);
 }
 
-// The column chunk of a wide dense Q8_0 MUL_MAT, or 0 to run it whole.
+// The column chunk of a wide dense MUL_MAT, or 0 to run it whole.
 static int64_t ggml_vk_dense_n_chunk_cols_for(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, bool unfused) {
     const ggml_tensor * dst  = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = dst->src[0];
@@ -14303,10 +14303,11 @@ static int64_t ggml_vk_dense_n_chunk_cols_for(const ggml_backend_vk_context * ct
     const bool plain = ggml_vk_dense_n_chunk_device(ctx->device) && unfused &&
                        (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 &&
                        dst->type == GGML_TYPE_F32 && src1->ne[2] * src1->ne[3] == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
-    const bool large_weight = src0->ne[0] * src0->ne[1] >= dense_n_chunk_min_weights;
+    const bool large_weight = src0->ne[0] * src0->ne[1] > dense_n_chunk_small_weights;
     const bool reuses_b = src0->ne[1] > wmma_tile_m;
+    const bool wide = src0->type == GGML_TYPE_BF16 || (!large_weight && reuses_b);
     const int64_t cols = plain && src0->type == GGML_TYPE_Q8_0 && large_weight ? dense_n_chunk_cols_radv_rdna3 :
-                         plain && !large_weight && reuses_b ? ggml_vk_dense_n_chunk_wide_cols() : 0;
+                         plain && wide ? ggml_vk_dense_n_chunk_wide_cols() : 0;
     // the HC_PRE epilogue writes the whole output, so its GEMM stays whole
     return cols > 0 && src1->ne[1] > cols && ggml_vk_match_hc_pre(ctx, cgraph, node_idx).out == nullptr ? cols : 0;
 }
@@ -14321,9 +14322,28 @@ static int64_t ggml_vk_dense_n_chunk_width(int64_t rest, int64_t chunk) {
     return rest <= chunk + int64_t(GGML_VK_Q8_0_WMMA_PW_COLS) ? rest : chunk;
 }
 
+static int64_t ggml_vk_dense_row_block(const ggml_tensor * weight) {
+    return weight->type == GGML_TYPE_BF16 && ggml_nbytes(weight) > dense_row_block_min_bytes ? dense_row_block_rows : weight->ne[1];
+}
+
+// One GEMM per block of weight rows. They share the converted B of src1 and split K as a GEMM of split_n columns would.
+static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src0,
+                                       const ggml_tensor * src1, const ggml_tensor * dst, int64_t block, int64_t split_n) {
+    for (int64_t m0 = 0; m0 < src0->ne[1]; m0 += block) {
+        ggml_tensor src0_block = *src0;
+        ggml_tensor dst_block  = *dst;
+        src0_block.view_src = src0->view_src ? src0->view_src : src0;
+        src0_block.view_offs += m0 * src0->nb[1];
+        dst_block.view_offs  += m0 * dst->nb[0];
+        src0_block.ne[1] = dst_block.ne[0] = std::min(block, src0->ne[1] - m0);
+        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, false, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
+                              split_n);
+    }
+}
+
 // One GEMM per column chunk, each converting its own B and splitting K as the whole GEMM would. The chunk copies share
 // one address, which the B cache would take for the B it already holds, so the cache is dropped before every chunk.
-static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
+static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src0,
                                       ggml_tensor * src1, ggml_tensor * dst, int64_t chunk) {
     const bool wide = chunk != dense_n_chunk_cols_radv_rdna3;
     ctx->dense_n_chunk_count.fetch_add(1, std::memory_order_relaxed);
@@ -14346,8 +14366,7 @@ static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context 
         dst_chunk.view_offs  += n0 * dst->nb[1];
         src1_chunk.ne[1] = dst_chunk.ne[1] = width;
         ctx->prealloc_y_last_tensor_used = nullptr;
-        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, &src1_chunk, &dst_chunk, false, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
-                              src1->ne[1]);
+        ggml_vk_mul_mat_row_blocks(ctx, subctx, src0, &src1_chunk, &dst_chunk, ggml_vk_dense_row_block(src0), src1->ne[1]);
     }
     ctx->prealloc_y_last_tensor_used = nullptr;
 }

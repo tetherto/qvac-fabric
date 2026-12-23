@@ -27699,11 +27699,11 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     static constexpr int64_t chunk_cols = 512;
     static constexpr int64_t wide_chunk_cols = 2048;
     static constexpr int64_t tile_m = 128;
-    static constexpr int64_t min_weights = 2097152;
+    static constexpr int64_t small_weights = 2097152;
     bool has_counter = false;
     bool supported = false;
     bool hc_down = false;
-    // a small-weight GEMM wider than wide_chunk_cols: Q8_0, F32 or BF16, run in chunks of that width
+    // a GEMM wider than wide_chunk_cols with a small Q8_0 or F32 weight or any BF16 weight, run in chunks of that width
     const bool wide;
 
     test_mul_mat_dense_n_chunk(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
@@ -27720,7 +27720,8 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     }
 
     bool takes_chunks() const {
-        return !hc_down && (wide ? n > wide_chunk_cols && m * k < min_weights && m > tile_m : n > chunk_cols && m * k >= min_weights);
+        const bool small = type_a == GGML_TYPE_BF16 || (m * k <= small_weights && m > tile_m);
+        return !hc_down && (wide ? n > wide_chunk_cols && small : n > chunk_cols && m * k > small_weights);
     }
 
     bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
@@ -31141,8 +31142,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {512, 513, 1000, 2048}) {
         test_cases.emplace_back(new test_mul_mat_dense_n_chunk(260, n, 8192));
     }
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2049, 1100, 1024));
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2048, 1100, 1024));
-    test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2047, 1100, 1024));
     // bit for bit at the Qwen4-35B-A3B shapes that chunk, with a whole last chunk and the ragged server prompt batches
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {12288, 2048}, {2048, 4096}, {8192, 2048}}) {
         for (int64_t n : {1000, 1029, 1759, 2044, 2048}) {
@@ -31171,9 +31172,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
         }
     }
-    // wide small-weight GEMMs (the Qwen4-35B-A3B shared-expert and k/v projections at m512, the f32 router at m256 and the bf16 k/v projections at m512):
+    // wide GEMMs of small and BF16 weights (the Qwen4-35B-A3B shared expert at m1024, k/v projections at m512, the f32 router at m256, the bf16 indexer
+    // projections at m128 and m512, and the bf16 PLE projection, which also runs in blocks of 1024 rows, with a ragged last block at m8000):
     // 2048 columns stay whole, wider ones run as 2048-column chunks, with a ragged last chunk, and match the whole GEMM bit for bit
-    for (auto [type_a, m] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_Q8_0, 512}, {GGML_TYPE_F32, 256}, {GGML_TYPE_BF16, 512}}) {
+    for (auto [type_a, m] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_Q8_0, 512}, {GGML_TYPE_Q8_0, 1024}, {GGML_TYPE_F32, 256},
+                                                                            {GGML_TYPE_BF16, 128}, {GGML_TYPE_BF16, 512}, {GGML_TYPE_BF16, 8000}, {GGML_TYPE_BF16, 8192}}) {
         for (int64_t n : {2048, 2304, 4096, 8192, 8200}) {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, n, 2048, type_a, true));
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));

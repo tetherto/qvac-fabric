@@ -435,13 +435,18 @@ static constexpr uint32_t vk_spec_accept_wg_size = 64;
 static constexpr int32_t vk_spec_accept_max_path = 64;
 static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
 static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
-// RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Smaller weights than
-// dense_n_chunk_min_weights change their split_k per chunk and lose more to the extra dispatches than they gain.
+// RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Up to
+// dense_n_chunk_small_weights a chunk has too few workgroups for all compute units and loses more than it gains.
 static constexpr int64_t dense_n_chunk_cols_radv_rdna3 = 512;
-static constexpr int64_t dense_n_chunk_min_weights = 2097152;
-// ... while a Q8_0, F32 or BF16 GEMM with a smaller weight and more than one row tile (Qwen4's shared-expert and k/v
-// projections, its MoE router) runs as chunks of this width, since past 4096 columns it slows down per column
+static constexpr int64_t dense_n_chunk_small_weights = 2097152;
+// ... while a Q8_0 or F32 GEMM with a small weight and more than one row tile (Qwen4's shared-expert and k/v
+// projections, its MoE router), and any BF16 GEMM, runs as chunks of this width, since past 4096 columns it slows
+// down per column
 static constexpr int64_t dense_n_chunk_wide_cols_radv_rdna3 = 2048;
+// each chunk of a larger BF16 weight runs in blocks of this many rows: every column tile then finds its rows in the
+// 32 MiB cache of gfx1151, which a walk over the whole weight would have evicted
+static constexpr size_t  dense_row_block_min_bytes = 16 * 1024 * 1024;
+static constexpr int64_t dense_row_block_rows = 1024;
 // an F32 B from this size is rounded to f16 before the GEMM of an F32 weight: half of the 32 MiB cache of gfx1151
 static constexpr size_t f32_weight_f16_b_min_bytes = 16 * 1024 * 1024;
 
