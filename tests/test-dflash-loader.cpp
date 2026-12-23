@@ -589,6 +589,12 @@ static bool check_shortlist_head() {
     return ok;
 }
 
+// without the switch the shortlist follows the device's kernel, and the switch wins over it
+static bool check_shortlist_default() {
+    const auto wanted = llama_model_dflash::dflash2_shortlist_wanted;
+    return wanted(nullptr, true) && !wanted(nullptr, false) && wanted("32", false) && !wanted("0", true) && !wanted("16", true);
+}
+
 // a DFlash2 drafter with a draft vocabulary proposes only ids in the ranges and still returns full-width logits
 static bool check_draft_vocab_graph() {
     return run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_decodes);
@@ -1728,6 +1734,10 @@ int main(int argc, char ** argv) {
     }
     if (!check_shortlist_falls_back()) {
         fprintf(stderr, "FAIL: DFlash2 shortlist switch set for a drafter that does not fit the kernel: the graph used the shortlist\n");
+        ++failures;
+    }
+    if (!check_shortlist_default()) {
+        fprintf(stderr, "FAIL: DFlash2 shortlist: the default does not follow the device's kernel, or the switch does not win over it\n");
         ++failures;
     }
     if (!check_shortlist_head()) {

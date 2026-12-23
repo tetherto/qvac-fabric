@@ -11938,7 +11938,7 @@ static bool ggml_vk_dispatch_hc_up_pre_vec(ggml_backend_vk_context * ctx, vk_con
 
 static bool ggml_vk_bf16_write_pending(const ggml_backend_vk_context * ctx, ggml_backend_buffer_t buffer);
 
-// An opt-in DFlash2 proposal uses a compact copy of a contiguous Q6_K head.
+// A DFlash2 proposal uses a compact copy of a contiguous Q6_K head.
 // The selector will rescore its shortlist using the original rows. This hint
 // is never set for target verification, sampling or user-requested logits.
 static bool ggml_vk_draft_head(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
@@ -34987,6 +34987,11 @@ static bool ggml_backend_vk_head_screen_supported(ggml_backend_t backend) {
     return dev->pipeline_head_screen_pick && !dev->disable_fusion;
 }
 
+static bool ggml_backend_vk_draft_head_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->device->pipeline_draft_head[0] != nullptr;
+}
+
 static uint64_t ggml_backend_vk_head_screen_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
@@ -35660,6 +35665,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_ffn_router_count") == 0) {
         return (void *) ggml_backend_vk_ffn_router_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_draft_head_supported") == 0) {
+        return (void *) ggml_backend_vk_draft_head_supported;
     }
     if (strcmp(name, "ggml_backend_vk_head_screen_supported") == 0) {
         return (void *) ggml_backend_vk_head_screen_supported;

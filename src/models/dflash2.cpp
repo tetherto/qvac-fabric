@@ -132,6 +132,24 @@ static constexpr int64_t SHORTLIST_MIN_ROWS         = 2048;
 static constexpr int64_t SHORTLIST_MAX_ROWS         = 262144;
 static constexpr int64_t SHORTLIST_ROW_MULTIPLE     = 16;
 
+bool llama_model_dflash::dflash2_shortlist_wanted(const char * option, bool has_kernel) {
+    return option ? std::strcmp(option, std::to_string(SHORTLIST_SIZE).c_str()) == 0 : has_kernel;
+}
+
+// whether the backend that runs the head has the draft-head kernel; elsewhere the hint is ignored and the shortlist only adds work
+static bool has_draft_head_kernel(ggml_backend_sched_t sched, ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using supported_t = bool (*)(ggml_backend_t);
+    auto * supported = reg ? (supported_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_draft_head_supported") : nullptr;
+    for (int i = 0; supported && sched && i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == dev) {
+            return supported(backend);
+        }
+    }
+    return false;
+}
+
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
 static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
@@ -181,8 +199,9 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                ggml_is_contiguous(head->src[1]);
     };
     const char * option = std::getenv("LLAMA_DFLASH2_SHORTLIST");
-    const bool shortlist_requested = option && std::strcmp(option, std::to_string(SHORTLIST_SIZE).c_str()) == 0;
-    if (shortlist_requested && !shortlist_fits()) {
+    const bool use_shortlist = shortlist_fits() && llama_model_dflash::dflash2_shortlist_wanted(option,
+            has_draft_head_kernel(g.sched, llama_get_model(g.cparams.ctx_other)->dev_output()));
+    if (!use_shortlist && option && llama_model_dflash::dflash2_shortlist_wanted(option, false)) {
         static bool logged = false;
         if (!std::exchange(logged, true)) {
             LLAMA_LOG_INFO("%s: LLAMA_DFLASH2_SHORTLIST ignored: the drafter does not match the shortlist kernel "
@@ -190,7 +209,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                            __func__, (int) SHORTLIST_N_EMBD, (int) SHORTLIST_TOKENS_PER_BLOCK);
         }
     }
-    if (shortlist_requested && shortlist_fits()) {
+    if (use_shortlist) {
         // Rerank the selected rows in float using the original head, including
         // the same hidden states as the first pass. Target verification is unchanged.
         ggml_mul_mat_set_hint(head, GGML_HINT_DRAFT_SHORTLIST);
