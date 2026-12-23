@@ -15,7 +15,19 @@ cmake -S . -B build-dflow -DBUILD_LLAMA=OFF \
 cmake --build build-dflow --target sd-cli -j
 ```
 
-Use the v0.7 assets already prepared locally; inference does not download assets:
+For Metal, replace the CUDA build options with `-DSD_METAL=ON -DGGML_METAL=ON` and use `--backend metal` when generating images.
+
+Use [dinac3_96 v1.51](https://huggingface.co/data-archetype/dinac3_96/tree/8f80cbfff730a12f3ad6d7fb47db565225aabe43) for the VAE. The retrained v2.0 decoder lacks the expected `decoder.conv_up_head.handoff_upsample.conv.weight` tensor.
+
+To prepare a Q4_K GGUF from the v0.7 `model.safetensors`, quantize the four projections in each of the 30 denoiser blocks and keep the other tensors in their original types.
+
+```sh
+build-dflow/bin/sd-cli -M convert -m model.safetensors \
+  --tensor-type-rules '^denoiser[.](prefix|middle|suffix)_layers[.][0-9]+[.](attn[.](qkv|proj_out)|mlp[.](up|down))[.]weight$=q4_K' \
+  -o dflow-2b-v0.7-Q4_K.gguf
+```
+
+Run with the local v0.7 assets. Inference does not download assets.
 
 ```sh
 build-dflow/bin/sd-cli \
@@ -33,9 +45,27 @@ The GGUF must contain the original `denoiser.*` tensors and seven `text_adapter.
 
 The tokenizer accepts either a bare path or `main=FILE`. DFlow requires flash attention for the text encoder, denoiser and VAE; explicit `off` assignments for these modules fail initialization. `sd_fit_params` returns `SD_FIT_FAILURE` before loading stages or generating an image. Video generation returns an error. Cancellation through either `SD_CANCEL_ALL` or `sd_set_abort_callback` stops at a stage/pass boundary; `SD_CANCEL_NEW_LATENTS` finishes and returns the single current image.
 
+## Core ML prefix on Metal
+
+On Apple silicon with macOS 15 or later, build with `-DSD_COREML=ON -DSD_METAL=ON -DGGML_METAL=ON`. Keep the original GGUF and supply a directory containing `prefix_layers.0.mlmodelc` through `prefix_layers.5.mlmodelc`. Only the six prefix MLPs run through Core ML. Attention, the rest of the denoiser and the original GGUF weights stay on Metal.
+
+From the Fabric root, export on the target Mac using the same GGUF you will load at runtime. Use a new output directory. Python and coremltools are only needed for export.
+
+```sh
+python3 -m pip install ./gguf-py coremltools==9.0
+python3 engines/diffusion/script/coreml/export_dflow_prefix.py \
+  dflow-2b-v0.7-Q4_K.gguf dflow-prefix --tokens 1024
+```
+
+Use the generation command above with `--backend metal --coreml-diffusion dflow-prefix`. In the C API, set `sd_ctx_params_t.coreml_diffusion_path` to the directory. The deprecated `coreml_unet_path` is used only when the primary path is empty. Omit both paths for the native implementation.
+
+`--tokens` specifies rows per Core ML call (5 to 16382). For example, 1069 rows use a full 1024-row call and a second call with 45 valid rows. The MLP operates independently on each token, so the runtime pads only the final MLP input and discards the extra output rows. Attention sees the original sequence. One export works across prompts and resolutions. The pipeline reuses its six models across generations in the same context.
+
+Core ML defaults to CPU and Neural Engine (`SD_COREML_COMPUTE_UNITS=cpu_ne`). FP16 math can change pixel values. If the hybrid pass produces non-finite values, DFlow retries that pass on Metal and keeps the rest of that generation on Metal.
+
 ## Execution and memory
 
-Text encoding, denoising and decoding load sequentially on their assigned compute backends. Weights and graph buffers from each stage are released before the next stage loads. The encoder reads only the needed embedding rows from disk instead of keeping the full vocabulary embedding table in host or GPU memory. Parameters stream one tensor at a time; a second complete CPU copy is not retained. Each parameter file stays open during stage loading and shares a reusable staging buffer. Prepared text, rotary matrices and the F16 register mask are uploaded once per generation and remain on the device across denoising calls. The mask is created directly as F16, with no F32 host/device copies or per-step conversion, and is omitted when guidance is 1. Each denoiser call has one graph allocation, and the convolutional VAE head uses 24x24 latent tiles with a nine-token halo and decodes each distinct clipped input patch only once. The VAE transformer still attends over the entire latent grid.
+Text encoding, denoising and decoding load sequentially on their assigned compute backends. Native stage weights and graph buffers are released before the next stage loads. The optional Core ML prefix stays loaded with the pipeline. The encoder reads only the needed embedding rows from disk instead of keeping the full vocabulary embedding table in host or GPU memory. Parameters stream one tensor at a time; a second complete CPU copy is not retained. Each parameter file stays open during stage loading and shares a reusable staging buffer. Prepared text, rotary matrices and the F16 register mask are uploaded once per generation and remain on the device across denoising calls. Metal caches a single bias row and expands it on the device only for passes that use the mask. The mask is created directly as F16, with no F32 host/device copies or per-step conversion, and is omitted when guidance is 1. Each denoiser call has one graph allocation, and the convolutional VAE head uses 24x24 latent tiles with a nine-token halo and decodes each distinct clipped input patch only once. The VAE transformer still attends over the entire latent grid.
 
 Matrix, attention and convolution graphs execute on the selected backend. Unsupported operators fail explicitly; there is no automatic CPU fallback. Tokenization, embedding row reads, noise, guidance and solver state updates use C++. Noise follows the engine RNG selection (use `--rng cpu` for the release MT19937 seed convention). Initial and ancestral noise intentionally use separate generators seeded with the same seed, matching the release's `dflow/inference.py` (`_initial_noise` and the `solve` call) and `comfyui/sampling.py`. With matching RNG types, the first ancestral draw repeats the initial noise; this is the v0.7 reference contract. Noise and scalar/vector sampling run on CPU, and stage inputs/outputs pass through host memory. Backend workspaces and driver allocations can remain resident after graph buffers are freed.
 
@@ -43,7 +73,7 @@ The native path supports one text-to-image result, dimensions divisible by 16, u
 
 ## Numerical contract
 
-The model preserves stored parameter types, including 120 compressed Q4_K projection tensors. Arithmetic and accumulation use F32 with explicit rounding at BF16 storage boundaries. Q4_K describes the compressed weights, not entirely 4-bit arithmetic. K/V use the existing F16 flash-attention interface. This does not substitute a full BF16 denoiser or enable the experimental BF16 cuBLAS computation override.
+The native path preserves stored parameter types, including 120 compressed Q4_K projection tensors. Arithmetic and accumulation use F32 with explicit rounding at BF16 storage boundaries. Q4_K describes the compressed weights, not entirely 4-bit arithmetic. K/V use the existing F16 flash-attention interface. This does not substitute a full BF16 denoiser or enable the experimental BF16 cuBLAS computation override.
 
 The denoiser/refiner graph is in `src/model/diffusion/dflow.hpp`; native orchestration is in `src/runtime/dflow_pipeline.cpp`. GGML dimensions list the contiguous axis first:
 
@@ -105,6 +135,10 @@ HMX matrix products accumulate in half precision, so the NPU does not reproduce 
 
 ## Backend work retained
 
-Set `GGML_METAL_FUSION_ROUND_BF16_DISABLE=1` or `GGML_VK_FUSE_ROUND_BF16=0` to disable only the BF16 round-trip fusion. The backend regression tests run with it enabled and disabled, and skip devices lacking either cast direction or the fusion inspection API. Metal allocation-dependency tests also cover ineligible cast pairs.
+Metal converts contiguous F32 and BF16 tensors with a flat dispatch. Strided tensors use the general copy kernel. For the denoiser MLP, Metal can read BF16 inputs, evaluate GELU_ERF in F32, round to BF16 and write F32 in one dispatch. The fusion requires contiguous casts, single-use intermediates that are not graph outputs, and disjoint input and output memory ranges. The preceding F32 to BF16 cast runs separately because the graph allocator can reuse part of its input for the final output.
+
+On an M3 Ultra, the 1120x1664 Q4_K perfume prompt above (50 Euler ancestral steps, guidance 2.5, seed 7002) took 289.24 s before the Metal changes, 280.42 s with the im2col and mask changes, and 231.78 s with the additional cast and GELU_ERF changes. These are single runs of the release CLI timed with `/usr/bin/time -l`, including startup and PNG writing. Peak RSS was 2.21, 1.81 and 1.81 GiB respectively. All three PNGs were byte-identical.
+
+Set `GGML_METAL_FUSION_ROUND_BF16_DISABLE=1` or `GGML_VK_FUSE_ROUND_BF16=0` to disable BF16 round-trip fusion. On Metal this also disables the fused GELU_ERF path. Set `GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE=1` to disable only the GELU_ERF fusion while retaining BF16 round-trip fusion. The backend regression tests run with it enabled and disabled, and skip devices lacking either cast direction or the fusion inspection API. Metal allocation-dependency tests also cover ineligible cast pairs.
 
 Exact eligible F32 -> BF16 -> F32 cast fusion remains in Fabric's normal Metal and Vulkan backends, preserving the original conversion and rejecting retained intermediates, extra readers, unsupported layouts and unsafe overlap. CUDA uses existing fused RoPE. The Hexagon backend adds F32/BF16 copy kernels with the same fused rounding pass, a fused RoPE kernel and `GGML_OP_MEAN`. On Hexagon the VAE head hands its channel-last activations to the direct convolution kernel as a permuted view and builds each 2x upsample from four phase convolutions interleaved in channel-last layout, which avoids both the im2col matrices and the transposed convolution. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate; this update does not claim to include it.

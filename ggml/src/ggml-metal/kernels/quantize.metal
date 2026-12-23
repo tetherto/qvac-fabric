@@ -14,20 +14,39 @@ static inline ushort fp32_to_bf16_bits(float f) {
     return ushort((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
 }
 
-kernel void kernel_round_bf16_f32(
+static inline bfloat round_to_bf16(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
+}
+
+static inline bfloat round_to_bf16(bfloat x) {
+    return x;
+}
+
+template<typename T0, typename T1, bool gelu_erf>
+kernel void kernel_round_bf16(
         constant uint64_t & ne,
-        device const float * src,
-        device       float * dst,
+        device const T0 * src,
+        device       T1 * dst,
         uint tgid [[threadgroup_position_in_grid]],
         uint tid  [[thread_index_in_threadgroup]]) {
     const uint64_t base = uint64_t(tgid)*1024 + tid;
     for (uint j = 0; j < 4; ++j) {
         const uint64_t i = base + j*256;
         if (i < ne) {
-            dst[i] = as_type<float>(uint(fp32_to_bf16_bits(src[i])) << 16);
+            if (gelu_erf) {
+                const float x = float(src[i]);
+                dst[i] = T1(round_to_bf16(0.5f*x*(1.0f + erf_approx(SQRT_2_INV*x))));
+            } else {
+                dst[i] = T1(round_to_bf16(src[i]));
+            }
         }
     }
 }
+
+template [[host_name("kernel_round_bf16_f32")]]          kernel decltype(kernel_round_bf16<float,  float,  false>) kernel_round_bf16<float,  float,  false>;
+template [[host_name("kernel_round_bf16_gelu_erf_f32")]] kernel decltype(kernel_round_bf16<bfloat, float,  true>)  kernel_round_bf16<bfloat, float,  true>;
+template [[host_name("kernel_cast_f32_bf16")]]           kernel decltype(kernel_round_bf16<float,  bfloat, false>) kernel_round_bf16<float,  bfloat, false>;
+template [[host_name("kernel_cast_bf16_f32")]]           kernel decltype(kernel_round_bf16<bfloat, float,  false>) kernel_round_bf16<bfloat, float,  false>;
 #endif
 
 template<typename T1, typename T0>

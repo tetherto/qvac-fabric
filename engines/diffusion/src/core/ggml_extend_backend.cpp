@@ -443,6 +443,10 @@ static ggml_backend_t init_named_backend(const std::string& name) {
 
 static const char* const HEXAGON_DEVICE_NAME = "HTP";
 
+bool sd_backend_is_metal(ggml_backend_t backend) {
+    return sd_backend_is(backend, "MTL");
+}
+
 bool sd_backend_is_hexagon(ggml_backend_t backend) {
     return sd_backend_is(backend, HEXAGON_DEVICE_NAME);
 }
