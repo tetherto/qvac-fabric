@@ -5716,10 +5716,8 @@ struct test_hc_pre_epilogue : public test_case {
     uint64_t fusion_count(ggml_backend_t backend) override {
         const auto read = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_count");
         const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_supported");
-        const char * proc = n_tokens == 1 ? "ggml_backend_vk_hc_up_gate_f32_supported" :
-                                           "ggml_backend_vk_hc_up_gate_supported";
-        const auto vec = backend_proc<backend_supported_fn>(backend, proc);
-        vec_supported = read && vec && vec(backend);
+        const auto vec = backend_proc<backend_expected_fn>(backend, "ggml_backend_vk_hc_up_gate_expected");
+        vec_supported = read && vec && vec(backend, (uint32_t) n_tokens);
         supported = read && has && has(backend);
         // the backend decides, from the pipeline the unfused gate would run on this device, whether the decode kernel replaces it;
         // GGML_TEST_VK_REQUIRE_HC_UP_PRE_DECODE=1 turns a library without that decision into a failure
@@ -5735,8 +5733,7 @@ struct test_hc_pre_epilogue : public test_case {
     }
     bool expect_fusion() override {
         const bool k_ok = n_lo % tile_k == 0 && (type_w != GGML_TYPE_Q8_0 || n_lo >= q8_0_tile_min_k);
-        const bool vec = vec_supported && type_w == GGML_TYPE_Q8_0 && n_lo == 256 && n_embd == 2048 &&
-                         n_tokens >= 1 && n_tokens <= 8;
+        const bool vec = vec_supported && type_w == GGML_TYPE_Q8_0 && n_lo == 256 && n_embd == 2048;
         return !gate_reader && (vec || (supported && ((n_tokens > producer_wave_cols && k_ok) || decode_vec_route())));
     }
     bool expect_no_fusion() override { return supported && !expect_fusion(); }

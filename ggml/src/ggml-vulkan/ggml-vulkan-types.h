@@ -427,6 +427,8 @@ static constexpr uint32_t dense_q8_0_few_cols_max_split_k = 8;
 static constexpr uint32_t dense_q8_0_few_cols_max_tiles = 3;
 // The decode hc_up mat-vec fused with DSV4_HC_PRE covers the single column where the unfused Q8_0 k=256 node is the f32 mat-vec.
 static constexpr uint32_t hc_up_pre_vec_tokens = 1;
+// Up to here the decode hc_up product reads the interleaved copy of its weight; at 6 to 8 columns the plain route is as fast.
+static constexpr uint32_t hc_up_gate_max_cols = 5;
 // spec_accept.comp: storage buffers, workgroup size and the longest path (K1_MAX)
 static constexpr uint32_t vk_spec_accept_buffers = 8;
 static constexpr uint32_t vk_spec_accept_wg_size = 64;
@@ -1125,7 +1127,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_head_screen_exact[2][2], pipeline_head_screen_list, pipeline_head_screen_pick;
     vk_pipeline pipeline_ssm_gates;
     vk_pipeline pipeline_ssm_qkvz;
-    vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_hc_up_gate[hc_up_gate_max_cols];
     vk_pipeline pipeline_mmvq_q8_0_8[3][4]; // K = 2048, 4096, 8192, tile = 5..8 columns
     vk_pipeline pipeline_mmvq_id_q45_k[2];
     vk_pipeline pipeline_mmvq_id_swiglu[2];

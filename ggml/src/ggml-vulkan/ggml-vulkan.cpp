@@ -5952,7 +5952,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 sizeof(vk_op_hc_act_push_constants), {1, 1, 1}, {}, 1, false, true, 64);
     }
     const char * hc_up_pack = getenv("GGML_VK_HC_UP_PACK");
-    if (hc_up_pack && atoi(hc_up_pack) != 0 && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
+    if (!(hc_up_pack && atoi(hc_up_pack) == 0) && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
         device->subgroup_basic && device->subgroup_arithmetic && device->subgroup_size_control &&
         device->subgroup_require_full_support && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32) {
         ggml_vk_create_pipeline(device, device->pipeline_hc_up_pack, "hc_up_pack",
@@ -5961,7 +5961,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_hc_up_gate[0], "hc_up_gate_f32",
                                 hc_up_gate_f32_len, hc_up_gate_f32_data, "main", 4,
                                 sizeof(vk_hc_up_gate_pc), {1, 1, 1}, {1}, 1, true, true, 32);
-        for (uint32_t n = 2; n <= std::min(8u, uint32_t(mul_mat_vec_max_cols)); ++n) {
+        for (uint32_t n = 2; n <= hc_up_gate_max_cols; ++n) {
             ggml_vk_create_pipeline(device, device->pipeline_hc_up_gate[n - 1], "hc_up_gate",
                                     hc_up_gate_len, hc_up_gate_data, "main", 4,
                                     sizeof(vk_hc_up_gate_pc), {1, 1, 1}, {n}, 1, true, true, 32);
@@ -12347,7 +12347,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     if (ctx->device->pipeline_hc_up_pack && (hc_f32 || hc_q8) && !qx_needs_dequant &&
         !swap_inputs && !transpose_d && !ctx->num_additional_fused_ops && !swiglu &&
         src0->type == GGML_TYPE_Q8_0 && ne00 == hc_rank && ne01 == hc_width &&
-        ne11 <= 8 && ne11 <= mul_mat_vec_max_cols &&
+        ne11 <= hc_up_gate_max_cols &&
         ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_contiguous(src0) &&
         src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1)) {
         const vk_hc_pre_epilogue hc = ggml_vk_match_hc_pre(ctx, cgraph, node_idx);
@@ -34287,16 +34287,12 @@ static uint64_t ggml_backend_vk_hc_pre_epilogue_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->hc_pre_epilogue_count.load(std::memory_order_relaxed);
 }
 
-static bool ggml_backend_vk_hc_up_gate_f32_supported(ggml_backend_t backend) {
+// whether a Q8_0 [256 -> 8192] gate of n columns followed by DSV4_HC_PRE reads the interleaved copy of its weight
+static bool ggml_backend_vk_hc_up_gate_expected(ggml_backend_t backend, uint32_t n) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto & dev = ((ggml_backend_vk_context *) backend->context)->device;
-    return dev->pipeline_hc_up_gate[0] && dev->mmvq_mode != 1 && ggml_vk_hc_pre_epilogue_supported(dev);
-}
-
-static bool ggml_backend_vk_hc_up_gate_supported(ggml_backend_t backend) {
-    GGML_ASSERT(ggml_backend_is_vk(backend));
-    const auto & dev = ((ggml_backend_vk_context *) backend->context)->device;
-    return dev->pipeline_hc_up_pack && dev->mmvq_mode != -1 && ggml_vk_hc_pre_epilogue_supported(dev);
+    const bool input_ok = n == 1 ? dev->mmvq_mode != 1 : dev->mmvq_mode != -1;
+    return n >= 1 && n <= hc_up_gate_max_cols && dev->pipeline_hc_up_gate[n - 1] && input_ok && ggml_vk_hc_pre_epilogue_supported(dev);
 }
 
 static bool ggml_backend_vk_hc_pre_epilogue_supported(ggml_backend_t backend) {
@@ -35277,11 +35273,8 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_vk_hc_pre_epilogue_count") == 0) {
         return (void *) ggml_backend_vk_hc_pre_epilogue_count;
     }
-    if (strcmp(name, "ggml_backend_vk_hc_up_gate_f32_supported") == 0) {
-        return (void *) ggml_backend_vk_hc_up_gate_f32_supported;
-    }
-    if (strcmp(name, "ggml_backend_vk_hc_up_gate_supported") == 0) {
-        return (void *) ggml_backend_vk_hc_up_gate_supported;
+    if (strcmp(name, "ggml_backend_vk_hc_up_gate_expected") == 0) {
+        return (void *) ggml_backend_vk_hc_up_gate_expected;
     }
     if (strcmp(name, "ggml_backend_vk_hc_pre_epilogue_supported") == 0) {
         return (void *) ggml_backend_vk_hc_pre_epilogue_supported;
