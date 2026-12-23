@@ -600,7 +600,7 @@ bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bo
     if (other) {
         return true;
     }
-    // the tokens of seq_id in the last ubatch, in order: keep has one entry each
+    // the tokens of seq_id's last tree verify, in order: keep has one entry each
     std::vector<size_t> own;
     for (size_t i = 0; i < tree_seqs.size(); ++i) {
         if (tree_seqs[i] == seq_id) {
