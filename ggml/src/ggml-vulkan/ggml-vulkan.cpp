@@ -3143,6 +3143,9 @@ static bool ggml_vk_indexer_fast_shape(const ggml_tensor * dst) {
            ((w->nb[1] | w->nb[3] | dst->nb[1] | dst->nb[3]) % 4) == 0 && ((m->nb[1] | m->nb[3]) % 2) == 0;
 }
 
+struct vk_attn_gate_f16_push_constants {
+    uint32_t head, row, rows, stride;
+};
 struct vk_op_narrow_rows_push_constants {
     uint32_t columns, rows, stride;
 };
@@ -6392,6 +6395,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (device->fp16 && ggml_vk_is_gfx1151(device)) {
         ggml_vk_create_pipeline(device, device->pipeline_narrow_rows, "narrow_rows", narrow_rows_len, narrow_rows_data, "main", 2,
                                 sizeof(vk_op_narrow_rows_push_constants), {512, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_attn_gate_f16, "attn_gate_f16", attn_gate_f16_len, attn_gate_f16_data, "main", 3,
+                                sizeof(vk_attn_gate_f16_push_constants), {512, 1, 1}, {}, 1);
     }
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f32_f16, "contig_cpy_f32_f16", contig_cpy_f32_f16_len, contig_cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_16, "contig_cpy_16", contig_cpy_16_len, contig_cpy_16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -14016,6 +14021,7 @@ static std::array<uint32_t, 3> ggml_vk_elementwise_dispatch(uint32_t ne) {
 }
 
 static void ggml_vk_attn_gate_pack(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i);
+static void ggml_vk_attn_gate_f16(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i);
 static void ggml_vk_dw_conv(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i);
 
 static bool ggml_vk_hc_act_enabled() {
@@ -14735,6 +14741,22 @@ static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context 
         }
     }
     ctx->prealloc_y_last_tensor_used = nullptr;
+}
+
+// Makes room for the f16 rows of the activations that only the GEMM consumer reads, and returns where to write them.
+static vk_subbuffer ggml_vk_reserve_f16b(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * consumer, size_t bytes,
+                                         uint32_t padding) {
+    if (ctx->gdn_f16b_bytes < bytes) {
+        ctx->gdn_f16b_bytes = bytes;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    if (ctx->gdn_f16b_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    ctx->gdn_f16b_padding = padding;
+    ctx->gdn_f16b_consumer = consumer;
+    ctx->gdn_f16b_need_sync = true;
+    return { ctx->gdn_f16b_buf, 0, bytes };
 }
 
 // The B of this GEMM was stored as f16 by the GDN gated norm, so the f32 tensor was never written: each chunk reads its
@@ -19769,20 +19791,10 @@ static void ggml_vk_gdn_gated_norm(ggml_backend_vk_context * ctx, vk_context & s
         const size_t extra = size_t(gdn.n_tokens) * padding * sizeof(ggml_fp16_t);
         const bool pad = padding != 0 && (ref || pipeline == ctx->device->pipeline_gdn_gated_norm_window[1]) &&
                          gdn.n_seqs == 1 && b->ne[1] == gdn.n_tokens && dense + extra <= limits.maxStorageBufferRange;
-        ctx->gdn_f16b_padding = pad ? padding : 0;
         ctx->row_padding_count.fetch_add(pad, std::memory_order_relaxed);
         const size_t bytes = dense + (pad ? extra : 0);
-        if (ctx->gdn_f16b_bytes < bytes) {
-            ctx->gdn_f16b_bytes = bytes;
-            ggml_vk_preallocate_buffers(ctx, subctx);
-        }
-        if (ctx->gdn_f16b_need_sync) {
-            ggml_vk_sync_buffers(ctx, subctx);
-        }
-        out_buf = vk_subbuffer{ctx->gdn_f16b_buf, 0, bytes};
+        out_buf = ggml_vk_reserve_f16b(ctx, subctx, ctx->fused_gdn_f16b, bytes, pad ? padding : 0);
         out_off = ctx->gdn_f16b_padding;
-        ctx->gdn_f16b_consumer = ctx->fused_gdn_f16b;
-        ctx->gdn_f16b_need_sync = true;
     }
     const vk_op_gdn_gated_norm_push_constants pc = make_pc(out_off);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -24214,7 +24226,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             break;
         }
         if (ctx->num_additional_fused_ops) {
-            ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
+            if (ctx->fused_gdn_f16b) {
+                ggml_vk_attn_gate_f16(ctx, compute_ctx, cgraph, node_idx);
+            } else {
+                ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
+            }
             break;
         }
 
@@ -27063,6 +27079,7 @@ static bool ggml_vk_glue_crossing_disjoint(const ggml_tensor * moved, const ggml
 
 #include "ggml-vulkan-attn-gate-pack.hpp"
 #include "ggml-vulkan-gdn-gated-norm.hpp"
+#include "ggml-vulkan-attn-gate-f16.hpp"
 
 // Both branches depend only on the SCALE. Keep the indices in dispatch order even when graph
 // construction expands one branch and its downstream consumers before visiting the other.
@@ -30739,6 +30756,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_skip_node = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 1;
+                const int f16b = ggml_vk_attn_gate_f16_consumer(ctx, cgraph, i);
+                ctx->fused_gdn_f16b = f16b >= 0 ? cgraph->nodes[f16b] : nullptr;
                 switch (ggml_get_unary_op(cgraph->nodes[i])) {
                     case GGML_UNARY_OP_GELU:     fusion_string = "GELU_MUL";     break;
                     case GGML_UNARY_OP_SIGMOID:  fusion_string = "SIGMOID_MUL";  break;
@@ -35522,6 +35541,17 @@ static uint64_t ggml_backend_vk_key_bits_mask_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->key_bits_mask_count.load(std::memory_order_relaxed);
 }
 
+static bool ggml_backend_vk_attn_gate_f16_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & device = ((const ggml_backend_vk_context *) backend->context)->device;
+    return !device->disable_fusion && device->pipeline_attn_gate_f16 != nullptr && device->pipeline_gdn_gated_norm_f16out != nullptr;
+}
+
+static uint64_t ggml_backend_vk_attn_gate_f16_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->attn_gate_f16_count.load(std::memory_order_relaxed);
+}
+
 // GEMMs that read the f16 rows of a DSV4_HC_PRE; a group of GEMMs counts each of its products once
 static uint64_t ggml_backend_vk_hc_pre_f16_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
@@ -36300,6 +36330,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_key_bits_mask_count") == 0) {
         return (void *) ggml_backend_vk_key_bits_mask_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_attn_gate_f16_supported") == 0) {
+        return (void *) ggml_backend_vk_attn_gate_f16_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_attn_gate_f16_count") == 0) {
+        return (void *) ggml_backend_vk_attn_gate_f16_count;
     }
     if (strcmp(name, "ggml_backend_vk_hc_pre_f16_count") == 0) {
         return (void *) ggml_backend_vk_hc_pre_f16_count;

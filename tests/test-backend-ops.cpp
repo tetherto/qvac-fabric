@@ -18416,6 +18416,73 @@ static void add_hc_pre_f16_cases(std::vector<std::unique_ptr<test_case>> & cases
     cases.emplace_back(new test_hc_pre_f16_dense(4396, false, 3));
 }
 
+// GGML_VK_ATTN_GATE_F16: the output projection of an attention layer computes the same bytes when the sigmoid gate stores its
+// input as f16 rows as when the projection converts the F32 product.
+struct test_attn_gate_f16 : public test_vk_glue_fusion {
+    const int64_t n, head, heads;
+    const bool second_reader;
+    ggml_tensor * query_gate, * attn, * weight, * gated, * out;
+
+    test_attn_gate_f16(int64_t n, int64_t head, int64_t heads, bool second_reader, int hits) :
+        test_vk_glue_fusion("GGML_VK_ATTN_GATE_F16", "ggml_backend_vk_attn_gate_f16_count", hits), n(n), head(head), heads(heads),
+        second_reader(second_reader) {}
+
+    std::string op_desc(ggml_tensor *) override { return "ATTN_GATE_F16"; }
+    std::string vars() override { return VARS_TO_STR4(n, head, heads, second_reader); }
+    double max_nmse_err() override { return 5e-4; } // the CPU quantizes the activations of a Q8_0 product
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t width = head * heads;
+        query_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * width, n);
+        attn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n);
+        weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, 2048);
+        const size_t head_bytes = head * sizeof(float);
+        ggml_tensor * gate = ggml_view_3d(ctx, query_gate, head, heads, n, 2 * head_bytes, query_gate->nb[1], head_bytes);
+        gated = ggml_mul(ctx, ggml_reshape_3d(ctx, attn, head, heads, n), ggml_sigmoid(ctx, gate));
+        out = ggml_mul_mat(ctx, weight, ggml_reshape_2d(ctx, gated, width, n));
+        if (!second_reader) {
+            return out;
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, out);
+        }
+        return ggml_scale(ctx, gated, 0.5f);
+    }
+
+    void initialize_tensors(ggml_context *) override {
+        std::vector<uint8_t> data(ggml_nbytes(weight));
+        init_quantized_rows(weight->type, weight->ne[0], weight->ne[1], weight->nb[1], data, 409);
+        ggml_backend_tensor_set(weight, data.data(), 0, data.size());
+        std::minstd_rand rng(419);
+        for (ggml_tensor * t : { query_gate, attn }) {
+            std::vector<float> values(ggml_nelements(t));
+            std::generate(values.begin(), values.end(), [&]() { return std::normal_distribution<float>(0.0f, 1.5f)(rng); });
+            ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+        }
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return second_reader ? std::vector<ggml_tensor *>{ out, gated } : std::vector<ggml_tensor *>{ out };
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto route = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_attn_gate_f16_supported");
+        const auto padding = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_row_padding_supported");
+        supported = route && padding && route(backend) && padding(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
+// the projection reads f16 rows only when it runs in chunks, which start above 512 columns
+static void add_attn_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t n : {512, 545, 1014, 4396}) {
+        cases.emplace_back(new test_attn_gate_f16(n, 256, 16, false, n > 512));
+    }
+    cases.emplace_back(new test_attn_gate_f16(1014, 128, 32, false, 1));
+    cases.emplace_back(new test_attn_gate_f16(1014, 256, 16, true, 0));
+}
+
 struct test_hc_defer : public test_moe_hc_combine {
     enum feature { defer, shared_gate };
     enum variant { plain, extra_residual_reader, residual_output, residual_plus4, intervening_write, gated_reader,
@@ -36909,6 +36976,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
         // On a hooks build: test-backend-ops test -b Vulkan0 -o ROW_PADDING
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "ROW_PADDING")) {
             add_row_padding_cases(test_cases);
+        }
+        // On a hooks build: test-backend-ops test -b Vulkan0 -o ATTN_GATE_F16
+        if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "ATTN_GATE_F16")) {
+            add_attn_gate_f16_cases(test_cases);
         }
         // On a hooks build: test-backend-ops test -b Vulkan0 -o HC_PRE_F16
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "HC_PRE_F16")) {
