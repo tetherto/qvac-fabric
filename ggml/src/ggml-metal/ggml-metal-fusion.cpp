@@ -1055,7 +1055,8 @@ static bool ggml_metal_fusion_check_bias_half_resid(
            ggml_get_op_params_f32(scale, 0) == 0.5f && ggml_get_op_params_f32(scale, 1) == 0.0f &&
            out->src[1] == scale && res != scale && res != nodes[0] && ggml_are_same_shape(res, scale) &&
            res->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32 && ggml_is_contiguous(res) && ggml_is_contiguous(out) &&
-           (mode != GGML_METAL_FUSION_FULL || (ggml_metal_fusion_float4_rows(res) && ggml_metal_fusion_float4_rows(out)));
+           (mode != GGML_METAL_FUSION_FULL || (ggml_metal_fusion_float4_rows(res) && ggml_metal_fusion_float4_rows(out) &&
+            !ggml_metal_fusion_overlap(nodes[0]->src[1], out)));
 }
 
 static bool ggml_metal_fusion_check_bias_swiglu(

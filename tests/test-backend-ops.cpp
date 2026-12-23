@@ -21760,11 +21760,13 @@ struct test_bias_half_resid : public test_case {
     const float scale;
     const float offset;
     const bool reuse;
+    const bool alias_bias;
     mutable bool has_counter = false;
 
-    test_bias_half_resid(float scale, float offset, bool reuse) : scale(scale), offset(offset), reuse(reuse) {}
+    test_bias_half_resid(float scale, float offset, bool reuse, bool alias_bias = false)
+        : scale(scale), offset(offset), reuse(reuse), alias_bias(alias_bias) {}
 
-    std::string vars() override { return VARS_TO_STR3(scale, offset, reuse); }
+    std::string vars() override { return VARS_TO_STR4(scale, offset, reuse, alias_bias); }
     std::string op_desc(ggml_tensor *) override { return "BIAS_HALF_RESID"; }
     bool run_whole_graph() override { return true; }
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -21772,14 +21774,16 @@ struct test_bias_half_resid : public test_case {
         has_counter = count >= 0;
         return has_counter ? count : 0;
     }
-    bool expect_fusion() override { return has_counter && !reuse && scale == 0.5f && offset == 0.0f; }
+    bool expect_fusion() override { return has_counter && !reuse && !alias_bias && scale == 0.5f && offset == 0.0f; }
     bool expect_no_fusion() override { return has_counter && !expect_fusion(); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1280, 17);
         auto * res = ggml_dup_tensor(ctx, x);
-        auto * add = ggml_add(ctx, x, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1280));
-        auto * out = ggml_add(ctx, res, ggml_scale_bias(ctx, add, scale, offset));
+        auto * bias = alias_bias ? ggml_view_1d(ctx, res, x->ne[0], 0) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, x->ne[0]);
+        auto * add = ggml_add(ctx, x, bias);
+        auto * scaled = ggml_scale_bias(ctx, add, scale, offset);
+        auto * out = alias_bias ? ggml_add_inplace(ctx, res, scaled) : ggml_add(ctx, res, scaled);
         return reuse ? ggml_add(ctx, out, add) : out;
     }
 };
@@ -30946,6 +30950,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, false));
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, false, true));
     test_cases.emplace_back(new test_bias_half_resid(0.25f, 0.0f, false));
     test_cases.emplace_back(new test_bias_half_resid(0.5f, 1.0f, false));
     test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, true));
