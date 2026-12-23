@@ -399,6 +399,7 @@ static void ggml_vk_spin_batch() {
 // Bionic defines __linux__ but has no pthread_setaffinity_np
 #if defined(__linux__) && !defined(__ANDROID__)
 static std::string ggml_backend_vk_get_device_pci_id(int device_idx);
+static bool ggml_vk_is_gfx1151(const vk_device & device);
 
 static constexpr int64_t VK_IRQ_KEEPER_SPIN_CAP_US = 50000;
 static constexpr int64_t VK_IRQ_KEEPER_GRACE_US    = 2000;
@@ -419,7 +420,7 @@ static void ggml_vk_irq_keeper_pin(pthread_t thread, int cpu) {
 
 static void ggml_vk_start_irq_keeper(vk_device & device) {
     const char * env = getenv("GGML_VK_IRQ_KEEPER");
-    if (!ggml_vk_irq_keeper_wanted(env, ggml_vk_irq_keeper_measured_part(device->vendor_id == VK_VENDOR_ID_AMD, device->properties.deviceName.data()))) {
+    if (!ggml_vk_irq_keeper_wanted(env, ggml_vk_is_gfx1151(device))) {
         return;
     }
     const int cpu = ggml_vk_irq_cpu("/sys", "/proc", ggml_backend_vk_get_device_pci_id((int) device->idx));
@@ -6724,7 +6725,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_argmax_split_f32[merge], merge ? "argmax_merge_f32" : "argmax_chunk_f32",
                                     argmax_split_f32_len, argmax_split_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { BLOCK_SIZE, merge }, 1);
         }
-        device->argmax_split_chunk = BLOCK_SIZE * 8; // CHUNK in argmax.comp
+        device->argmax_split_chunk = BLOCK_SIZE * argmax_split_cols_per_invocation; // CHUNK in argmax.comp
     }
     ggml_vk_create_pipeline(device, device->pipeline_farthest_point_sample_f32, "farthest_point_sample_f32",
         farthest_point_sample_f32_len, farthest_point_sample_f32_data, "main", 2,
@@ -8653,8 +8654,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         ggml_vk_start_irq_keeper(device);
-        device->wait_spin_us = ggml_vk_wait_spin_us(getenv("GGML_VK_WAIT_SPIN_US"),
-            ggml_vk_irq_keeper_measured_part(device->vendor_id == VK_VENDOR_ID_AMD, device->properties.deviceName.data()));
+        device->wait_spin_us = ggml_vk_wait_spin_us(getenv("GGML_VK_WAIT_SPIN_US"), ggml_vk_is_gfx1151(device));
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
@@ -9830,8 +9830,9 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
         }
     }
 
-    // On RDNA, also split when n only partly fills one tile column.
-    if (!narrow_n && split_k == 1 && ctx->device->shader_core_count != 0 && (n >= pipeline->wg_denoms[1] || rdna)) {
+    // On RDNA, also split when n only partly fills one tile column (measured past 64 columns on gfx1151 only).
+    const bool split_partial_tile = rdna && (n <= 64 || ggml_vk_is_gfx1151(ctx->device));
+    if (!narrow_n && split_k == 1 && ctx->device->shader_core_count != 0 && (n >= pipeline->wg_denoms[1] || split_partial_tile)) {
         // If k is 'large' and the SMs will fill less than halfway, use split_k.
         uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
         uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
@@ -11058,7 +11059,7 @@ static bool ggml_vk_f32_weight_f16_b_device(const vk_device & device) {
         const char * e = getenv("GGML_VK_F32_WEIGHT_F16_B");
         return e == nullptr || atoi(e) != 0;
     }();
-    return on && ggml_vk_is_radv_rdna3(device) && device->fp16 && device->coopmat_support && !device->coopmat2 &&
+    return on && ggml_vk_is_gfx1151(device) && device->fp16 && device->coopmat_support && !device->coopmat2 &&
            !device->coopmat_f32_support_16x16x16_f32acc;
 }
 
@@ -14300,10 +14301,13 @@ static int64_t ggml_vk_dense_n_chunk_cols_for(const ggml_backend_vk_context * ct
     const ggml_tensor * dst  = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+    // BF16 weights, and the wide chunks for a weight of exactly the bound, are measured on gfx1151 only
+    const bool gfx1151 = ggml_vk_is_gfx1151(ctx->device);
     const bool plain = ggml_vk_dense_n_chunk_device(ctx->device) && unfused &&
-                       (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 &&
+                       (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32 || (gfx1151 && src0->type == GGML_TYPE_BF16)) && src1->type == GGML_TYPE_F32 &&
                        dst->type == GGML_TYPE_F32 && src1->ne[2] * src1->ne[3] == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
-    const bool large_weight = src0->ne[0] * src0->ne[1] > dense_n_chunk_small_weights;
+    const int64_t weights = src0->ne[0] * src0->ne[1];
+    const bool large_weight = weights > dense_n_chunk_small_weights || (!gfx1151 && weights == dense_n_chunk_small_weights);
     const bool reuses_b = src0->ne[1] > wmma_tile_m;
     const bool wide = src0->type == GGML_TYPE_BF16 || (!large_weight && reuses_b);
     const int64_t cols = plain && src0->type == GGML_TYPE_Q8_0 && large_weight ? dense_n_chunk_cols_radv_rdna3 :
@@ -15919,10 +15923,10 @@ static bool ggml_vk_fa_cm2_kv_offsets_aligned(ggml_type k_type, ggml_type v_type
 }
 
 // The mask width from which flash attention that gathers only the finite positions of each row (the sparse hint) pays;
-// RADV RDNA3 with f16 K/V and grouped queries is measured on gfx1151.
-static constexpr int64_t  fa_sparse_min_kv            = 4096;
-static constexpr int64_t  fa_sparse_min_kv_radv_rdna3 = 2048;
-static constexpr uint32_t fa_gqa_max_rows             = 8;
+// the second one is for f16 K/V and grouped queries on gfx1151.
+static constexpr int64_t  fa_sparse_min_kv         = 4096;
+static constexpr int64_t  fa_sparse_min_kv_gfx1151 = 2048;
+static constexpr uint32_t fa_gqa_max_rows          = 8;
 
 // Measured on gfx1151: the dense kernels compute whole tiles of 16 rows, and a gathered position costs 4.5 dense ones.
 static bool ggml_vk_fa_sparse_many_rows_pay(uint32_t rows, int64_t n_kv, int64_t n_kv_max) {
@@ -15930,7 +15934,7 @@ static bool ggml_vk_fa_sparse_many_rows_pay(uint32_t rows, int64_t n_kv, int64_t
     constexpr uint32_t dense_tile  = 16;
     constexpr double   gather_cost = 4.5;
     constexpr int64_t  min_ratio   = 3;
-    return rows <= max_rows && n_kv >= std::max(fa_sparse_min_kv_radv_rdna3, min_ratio * n_kv_max) &&
+    return rows <= max_rows && n_kv >= std::max(fa_sparse_min_kv_gfx1151, min_ratio * n_kv_max) &&
            (double) GGML_PAD(rows, dense_tile) * n_kv >= gather_cost * rows * n_kv_max;
 }
 
@@ -16121,7 +16125,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Sparse: compact the <= n_kv_max finite positions and gather only those.
     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
-    const bool sparse_many_rows = radv_rdna3 && !disable_sparse && kv_raw && n_kv_max > 0 && !kv_rows && !has_bias &&
+    const bool gfx1151 = ggml_vk_is_gfx1151(ctx->device);
+    const bool sparse_many_rows = gfx1151 && !disable_sparse && kv_raw && n_kv_max > 0 && !kv_rows && !has_bias &&
                                   ggml_vk_fa_sparse_many_rows_pay(N, KV, n_kv_max);
 
     if ((N <= fa_gqa_max_rows || sparse_many_rows) && qk_ratio > 1 && qk_ratio <= max_gqa &&
@@ -16157,7 +16162,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
     };
-    const int64_t sparse_min_kv = radv_rdna3 && kv_f16 && gqa_ratio > 1 ? fa_sparse_min_kv_radv_rdna3 : fa_sparse_min_kv;
+    const int64_t sparse_min_kv = gfx1151 && kv_f16 && gqa_ratio > 1 ? fa_sparse_min_kv_gfx1151 : fa_sparse_min_kv;
     // TBQ/PQ FA modules decode K/V densely (no sparse gather), so they stay on the dense path.
     const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask && !kv_rows && !has_bias &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -22308,10 +22313,11 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
-// with a large k, one radix-select pass beats the tournament on RADV RDNA3 as soon as a row needs more than one of its
-// 1024-wide workgroups
-static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_K    = 512;
-static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_COLS = 1025;
+// with a large k, one radix-select pass beats the tournament on RADV RDNA3 for wide rows, and on gfx1151 as soon as a row
+// needs more than one of the tournament's 1024-wide workgroups
+static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_K            = 512;
+static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_COLS         = 4096;
+static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_COLS_GFX1151 = 1025;
 
 void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t ncols = src0->ne[0];
@@ -22320,9 +22326,10 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     // tournament path is faster where it fits; use radix-select past its k limit and for wide rows with a large k
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
+    const uint32_t radix_min_cols = ggml_vk_is_gfx1151(ctx->device) ? GGML_VK_TOPK_RADIX_MIN_COLS_GFX1151 : GGML_VK_TOPK_RADIX_MIN_COLS;
     const bool wide_large_k = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
                               ctx->device->architecture == vk_device_architecture::AMD_RDNA3 &&
-                              k >= GGML_VK_TOPK_RADIX_MIN_K && ncols >= GGML_VK_TOPK_RADIX_MIN_COLS &&
+                              k >= GGML_VK_TOPK_RADIX_MIN_K && ncols >= radix_min_cols &&
                               ctx->device->pipeline_topk_radix_f32 != nullptr;
     if (wide_large_k || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
@@ -22721,10 +22728,15 @@ void ggml_vk_cross_entropy_loss_back(ggml_backend_vk_context * ctx, vk_context& 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { grad_buf, logits_buf, labels_buf, dst_buf }, pc, ggml_vk_nrows_elements(nrows));
 }
 
-// A few long rows leave most of the GPU idle with one workgroup per row: spread each row over chunks, then merge them.
+static constexpr int64_t argmax_split_min_chunks = 4; // fewer do not pay for the second pass
+
+// A few long rows leave most of the GPU idle with one workgroup per row: spread each row over chunks, then merge them
+// (measured on gfx1151). The merge takes one chunk per invocation of its workgroup.
 static bool ggml_vk_argmax_splits_rows(const vk_device & device, const ggml_tensor * src0) {
-    const int64_t n_chunks = CEIL_DIV(src0->ne[0], int64_t(device->argmax_split_chunk));
-    return n_chunks >= 4 && n_chunks <= int64_t(device->argmax_split_chunk / 8) && ggml_nrows(src0) < int64_t(device->shader_core_count);
+    const int64_t n_chunks   = CEIL_DIV(src0->ne[0], int64_t(device->argmax_split_chunk));
+    const int64_t max_chunks = device->argmax_split_chunk / argmax_split_cols_per_invocation;
+    return ggml_vk_is_gfx1151(device) && n_chunks >= argmax_split_min_chunks && n_chunks <= max_chunks &&
+           ggml_nrows(src0) < int64_t(device->shader_core_count);
 }
 
 static void ggml_vk_argmax_split(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, ggml_tensor * dst,

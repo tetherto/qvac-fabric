@@ -440,9 +440,11 @@ static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
 // dense_n_chunk_small_weights a chunk has too few workgroups for all compute units and loses more than it gains.
 static constexpr int64_t dense_n_chunk_cols_radv_rdna3 = 512;
 static constexpr int64_t dense_n_chunk_small_weights = 2097152;
+// columns of a row that an invocation of the split argmax scans, see argmax.comp
+static constexpr uint32_t argmax_split_cols_per_invocation = 8;
 // ... while a Q8_0 or F32 GEMM with a small weight and more than one row tile (Qwen4's shared-expert and k/v
-// projections, its MoE router), and any BF16 GEMM, runs as chunks of this width, since past 4096 columns it slows
-// down per column
+// projections, its MoE router), and on gfx1151 any BF16 GEMM, runs as chunks of this width, since past 4096 columns it
+// slows down per column
 static constexpr int64_t dense_n_chunk_wide_cols_radv_rdna3 = 2048;
 // each chunk of a larger BF16 weight runs in blocks of this many rows: every column tile then finds its rows in the
 // 32 MiB cache of gfx1151, which a walk over the whole weight would have evicted

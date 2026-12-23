@@ -695,7 +695,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DEBUG_MARKERS` | Set: enable VK_EXT_debug_utils so captures show named regions |
 | `GGML_VK_DENSE_F16COOPMAT` | 0: keep dense GEMMs on int8 MMQ instead of the f16 cooperative-matrix route; default on |
 | `GGML_VK_DENSE_N_CHUNK` | 0: run wide dense Q8_0 GEMMs whole instead of in column chunks; default on |
-| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for wide dense Q8_0, F32 and BF16 GEMMs with a small weight; 0 off; unset: the RADV RDNA3 default |
+| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for wide dense Q8_0 and F32 GEMMs with a small weight, on Strix Halo also for BF16 GEMMs; 0 off; unset: the RADV RDNA3 default |
 | `GGML_VK_DISABLE_ALLREDUCE` | Set: disable the multi-GPU all-reduce |
 | `GGML_VK_DISABLE_ASYNC` | Set: disable async execution |
 | `GGML_VK_DISABLE_BFLOAT16` | Set: do not use VK_KHR_shader_bfloat16 |
@@ -716,7 +716,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DISABLE_SMALL_K_MATVEC` | Set: disable the small-K mat-vec on RADV GFX11 |
 | `GGML_VK_DISABLE_STREAM_K` | Set: disable stream-K scheduling |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` | Set: use VK_EXT_memory_priority where the device has it |
-| `GGML_VK_F32_WEIGHT_F16_B` | 0: a GEMM with an F32 weight reads its wide F32 activations directly; default: RADV RDNA3 rounds them to f16 with a copy first |
+| `GGML_VK_F32_WEIGHT_F16_B` | 0: a GEMM with an F32 weight reads its wide F32 activations directly; default: Strix Halo rounds them to f16 with a copy first |
 | `GGML_VK_FA_BACK_SCALAR` | Set: force the scalar flash-attention path on devices with cooperative-matrix 2 |
 | `GGML_VK_FA_BC` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FA_BIAS_COOP` | Cooperative bias staging in flash attention; unset: coopmat1 on RADV GFX11, 1: every coopmat1 device, 0: off |

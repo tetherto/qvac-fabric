@@ -76,6 +76,7 @@ static bool ggml_vk_head_screen_reserve(ggml_backend_vk_context * ctx, int64_t r
     } catch (const vk::SystemError &) {
         return false;
     }
+    GGML_LOG_INFO("ggml_vulkan: %s output head screen buffer size = %8.2f MiB\n", ctx->device->name.c_str(), size / 1024.0 / 1024.0);
     return head.buffer != nullptr;
 }
 

@@ -24,11 +24,6 @@ static inline bool ggml_vk_irq_keeper_wanted(const char * env, bool default_on) 
     return env ? atoi(env) != 0 : default_on;
 }
 
-// the part the default-on setting was measured on
-static inline bool ggml_vk_irq_keeper_measured_part(bool amd, const char * device_name) {
-    return amd && strstr(device_name, "GFX1151") != nullptr;
-}
-
 static constexpr int64_t VK_WAIT_SPIN_US = 20000;
 
 // GGML_VK_WAIT_SPIN_US: how long a host wait polls before it sleeps; unset: VK_WAIT_SPIN_US on the measured part, else 0

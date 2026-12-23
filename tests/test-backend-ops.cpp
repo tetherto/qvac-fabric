@@ -2843,6 +2843,11 @@ static size_t binding_alignment(ggml_backend_t backend) {
     return vk ? vk(backend) : ggml_backend_get_alignment(backend);
 }
 
+static bool backend_is_radv_gfx1151(ggml_backend_t backend) {
+    const auto fn = backend_proc<bool (*)(ggml_backend_dev_t)>(backend, "ggml_backend_vk_device_is_radv_gfx1151");
+    return fn != nullptr && fn(ggml_backend_get_device(backend));
+}
+
 // backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
 // runs the fusion
 static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
@@ -27726,7 +27731,8 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     bool has_counter = false;
     bool supported = false;
     bool hc_down = false;
-    // a GEMM wider than wide_chunk_cols with a small Q8_0 or F32 weight or any BF16 weight, run in chunks of that width
+    bool gfx1151 = false;
+    // a GEMM wider than wide_chunk_cols with a small Q8_0 or F32 weight, or on gfx1151 any BF16 weight, run in chunks of that width
     const bool wide;
 
     test_mul_mat_dense_n_chunk(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
@@ -27736,6 +27742,7 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         hc_down = hc_down_replaces_dense(backend, m, n, k);
+        gfx1151 = backend_is_radv_gfx1151(backend);
         return wide ? backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_wide_count",
                                            "ggml_backend_vk_dense_n_chunk_wide_supported", has_counter, supported)
                     : backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_count",
@@ -27743,8 +27750,9 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     }
 
     bool takes_chunks() const {
-        const bool small = type_a == GGML_TYPE_BF16 || (m * k <= small_weights && m > tile_m);
-        return !hc_down && (wide ? n > wide_chunk_cols && small : n > chunk_cols && m * k > small_weights);
+        const bool large = m * k > small_weights || (!gfx1151 && m * k == small_weights);
+        const bool small = type_a == GGML_TYPE_BF16 ? gfx1151 : !large && m > tile_m;
+        return !hc_down && (wide ? n > wide_chunk_cols && small : n > chunk_cols && large);
     }
 
     bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
@@ -27779,7 +27787,9 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     bool skip_backend(ggml_backend_t backend) override {
         auto support = backend_proc<backend_supported_fn>(backend, wide ? "ggml_backend_vk_dense_n_chunk_wide_supported" :
                                                                           "ggml_backend_vk_dense_n_chunk_supported");
-        return support == nullptr || !support(backend) || hc_down_replaces_dense(backend, m, n, k);
+        const bool gfx1151_only = wide && (type_a == GGML_TYPE_BF16 || m * k == test_mul_mat_dense_n_chunk::small_weights);
+        return support == nullptr || !support(backend) || hc_down_replaces_dense(backend, m, n, k) ||
+               (gfx1151_only && !backend_is_radv_gfx1151(backend));
     }
 
     double max_nmse_err() override { return 0.0; }
