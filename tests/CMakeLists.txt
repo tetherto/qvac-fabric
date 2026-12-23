@@ -716,6 +716,8 @@ add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+# the acceptance of draft trees on every GPU of the machine
+llama_test(test-backend-ops NAME test-spec-accept-ops LABEL main ARGS -o SPEC_ACCEPT)
 if (GGML_VULKAN)
     llama_build(test-vulkan-q8-wmma.cpp LINK ggml)
     if (GGML_BACKEND_DL)

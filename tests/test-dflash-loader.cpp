@@ -1497,9 +1497,57 @@ static void print_drafts(const char * name, const std::vector<tree_draft> & draf
     }
 }
 
+// rows of the device's token embeddings, read by the device
+static std::vector<float> read_embd_rows(ggml_backend_dev_t dev, ggml_tensor * embd, const std::vector<int32_t> & ids) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    ggml_context_ptr ctx(ggml_init({ 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+    ggml_tensor * idx  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, (int64_t) ids.size());
+    ggml_tensor * rows = ggml_get_rows(ctx.get(), embd, idx);
+    ggml_cgraph * gf   = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, rows);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    GGML_ASSERT(buffer);
+    ggml_backend_tensor_set(idx, ids.data(), 0, ggml_nbytes(idx));
+    GGML_ASSERT(ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS);
+    std::vector<float> res(ggml_nelements(rows));
+    ggml_backend_tensor_get(rows, res.data(), 0, ggml_nbytes(rows));
+    return res;
+}
+
+// what the device accept reads: the arg-max of the verified rows and the token embeddings
+static void print_device_inputs(llama_model * target_model, ggml_backend_dev_t dev) {
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 4 * N_EMBD;
+    cp.n_batch = cp.n_ubatch = N_EMBD;
+    cp.n_seq_max = (uint32_t) VERIFIED_CHAINS.size();
+    cp.kv_unified = true;
+    llama_context_ptr target(llama_init_from_model(target_model, cp));
+    llama_set_output_argmax(target.get(), true);
+    GGML_ASSERT(target && llama_set_argmax_dev(target.get(), true));
+
+    chain_verify verify = make_chain_verify(target.get());
+    GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, verify.batch.get()) == 0);
+    llama_synchronize(target.get());
+    std::vector<int32_t> argmax(verify.batch.size());
+    ggml_backend_tensor_get(target->get_argmax_dev(), argmax.data(), 0, argmax.size() * sizeof(int32_t));
+    for (int32_t i = 0; i < verify.batch.size(); ++i) {
+        printf("  row %d: token %d, arg-max %d on the host, %d on the device\n", i, verify.tree[2 * i],
+               llama_get_argmax_ith(target.get(), i), argmax[i]);
+    }
+
+    const std::vector<int32_t> ids = { 0, 1, 8, 11, N_EMBD };
+    const std::vector<float> device = read_embd_rows(dev, target->get_tok_embd_dev(), ids);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const std::vector<float> host = read_embd_rows(cpu, target_model->tok_embd, ids);
+    printf("  token embeddings: %s on the host, %s on the device, rows differ by %g\n",
+           ggml_backend_buffer_name(target_model->tok_embd->buffer), ggml_backend_buffer_name(target->get_tok_embd_dev()->buffer),
+           max_diff(host, device));
+}
+
 // which step a wrong deferred draft comes from: the order of the two GPU streams, the concurrency inside one, or an op
 static void explain_deferred_draft(llama_model * target, llama_model * draft, const std::vector<tree_draft> & deferred,
-        const std::vector<tree_draft> & expected) {
+        const std::vector<tree_draft> & expected, ggml_backend_dev_t dev) {
+    print_device_inputs(target, dev);
     print_drafts("host accept", expected);
     print_drafts("device accept", deferred);
     print_drafts("device accept after a wait", draft_chains(target, draft, accept_mode::device_after_wait));
@@ -1528,7 +1576,7 @@ static bool check_deferred_draft(ggml_backend_dev_t dev) {
     const auto expected = skipped ? deferred : draft_chains(target.get(), draft.get(), accept_mode::host);
     const bool ok = skipped || same_drafts(deferred, expected);
     if (!ok) {
-        explain_deferred_draft(target.get(), draft.get(), deferred, expected);
+        explain_deferred_draft(target.get(), draft.get(), deferred, expected, dev);
     }
     printf("DFlash2 deferred draft on %s: %s\n", ggml_backend_dev_name(dev), skipped ? "skipped (not supported)" : ok ? "OK" : "FAIL");
     return ok;
