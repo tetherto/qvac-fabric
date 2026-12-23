@@ -481,8 +481,13 @@ int main(int argc, char ** argv) {
 
             if (has_counts) {
                 for (int i = 0; i < (int) labels.size(); i++) {
-                    const uint64_t fused   = counts_fused[i]   / mode.n_graphs;
-                    const uint64_t unfused = counts_unfused[i] / mode.n_graphs;
+                    if (counts_fused[i] % mode.n_graphs != 0 || counts_unfused[i] % mode.n_graphs != 0) {
+                        LOG_WRN("%s: raw count: %s %s %s [%d] %s: fused %llu, unfused %llu over %d graphs\n", __func__,
+                                arch.c_str(), moe ? "moe" : "dense", mode.name.c_str(), i, labels[i],
+                                (unsigned long long) counts_fused[i], (unsigned long long) counts_unfused[i], mode.n_graphs);
+                    }
+                    const uint64_t fused   = (counts_fused[i]   + mode.n_graphs/2) / mode.n_graphs;
+                    const uint64_t unfused = (counts_unfused[i] + mode.n_graphs/2) / mode.n_graphs;
                     if (fused == 0 && unfused == 0) {
                         continue;
                     }
