@@ -16902,6 +16902,63 @@ struct test_mmid_routed_pair : public test_case {
     }
 };
 
+// GGML_VK_ROW_PADDING: the graph of another test case computes the same bytes when a product reads its f16 rows from a matrix
+// with a gap between them. Only the counter tells the two layouts apart.
+struct test_row_padding : public test_vk_glue_fusion {
+    const std::string product;
+    const int64_t rows;
+    const std::unique_ptr<test_case> inner;
+    ggml_context * inputs = nullptr;
+
+    test_row_padding(std::string product, int64_t rows, test_case * inner, bool padded) :
+        test_vk_glue_fusion("GGML_VK_ROW_PADDING", "ggml_backend_vk_row_padding_count", padded), product(std::move(product)), rows(rows), inner(inner) {}
+
+    std::string op_desc(ggml_tensor *) override { return "ROW_PADDING"; }
+    std::string vars() override { return VARS_TO_STR2(product, rows); }
+    double max_nmse_err() override { return inner->max_nmse_err(); }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return inner->fusion_test_nodes(); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        inner->gf   = gf;
+        inner->mode = mode;
+        return inner->build_graph(ctx);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        inputs = ctx;
+        inner->initialize_tensors(ctx);
+    }
+
+    // the graphs write into caches that they read; only the fused one draws new weights when it is initialized again
+    void reset_for_replay(const std::vector<ggml_tensor *> & outputs) override {
+        if (auto * fusion = dynamic_cast<test_vk_glue_fusion *>(inner.get())) {
+            fusion->reset_for_replay(outputs);
+            return;
+        }
+        test_vk_glue_fusion::reset_for_replay(outputs);
+        inner->initialize_tensors(inputs);
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto padding = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_row_padding_supported");
+        supported = padding && padding(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
+static void add_row_padding_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    constexpr int64_t min_rows = 1024;
+    for (int64_t rows : {min_rows - 1, min_rows, min_rows + 1}) {
+        cases.emplace_back(new test_row_padding("routed_experts", rows, new test_mmid_routed_pair(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, rows, 4, 2, 2048, 512), rows >= min_rows));
+        cases.emplace_back(new test_row_padding("ssm_in", rows, new test_ssm_deferred(rows, 63, rows % 64), rows >= min_rows));
+    }
+    cases.emplace_back(new test_row_padding("routed_experts_1k", min_rows, new test_mmid_routed_pair(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, min_rows, 4, 2, 1024, 512), false));
+    for (int64_t rows : {3072, 3581}) {
+        cases.emplace_back(new test_row_padding("ssm_out", rows, new test_gdn_out_f16b(rows), true));
+    }
+}
+
 static void add_mmid_routed_pair_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         if (perf) {
@@ -36689,6 +36746,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
             test_cases.emplace_back(new test_gdn_out_f16b(3072, false, false, true));
             test_cases.emplace_back(new test_gdn_out_f16b(4096, true));
             test_cases.emplace_back(new test_gdn_out_f16b(4096, false, true));
+        }
+        // On a hooks build: test-backend-ops test -b Vulkan0 -o ROW_PADDING
+        if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "ROW_PADDING")) {
+            add_row_padding_cases(test_cases);
         }
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "MUL_MAT_ID_COUNT_REPLAY")) {
             using test = test_mmid_count_replay;

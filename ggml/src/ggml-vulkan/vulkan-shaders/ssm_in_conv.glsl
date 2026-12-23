@@ -13,7 +13,7 @@ layout(binding = GDN_L2_BINDING + 1) writeonly buffer NormalizedK { float norm_k
 #endif
 
 layout(push_constant) uniform Parameters {
-    uint M, N, K, C, tail_from;
+    uint M, N, K, C, tail_from, x_stride;
 #ifdef GDN_L2
     uint qk_width;
     float rms_eps, post_scale;

@@ -428,6 +428,10 @@ static constexpr uint32_t dense_q8_0_few_cols_max_split_k = 8;
 static constexpr uint32_t dense_q8_0_few_cols_max_tiles = 3;
 // The decode hc_up mat-vec fused with DSV4_HC_PRE covers the single column where the unfused Q8_0 k=256 node is the f32 mat-vec.
 static constexpr uint32_t hc_up_pre_vec_tokens = 1;
+// Strix Halo: rows a multiple of this many bytes apart share a memory channel and cache sets, see ggml_vk_f16_row_padding.
+static constexpr size_t camped_row_bytes = 4096;
+static constexpr uint32_t f16_row_padding = 32; // elements; 64 to 256 measured the same
+static constexpr int64_t f16_row_padding_min_rows = 1024;
 // Up to here the decode hc_up product reads the interleaved copy of its weight; at 6 to 8 columns the plain route is as fast.
 static constexpr uint32_t hc_up_gate_max_cols = 5;
 // spec_accept.comp: storage buffers, workgroup size and the longest path (K1_MAX)
@@ -1193,6 +1197,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_repeat_i16;
     vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
     vk_pipeline pipeline_round_bf16_f32;
+    vk_pipeline pipeline_narrow_rows;
     vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_quant_f32[GGML_TYPE_COUNT];
@@ -2348,6 +2353,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> select_mask_count {};
     std::atomic<uint64_t> select_list_count {};
     std::atomic<uint64_t> key_list_count {}; // attentions that read the list of a SELECT_LIST
+    std::atomic<uint64_t> row_padding_count {}; // f16 matrices written with a gap between their rows
     std::atomic<uint64_t> key_bits_count {}; // attentions that read the bits of a SELECT_BITS
     std::atomic<uint64_t> key_bits_mask_count {}; // masks expanded from bits for another attention kernel
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
