@@ -431,7 +431,7 @@ static constexpr uint32_t hc_up_pre_vec_tokens = 1;
 // Strix Halo: rows a multiple of this many bytes apart share a memory channel and cache sets, see ggml_vk_f16_row_padding.
 static constexpr size_t camped_row_bytes = 4096;
 static constexpr uint32_t f16_row_padding = 32; // elements; 64 to 256 measured the same
-static constexpr int64_t f16_row_padding_min_rows = 1024;
+static constexpr int64_t f16_row_padding_min_rows = 256;
 // Up to here the decode hc_up product reads the interleaved copy of its weight; at 6 to 8 columns the plain route is as fast.
 static constexpr uint32_t hc_up_gate_max_cols = 5;
 // spec_accept.comp: storage buffers, workgroup size and the longest path (K1_MAX)

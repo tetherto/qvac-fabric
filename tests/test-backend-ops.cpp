@@ -16950,7 +16950,7 @@ struct test_row_padding : public test_vk_glue_fusion {
 };
 
 static void add_row_padding_cases(std::vector<std::unique_ptr<test_case>> & cases) {
-    constexpr int64_t min_rows = 1024;
+    constexpr int64_t min_rows = 256;
     for (int64_t rows : {min_rows - 1, min_rows, min_rows + 1}) {
         cases.emplace_back(new test_row_padding("routed_experts", rows, new test_mmid_routed_pair(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, rows, 4, 2, 2048, 512), rows >= min_rows));
         cases.emplace_back(new test_row_padding("ssm_in", rows, new test_ssm_deferred(rows, 63, rows % 64), rows >= min_rows));
@@ -18400,15 +18400,15 @@ struct test_hc_pre_f16_dense : public test_hc_pre_f16 {
     std::vector<ggml_tensor *> reader_outputs() override { return products; }
 };
 
-// Rows get a gap from 1024 on; without one a product converts its own input. Products take turns on 2048-column chunks, the
+// Matrices get a gap from 256 rows on; without one a product converts its own input. Products take turns on 2048-column chunks, the
 // 8192-row weight on 512-column chunks, so 1033 rows leave only that one to read the stored rows.
 static void add_hc_pre_f16_cases(std::vector<std::unique_ptr<test_case>> & cases) {
-    for (int64_t n : {1023, 1024, 2600}) {
-        const bool stored = n >= 1024;
+    for (int64_t n : {255, 257, 2600}) {
+        const bool stored = n >= 256;
         cases.emplace_back(new test_hc_pre_f16_recurrent(n, stored));
         cases.emplace_back(new test_hc_pre_f16_experts(n, stored));
     }
-    cases.emplace_back(new test_hc_pre_f16_dense(1023, true, 0));
+    cases.emplace_back(new test_hc_pre_f16_dense(255, true, 0));
     cases.emplace_back(new test_hc_pre_f16_dense(1033, true, 1));
     cases.emplace_back(new test_hc_pre_f16_dense(4396, true, 4));
     cases.emplace_back(new test_hc_pre_f16_dense(4396, false, 3));
