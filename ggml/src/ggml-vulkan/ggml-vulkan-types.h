@@ -87,6 +87,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 #if defined(_MSC_VER)
 # define NOMINMAX 1
 # include <windows.h>
+# undef MemoryBarrier // the macro collides with vk::MemoryBarrier
 # define YIELD() YieldProcessor()
 #elif defined(__clang__) || defined(__GNUC__)
 # if defined(__x86_64__) ||defined(__i386__)
