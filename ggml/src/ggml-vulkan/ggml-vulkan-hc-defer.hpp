@@ -382,6 +382,70 @@ static void ggml_vk_order_shared_expert(ggml_cgraph * g, IsSrcOf is_src_of) {
     }
 }
 
+// graphs of up to this many tokens share one node order
+static constexpr int64_t ggml_vk_few_tokens = 63;
+
+// how far before a selection its indexer and the projections of its attention are looked for
+static constexpr int ggml_vk_select_order_reach = 64;
+// a projection that reads this much runs longer than a selection
+static constexpr size_t ggml_vk_select_cover_bytes = 4 * 1024 * 1024;
+
+// the TOP_K of a selection over an indexer that reads its keys through a row list, as graphs of few tokens build it
+static bool ggml_vk_is_few_token_selection(const ggml_cgraph * g, int i) {
+    const auto * score = g->nodes[i]->src[0];
+    return ggml_vk_can_fuse_select_mask(g, i) && score->op == GGML_OP_LIGHTNING_INDEXER && score->src[4] != nullptr;
+}
+
+// Compute the indexer's rotated queries right behind the key projection of the same input, so that the two projections run
+// together and the norm runs beside the key's cache write
+template<class IsSrcOf>
+static void ggml_vk_join_indexer_queries(ggml_cgraph * g, int begin, int end, const ggml_tensor * queries, IsSrcOf is_src_of) {
+    const ggml_tensor * projection = queries;
+    while (projection != nullptr && projection->op != GGML_OP_MUL_MAT) {
+        projection = projection->src[0];
+    }
+    const int from = projection ? ggml_vk_find_node(g, projection, begin, end) : -1;
+    if (from < 0) {
+        return;
+    }
+    const auto key = std::find_if(g->nodes + begin, g->nodes + from, [&](const ggml_tensor * t) {
+        return t->op == GGML_OP_MUL_MAT && t->src[1] == projection->src[1];
+    });
+    if (key == g->nodes + from) {
+        return;
+    }
+    const auto needed = ggml_vk_shared_expert_nodes(g, int(key - g->nodes) + 1, end, queries, is_src_of);
+    std::stable_partition(key + 1, g->nodes + end, [&](const ggml_tensor * t) { return needed.count(t) != 0; });
+}
+
+// A selection is one workgroup a row that mostly waits. Run what it does not need behind it, from the attention's wide
+// projection on, so that both share a barrier. Structural only: the same order for every token count of such graphs.
+template<class IsSrcOf>
+static void ggml_vk_order_select_list(ggml_cgraph * g, const ggml_backend_graph_optimize_params * params, IsSrcOf is_src_of) {
+    for (int i = 0; i + 1 < g->n_nodes; ++i) {
+        if (g->nodes[i]->op != GGML_OP_TOP_K || !ggml_vk_is_few_token_selection(g, i)) {
+            continue;
+        }
+        const int begin = std::max(0, i - ggml_vk_select_order_reach);
+        const auto * mask = g->nodes[i + 1];
+        const auto needed = ggml_vk_shared_expert_nodes(g, begin, i + 1, mask, is_src_of);
+        const auto wide = std::find_if(g->nodes + begin, g->nodes + i, [&](const ggml_tensor * t) {
+            return t->op == GGML_OP_MUL_MAT && needed.count(t) == 0 && ggml_nbytes(t->src[0]) >= ggml_vk_select_cover_bytes;
+        });
+        if (wide == g->nodes + i) {
+            continue;
+        }
+        ggml_tensor * projection = *wide;
+        std::stable_partition(wide, g->nodes + i + 2, [&](const ggml_tensor * t) { return needed.count(t) != 0; });
+        ggml_vk_join_indexer_queries(g, begin, ggml_vk_find_node(g, mask->src[2], begin, i), mask->src[2]->src[0], is_src_of);
+        for (int s = 0; s < GGML_MAX_SRC && params && params->add_alloc_dep; ++s) {
+            if (mask->src[s] != nullptr) {
+                params->add_alloc_dep(params->user_data, mask->src[s]->view_src ? mask->src[s]->view_src : mask->src[s], projection);
+            }
+        }
+    }
+}
+
 // The nodes that follow the router in ggml_vk_ffn_router_shape: shared gate, gate + up projection, SWIGLU. The down
 // projection comes along, it stays right behind the SWIGLU. Empty unless all are found.
 static std::vector<const ggml_tensor *> ggml_vk_ffn_router_followers(const ggml_cgraph * g, int router) {
@@ -403,21 +467,56 @@ static std::vector<const ggml_tensor *> ggml_vk_ffn_router_followers(const ggml_
     return {};
 }
 
-// Structural only: the same order for every token count.
+// the normalized weights of the experts picked from the router's logits: the last node of the expert selection, -1 if none
+static int ggml_vk_find_expert_weights(const ggml_cgraph * g, int router) {
+    constexpr int reach = 24;
+    const ggml_tensor * probs = nullptr;
+    for (int j = router + 1; j < std::min(router + reach, g->n_nodes); ++j) {
+        const auto * t = g->nodes[j];
+        if (t->op == GGML_OP_SOFT_MAX && t->src[0] == g->nodes[router]) {
+            probs = t;
+        } else if (t->op == GGML_OP_DIV && probs != nullptr) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+// Move the shared expert's down projection behind the expert selection. Both need the router's pass only, and the
+// selection, one workgroup, has to go out first to run beside the projection.
 template<class IsSrcOf>
-static void ggml_vk_order_ffn_router(ggml_cgraph * g, IsSrcOf is_src_of) {
+static void ggml_vk_order_selection_before_down(ggml_cgraph * g, const ggml_backend_graph_optimize_params * params, int router, int down, IsSrcOf is_src_of) {
+    const int weights = ggml_vk_find_expert_weights(g, router);
+    const ggml_tensor * projection = g->nodes[down];
+    if (weights < down || std::any_of(g->nodes + down + 1, g->nodes + weights + 1, [&](const ggml_tensor * t) { return is_src_of(t, projection); })) {
+        return;
+    }
+    const auto end = std::find_if(g->nodes + weights + 1, g->nodes + g->n_nodes, [](const ggml_tensor * t) { return t->op != GGML_OP_RESHAPE; });
+    std::rotate(g->nodes + down, g->nodes + down + 1, end);
+    if (params && params->add_alloc_dep) {
+        params->add_alloc_dep(params->user_data, g->nodes[router], *(end - 1)); // the projection must not take the logits' memory
+    }
+}
+
+// Structural only: one order for graphs of few tokens, one for all others.
+template<class IsSrcOf>
+static void ggml_vk_order_ffn_router(ggml_cgraph * g, const ggml_backend_graph_optimize_params * params, IsSrcOf is_src_of) {
     for (int i = 0; i < g->n_nodes; ++i) {
         const auto * router = g->nodes[i];
         if (router->op != GGML_OP_MUL_MAT || router->ne[0] != 256 || router->src[0]->ne[0] != 2048 || router->src[0]->type != GGML_TYPE_F32) {
             continue;
         }
         int at = i;
-        for (const auto * t : ggml_vk_ffn_router_followers(g, i)) {
+        const auto followers = ggml_vk_ffn_router_followers(g, i);
+        for (const auto * t : followers) {
             const int from = ggml_vk_find_node(g, t, ++at, g->n_nodes);
             if (std::any_of(g->nodes + at, g->nodes + from, [&](const ggml_tensor * n) { return is_src_of(t, n); })) {
                 break;
             }
             std::rotate(g->nodes + at, g->nodes + from, g->nodes + from + 1);
+        }
+        if (router->ne[1] <= ggml_vk_few_tokens && !followers.empty() && g->nodes[at] == followers.back()) {
+            ggml_vk_order_selection_before_down(g, params, i, at, is_src_of);
         }
     }
 }

@@ -32595,7 +32595,10 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
         ggml_vk_order_shared_expert(graph, is_src_of);
     }
     if (!ctx->device->disable_fusion && ctx->device->pipeline_ffn_router) {
-        ggml_vk_order_ffn_router(graph, is_src_of);
+        ggml_vk_order_ffn_router(graph, params, is_src_of);
+    }
+    if (!ctx->device->disable_fusion && ctx->device->pipeline_select_list[0]) {
+        ggml_vk_order_select_list(graph, params, is_src_of);
     }
     if (ggml_vk_glue_fusions_enabled(ctx->device)) {
         ggml_vk_order_dw_conv(graph, params, is_src_of);
@@ -36372,6 +36375,7 @@ static void ggml_vk_configure_cover_device(vk_device_struct & device) {
     device.pipeline_ssm_in_conv = pipeline;
     device.pipeline_ssm_in_conv_l2 = pipeline;
     device.pipeline_ffn_router = pipeline;
+    std::fill(std::begin(device.pipeline_select_list), std::end(device.pipeline_select_list), pipeline);
 }
 
 template<class Test>
