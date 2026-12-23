@@ -313,6 +313,33 @@ static struct ggml_tensor * dit_attention(struct ggml_context * ctx,
     return ggml_mul_mat(ctx, l.o, attn);
 }
 
+static ggml_tensor * dit_convolution(ggml_context * ctx,
+                                     ggml_tensor *  qkv,
+                                     ggml_tensor *  kernel,
+                                     int            taps,
+                                     ggml_tensor *  zeros,
+                                     bool           use_ssm) {
+    constexpr int direct_taps = 4;
+    const int64_t channels = qkv->ne[0], S = qkv->ne[1];
+    if (use_ssm && taps == direct_taps && kernel->type == GGML_TYPE_F32 && kernel->ne[0] == channels &&
+        kernel->ne[1] == taps && ggml_nelements(zeros) >= (taps - 1) * channels) {
+        auto * state   = ggml_view_2d(ctx, zeros, taps - 1, channels, (taps - 1) * sizeof(float), 0);
+        auto * input   = ggml_concat(ctx, state, ggml_transpose(ctx, qkv), 0);
+        auto * weights = ggml_cont(ctx, ggml_transpose(ctx, kernel));
+        return ggml_silu(ctx, ggml_ssm_conv(ctx, input, weights));
+    }
+
+    struct ggml_tensor * padded = ggml_pad_ext(ctx, qkv, 0, 0, taps - 1, 0, 0, 0, 0, 0);
+    struct ggml_tensor * mixed  = NULL;
+    for (int tap = 0; tap < taps; tap++) {
+        struct ggml_tensor * shifted = ggml_view_2d(ctx, padded, channels, S, padded->nb[1], tap * padded->nb[1]);
+        struct ggml_tensor * weight  = ggml_view_1d(ctx, kernel, channels, tap * kernel->nb[1]);
+        shifted                      = ggml_mul(ctx, shifted, weight);
+        mixed                        = mixed ? ggml_add(ctx, mixed, shifted) : shifted;
+    }
+    return ggml_silu(ctx, mixed);
+}
+
 // Gated delta network: x [hidden, S] -> [hidden, S], causal in the order of x.
 static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
                                     const Dit *           m,
@@ -322,20 +349,11 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
                                     ggml_tensor ** query) {
     const int64_t S = x->ne[1], D = t.delta_dim, H = t.delta_heads, key = D * H;
 
-    // Query, key and value channels pass a causal depthwise convolution and SiLU. The
-    // convolution is a sum over its taps of the sequence, shifted in time, times that tap's
-    // weight per channel; this needs no transposed copy of the sequence.
-    struct ggml_tensor * qkv      = ggml_mul_mat(ctx, l.qkv, x);  // [2 * key + value, S]
-    const int64_t        channels = qkv->ne[0];
-    struct ggml_tensor * padded   = ggml_pad_ext(ctx, qkv, 0, 0, t.taps - 1, 0, 0, 0, 0, 0);
-    struct ggml_tensor * mixed    = NULL;
-    for (int tap = 0; tap < t.taps; tap++) {
-        struct ggml_tensor * shifted = ggml_view_2d(ctx, padded, channels, S, padded->nb[1], tap * padded->nb[1]);
-        struct ggml_tensor * weight  = ggml_view_1d(ctx, l.conv, channels, tap * l.conv->nb[1]);
-        shifted                      = ggml_mul(ctx, shifted, weight);
-        mixed                        = mixed ? ggml_add(ctx, mixed, shifted) : shifted;
-    }
-    mixed = ggml_silu(ctx, mixed);
+    auto *        qkv      = ggml_mul_mat(ctx, l.qkv, x);
+    const int64_t channels = qkv->ne[0];
+    auto *        reg      = ggml_backend_dev_backend_reg(ggml_backend_get_device(m->backends.backend));
+    const bool    use_ssm  = std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+    auto *        mixed    = dit_convolution(ctx, qkv, l.conv, t.taps, m->zero_state, use_ssm);
 
     // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6). The
     // lengths are taken over all heads at once (the value heads' are not used), which keeps
