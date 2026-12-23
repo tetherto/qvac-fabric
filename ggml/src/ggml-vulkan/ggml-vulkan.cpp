@@ -15918,6 +15918,22 @@ static bool ggml_vk_fa_cm2_kv_offsets_aligned(ggml_type k_type, ggml_type v_type
            !(direct(v_type) && (misaligned(nbv2) || misaligned(nbv3)));
 }
 
+// The mask width from which flash attention that gathers only the finite positions of each row (the sparse hint) pays;
+// RADV RDNA3 with f16 K/V and grouped queries is measured on gfx1151.
+static constexpr int64_t  fa_sparse_min_kv            = 4096;
+static constexpr int64_t  fa_sparse_min_kv_radv_rdna3 = 2048;
+static constexpr uint32_t fa_gqa_max_rows             = 8;
+
+// Measured on gfx1151: the dense kernels compute whole tiles of 16 rows, and a gathered position costs 4.5 dense ones.
+static bool ggml_vk_fa_sparse_many_rows_pay(uint32_t rows, int64_t n_kv, int64_t n_kv_max) {
+    constexpr uint32_t max_rows    = 63;
+    constexpr uint32_t dense_tile  = 16;
+    constexpr double   gather_cost = 4.5;
+    constexpr int64_t  min_ratio   = 3;
+    return rows <= max_rows && n_kv >= std::max(fa_sparse_min_kv_radv_rdna3, min_ratio * n_kv_max) &&
+           (double) GGML_PAD(rows, dense_tile) * n_kv >= gather_cost * rows * n_kv_max;
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -16103,7 +16119,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, true, cm2_offsets_ok);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    // Sparse: compact the <= n_kv_max finite positions and gather only those.
+    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+    const bool sparse_many_rows = radv_rdna3 && !disable_sparse && kv_raw && n_kv_max > 0 && !kv_rows && !has_bias &&
+                                  ggml_vk_fa_sparse_many_rows_pay(N, KV, n_kv_max);
+
+    if ((N <= fa_gqa_max_rows || sparse_many_rows) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
@@ -16127,8 +16148,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         scale /= logit_softcap;
     }
 
-    // Sparse: compact the <= n_kv_max finite positions and gather only those.
-    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win.
     // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
@@ -16138,13 +16157,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
     };
+    const int64_t sparse_min_kv = radv_rdna3 && kv_f16 && gqa_ratio > 1 ? fa_sparse_min_kv_radv_rdna3 : fa_sparse_min_kv;
     // TBQ/PQ FA modules decode K/V densely (no sparse gather), so they stay on the dense path.
     const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask && !kv_rows && !has_bias &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             !ggml_is_tbq_or_pq(k_type_eff) && !ggml_is_tbq_or_pq(v_type_eff) &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
                             nem0 == KV &&
-                            (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
+                            (int64_t)KV >= std::max(sparse_min_kv, min_ratio * n_kv_max) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));

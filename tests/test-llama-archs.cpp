@@ -1999,9 +1999,28 @@ static llama_context_ptr qsa_mask_context(llama_model * model, const char * grap
     return ctx;
 }
 
+// The live-cell hint of the QSA flash attention covers every pool and tail cell of a sequence, never exceeds the
+// indexer's budget, and holds still while the sequence grows within a step.
+static void test_qsa_visible_cells() {
+    constexpr uint32_t kpool = 4, n_sel = 2051;
+    for (uint32_t n_pool = 0; n_pool <= 512; ++n_pool) {
+        for (uint32_t n_kv = 256; n_kv <= 8192; n_kv += 256) {
+            const uint32_t n_visible = llama_qsa_visible_cells(n_pool, kpool, n_sel, n_kv);
+            GGML_ASSERT(n_visible >= kpool*n_pool + kpool - 1 && n_visible <= n_sel);
+            GGML_ASSERT(n_visible == n_sel || 2*n_visible <= n_kv);
+        }
+    }
+    GGML_ASSERT(llama_qsa_visible_cells( 64, kpool, n_sel, 4096) ==  259);
+    GGML_ASSERT(llama_qsa_visible_cells( 65, kpool, n_sel, 4096) ==  515);
+    GGML_ASSERT(llama_qsa_visible_cells(128, kpool, n_sel, 4096) ==  515);
+    GGML_ASSERT(llama_qsa_visible_cells(128, kpool, n_sel, 1024) == n_sel);
+}
+
 // While every token sees no more pools than the indexer picks, the graphs of the graph cache build the QSA mask from the
 // visible pools, once for all layers: same logits and state as the scored mask, before and after the sequence outgrows it.
 static int test_qsa_dense_mask(size_t seed, float stdev) {
+    test_qsa_visible_cells();
+
     auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     kv_writer writer(LLM_ARCH_QWEN4EXP, gguf.get());
     writer.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>{ 2, 2 });

@@ -816,6 +816,7 @@ public:
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == n_group_cur;
         res &= dense             == is_dense(params.cparams, params.sched_per_shape, mctx, n_group_cur, n_top_pool);
+        res &= n_visible         == count_visible(mctx, kpool, n_sel, n_kv, dense);
         res &= attn_rows == nullptr || n_outputs == params.n_outputs;
 
         return res;
@@ -841,6 +842,12 @@ public:
         const bool shared_sel = n_group == 1 || (n_group == 0 && cparams.fused_top_k_mask);
         return enabled && cparams.cb_eval == nullptr && sched_per_shape && shared_sel && n_top_pool > 0 &&
                mctx->get_n_kpool_seq_max() <= n_top_pool;
+    }
+
+    // the most cells a token attends to through the n_kv-wide mask: the indexer's budget, or in a dense step those of the
+    // longest sequence, so the other sequences of a unified cache cost the flash attention nothing
+    static uint32_t count_visible(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t n_sel, uint32_t n_kv, bool dense) {
+        return dense ? llama_qsa_visible_cells(mctx->get_n_kpool_seq_max(), kpool, n_sel, n_kv) : n_sel;
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -897,6 +904,7 @@ public:
     uint32_t n_group = 0; // see sel_group
     uint32_t n_top_pool = 0; // the blocks the indexer picks a token
     bool     dense = false;  // see is_dense
+    uint32_t n_visible = 0;  // see count_visible
     int64_t  n_outputs = 0; // of the graph that built attn_rows
 };
 
@@ -935,6 +943,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_kv  = llm_graph_input_kpool::graph_n_kv(cparams, mctx_idx, inp->n_group);
     inp->n_top_pool = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
     inp->dense = llm_graph_input_kpool::is_dense(cparams, sched_per_shape, mctx_hyb, inp->n_group, inp->n_top_pool);
+    inp->n_visible = llm_graph_input_kpool::count_visible(mctx_hyb, kpool, inp->n_sel, inp->n_kv, inp->dense);
     if (inp->dense) {
         inp->dense_top_k = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_top_pool, n_tokens);
         ggml_set_input(inp->dense_top_k);
@@ -1266,7 +1275,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             v_cur,
         ggml_tensor *             sel,
         ggml_tensor *             sel_rows,
-        int64_t                   n_sel,
+        int64_t                   n_visible,
         float                     kq_scale,
         int                       il) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -1329,7 +1338,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_visible, kq_scale, il);
     }
     cb(cur, "kqv_out", il);
 
@@ -1405,7 +1414,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_visible, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
