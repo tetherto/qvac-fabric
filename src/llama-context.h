@@ -12,6 +12,7 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <map>
@@ -48,6 +49,11 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// the tokens a block drafter reserves: one noise block per sequence, without a wrap of the 32-bit product
+inline uint32_t llama_block_reserve_tokens(uint32_t n_tokens, uint32_t n_seq_max, uint32_t block_size) {
+    return (uint32_t) std::min<uint64_t>(n_tokens, (uint64_t) n_seq_max * block_size);
+}
+
 struct llama_compute_state {
     ggml_backend_sched_t sched = nullptr;
     uint64_t generation = 0;
@@ -74,6 +80,9 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    // a reserve of the compute buffers is due before the next graph
+    bool sched_reserve_pending() const;
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -95,6 +104,9 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // the arg-max of output i's logits row (cparams.output_argmax), -1 if the batch has none
+    int32_t get_argmax_ith(int32_t i);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -105,6 +117,16 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor * get_argmax_dev()    const { return argmax_dev; }
+    ggml_tensor * get_tok_embd_dev()  const { return tok_embd_dev; }
+    int32_t       get_argmax_dev_rows() const { return argmax_dev_rows; }
+
+    bool set_argmax_dev(bool value);
+
+    // device-side acceptance of ctx_other's last batch for the next batches, see llama_spec_accept_set()
+    bool spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
+            int32_t k1, int32_t nb, llama_token mask_token);
+    void spec_accept_clear();
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;
@@ -137,6 +159,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    void set_embeddings_layer_inp_mix(bool value);
     void set_embeddings_layer_inp_pos_min(llama_seq_id seq_id, llama_pos pos_min);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
@@ -151,6 +174,7 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_output_argmax(bool value);
     bool set_draft_vocab(const int32_t * ranges, int32_t n_ranges);
     void set_causal_attn(bool value);
 
@@ -309,20 +333,35 @@ private:
 
 public:
     uint32_t graph_max_nodes() const;
+    uint32_t n_tokens_reserve() const;
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_gf = nullptr);
 
-    // reserve a graph with a dummy ubatch of the specified size
+    // reserve a graph with a dummy ubatch of the specified size (of the kind reserve_lists asks for)
+    // keep_cache: only the main scheduler's previous graphs are dropped; the graph cache and the embd stream keep theirs,
+    // which stay valid while the shared compute buffers do not grow (the caller checks)
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
-        bool ragged = false);
+        bool ragged = false, bool keep_cache = false);
 
-    // plan the compute buffers for the worst-case graph of ragged (or equal-split) ubatches
-    bool sched_plan_ragged(bool ragged);
+    // plan the compute buffers for the worst-case graph of ragged (or equal-split) ubatches, of those that take the QSA
+    // row lists (or the others)
+    bool sched_plan_kind(bool ragged, bool lists);
+
+    // qwen4exp's decode-size ubatches take the QSA row lists where the prompt-size ones take the dense mask (Metal):
+    // graphs of two topologies
+    bool qsa_lists_graph() const;
+    bool qsa_lists_possible() const;
+
+    // a ubatch of this shape takes the row lists (llama_qsa_lists_shape)
+    bool ubatch_lists(uint32_t n_tokens, uint32_t n_seqs_unq) const;
+
+    // the shape of the worst-case reserve of the row-list (or dense) kind, built as that kind (reserve_lists)
+    void sched_kind_shape(bool lists, uint32_t & n_tokens, uint32_t & n_seqs) const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
     bool set_sampler_active(llama_seq_id seq_id, bool active);
@@ -330,13 +369,55 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // DFlash drafts alternate the target-feature injection (embd batch) with the noise block (token batch).
+    // The embd graphs get their own scheduler, compute buffers and GPU backend, so both graphs stay allocated
+    // for reuse and a noise block does not wait for the injection queued before it to copy its inputs.
+    struct graph_stream {
+        std::vector<ggml_backend_ptr> backends;     // the GPU backends of the stream, owned
+        std::vector<ggml_backend_t>   backend_ptrs; // the stream's GPU backends + the context's ACCEL and CPU backends
+        ggml_backend_sched_ptr        sched;
+        llm_graph_result_ptr          res;
+        bool                          active  = false; // res holds the graph allocated in sched
+        bool                          planned = false; // sched has planned a graph (see process_ubatch, draft vocabularies)
+
+        // the stream and the main scheduler compute on two instances of the GPU backend, which need not share a queue
+        // (one CUDA stream each): each side records an event after its graphs, and the other side's next graph waits
+        // for it on the device (nullptr events: the device has none, wait on the host)
+        ggml_backend_t         gpu      = nullptr; // the stream's GPU backend
+        ggml_backend_t         gpu_main = nullptr; // the context's backend of the same device
+        ggml_backend_event_ptr ev_stream;
+        ggml_backend_event_ptr ev_main;
+        bool                   pending_stream = false; // a stream graph was queued since the main side last waited
+        bool                   pending_main   = false; // a main graph was queued since the stream last waited
+    };
+
+    // nullptr if the context does not use an embd stream
+    graph_stream * get_embd_stream();
+
+    // order a graph of the stream (on_stream) or of the main scheduler after the other side's last graph, and mark it
+    // queued after its compute, see graph_stream
+    void embd_stream_order(bool on_stream);
+    void embd_stream_mark(bool on_stream);
+
+    // the backend that computes an embd-row batch on dev: the stream's when the context has one
+    ggml_backend_t embd_row_backend(ggml_backend_dev_t dev);
+
+    // the scheduler that computed the last ubatch, its outputs are read through it
+    ggml_backend_sched_t get_sched_ubatch() const;
+
+    // the previous graphs are not reused after this
+    void graph_res_prev_reset();
+    void reset_cohere_kv();
+    void prepare_cohere_kv(uint32_t frames);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_gf = nullptr) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched_gf) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -397,6 +478,10 @@ private:
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
+    // the arg-max of each output's logits row (cparams.output_argmax), valid while output_argmax_ok
+    std::vector<int32_t> output_argmax;
+    bool                 output_argmax_ok = false;
+
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
@@ -418,6 +503,10 @@ private:
         // !samplers.empty() to check if any samplers are attached, paused ones included
         std::map<llama_seq_id, llama_sampler *> samplers;
         std::set<llama_seq_id>                  paused;
+
+        // the graph built last with the samplers (llm_graph_params::samplers_graph); the const graph_params() hands
+        // out its address
+        mutable const llm_graph_result * graph = nullptr;
 
         // row strides of the buffers below, from the reserve graph: zero before the first reserve
         llm_sampling_row_size row_size;
@@ -466,6 +555,11 @@ private:
 
     bool sched_need_reserve = true;
 
+    // the draft vocabulary the compute buffers were reserved for. set_draft_vocab switches to one of as many ranges and
+    // no more tokens without a reserve (the DFlash2 drafter's vocabulary tiers, which change per step), and
+    // graph_reserve sizes the buffers for this one, whichever is set
+    std::vector<int32_t> draft_vocab_reserve;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
@@ -494,8 +588,21 @@ private:
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
 
-    // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones)
+    // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones), of the
+    // ubatches that take the QSA row lists (else of the others)
     bool sched_ragged = false;
+    bool sched_lists  = false;
+
+    // the kind of graph that graph_reserve builds where both kinds occur: -1 the kind that the shape takes, else the
+    // graph of the QSA row lists (1) or of the dense mask (0) whatever the shape (see sched_kind_shape)
+    int reserve_lists = -1;
+
+    struct reserve_lists_scope {
+        int & v;
+        const int prev;
+        reserve_lists_scope(int & v, int lists) : v(v), prev(v) { v = lists; }
+        ~reserve_lists_scope() { v = prev; }
+    };
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -532,11 +639,90 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    std::unique_ptr<graph_stream> embd_stream;
+    bool embd_stream_enabled   = false;
+    bool ubatch_on_embd_stream = false;
+
+    // small ubatches of the main scheduler keep the graph of their shape allocated: each entry has its own scheduler,
+    // which shares the compute buffers of the main one (one graph of the context runs at a time), so ubatches of
+    // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
+    // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
+    // Metal layers, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    // the shape that selects an entry; its graph is reused only if res->can_reuse() agrees
+    struct graph_cache_key {
+        uint32_t n_tokens   = 0;
+        uint32_t n_outputs  = 0;
+        uint32_t n_seqs_unq = 0;
+        bool     ragged     = false;
+        bool     token      = false;
+        bool     embd       = false;
+
+        bool operator==(const graph_cache_key & o) const {
+            return n_tokens == o.n_tokens && n_outputs == o.n_outputs && n_seqs_unq == o.n_seqs_unq &&
+                   ragged == o.ragged && token == o.token && embd == o.embd;
+        }
+    };
+
+    // defaults: with Metal layers, ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
+    // sizes n-auto picks there), 16 shapes (the decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near
+    // a round's end)
+    static constexpr uint32_t graph_cache_tokens_metal = 64;
+    static constexpr uint32_t graph_cache_n_default    = 16;
+
+    struct graph_cache_entry {
+        graph_cache_key        key;
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+        bool                   active   = false; // res holds the graph allocated in sched
+        bool                   planned  = false; // sched has planned a graph (see process_ubatch, draft vocabularies)
+        uint64_t               last_use = 0;
+    };
+
+    std::vector<graph_cache_entry> graph_cache;
+
+    uint32_t graph_cache_tokens = 0;
+    uint32_t graph_cache_n      = graph_cache_n_default;
+    uint64_t graph_cache_tick   = 0;
+
+    // LLAMA_LOG_DEBUG counts of graph_cache_get: a shape found, a new entry, an entry replaced, a ubatch too large
+    uint64_t graph_cache_n_hit   = 0;
+    uint64_t graph_cache_n_miss  = 0;
+    uint64_t graph_cache_n_evict = 0;
+    uint64_t graph_cache_n_large = 0;
+
+    // the scheduler of the cache entry that computed the last ubatch, nullptr for the main scheduler or the embd stream
+    ggml_backend_sched_t sched_cache_ub = nullptr;
+
+    // the entry for the shape of ubatch, nullptr if it does not use the cache
+    graph_cache_entry * graph_cache_get(const llama_ubatch & ubatch);
+
+    // drop the entries (before the main scheduler or its buffers change), or forget their graphs
+    void graph_cache_clear();
+    void graph_cache_reset();
+
     // the model's Hadamard transforms plus the target's when tensors are borrowed through ctx_other
     std::unique_ptr<llama_hadamard> hdmd; // llama_hadamard is incomplete here
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // device buffer with the arg-max of a batch whose rows are all outputs (llama_set_argmax_dev), [n_batch]
+    ggml_context_ptr        ctx_argmax_dev;
+    ggml_backend_buffer_ptr buf_argmax_dev;
+    ggml_tensor *           argmax_dev      = nullptr;
+    int32_t                 argmax_dev_rows = 0; // rows of the last batch it holds
+
+    // the token embeddings as the device reads them, for the anchors a draft context takes from argmax_dev: the model's
+    // table itself, or a device buffer over the host memory of the table (no copy)
+    ggml_context_ptr        ctx_tok_embd_dev;
+    ggml_backend_buffer_ptr buf_tok_embd_dev;
+    ggml_tensor *           tok_embd_dev = nullptr;
+
+    // device-side acceptance of ctx_other's last batch (llama_spec_accept_set), shape.n_seq == 0 when off
+    llama_spec_accept_state spec_accept;
+
+    // records the cells of the inject batch of a deferred acceptance
+    void spec_accept_capture(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;
@@ -551,6 +737,9 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+
+    // reader side: this context recorded ctx_other's read event since its last synchronize
+    bool layer_inp_read_pending = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

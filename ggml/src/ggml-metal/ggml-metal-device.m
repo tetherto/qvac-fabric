@@ -189,6 +189,9 @@ struct ggml_metal_library {
     // kernels from a second metallib, resolved ahead of the combined library
     NSSet<NSString *> * override_fns;
 
+    // ggml_metal_library_has_function's answers
+    NSMutableDictionary<NSString *, NSNumber *> * has_fn;
+
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
 
@@ -701,11 +704,48 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
         [lib->override_fns release];
     }
 
+    if (lib->has_fn) {
+        [lib->has_fn release];
+    }
+
     ggml_metal_pipelines_free(lib->pipelines);
 
     [lib->lock release];
 
     free(lib);
+}
+
+bool ggml_metal_library_has_function(ggml_metal_library_t lib, const char * name) {
+    bool res = false;
+
+    [lib->lock lock];
+
+    @autoreleasepool {
+        NSString * fn = [NSString stringWithUTF8String:name];
+
+        if (!lib->has_fn) {
+            lib->has_fn = [[NSMutableDictionary alloc] init];
+        }
+
+        NSNumber * cached = lib->has_fn[fn];
+        if (cached) {
+            res = [cached boolValue];
+        } else {
+            // the same routing as ggml_metal_library_compile_pipeline
+            if (lib->override_fns && [lib->override_fns containsObject:fn]) {
+                res = true;
+            } else if (!lib->single_library) {
+                res = lib->fn_to_lib[fn] != nil;
+            } else if (lib->objs[0]) {
+                res = [[lib->objs[0] functionNames] containsObject:fn];
+            }
+            lib->has_fn[fn] = @(res);
+        }
+    }
+
+    [lib->lock unlock];
+
+    return res;
 }
 
 ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
@@ -724,6 +764,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
+        /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
@@ -744,6 +786,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
+        /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
@@ -905,6 +949,10 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+}
+
+void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buf, int tptg0, int tptg1, int tptg2) {
+    [encoder->obj dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>) buf.metal indirectBufferOffset:buf.offs threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
@@ -1312,6 +1360,113 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     }
                 }
 
+                // kernel_mul_mm_id_grp writes and reads the elements of its 16 x 32 x 32 matmul cooperative tensors by the
+                // layout below, which is implementation defined: run a probe of it and use the kernel only if it matches. The
+                // int8 kernels (kernel_moe_i8, kernel_mul_mm_i8_q8_0) read the int32 destination of an int8 x int8 matmul by
+                // the same layout: probed apart (has_tensor_i8)
+                dev->props.has_tensor_mmid = false;
+                dev->props.has_tensor_i8   = false;
+                if (dev->props.has_tensor && getenv("GGML_METAL_TENSOR_MMID_DISABLE") == NULL) {
+                    const char * src_coop = "\n"
+                        "#include <metal_stdlib> \n"
+                        "#include <metal_tensor> \n"
+                        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h> \n"
+                        "using namespace metal; \n"
+                        "using namespace mpp::tensor_ops; \n"
+                        "template<typename CT> void probe_dump(thread CT & ct, device int * out, int w, ushort l) { \n"
+                        "    out[(w*32 + l)*65] = ct.get_capacity(); \n"
+                        "    for (short i = 0; i < ct.get_capacity() && i < 32; ++i) { \n"
+                        "        auto idx = ct.get_multidimensional_index(i); \n"
+                        "        out[(w*32 + l)*65 + 1 + 2*i + 0] = ct.is_valid_element(i) ? idx[0] : -1; \n"
+                        "        out[(w*32 + l)*65 + 1 + 2*i + 1] = ct.is_valid_element(i) ? idx[1] : -1; \n"
+                        "    } \n"
+                        "} \n"
+                        "kernel void probe_coop_layout(device int * out [[buffer(0)]], ushort l [[thread_index_in_simdgroup]]) { \n"
+                        "    matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm; \n"
+                        "    auto cL = mm.get_left_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cR = mm.get_right_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cT = mm.get_destination_cooperative_tensor<decltype(cL), decltype(cR), float>(); \n"
+                        "    probe_dump(cL, out, 0, l); \n"
+                        "    probe_dump(cR, out, 1, l); \n"
+                        "    probe_dump(cT, out, 2, l); \n"
+                        "    threadgroup int8_t ta[16*32]; \n"
+                        "    threadgroup int8_t tw[32*32]; \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(ta, dextents<int32_t, 2>(32, 16)); \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tW(tw, dextents<int32_t, 2>(32, 32)); \n"
+                        "    matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply), execution_simdgroup> mi; \n"
+                        "    auto cI = mi.get_destination_cooperative_tensor<decltype(tA), decltype(tW), int32_t>(); \n"
+                        "    probe_dump(cI, out, 3, l); \n"
+                        "}";
+
+                    ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_coop, false);
+                    if (lib != NULL) {
+                        struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "probe_coop_layout", "probe_coop_layout", nil);
+                        if (ppl.pipeline) {
+                            @autoreleasepool {
+                                const size_t n = 4*32*65;
+                                id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:n*sizeof(int32_t) options:MTLResourceStorageModeShared];
+                                id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
+                                id<MTLComputeCommandEncoder> enc = [cmd_buf computeCommandEncoder];
+                                [enc setComputePipelineState:ppl.pipeline->obj];
+                                [enc setBuffer:buf offset:0 atIndex:0];
+                                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                                [enc endEncoding];
+                                [cmd_buf commit];
+                                [cmd_buf waitUntilCompleted];
+
+                                const int32_t * out = (const int32_t *) buf.contents;
+
+                                // lane l: m0 = (l%8)/2 + 4*(l/16), kb = 4*(l%2) + 8*((l/8)%2); (K, column) of the left input,
+                                // (K, row) of the right input, (row, column) of the destination
+                                bool ok = cmd_buf.status == MTLCommandBufferStatusCompleted;
+                                for (int l = 0; ok && l < 32; ++l) {
+                                    const int m0 = (l%8)/2 + 4*(l/16);
+                                    const int kb = 4*(l%2) + 8*((l/8)%2);
+
+                                    const int32_t * L = out + (0*32 + l)*65;
+                                    const int32_t * R = out + (1*32 + l)*65;
+                                    const int32_t * D = out + (2*32 + l)*65;
+
+                                    ok = L[0] == 16 && R[0] == 32 && D[0] == 16;
+                                    for (int i = 0; ok && i < 16; ++i) {
+                                        ok = L[1 + 2*i] == kb + i%4 + 16*(i/8) && L[2 + 2*i] == m0 + 8*((i/4)%2) &&
+                                             D[1 + 2*i] == kb + i%4 + 16*(i/8) && D[2 + 2*i] == m0 + 8*((i/4)%2);
+                                    }
+                                    for (int i = 0; ok && i < 32; ++i) {
+                                        ok = R[1 + 2*i] == kb + i%4 + 16*(i/16) && R[2 + 2*i] == m0 + 8*((i/4)%4);
+                                    }
+                                }
+
+                                // the int32 destination of the int8 matmul: element i of lane l at column x + 16*(i/8) + i%4,
+                                // row y + 8*((i/4)%2), x and y as m0 and kb above
+                                bool ok_i8 = ok;
+                                for (int l = 0; ok_i8 && l < 32; ++l) {
+                                    const int m0 = (l%8)/2 + 4*(l/16);
+                                    const int kb = 4*(l%2) + 8*((l/8)%2);
+
+                                    const int32_t * I = out + (3*32 + l)*65;
+
+                                    ok_i8 = I[0] == 16;
+                                    for (int i = 0; ok_i8 && i < 16; ++i) {
+                                        ok_i8 = I[1 + 2*i] == kb + i%4 + 16*(i/8) && I[2 + 2*i] == m0 + 8*((i/4)%2);
+                                    }
+                                }
+
+                                dev->props.has_tensor_mmid = ok;
+                                dev->props.has_tensor_i8   = ok_i8;
+                                if (!ok) {
+                                    GGML_LOG_INFO("%s: matmul2d cooperative tensor layout differs from the expected one - the tensor MUL_MAT_ID kernel is disabled\n", __func__);
+                                } else if (!ok_i8) {
+                                    GGML_LOG_INFO("%s: int8 matmul2d destination layout differs from the expected one - the int8 prompt kernels are disabled\n", __func__);
+                                }
+
+                                [buf release];
+                            }
+                        }
+                        ggml_metal_library_free(lib);
+                    }
+                }
+
                 // try to compile a dummy kernel to determine if the tensor API is supported for bfloat
                 if (dev->props.has_tensor && dev->props.has_bfloat) {
                     const char * src_tensor_bf16 = "\n"
@@ -1377,6 +1532,18 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 }
                 if (getenv("GGML_METAL_SHARED_BUFFERS_ENABLE") != NULL) {
                     dev->props.use_shared_buffers = true;
+                }
+
+                // the REPACK buffer type holds MUL_MAT_ID weights (q8_0, q4_K, q5_K, q6_K, iq4_xs) in the tile layouts of
+                // kernel_mul_mm_id_grp, which needs has_tensor_mmid. Repacked weights are copied at load instead of mapped from the file, so they are
+                // the process's own memory (its footprint): iOS counts that against an app's memory limit, where pages
+                // mapped from the file do not count, so there the REPACK is opt-in
+                dev->props.use_repack = dev->props.has_tensor_mmid;
+#if TARGET_OS_IPHONE
+                dev->props.use_repack = dev->props.use_repack && getenv("GGML_METAL_REPACK_ENABLE") != NULL;
+#endif
+                if (getenv("GGML_METAL_REPACK_DISABLE") != NULL) {
+                    dev->props.use_repack = false;
                 }
 
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
@@ -1467,6 +1634,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
         }
     }
 
+    ggml_metal_set_tensor_mmid(dev->props.has_tensor_mmid);
+
     return dev;
 }
 
@@ -1547,12 +1716,17 @@ struct ggml_metal_event {
     void * obj; // id<MTLSharedEvent>
 
     atomic_int value;
+
+    // queue of the command buffer of the last signal (id<MTLCommandQueue>), NULL before the first one
+    _Atomic(void *) queue;
 };
 
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {
     id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    atomic_store_explicit(&ev->queue, (__bridge void *) cmd_buf.commandQueue, memory_order_relaxed);
 
     [cmd_buf encodeSignalEvent:event value:atomic_fetch_add_explicit(&ev->value, 1, memory_order_relaxed) + 1];
 }
@@ -1563,6 +1737,10 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
     [cmd_buf encodeWaitForEvent:event value:atomic_load_explicit(&ev->value, memory_order_relaxed)];
+}
+
+void * ggml_metal_event_get_queue(ggml_metal_event_t ev) {
+    return atomic_load_explicit(&ev->queue, memory_order_relaxed);
 }
 
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
@@ -1938,6 +2116,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction;
         case GGML_OP_FARTHEST_POINT_SAMPLE:
             return ggml_fps_supported(op);
+        case GGML_OP_SPEC_ACCEPT:
+            return op->op_params[1] <= GGML_METAL_SPEC_ACCEPT_K1_MAX;
         case GGML_OP_NORM:
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_RMS_NORM:
@@ -2209,8 +2389,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                    ggml_is_contiguous(op->src[5]) &&
                    (!op->src[6] || ggml_is_contiguous(op->src[6]));
         case GGML_OP_LIGHTNING_INDEXER:
-            // no K row list (ggml_lightning_indexer_rows)
-            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK || op->src[4] != NULL) {
+            // a K row list (ggml_lightning_indexer_rows) reads one K storage for all the slices of q
+            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK ||
+                (op->src[4] != NULL && (op->src[4]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[4])))) {
                 return false;
             }
             if (!has_simdgroup_mm ||
@@ -2271,6 +2452,21 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]) &&
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
+        case GGML_OP_TOP_K_ROWS:
+            {
+                // kernel_top_k_rows sorts the picks of a group in threadgroup memory
+                const int64_t n_group = ggml_get_op_params_i32(op, 1);
+                int64_t n_sort = 1;
+                while (n_sort < n_group*op->src[0]->ne[0]) {
+                    n_sort *= 2;
+                }
+                return n_group <= 8 && n_sort <= OP_TOP_K_ROWS_N_SORT_MAX &&
+                    op->nb[0] == ggml_type_size(op->type) &&
+                    op->src[0]->type == GGML_TYPE_I32 && op->src[0]->nb[0] == sizeof(int32_t) &&
+                    (op->src[1] == NULL || (op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float))) &&
+                    (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t))) &&
+                    (op->src[3] == NULL || (op->src[3]->type == GGML_TYPE_I32 && op->src[3]->nb[0] == sizeof(int32_t)));
+            }
         case GGML_OP_TOP_K_MASK:
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                 op->src[0]->type == op->type &&
@@ -2294,9 +2490,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     head_dim % 32 == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0;
             }
         case GGML_OP_GATED_DELTA_NET_DEFERRED:
+            // the tree layout of rec_idx: a path of at most GDN_DEFERRED_K_MAX tokens
             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0 && op->src[2]->ne[0] <= 128 &&
                 op->src[1]->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) &&
-                op->src[5]->nb[0] == sizeof(float) && op->src[6]->nb[1] % 16 == 0;
+                op->src[5]->nb[0] == sizeof(float) && op->src[6]->nb[1] % 16 == 0 &&
+                (op->src[7]->ne[0] - 2*ggml_get_op_params_i32(op, 2) == 3 || ggml_get_op_params_i32(op, 0) <= 16);
         case GGML_OP_MUL_MAT_CONVROT:
             return ggml_metal_device_supports_mul_mat_convrot(dev, op);
         case GGML_OP_CONVROT:
@@ -2463,7 +2661,12 @@ const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_de
 }
 
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
-    dev->props.has_tensor = false;
+    dev->props.has_tensor      = false;
+    dev->props.has_tensor_mmid = false;
+    dev->props.has_tensor_i8   = false;
+    dev->props.use_repack      = false;
+
+    ggml_metal_set_tensor_mmid(false);
 }
 
 struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev) {

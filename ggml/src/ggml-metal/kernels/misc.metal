@@ -69,6 +69,96 @@ kernel void kernel_farthest_point_sample(
     }
 }
 
+// GGML_OP_ARGMAX returns the index the CPU's ggml_vec_argmax_f32 returns: equal maxima keep the last index, -0.0 equals
+// +0.0, and a NaN restarts the running maximum. the values compare as order keys (unsigned integers), which do not depend
+// on the fast-math float compares; ARGMAX_KEY_NAN marks a range that holds a NaN, and such a row is scanned in order by one
+// thread (the CPU loop)
+constant uint ARGMAX_KEY_NONE = 0u;          // below the key of every value
+constant uint ARGMAX_KEY_NAN  = 0xFFFFFFFFu; // above the key of every value that is not NaN
+
+static inline bool argmax_is_nan(float v) {
+    return (as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+static inline uint argmax_key(float v) {
+    uint b = as_type<uint>(v);
+    b = b == 0x80000000u ? 0u : b;
+    return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
+}
+
+// the CPU loop over a row
+static int32_t argmax_in_order(device const float * x, int n) {
+    uint    kmax    = ARGMAX_KEY_NONE;
+    int32_t acol    = 0;
+    bool    restart = false;
+    for (int i = 0; i < n; ++i) {
+        const float v = x[i];
+        if (argmax_is_nan(v)) {
+            restart = true;
+        } else if (restart || argmax_key(v) >= kmax) {
+            kmax    = argmax_key(v);
+            acol    = i;
+            restart = false;
+        }
+    }
+    return acol;
+}
+
+// the last maximum of the values i0, i0 + step, .. below i1 (key ARGMAX_KEY_NAN if one is NaN)
+static inline void argmax_scan(device const float * x, int i0, int i1, int step, thread uint & kmax, thread int32_t & larg) {
+    kmax = ARGMAX_KEY_NONE;
+    larg = -1;
+    bool nan = false;
+    for (int i = i0; i < i1; i += step) {
+        const float v = x[i];
+        if (argmax_is_nan(v)) {
+            nan = true;
+        } else if (argmax_key(v) >= kmax) {
+            kmax = argmax_key(v);
+            larg = i;
+        }
+    }
+    if (nan) {
+        kmax = ARGMAX_KEY_NAN;
+    }
+}
+
+// the threadgroup's maximum key and, among the threads that hold it, the largest index; valid in every thread.
+// shmem: N_SIMDWIDTH keys and N_SIMDWIDTH indices
+static inline void argmax_reduce(
+        thread uint & kmax, thread int32_t & larg, threadgroup char * shmem, uint ntg, ushort sgitg, ushort tiisg) {
+    uint    k = simd_max(kmax);
+    int32_t a = simd_max(select(-1, larg, kmax == k));
+
+    if (ntg > N_SIMDWIDTH) {
+        threadgroup uint    * shared_key = (threadgroup uint    *) shmem;
+        threadgroup int32_t * shared_arg = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
+
+        if (sgitg == 0) {
+            shared_key[tiisg] = ARGMAX_KEY_NONE;
+            shared_arg[tiisg] = -1;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiisg == 0) {
+            shared_key[sgitg] = k;
+            shared_arg[sgitg] = a;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint    ks = shared_key[tiisg];
+        const int32_t as = shared_arg[tiisg];
+
+        k = simd_max(ks);
+        a = simd_max(select(-1, as, ks == k));
+    }
+
+    kmax = k;
+    larg = a;
+}
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,
@@ -81,54 +171,18 @@ kernel void kernel_argmax_f32(
         uint    ntg[[threads_per_threadgroup]]) {
     device const float * x_row = (device const float *) ((device const char *) src0 + tgpig * args.nb01);
 
-    float   lmax = -INFINITY;
-    int32_t larg = -1;
+    uint    kmax;
+    int32_t larg;
+    argmax_scan(x_row, tpitg, args.ne00, ntg, kmax, larg);
+    argmax_reduce(kmax, larg, shmem, ntg, sgitg, tiisg);
 
-    for (int i00 = tpitg; i00 < args.ne00; i00 += ntg) {
-        if (x_row[i00] > lmax) {
-            lmax = x_row[i00];
-            larg = i00;
-        }
+    if (tpitg == 0) {
+        device int32_t * dst_i32 = (device int32_t *) dst;
+        dst_i32[tgpig] = kmax == ARGMAX_KEY_NAN ? argmax_in_order(x_row, args.ne00) : larg;
     }
-
-    // find the argmax value in the block
-    float max_val = simd_max(lmax);
-    int32_t arg_val = simd_max(select(-1, larg, lmax == max_val));
-
-    device int32_t * dst_i32 = (device int32_t *) dst;
-
-    threadgroup   float * shared_maxval = (threadgroup   float *) shmem;
-    threadgroup int32_t * shared_argmax = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
-
-    if (ntg > N_SIMDWIDTH) {
-        if (sgitg == 0) {
-            shared_maxval[tiisg] = -INFINITY;
-            shared_argmax[tiisg] = -1;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tiisg == 0) {
-            shared_maxval[sgitg] = max_val;
-            shared_argmax[sgitg] = arg_val;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        max_val = shared_maxval[tiisg];
-        arg_val = shared_argmax[tiisg];
-
-        float max_val_reduced   = simd_max(max_val);
-        int32_t arg_val_reduced = simd_max(select(-1, arg_val, max_val == max_val_reduced));
-
-        dst_i32[tgpig] = arg_val_reduced;
-
-        return;
-    }
-
-    dst_i32[tgpig] = arg_val;
 }
 
+// the key and the index of the last maximum of each part of a row (tmp: npart*ne01 keys, then as many indices)
 kernel void kernel_argmax_part_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,
@@ -149,61 +203,27 @@ kernel void kernel_argmax_part_f32(
 
     device const float * x_row = (device const float *) ((device const char *) src0 + row * args.nb01);
 
-    float   lmax = -INFINITY;
-    int32_t larg = -1;
-
-    for (int i00 = start + tpitg.x; i00 < end; i00 += ntg.x) {
-        if (x_row[i00] > lmax) {
-            lmax = x_row[i00];
-            larg = i00;
-        }
-    }
-
-    // find the argmax value in the block
-    float max_val = simd_max(lmax);
-    int32_t arg_val = simd_max(select(-1, larg, lmax == max_val));
-
-    threadgroup   float * shared_maxval = (threadgroup   float *) shmem;
-    threadgroup int32_t * shared_argmax = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
-
-    if (ntg.x > N_SIMDWIDTH) {
-        if (sgitg == 0) {
-            shared_maxval[tiisg] = -INFINITY;
-            shared_argmax[tiisg] = -1;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tiisg == 0) {
-            shared_maxval[sgitg] = max_val;
-            shared_argmax[sgitg] = arg_val;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        max_val = shared_maxval[tiisg];
-        arg_val = shared_argmax[tiisg];
-
-        float max_val_reduced   = simd_max(max_val);
-        int32_t arg_val_reduced = simd_max(select(-1, arg_val, max_val == max_val_reduced));
-
-        max_val = max_val_reduced;
-        arg_val = arg_val_reduced;
-    }
+    uint    kmax;
+    int32_t larg;
+    argmax_scan(x_row, start + tpitg.x, end, ntg.x, kmax, larg);
+    argmax_reduce(kmax, larg, shmem, ntg.x, sgitg, tiisg);
 
     if (tpitg.x == 0) {
-        device float * tmp_max = (device float *) tmp;
+        device uint    * tmp_key = (device uint    *) tmp;
         device int32_t * tmp_arg = (device int32_t *) tmp + npart * (int) args.ne01;
 
-        tmp_max[row*npart + part] = max_val;
-        tmp_arg[row*npart + part] = arg_val;
+        tmp_key[row*npart + part] = kmax;
+        tmp_arg[row*npart + part] = larg;
     }
 }
 
+// the parts of a row: the largest key, the last part on equal keys (its index is the largest); a part with a NaN sends
+// the row to the in-order scan
 kernel void kernel_argmax_final_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * tmp,
         device         char * dst,
+        device   const char * src0,
         threadgroup    char * shmem [[threadgroup(0)]],
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
@@ -213,53 +233,26 @@ kernel void kernel_argmax_final_f32(
     const int row = tgpig.x;
     const int npart = (int) args.npart;
 
-    device const float * tmp_max = (device const float *) tmp;
+    device const uint    * tmp_key = (device const uint    *) tmp;
     device const int32_t * tmp_arg = (device const int32_t *) tmp + npart * (int) args.ne01;
 
-    float   lmax = -INFINITY;
+    uint    kmax = ARGMAX_KEY_NONE;
     int32_t larg = -1;
 
     for (int i = tpitg.x; i < npart; i += ntg.x) {
-        if (tmp_max[row*npart + i] > lmax) {
-            lmax = tmp_max[row*npart + i];
+        // an empty part (key ARGMAX_KEY_NONE, index -1) is below every part that has a value
+        const uint k = tmp_key[row*npart + i];
+        if (k >= kmax) {
+            kmax = k;
             larg = tmp_arg[row*npart + i];
         }
     }
 
-    // find the argmax value in the block
-    float max_val = simd_max(lmax);
-    int32_t arg_val = simd_max(select(-1, larg, lmax == max_val));
-
-    threadgroup   float * shared_maxval = (threadgroup   float *) shmem;
-    threadgroup int32_t * shared_argmax = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
-
-    if (ntg.x > N_SIMDWIDTH) {
-        if (sgitg == 0) {
-            shared_maxval[tiisg] = -INFINITY;
-            shared_argmax[tiisg] = -1;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tiisg == 0) {
-            shared_maxval[sgitg] = max_val;
-            shared_argmax[sgitg] = arg_val;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        max_val = shared_maxval[tiisg];
-        arg_val = shared_argmax[tiisg];
-
-        float max_val_reduced   = simd_max(max_val);
-        int32_t arg_val_reduced = simd_max(select(-1, arg_val, max_val == max_val_reduced));
-
-        max_val = max_val_reduced;
-        arg_val = arg_val_reduced;
-    }
+    argmax_reduce(kmax, larg, shmem, ntg.x, sgitg, tiisg);
 
     if (tpitg.x == 0) {
-        ((device int32_t *) dst)[row] = arg_val;
+        device const float * x_row = (device const float *) (src0 + row * args.nb01);
+        ((device int32_t *) dst)[row] = kmax == ARGMAX_KEY_NAN ? argmax_in_order(x_row, (int) args.ne00) : larg;
     }
 }
 
@@ -579,6 +572,40 @@ kernel void kernel_count_equal(
 typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
+
+// DFlash2 drafter dynamic short conv of kernel 2, per block of tokens (build_dflash2_conv): for channel c of token t,
+//   dst = (coef[t][0][c/gs] + base[0][c]) * x[t][c] + (coef[t][1][c/gs] + base[1][c]) * x[t-1][c]
+// where the second term is zero for the first token of a block. one thread per 4 channels of a token
+kernel void kernel_dflash2_conv_f32(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const char * x,
+        device const char * coef,
+        device const char * base,
+        device       char * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    const int t  = tgpig.y;
+    const int c4 = tgpig.x*ntg.x + tpitg.x;
+    if (4*c4 >= args.ne0) {
+        return;
+    }
+
+    const int g = (4*c4)/args.gs;
+
+    device const float * ct = (device const float *) (coef + (uint64_t) t*args.nbc2);
+    const float4 w0 = ct[g] + ((device const float4 *) base)[c4];
+    const float4 x0 = ((device const float4 *) (x + (uint64_t) t*args.nbx1))[c4];
+
+    float4 r = x0*w0;
+    if (t % args.block != 0) {
+        const float4 w1 = ((device const float *) ((device const char *) ct + args.nbc1))[g] + ((device const float4 *) (base + args.nbb1))[c4];
+        const float4 x1 = ((device const float4 *) (x + (uint64_t) (t - 1)*args.nbx1))[c4];
+        r = r + x1*w1;
+    }
+
+    ((device float4 *) (dst + (uint64_t) t*args.nbd1))[c4] = r;
+}
 
 template <typename T>
 kernel void kernel_snake(
@@ -1042,6 +1069,12 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+// the post weight of a lane: as stored, or activated from the raw weight with the arithmetic of the SIGMOID and SCALE
+// kernels it replaces
+static inline float dsv4_hc_post_weight(constant ggml_metal_kargs_dsv4_hc_post & args, float w) {
+    return args.act ? args.ps*(1 / (1 + exp(-w))) + args.pb : w;
+}
+
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
@@ -1059,7 +1092,7 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
 
     float post_lane = 0.0f;
     if (tiisg < hc) {
-        post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        post_lane = dsv4_hc_post_weight(args, *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1));
     }
 
     float post_reg[hc];
@@ -1076,6 +1109,78 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
         const float rv = *(device const float *) (rb + idst*args.nb_r1);
         *(device float *) (dst + i0*args.nb_d0 + idst*args.nb_d1 + it*args.nb_d2) = xv*post_reg[idst] + rv;
+    }
+}
+
+// DSV4_HC_POST with identity comb and activated post weights, followed by the RMS_NORM + MUL of the next mixer (see
+// GGML_METAL_FUSION_HC_POST_NORM): threadgroup (stream ih, token it) writes its combine row d = x*post + residual and the
+// normed row d*rsqrt(mean(d^2) + eps)*w, each thread keeping 8 values of the row
+constant bool FC_hc_post_norm_xh [[function_constant(FC_HC_POST_NORM + 0)]]; // xn also as half rows (xh)
+constant bool FC_hc_post_norm_xh_only [[function_constant(FC_HC_POST_NORM + 1)]]; // xn only as half rows: no reader of the f32 xn
+
+kernel void kernel_dsv4_hc_post_norm_f32(
+        constant ggml_metal_kargs_dsv4_hc_post & args,
+        constant ggml_metal_kargs_hc_post_norm & nargs,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        device const char * w,
+        device       char * xn,
+        device       half * xh,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr short NV = 8;
+
+    const int ih  = tgpig.x;
+    const int it  = tgpig.y;
+    const int nth = ntg.x;
+
+    const float pw = dsv4_hc_post_weight(args, *(device const float *) (post + ih*args.nb_p0 + it*args.nb_p1));
+
+    float v[NV];
+    float sumsq = 0.0f;
+    FOR_UNROLL (short j = 0; j < NV; ++j) {
+        const int i0 = tiitg + j*nth;
+        v[j] = 0.0f;
+        if (i0 < args.n_embd) {
+            const float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+            const float rv = *(device const float *) (residual + i0*args.nb_r0 + ih*args.nb_r1 + it*args.nb_r2);
+            const float d  = xv*pw + rv;
+            *(device float *) (dst + i0*args.nb_d0 + ih*args.nb_d1 + it*args.nb_d2) = d;
+            v[j]   = d;
+            sumsq += d*d;
+        }
+    }
+
+    sumsq = simd_sum(sumsq);
+    if (tiisg == 0) {
+        shmem[sgitg] = sumsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot = 0.0f;
+    for (short i = 0; i < nth/32; ++i) {
+        tot += shmem[i];
+    }
+
+    const float scale = 1.0f/sqrt(tot/args.n_embd + nargs.eps);
+
+    FOR_UNROLL (short j = 0; j < NV; ++j) {
+        const int i0 = tiitg + j*nth;
+        if (i0 < args.n_embd) {
+            const float g = *(device const float *) (w + i0*sizeof(float) + ih*nargs.nb_w1);
+            if (!FC_hc_post_norm_xh_only) {
+                *(device float *) (xn + i0*nargs.nb_n0 + ih*nargs.nb_n1 + it*nargs.nb_n2) = v[j]*scale*g;
+            }
+            if (FC_hc_post_norm_xh) {
+                xh[(uint64_t) it*nargs.xh_ld + ih*args.n_embd + i0] = (half) (v[j]*scale*g);
+            }
+        }
     }
 }
 
@@ -1097,7 +1202,7 @@ kernel void kernel_dsv4_hc_post_f32(
 
     float coeff_lane = 0.0f;
     if (tiisg < hc) {
-        coeff_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        coeff_lane = dsv4_hc_post_weight(args, *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1));
     } else if (tiisg < hc + hc*hc) {
         const ushort idx  = tiisg - hc;
         const ushort idst = idx & 3;
@@ -1483,5 +1588,201 @@ kernel void kernel_pad_replicate_1d_f32(
         if (src_t < 0)      src_t = 0;
         if (src_t >= L_in)  src_t = L_in - 1;
         y_c[(size_t) t * syt] = x_c[(size_t) src_t * sxt];
+    }
+}
+
+// GGML_METAL_FUSION_SHEXP_GATE: a gated shared expert added to the MoE output, one token per threadgroup:
+// dst = moe + sh*sigmoid(dot(w, x)), the gate as the SIGMOID kernel computes it
+kernel void kernel_shexp_gate_f32(
+        constant ggml_metal_kargs_shexp_gate & args,
+        device const char * w,
+        device const char * x,
+        device const char * sh,
+        device const char * moe,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    const int t = tgpig;
+
+    device const float4 * w4 = (device const float4 *) w;
+    device const float4 * x4 = (device const float4 *) (x + t*args.nbx1);
+
+    float s = 0.0f;
+    for (int i = tpitg; i < args.K/4; i += ntg) {
+        s += dot(w4[i], x4[i]);
+    }
+    s = simd_sum(s);
+    if (tiisg == 0) {
+        shmem[sgitg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        s = tiisg < ntg/N_SIMDWIDTH ? shmem[tiisg] : 0.0f;
+        s = simd_sum(s);
+        if (tiisg == 0) {
+            shmem[0] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float g = 1 / (1 + exp(-shmem[0]));
+
+    device const float4 * sh4  = (device const float4 *) (sh  + t*args.nbs1);
+    device const float4 * moe4 = (device const float4 *) (moe + t*args.nbm1);
+    device       float4 * dst4 = (device       float4 *) (dst + t*args.nb1);
+    for (int i = tpitg; i < args.N/4; i += ntg) {
+        dst4[i] = moe4[i] + sh4[i]*g;
+    }
+}
+
+// GGML_OP_SPEC_ACCEPT, see ggml_compute_forward_spec_accept
+static inline int32_t spec_accept_walk(
+        device const int32_t * am,
+        device const int32_t * tr,
+        int32_t n_tree,
+        int32_t root,
+        int32_t n_rows,
+        int32_t k1,
+        thread int32_t * path,
+        thread int32_t & next) {
+    root   = clamp(root, 0, n_tree - 1);
+    n_rows = clamp(n_rows, 1, n_tree - root);
+    int32_t len = 1;
+    int32_t cur = root;
+    path[0] = root;
+    while (len < k1) {
+        const int32_t tok = am[cur];
+        int32_t child = -1;
+        for (int32_t r = root + 1; r < root + n_rows; ++r) {
+            if (tr[2*r + 1] == cur && tr[2*r + 0] == tok) {
+                child = r;
+                break;
+            }
+        }
+        if (child < 0) {
+            break;
+        }
+        path[len++] = child;
+        cur = child;
+    }
+    next = am[cur];
+    return len;
+}
+
+kernel void kernel_spec_accept(
+        constant ggml_metal_kargs_spec_accept & args,
+        device const int32_t * am,
+        device const int32_t * tr,
+        device const int32_t * sq,
+        device const char    * a,
+        device const char    * b,
+        device const char    * c,
+        device const char    * d,
+        device       char    * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint   tiitg[[thread_index_in_threadgroup]],
+        uint3    ntg[[threads_per_threadgroup]]) {
+    const int32_t s = tgpig.x;
+
+    int32_t path[GGML_METAL_SPEC_ACCEPT_K1_MAX];
+    int32_t next = 0;
+    const int32_t len = spec_accept_walk(am, tr, args.n_tree, sq[2*s + 0], sq[2*s + 1], args.k1, path, next);
+
+    const int32_t k1 = args.k1;
+    const int32_t nb = args.nb;
+
+    switch (args.mode) {
+        case 0: // PATH
+            {
+                device int32_t * out = (device int32_t *) dst + s*k1;
+                for (int32_t k = 0; k < k1; ++k) {
+                    out[k] = path[min(k, len - 1)];
+                }
+            } break;
+        case 1: // TOKENS
+            {
+                device int32_t * out = (device int32_t *) dst + s*nb;
+                out[0] = next;
+                for (int32_t i = 1; i < nb; ++i) {
+                    out[i] = args.mask_token;
+                }
+            } break;
+        case 2: // POS
+            {
+                const int64_t n_tok = (int64_t) nb*args.n_seq;
+                device const int32_t * src = (device const int32_t *) a;
+                device       int32_t * out = (device int32_t *) dst;
+                for (int32_t sec = 0; sec < args.n_sec; ++sec) {
+                    for (int32_t i = 0; i < nb; ++i) {
+                        const int64_t r = sec*n_tok + (int64_t) s*nb + i;
+                        out[r] = sec < 3 ? src[r] - k1 + len : src[r];
+                    }
+                }
+            } break;
+        case 3: // CELLS
+            {
+                device const int64_t * ub  = (device const int64_t *) a;
+                device const int32_t * inj = (device const int32_t *) b;
+                device       int64_t * out = (device int64_t *) dst;
+                for (int32_t i = 0; i < nb; ++i) {
+                    const int32_t j = len + i;
+                    out[s*nb + i] = j < k1 ? (int64_t) inj[s*k1 + j] : ub[s*nb + j - k1];
+                }
+            } break;
+        case 4: // MASK: a copy of the mask, the entries of the sequence's list cells set
+            {
+                const int64_t col = (int64_t) tgpig.y*ntg.x + tiitg;
+                if (col >= args.n_kv) {
+                    return;
+                }
+                // this sequence's rows of the column (the last one also the mask's rows past the batch)
+                {
+                    const int64_t slice = args.has_d ? s : 0;
+                    const int64_t r0    = args.has_d ? 0 : (int64_t) s*nb;
+                    const int64_t r1    = args.has_d ? nb : (s == args.n_seq - 1 ? args.n_rows_a : (int64_t) (s + 1)*nb);
+                    for (int64_t r = r0; r < r1; ++r) {
+                        const uint64_t off = col*args.nba0 + r*args.nba1 + slice*args.nba3;
+                        *(device half *) (dst + off) = *(device const half *) (a + off);
+                    }
+                }
+                const int64_t cell = args.has_d ? (int64_t) *(device const int32_t *) (d + col*args.nbd0 + s*args.nbd1) : col;
+                if (cell < 0) {
+                    return;
+                }
+                device const int32_t * inj = (device const int32_t *) b;
+                device const int64_t * ub  = (device const int64_t *) c;
+                int32_t j = -1;
+                for (int32_t q = 0; q < k1 && j < 0; ++q) {
+                    if (inj[s*k1 + q] == cell) {
+                        j = q;
+                    }
+                }
+                for (int32_t q = 0; q < nb && j < 0; ++q) {
+                    if (ub[s*nb + q] == cell) {
+                        j = k1 + q;
+                    }
+                }
+                if (j < 0) {
+                    return;
+                }
+                for (int32_t i = 0; i < nb; ++i) {
+                    const int64_t row   = args.has_d ? i : (int64_t) s*nb + i;
+                    const int64_t slice = args.has_d ? s : 0;
+                    device half * m = (device half *) (dst + col*args.nba0 + row*args.nba1 + slice*args.nba3);
+                    *m = j <= len + i ? 0.0h : -INFINITY;
+                }
+            } break;
+        case 5: // RESULT
+            {
+                device int32_t * out = (device int32_t *) dst + 2*s;
+                out[0] = len;
+                out[1] = next;
+            } break;
+        default:
+            break;
     }
 }

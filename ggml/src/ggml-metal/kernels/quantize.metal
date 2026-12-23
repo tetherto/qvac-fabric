@@ -2,6 +2,34 @@
 #include "dequantize.h"
 #include "quantize.h"
 
+#if defined(GGML_METAL_HAS_BF16)
+template<typename T0, typename T1, bool gelu_erf>
+kernel void kernel_round_bf16(
+        constant uint64_t & ne,
+        device const T0 * src,
+        device       T1 * dst,
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint64_t base = uint64_t(tgid)*1024 + tid;
+    for (uint j = 0; j < 4; ++j) {
+        const uint64_t i = base + j*256;
+        if (i < ne) {
+            if (gelu_erf) {
+                const float x = float(src[i]);
+                dst[i] = T1(bfloat(0.5f*x*(1.0f + erf_approx(SQRT_2_INV*x))));
+            } else {
+                dst[i] = T1(bfloat(src[i]));
+            }
+        }
+    }
+}
+
+template [[host_name("kernel_round_bf16_f32")]]          kernel decltype(kernel_round_bf16<float,  float,  false>) kernel_round_bf16<float,  float,  false>;
+template [[host_name("kernel_round_bf16_gelu_erf_f32")]] kernel decltype(kernel_round_bf16<bfloat, float,  true>)  kernel_round_bf16<bfloat, float,  true>;
+template [[host_name("kernel_cast_f32_bf16")]]           kernel decltype(kernel_round_bf16<float,  bfloat, false>) kernel_round_bf16<float,  bfloat, false>;
+template [[host_name("kernel_cast_bf16_f32")]]           kernel decltype(kernel_round_bf16<bfloat, float,  false>) kernel_round_bf16<bfloat, float,  false>;
+#endif
+
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
         constant ggml_metal_kargs_cpy & args,
@@ -366,6 +394,52 @@ kernel void kernel_get_rows_q(
     }
 }
 
+// rows of a Q8_0 LM head in r32 tiles (GGML_METAL_R32_TILE_Q8_0 bytes per 32 rows and block, see
+// ggml_metal_r32_tile_offs): row r's block ib is in tile r/32 of block column ib; its scale at 1024 + 2 (4 (r%8) + (r%32)/8),
+// its quant bytes 8 k .. 8 k + 7 at 32 lane + 8 ((r%32)/8), lane = 16 ((r%8)/4) + 8 (k/2) + 2 (r%4) + k%2. A thread writes
+// 16 values (half a block), as kernel_get_rows_q does
+kernel void kernel_get_rows_q8_0_r32(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg  [[threads_per_threadgroup]]) {
+    const int32_t iw0 = tgpig.x/args.ne10;
+    const int32_t i10 = tgpig.x%args.ne10;
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    const int32_t ind = iw0*ntg.x + tiitg;
+    if (ind >= args.ne00t) {
+        return;
+    }
+
+    const int32_t ib = ind/2;
+    const int32_t il = ind%2;
+    const int32_t m0 = r%8;
+    const int32_t h  = (r%32)/8;
+
+    device const char * tile = (device const char *) src0 + (uint64_t) (r/32)*32*args.nb01 + (uint64_t) ib*GGML_METAL_R32_TILE_Q8_0;
+    const float d = (float) *((device const half *) (tile + 1024 + 2*(4*m0 + h)));
+
+    device float4x4 * pdst = (device float4x4 *) ((device char *) dst + i12*args.nb3 + i11*args.nb2 + i10*args.nb1);
+
+    float4x4 temp;
+    for (short c = 0; c < 2; ++c) {
+        const short k    = 2*il + c;
+        const short lane = 16*(m0/4) + 8*(k/2) + 2*(m0%4) + k%2;
+        device const char * q = tile + 32*lane + 8*h;
+        for (short e = 0; e < 8; ++e) {
+            temp[2*c + e/4][e%4] = (float) q[e]*d;
+        }
+    }
+    pdst[ind] = temp;
+}
+
 template<typename T0, typename T>
 kernel void kernel_get_rows_f(
         constant ggml_metal_kargs_get_rows & args,
@@ -395,6 +469,34 @@ kernel void kernel_get_rows_f(
     }
 }
 
+// rows of a few elements (fewer than a simdgroup): a thread per row instead of a threadgroup per row. tree verify gathers
+// single columns this way (the conv windows of build_conv_state_store), hundreds of thousands of 1-element rows
+template<typename T0, typename T>
+kernel void kernel_get_rows_f_small(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg [[threads_per_threadgroup]]) {
+    const int32_t i10 = tgpig.x*ntg.x + tiitg;
+    if (i10 >= args.ne10) {
+        return;
+    }
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    auto psrc = (const device T0 *) ((const device char *) src0 + i12*args.nb03 + i11*args.nb02 + r*args.nb01);
+    auto pdst = (      device T  *) ((      device char *)  dst + i12*args.nb3  + i11*args.nb2  + i10*args.nb1);
+
+    for (int ind = 0; ind < args.ne00t; ++ind) {
+        pdst[ind] = psrc[ind];
+    }
+}
+
 typedef decltype(kernel_get_rows_f<float, float>) get_rows_f_t;
 
 template [[host_name("kernel_get_rows_f32")]]  kernel get_rows_f_t kernel_get_rows_f<float, float>;
@@ -403,6 +505,12 @@ template [[host_name("kernel_get_rows_f16")]]  kernel get_rows_f_t kernel_get_ro
 template [[host_name("kernel_get_rows_i32")]]  kernel get_rows_f_t kernel_get_rows_f<int32_t, int32_t>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_get_rows_bf16")]] kernel get_rows_f_t kernel_get_rows_f<bfloat, float>;
+#endif
+template [[host_name("kernel_get_rows_f32_small")]] kernel get_rows_f_t kernel_get_rows_f_small<float, float>;
+template [[host_name("kernel_get_rows_f16_small")]] kernel get_rows_f_t kernel_get_rows_f_small<half,  float>;
+template [[host_name("kernel_get_rows_i32_small")]] kernel get_rows_f_t kernel_get_rows_f_small<int32_t, int32_t>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_get_rows_bf16_small")]] kernel get_rows_f_t kernel_get_rows_f_small<bfloat, float>;
 #endif
 
 typedef decltype(kernel_get_rows_q<block_q4_0, 2, dequantize_q4_0>) get_rows_q_t;
@@ -503,15 +611,19 @@ kernel void kernel_set_rows_f(
         device const  void * src1,
         device       float * dst,
         uint3                tgpig[[threadgroup_position_in_grid]],
-        uint                 tiitg[[thread_index_in_threadgroup]],
-        uint3                tptg [[threads_per_threadgroup]]) {
+        ushort3              tpitg[[thread_position_in_threadgroup]],
+        ushort3              tptg [[threads_per_threadgroup]]) {
+    // tptg.z planes of dim 2 a threadgroup, so that short rows (the 3-value conv state slots of speculative decoding) fill it
     const int32_t i03 = tgpig.z;
-    const int32_t i02 = tgpig.y;
+    const int32_t i02 = tgpig.y*tptg.z + tpitg.z;
+    if (i02 >= args.ne02) {
+        return;
+    }
 
     const int32_t i12 = i03%args.ne12;
     const int32_t i11 = i02%args.ne11;
 
-    const int32_t i01 = tgpig.x*tptg.y + tiitg/tptg.x;
+    const int32_t i01 = tgpig.x*tptg.y + tpitg.y;
     if (i01 >= args.ne01) {
         return;
     }
@@ -522,7 +634,7 @@ kernel void kernel_set_rows_f(
           device TD * dst_row = (      device TD *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
     const device TS * src_row = (const device TS *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
-    for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
+    for (int ind = tpitg.x; ind < args.nk0; ind += tptg.x) {
         dst_row[ind] = (TD) src_row[ind];
     }
 }

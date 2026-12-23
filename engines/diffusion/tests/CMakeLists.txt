@@ -7,6 +7,10 @@ if(GGML_CUDA AND sd_ggml_rope_flux_ext_decl AND NOT SD_USE_UPSTREAM_GGML)
     set_tests_properties(test-ltx-rope-cuda PROPERTIES LABELS "gpu;cuda")
 endif()
 
+add_executable(test-dflow-upsample-interleave test-dflow-upsample-interleave.cpp)
+target_link_libraries(test-dflow-upsample-interleave PRIVATE stable-diffusion)
+add_test(NAME test-dflow-upsample-interleave COMMAND test-dflow-upsample-interleave)
+
 add_executable(test-vae-routing test-vae-routing.cpp)
 target_link_libraries(test-vae-routing PRIVATE stable-diffusion)
 add_test(NAME test-vae-routing COMMAND test-vae-routing)
@@ -130,8 +134,30 @@ add_test(NAME test-flash-attention-auto COMMAND test-flash-attention-auto)
 # CoreML sidecars. Needs fixtures from tests/coreml/make_fixtures.py (coremltools), so it is not an add_test:
 #   python tests/coreml/make_fixtures.py build/coreml-fixtures && build/bin/test-coreml build/coreml-fixtures
 if(SD_COREML AND NOT SD_BUILD_SHARED_LIBS)
+    add_executable(test-coreml-fit test-coreml-fit.cpp)
+    target_link_libraries(test-coreml-fit PRIVATE stable-diffusion)
+    add_test(NAME test-coreml-fit COMMAND test-coreml-fit)
+    target_compile_definitions(test-upscaler-fit PRIVATE SD_USE_COREML)
+
     add_executable(test-coreml coreml/test_coreml.cpp)
     target_include_directories(test-coreml PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src/core")
     target_link_libraries(test-coreml PRIVATE stable-diffusion)
     set_target_properties(test-coreml PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
+
+add_executable(test-dflow-inventory test-dflow-inventory.cpp)
+target_link_libraries(test-dflow-inventory PRIVATE stable-diffusion)
+add_test(NAME test-dflow-inventory COMMAND test-dflow-inventory)
+
+add_executable(test-dflow-tokenizer test-dflow-tokenizer.cpp)
+target_link_libraries(test-dflow-tokenizer PRIVATE stable-diffusion)
+add_test(NAME test-dflow-tokenizer COMMAND test-dflow-tokenizer ${CMAKE_CURRENT_SOURCE_DIR}/dflow-tokenizer-cases.json)
+
+add_executable(test-dflow-api test-dflow-api.cpp)
+target_link_libraries(test-dflow-api PRIVATE stable-diffusion)
+add_test(NAME test-dflow-api COMMAND test-dflow-api)
+set_tests_properties(test-dflow-tokenizer test-dflow-api PROPERTIES SKIP_RETURN_CODE 77 LABELS "dflow;model")
+
+add_executable(test-dflow-tiles test-dflow-tiles.cpp)
+target_link_libraries(test-dflow-tiles PRIVATE stable-diffusion)
+add_test(NAME test-dflow-tiles COMMAND test-dflow-tiles)

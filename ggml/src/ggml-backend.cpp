@@ -1357,6 +1357,12 @@ struct ggml_backend_sched {
 
     int debug_realloc;
 
+    // the gallocr plan comes from a scheduler reserve, the only plan that promises the worst case
+    bool plan_from_reserve;
+
+    // the plan in effect is not a reserve's (ggml_backend_sched_set_plan_on_demand): its reallocations are expected
+    bool plan_on_demand;
+
     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
@@ -2311,6 +2317,47 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     return true;
 }
 
+// synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+static void ggml_backend_sched_sync_backends(void * user_data) {
+    ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
+        if (sched->copy_backends[i] != NULL) {
+            ggml_backend_synchronize(sched->copy_backends[i]);
+        }
+    }
+}
+
+// before the allocator replaces a compute buffer: wait for the backends that may still access it. Those that compute on
+// its type, and those whose device's host buffer type it is: the CPU compute buffer of a scheduler can come from the
+// GPU's pinned host type (llama_context), and a GPU backend copies from it asynchronously (Vulkan's cpy_tensor_async
+// records a copy from pinned memory that runs later), although it cannot compute on it. The others reach its tensors
+// only through copies that are done when ggml_backend_sched_compute_splits returns (synchronous ones, and the
+// asynchronous reads of ggml_backend_sched_prefetch_inputs, which the next split waits for), e.g. a Metal graph in
+// flight never reads the CPU buffer of the host inputs, which a prompt at a growing depth enlarges at each ubatch
+// (Metal has no host buffer type). With several copies of the inputs or weight prefetching, alloc_splits synchronizes
+// all of them before the reservation
+static bool ggml_backend_sched_may_access_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    if (ggml_backend_supports_buft(backend, buft)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    return dev != NULL && ggml_backend_dev_host_buffer_type(dev) == buft;
+}
+
+static void ggml_backend_sched_sync_buft(ggml_backend_buffer_type_t buft, void * user_data) {
+    ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (!ggml_backend_sched_may_access_buft(sched->backends[i], buft)) {
+            continue;
+        }
+        ggml_backend_synchronize(sched->backends[i]);
+        if (sched->copy_backends[i] != NULL) {
+            ggml_backend_synchronize(sched->copy_backends[i]);
+        }
+    }
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2339,14 +2386,21 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
 
-        if (sched->callback_realloc != NULL) {
+        // the re-plans of ggml_backend_sched_set_replan_shrink are expected: not reported (off under debug_realloc)
+        const bool replan = !backend_ids_changed && ggml_gallocr_last_realloc_replan(sched->galloc);
+
+        if (sched->callback_realloc != NULL && !replan) {
             sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
         }
 
         if (sched->debug_realloc > 0) {
             // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
             // example: https://github.com/ggml-org/llama.cpp/pull/17143
-            const bool unexpected = !backend_ids_changed && !graph_size_changed;
+            // only a graph of the planned structure that outgrows a reserve's plan shows an under-sized reserve;
+            // a plan made here was sized for the graph of that time, and a same-size graph may be another graph
+            const bool plan_differs = !backend_ids_changed && ggml_gallocr_plan_differs(sched->galloc);
+            const bool unexpected = sched->plan_from_reserve && !backend_ids_changed && !graph_size_changed && !plan_differs &&
+                                    !sched->plan_on_demand;
 
             if (unexpected || sched->debug_realloc > 1) {
                 GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
@@ -2355,14 +2409,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
 
         // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
-            if (sched->copy_backends[i] != NULL) {
-                ggml_backend_synchronize(sched->copy_backends[i]);
-            }
+        // with one copy of the inputs, which ggml_backend_sched_compute_splits writes only after synchronizing the
+        // backend that reads them, a graph still in flight needs only its buffers, and the allocator synchronizes
+        // before it replaces one (ggml_backend_sched_sync_buft): the host work of the next graph then overlaps
+        // this one when a graph outgrows its reservation within the buffers, e.g. prompt ubatches at a growing depth
+        if (sched->n_copies > 1 || sched->prefetch_weights) {
+            ggml_backend_sched_sync_backends(sched);
         }
 
+        sched->plan_from_reserve = false;
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
@@ -2377,7 +2432,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 }
 
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input,
-                                          struct ggml_cgraph * graph) {
+                                          struct ggml_cgraph * graph, bool * user_synced) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
@@ -2395,10 +2450,16 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-        } else {
-            ggml_backend_synchronize(split_backend);
+        // the copies are synchronous, so the split backend is waited for once a split, not once an input: a Metal
+        // synchronize checks every command buffer of the backend (a Qwen4-35B-A3B tree verify graph has a dozen-plus
+        // host inputs: ~25 us of its host step on an M5 Ultra)
+        if (!*user_synced) {
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
+            *user_synced = true;
         }
         ggml_backend_tensor_copy(input, input_cpy);
         return;
@@ -2563,10 +2624,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         struct ggml_cgraph split_graph = split->graph;
+        bool user_synced = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                ggml_backend_sched_copy_input(sched, split, input, &split_graph);
+                ggml_backend_sched_copy_input(sched, split, input, &split_graph, &user_synced);
             }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
@@ -2580,7 +2642,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 continue;
             }
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                ggml_backend_sched_copy_input(sched, split, input, &split_graph);
+                ggml_backend_sched_copy_input(sched, split, input, &split_graph, &user_synced);
             }
         }
 
@@ -2706,6 +2768,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->graph_size      = 0;
     sched->prev_graph_size = 0;
+    sched->plan_from_reserve = false;
 
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*4*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
@@ -2716,6 +2779,29 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
     sched->graph_inputs = (struct ggml_tensor **) calloc(sched->graph_inputs_capacity, sizeof(struct ggml_tensor *));
+
+    // the host arrays grow with graph_size (the context buffer by far the most): a failed allocation returns NULL here
+    // rather than abort later in ggml_init, so that the caller can do without the scheduler or report it
+    if (sched->hv_tensor_backend_ids == NULL || sched->hv_tensor_copies == NULL || sched->hv_tensor_requires_copy == NULL ||
+        sched->node_backend_ids == NULL || sched->leaf_backend_ids == NULL ||
+        sched->prev_node_backend_ids == NULL || sched->prev_leaf_backend_ids == NULL ||
+        sched->context_buffer == NULL || sched->splits == NULL || sched->graph_inputs == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate the host arrays of a scheduler for %zu nodes (context buffer %zu bytes)\n",
+                __func__, graph_size, sched->context_buffer_size);
+        ggml_hash_set_free(&sched->hash_set);
+        free(sched->splits);
+        free(sched->graph_inputs);
+        free(sched->hv_tensor_backend_ids);
+        free(sched->hv_tensor_copies);
+        free(sched->hv_tensor_requires_copy);
+        free(sched->node_backend_ids);
+        free(sched->leaf_backend_ids);
+        free(sched->prev_node_backend_ids);
+        free(sched->prev_leaf_backend_ids);
+        free(sched->context_buffer);
+        free(sched);
+        return NULL;
+    }
 
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
@@ -2741,6 +2827,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     ggml_gallocr_set_device_alloc_deps(sched->galloc, false);
+    ggml_gallocr_set_sync_callback(sched->galloc, ggml_backend_sched_sync_buft, sched);
     sched->op_offload = op_offload;
 
     ggml_backend_sched_reset(sched);
@@ -2801,6 +2888,12 @@ bool ggml_backend_sched_share_compute_buffers(ggml_backend_sched_t dst, ggml_bac
     return ggml_gallocr_share_buffers(dst->galloc, src->galloc);
 }
 
+void ggml_backend_sched_copy_debug(ggml_backend_sched_t dst, ggml_backend_sched_t src) {
+    GGML_ASSERT(dst != nullptr && src != nullptr);
+    dst->debug         = src->debug;
+    dst->debug_realloc = src->debug_realloc;
+}
+
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run
@@ -2829,6 +2922,7 @@ bool ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     }
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    sched->plan_from_reserve = true;
     return true;
 }
 
@@ -2849,6 +2943,9 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
     }
+    sched->plan_from_reserve = true;
+
+    sched->plan_on_demand = false;
 
     ggml_backend_sched_reset(sched);
 
@@ -2934,6 +3031,17 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+void ggml_backend_sched_set_replan_shrink(ggml_backend_sched_t sched, bool enabled) {
+    GGML_ASSERT(sched);
+    // a graph that grows again after a shrunk plan reallocates, which the reallocation checks would report
+    ggml_gallocr_set_replan_shrink(sched->galloc, enabled && sched->debug_realloc == 0);
+}
+
+void ggml_backend_sched_set_plan_on_demand(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    sched->plan_on_demand = true;
 }
 
 void ggml_backend_sched_set_prefetch_weights(ggml_backend_sched_t sched, bool enabled) {
@@ -3090,10 +3198,12 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_MUL_MAT_CONVROT:
+        case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_CUMSUM:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
         case GGML_OP_ARGMAX:
+        case GGML_OP_GLU: // Metal: the sorted pair lists of a fused MUL_MAT_ID gate/up pair
             return true;
         default:
             return false;

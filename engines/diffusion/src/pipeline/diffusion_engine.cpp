@@ -51,6 +51,7 @@
 #include "model/vae/ltx_vae.hpp"
 #include "model/vae/vae.hpp"
 #include "runtime/audio_processing.h"
+#include "runtime/dflow_pipeline.h"
 #include "runtime/denoiser.hpp"
 #include "runtime/guidance.h"
 #include "runtime/preview_interval.h"
@@ -214,6 +215,9 @@ bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
 }
 
 bool StableDiffusionGGML::refresh_model_sources() {
+    if (dflow) {
+        return true;
+    }
     bool changed;
     if (!model_manager->loader().files_changed(changed, false)) {
         return false;
@@ -223,6 +227,70 @@ bool StableDiffusionGGML::refresh_model_sources() {
     }
     ModelLoader candidate = model_manager->loader();
     return candidate.refresh_files(false) && apply_model_update(std::move(candidate));
+}
+
+bool StableDiffusionGGML::prepare_flux2_fit([[maybe_unused]] const sd_ctx_params_t& params) {
+#ifdef SD_USE_COREML
+    if (version != VERSION_FLUX2_KLEIN)
+        return true;
+    const char* path = *SAFE_STR(params.coreml_diffusion_path) ? params.coreml_diffusion_path : params.coreml_unet_path;
+    path = flux_coreml_model_path(path);
+    if (*SAFE_STR(path)) {
+        flux2_coreml_inputs_ = flux_coreml_inspect_inputs(path);
+        return flux2_coreml_inputs_.has_value();
+    }
+#endif
+    return true;
+}
+
+bool StableDiffusionGGML::select_flux2_image_backend(const FluxCoreMLInputs& inputs,
+                                                      const std::optional<FluxCoreMLInputs>& hires_inputs,
+                                                      bool coreml_compatible) {
+    if (version != VERSION_FLUX2_KLEIN)
+        return true;
+    if (!flux2_coreml_inputs_) {
+        auto runner = std::dynamic_pointer_cast<FluxCoreMLRunner>(diffusion_model);
+        if (!runner || !runner->is_coreml_requested())
+            return true;
+#ifdef SD_USE_COREML
+        flux2_coreml_inputs_ = runner->input_shapes();
+        if (!flux2_coreml_inputs_)
+            return false;
+#else
+        return false;
+#endif
+    }
+
+    const auto& supported = *flux2_coreml_inputs_;
+    const auto supports = [&](const FluxCoreMLInputs& shape) {
+        return std::find(supported.begin(), supported.end(), shape) != supported.end();
+    };
+    const bool fallback = !coreml_compatible || !supports(inputs) || (hires_inputs && !supports(*hires_inputs));
+    if (fit_dry_run) {
+        flux2_ggml_fallback_ = fallback;
+        LOG_INFO("FLUX.2 fit selected %s", fallback ? "the GGML fallback" : "Core ML");
+        return true;
+    }
+    if (fallback == flux2_ggml_fallback_)
+        return true;
+    if (get_cancel_flag() == SD_CANCEL_ALL)
+        return false;
+
+    RunnerGroups groups{RunnerGroup::Core};
+    if (*SAFE_STR(config_->params.coreml_tae_decoder_path))
+        groups.insert(RunnerGroup::VAE);
+    LOG_INFO("FLUX.2 image request selected %s", fallback ? "the GGML fallback" : "Core ML");
+    flux2_ggml_fallback_ = fallback;
+    try {
+        if (apply_model_update(model_manager->loader(), nullptr, std::move(groups)))
+            return true;
+    } catch (...) {
+        flux2_ggml_fallback_ = !fallback;
+        runner_state_.ready = false;
+        throw;
+    }
+    flux2_ggml_fallback_ = !fallback;
+    return false;
 }
 
 bool StableDiffusionGGML::apply_model_update(ModelLoader candidate,
@@ -1019,6 +1087,32 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
 
     ggml_log_set(sd_ggml_log_callback, nullptr);
 
+    if (DFlowNative::Pipeline::matches(*sd_ctx_params)) {
+        if (fit_dry_run) {
+            LOG_ERROR("DFlow does not support fit-params measurement");
+            return false;
+        }
+        for (auto module : {SDBackendModule::TE, SDBackendModule::DIFFUSION, SDBackendModule::VAE}) {
+            if (flash_attn_assignment.get(module) == "off") {
+                LOG_ERROR("DFlow requires flash attention for %s", sd_backend_module_name(module));
+                return false;
+            }
+        }
+        auto native = std::make_shared<DFlowNative::Pipeline>(*sd_ctx_params);
+        if (!init_backend()) {
+            return false;
+        }
+        if (native->uses_coreml() && !sd_backend_is_metal(backend_for(SDBackendModule::DIFFUSION))) {
+            LOG_ERROR("DFlow Core ML prefix requires a Metal diffusion backend");
+            return false;
+        }
+        version = VERSION_DFLOW;
+        config_ = std::move(configuration);
+        dflow = std::move(native);
+        LOG_INFO("Version: DFlow-2B-v0.7 (native staged text-to-image)");
+        return true;
+    }
+
     model_manager = std::make_shared<ModelManager>();
     model_manager->set_n_threads(n_threads);
     model_manager->set_enable_mmap(enable_mmap);
@@ -1145,12 +1239,25 @@ void StableDiffusionGGML::configure_weight_loading() {
 }
 
 sd::model_builders::Context StableDiffusionGGML::model_build_context() {
-    return {config_->params, version, model_manager->loader().get_tensor_storage_map(), backend_manager, model_manager};
+    auto params = config_->params;
+    // Dry runs measure the GGML graph without opening Core ML programs.
+    bool use_ggml = flux2_ggml_fallback_;
+#ifdef SD_USE_COREML
+    use_ggml |= fit_dry_run && version == VERSION_FLUX2_KLEIN;
+#endif
+    if (use_ggml) {
+        params.coreml_diffusion_path = nullptr;
+        params.coreml_unet_path = nullptr;
+        params.coreml_te_path = nullptr;
+        params.coreml_tae_decoder_path = nullptr;
+    }
+    return {params, version, model_manager->loader().get_tensor_storage_map(), backend_manager, model_manager, use_ggml};
 }
 
 bool StableDiffusionGGML::build_core_runners() {
     sd::model_builders::CoreRunners runners;
-    if (!sd::model_builders::build_core_runners(model_build_context(), runners)) {
+    const auto context = model_build_context();
+    if (!sd::model_builders::build_core_runners(context, runners)) {
         return false;
     }
     cond_stage_model           = std::move(runners.conditioner);
@@ -1165,7 +1272,7 @@ bool StableDiffusionGGML::build_core_runners() {
         LOG_ERROR("Core ML FLUX.2 denoiser was requested but could not be loaded");
         return false;
     }
-    if (strlen(SAFE_STR(config_->params.coreml_te_path)) > 0) {
+    if (strlen(SAFE_STR(context.params.coreml_te_path)) > 0) {
         auto llm_embedder = std::dynamic_pointer_cast<LLMEmbedder>(cond_stage_model);
         if (!llm_embedder || !llm_embedder->is_coreml_te_requested()) {
             LOG_ERROR("coreml_te_path only supports FLUX.2-klein");
@@ -1183,7 +1290,7 @@ bool StableDiffusionGGML::build_core_runners() {
     }
     const bool flux_takes_coreml = (coreml_flux_model && coreml_flux_model->is_coreml_requested()) ||
                                    (coreml_qwen_model && coreml_qwen_model->is_coreml_requested());
-    if (strlen(SAFE_STR(config_->params.coreml_diffusion_path)) > 0 && !flux_takes_coreml) {
+    if (strlen(SAFE_STR(context.params.coreml_diffusion_path)) > 0 && !flux_takes_coreml) {
         auto coreml_unet = std::dynamic_pointer_cast<CoreMLUNetRunner>(diffusion_model);
         if (!coreml_unet) {
             LOG_ERROR("coreml_diffusion_path supports SD 1.x/2.x and SDXL UNets (including SDXS), FLUX.2-klein and Qwen-Image-2.1");
@@ -3130,6 +3237,9 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
 }
 
 int StableDiffusionGGML::get_vae_scale_factor() {
+    if (sd_version_is_dflow(version)) {
+        return find_model_definition(version)->geometry.diffusion_down_factor;
+    }
     if (sd_version_is_pid(version)) {
         return 1;
     }

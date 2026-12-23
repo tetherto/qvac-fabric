@@ -7,6 +7,22 @@
 #include <memory>
 #include <vector>
 
+inline size_t llama_idx_row_pad(size_t logical_bytes, uint32_t kpool, size_t element_bytes) {
+    constexpr size_t dram_interleave = 256;
+    constexpr size_t period = 2 * dram_interleave;
+    constexpr size_t row_alignment = 16;
+
+    if (kpool > 1) {
+        for (size_t pad = 0; pad < period; ++pad) {
+            const size_t pitch = logical_bytes + pad * element_bytes;
+            if (pitch % row_alignment == 0 && (pitch * kpool) % period == dram_interleave) {
+                return pad;
+            }
+        }
+    }
+    return 0;
+}
+
 //
 // llama_memory_hybrid_idx
 //
@@ -60,6 +76,9 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
+    bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
+    bool can_tree_accept() const override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -80,6 +99,10 @@ public:
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+    uint32_t get_kpool_row() const { return hparams_idx.indexer_kpool_row; }
+
+    // pools a token picks (glm5-next and qwen4exp)
+    uint32_t get_kpool_top() const { return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0; }
 
     // pool kpool consecutive cells instead of kpool consecutive positions
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -88,12 +111,16 @@ public:
     uint64_t get_kpool_n_rows() const { return (uint64_t) mem_idx->get_size()*mem_idx->get_n_stream() + n_kpool_spare; }
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
-    // It lives here because it outlives the batch: a ubatch only appends to it and an edit
-    // drops it (mem_idx_stale). It also holds the idx K row of each pooled key.
+    // It lives here because it outlives the batch: a ubatch only appends to it, and a sequence edit drops it from the
+    // stale position on, or all of it for an edit at or before the first position (mem_idx_stale). It also holds the
+    // idx K row of each pooled key.
     struct kpool_layout;
 
-    const kpool_layout & kpool_layout_update();
+    // pos_end[s]: the cells of sequence s from that position on stay out of the layout (a tree verify ubatch, whose
+    // pools kpool_build_state builds along its paths), POS_CLEAN for none
+    const kpool_layout & kpool_layout_update(const std::array<llama_pos, LLAMA_MAX_SEQ> * pos_end = nullptr);
     const kpool_layout & kpool_layout_get() const;
+    bool kpool_layout_ready() const { return kpool_lay != nullptr; }
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -144,13 +171,14 @@ public:
     class kpool_access {
     public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
+        ggml_tensor * scatter_key(ggml_tensor * values, ggml_tensor * idxs) const; // per-token part only (no gate)
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd, uint32_t row_slots);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -200,12 +228,17 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool_seq_max() const; // The most pools one token of the ubatch can see, UINT32_MAX when reserving.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // n_kv_graph: the n_kv of the graph's cell lists, whose sentinel marks the padded and absent cells (0: get_n_kv())
+    // dense_top_k (I32 [n_top, n_tokens], can be null): each token's visible pools, then n_pool for the empty slots, the
+    // picks of a step whose tokens see at most n_top pools each (get_n_kpool_seq_max), which the indexer would all pick
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, uint32_t n_kv_graph = 0,
+                         ggml_tensor * dense_top_k = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

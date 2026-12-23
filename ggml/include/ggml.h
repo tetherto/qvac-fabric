@@ -299,6 +299,9 @@ extern "C" {
         // src0 is the dense normalized ConvRot H256 matrix (ggml_convrot with
         // group_size 256); backends without a native transform run the plain matmul
         GGML_HINT_SRC0_IS_CONVROT_H256 = 2,
+        // Internal proposal ranking only. The caller rescores shortlisted
+        // rows from src0. A backend may approximate this matrix product.
+        GGML_HINT_DRAFT_SHORTLIST      = 3,
     };
 
     // model file types
@@ -518,12 +521,28 @@ extern "C" {
         GGML_OP_ROPE_FLUX,
         GGML_OP_FARTHEST_POINT_SAMPLE,
 
+        // greedy acceptance of speculative token trees on the device: the inputs of a draft context's next step from
+        // the target's arg-max at each verified row. See ggml_spec_accept
+        GGML_OP_SPEC_ACCEPT,
+
         GGML_OP_COUNT,
     };
 
     // GGML_OP_TDT_STEP loop counters along ne0 of the I32 control row. The
     // result repeats this layout in its first GGML_TDT_STEP_N_INS slots, so a
     // view of the result feeds the next step directly.
+    // GGML_OP_SPEC_ACCEPT: what the op writes. Each sequence's path is its root row, then the child of the last path row
+    // whose token is that row's arg-max, while one is found; its length is len (1 + the accepted tokens), its next token
+    // the arg-max of its last row
+    enum ggml_spec_accept_mode {
+        GGML_SPEC_ACCEPT_PATH   = 0, // I32 [k1, n_seq]: the path's rows, then its last row repeated
+        GGML_SPEC_ACCEPT_TOKENS = 1, // I32 [nb, n_seq]: the next token, then the mask token
+        GGML_SPEC_ACCEPT_POS    = 2, // like a (I32 positions, section-major, base + k1 + i): base + len + i, sections 0-2
+        GGML_SPEC_ACCEPT_CELLS  = 3, // I64 [nb*n_seq]: cell len + i of the sequence's list (b: k1 inject cells, a: nb cells)
+        GGML_SPEC_ACCEPT_MASK   = 4, // a copy of a (F16 mask): list cell j visible to block row i iff j <= len + i
+        GGML_SPEC_ACCEPT_RESULT = 5, // I32 [2, n_seq]: len and the next token
+    };
+
     enum ggml_tdt_step_in {
         GGML_TDT_STEP_IN_T  = 0,  // encoder frame the step reads
         GGML_TDT_STEP_IN_S  = 1,  // symbols already emitted at that frame
@@ -2680,6 +2699,31 @@ extern "C" {
             int                   max_symbols_per_step,
             int                   rnnt);
 
+    // greedy acceptance of speculative token trees (GGML_OP_SPEC_ACCEPT), for a draft context whose next step's inputs
+    // follow a target batch that has not run yet
+    //   argmax: I32 [n_rows]    the target's arg-max at each verified row
+    //   tree:   I32 [2, n_rows] each row's token and its parent row (-1: the root of a sequence)
+    //   seqs:   I32 [2, n_seq]  each sequence's root row and its number of rows
+    //   a, b, c, d: by mode, see enum ggml_spec_accept_mode
+    //     POS:   a = the ubatch positions (I32, n_pos sections of nb*n_seq)
+    //     CELLS: a = the ubatch cells (I64 [nb*n_seq]), b = the inject cells (I32 [k1, n_seq])
+    //     MASK:  a = the mask (F16 [n_kv, nb, 1, n_seq] over cell lists, or [n_kv, nb*n_seq] over the cells),
+    //            b = the inject cells, c = the ubatch cells, d = the cell lists (I32 [n_kv, n_seq]) or NULL
+    // the draft ubatch holds nb rows a sequence, in the order of seqs
+    GGML_API struct ggml_tensor * ggml_spec_accept(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * argmax,
+            struct ggml_tensor  * tree,
+            struct ggml_tensor  * seqs,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * d,
+            enum ggml_spec_accept_mode mode,
+            int32_t               k1,
+            int32_t               nb,
+            int32_t               mask_token);
+
     // Move tensor elements by an offset given for each dimension. Elements that
     // are shifted beyond the last position are wrapped around to the beginning.
     GGML_API struct ggml_tensor * ggml_roll(
@@ -2837,6 +2881,16 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // ggml_ssm_conv of one sequence whose tokens form a tree (tree speculative verify): sx holds n_hist >= d_conv - 1
+    // history columns and then the n_t = win->ne[1] new ones; token t reads the columns win[0 .. d_conv-2, t] of sx
+    // (I32 [d_conv - 1, n_t], indices in [0, n_hist + n_t)) for taps 0 .. d_conv-2 and its own column n_hist + t for the
+    // last tap. with n_hist = d_conv - 1, win[l, t] = t + l is ggml_ssm_conv; a dilated conv picks columns further back
+    GGML_API struct ggml_tensor * ggml_ssm_conv_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * win);
+
     // Backward of ggml_ssm_conv w.r.t. `sx` (conv input).
     GGML_API struct ggml_tensor * ggml_ssm_conv_back_sx(
             struct ggml_context * ctx,
@@ -2985,6 +3039,20 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K);
 
+    // ggml_gated_delta_net of one sequence whose tokens form a tree (tree speculative verify): token t continues the
+    // state after token parents[t] (I32 [n_tokens], parents[t] < t) instead of t - 1, -1 for the initial state. every
+    // token keeps its snapshot (n_tokens <= K), slot n_tokens - 1 - t as in ggml_gated_delta_net
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int64_t               K,
+            struct ggml_tensor  * parents);
+
     // backward of ggml_gated_delta_net: given the inputs and the gradient `d` of
     // the forward result, returns a packed 1D tensor holding the gradients of
     // (q, k, v, g, beta, state) as contiguous MEM_ALIGN-padded slices in that order.
@@ -3004,16 +3072,45 @@ extern "C" {
     // base state is brought up to date by replaying the kept rows at the start of the next call.
     //   state   : [S_v, S_v, H_v, n_seqs] committed base state
     //   rec     : [n_rec, n_rows] record storage, n_rec = ggml_gated_delta_net_rec_size(); updated in place
-    //   rec_idx : I32 [3, n_seqs] per seq: {pending, read_row, write_row}
+    //   rec_idx : I32 [3, n_seqs] per seq: {pending, read_row, write_row}, or I32 [3 + 2*K, n_seqs] for tree
+    //             speculative verify: {pending, read_row, write_row, path[K], parents[K]}
     // for each seq the base is first replayed by the first `pending` rows of rec row `read_row`, then
     // the block runs; the last R = min(n_tokens, K) rows are recorded into rec row `write_row` and the
     // new base is the state after the first n_tokens - R tokens. Rows read and rows written must not overlap.
+    // with the tree layout the replay applies the recorded rows path[0], .., path[pending - 1] (the accepted
+    // path of a recorded tree; 0, 1, .. for a chain) and token t of a block of at most K tokens continues the state
+    // after token parents[t] (parents[t] < t, -1 for the base; t - 1 for a chain), as ggml_gated_delta_net_tree.
+    // a block of more than K tokens is a chain: its parents are not read.
     // record layout (floats): k [S_k, H_k, K] | v [S_v, H_v, K] | g [G, H_v, K] | beta [H_v, K], G = g->ne[0];
     // recorded row r belongs to token n_tokens - R + r.
     // dt, a (optional, [H_v], G == 1 only): g and beta are then the raw gate inputs, activated as
     // g = softplus(g + dt) * a and beta = sigmoid(beta) (the records keep the activated values)
     // result 1D: attn [S_v, H_v, n_tokens, n_seqs] | new base [S_v, S_v, H_v, n_seqs]
     GGML_API struct ggml_tensor * ggml_gated_delta_net_deferred(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * rec,
+            struct ggml_tensor  * rec_idx,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * a,
+            int64_t               K);
+
+    // ragged ggml_gated_delta_net_deferred: the sequences of a batch may have different lengths.
+    //   q, k, v, g, beta : [.., n_tokens, 1], all the tokens of the batch, sequence after sequence
+    //   state            : [S_v, S_v, H_v, n_seqs]
+    //   rec_idx          : I32 [n_idx + 2, n_seqs], the row of ggml_gated_delta_net_deferred (n_idx = 3, or 3 + 2*K
+    //                      with the tree layout) followed by {tok_off, n_tok}: the tokens of the seq are
+    //                      [tok_off, tok_off + n_tok) of the inputs. the ranges are in seq order, disjoint and
+    //                      within the n_tokens inputs, each of at least one token: the kernels address the inputs
+    //                      and the attn rows with them unchecked (the CPU reference asserts them)
+    // the record and the new base of a seq follow its own n_tok (R = min(n_tok, K)).
+    // result 1D: attn [S_v, H_v, n_tokens] | new base [S_v, S_v, H_v, n_seqs]
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_deferred_ragged(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
             struct ggml_tensor  * k,
@@ -3069,11 +3166,29 @@ extern "C" {
     //   x       : [C, n_tokens, n_seqs] new conv inputs
     //   w       : [d_conv, C] conv weights
     //   hist    : [(K + d_conv - 1) * C, n_rows] conv input history (time-major), updated in place
-    //   rec_idx : I32 [3, n_seqs] per seq {pending, read_row, write_row}, as for ggml_gated_delta_net_deferred
+    //   rec_idx : I32 [3, n_seqs] per seq {pending, read_row, write_row}, or the tree layout [3 + 2*K, n_seqs],
+    //             as for ggml_gated_delta_net_deferred
     // the conv window of a seq is history columns [pending, pending + d_conv - 1) of row read_row. the last
     // min(n_tokens, K) + d_conv - 1 conv input columns are stored in row write_row.
+    // with the tree layout the window is the last d_conv - 1 columns of the history columns 0 .. d_conv - 2
+    // followed by d_conv - 1 + path[0], .., d_conv - 1 + path[pending - 1], and a tap of token t that reaches
+    // back past it steps to token parents[t] (past the root into the window).
     // result: [C, n_tokens, n_seqs]
     GGML_API struct ggml_tensor * ggml_gdn_conv_deferred(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * hist,
+            struct ggml_tensor  * rec_idx,
+            int64_t               K,
+            int64_t               n_norm,
+            int64_t               head_dim,
+            float                 eps);
+
+    // ragged ggml_gdn_conv_deferred: x is [C, n_tokens, 1], all the tokens of the batch sequence after sequence, and
+    // rec_idx is [n_idx + 2, n_seqs] with {tok_off, n_tok} after the row of ggml_gdn_conv_deferred, with the same
+    // rules as for ggml_gated_delta_net_deferred_ragged. result: [C, n_tokens, 1]
+    GGML_API struct ggml_tensor * ggml_gdn_conv_deferred_ragged(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
             struct ggml_tensor  * w,
@@ -3105,7 +3220,9 @@ extern "C" {
     // ggml_lightning_indexer over the K rows that k_rows lists, instead of a gathered copy of them
     //
     // k:       [n_embd_idx, 1,          n_k,     1   ] rows of a larger storage, read in place
-    // k_rows:  [n_kv] i32, the K row of each score, in [0, n_k)
+    // k_rows:  [n_kv] i32, the K row of each score, in [0, n_k) for every entry: as for ggml_get_rows, no backend
+    //          checks the bounds (the CPU reference asserts them), so a padded entry names a valid row and the mask
+    //          hides its score
     // mask:    [n_kv,       n_batch,    1,       ne33]
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //

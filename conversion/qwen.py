@@ -867,6 +867,9 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
+    # the dflash.target_hidden_reduction values src/models/dflash.cpp reads: the mean of a hyper-connected target's
+    # residual streams (also what a draft without the key gets), or the mix of them the next layer's mixer reads
+    TARGET_HIDDEN_REDUCTIONS = ("stream_mean", "next_layer_mix")
 
     def set_vocab(self):
         if self.target_model_dir is None:
@@ -875,9 +878,6 @@ class DFlashModel(Qwen3Model):
                 "Please provide the path to the target model directory containing the tokenizer."
             )
         logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
-        original_dir = self.dir_model
-        self.dir_model = self.target_model_dir
-
         # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
         # own tokenizer logic, not the Qwen default).
         from . import get_model_class
@@ -886,14 +886,21 @@ class DFlashModel(Qwen3Model):
         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
         target_cls = get_model_class(target_arch)
 
-        if target_cls is not type(self):
-            if target_arch == "NemotronHForCausalLM":
-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+        if target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP:
+            from .qwen4exp import write_qwen4_vocab
+            write_qwen4_vocab(self, self.target_model_dir)
         else:
-            super().set_vocab()
-
-        self.dir_model = original_dir
+            original_dir = self.dir_model
+            self.dir_model = self.target_model_dir
+            try:
+                if target_cls is type(self):
+                    super().set_vocab()
+                else:
+                    if target_arch == "NemotronHForCausalLM":
+                        setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                    target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            finally:
+                self.dir_model = original_dir
 
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
@@ -937,18 +944,37 @@ class DFlashModel(Qwen3Model):
         embedding_scale = dflash_config.get(
             "input_embedding_scale", self.hparams.get("input_embedding_scale")
         )
-        if embedding_scale is None and self.target_model_dir is not None:
-            # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
+        # the target's config fills in what the draft's config leaves out (embedding scale, target_hidden_reduction)
+        target_hparams: dict[str, Any] = {}
+        target_arch = ""
+        if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
-                target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
-                embedding_scale = target_hparams["hidden_size"] ** 0.5
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+        if embedding_scale is None and target_arch.startswith("Gemma"):
+            # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
+            embedding_scale = {**target_hparams, **target_hparams.get("text_config", {})}["hidden_size"] ** 0.5
         if embedding_scale is not None:
             self.gguf_writer.add_embedding_scale(float(embedding_scale))
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
             self.gguf_writer.add_target_layers(self.extract_layer_ids(target_layer_ids))
+
+        # how a hyper-connected target's residual streams become the rows the draft reads: their mean (Qwen3.8-Flash-Next's
+        # drafts) or the mix of them the next layer's mixer reads (SGLang's DFLASH capture, RadixArk's Qwen4-35B-A3B draft)
+        reduction = dflash_config.get("target_hidden_reduction")
+        if reduction is None and target_arch in ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                                                 "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM"):
+            # the published Qwen4 drafts (RadixArk's, incoai's) leave the field out and were trained on SGLang's capture,
+            # the next layer's mix. A draft trained on another reduction must state it in dflash_config
+            reduction = "next_layer_mix"
+            logger.warning("DFlash draft config has no target_hidden_reduction: assuming 'next_layer_mix' for the Qwen4 "
+                           "target (SGLang's capture). Set dflash_config.target_hidden_reduction if the draft was trained "
+                           "on another reduction")
+        if reduction is not None:
+            if reduction not in self.TARGET_HIDDEN_REDUCTIONS:
+                raise ValueError(f"unsupported DFlash target_hidden_reduction {reduction!r}")
+            self.gguf_writer.add_target_hidden_reduction(reduction)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")

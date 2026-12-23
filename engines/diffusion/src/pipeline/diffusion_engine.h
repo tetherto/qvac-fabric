@@ -19,6 +19,7 @@
 #include "core/probe/flash_attn_policy.h"
 #include "core/tensor.hpp"
 #include "core/util.h"
+#include "flux_coreml.h"
 #include "model/adapter/lora.hpp"
 #include "model_builders.h"
 #include "model_manager.h"
@@ -29,6 +30,9 @@ struct Denoiser;
 struct LoraModel;
 struct ConditionerParams;
 class ConditioningCache;
+namespace DFlowNative {
+    class Pipeline;
+}
 struct SDCondition;
 struct RefImageParams;
 namespace Wav2Vec2 {
@@ -58,6 +62,7 @@ public:
     std::unordered_map<ggml_backend_t, bool> conv3d_direct_by_backend;
 
     SDVersion version;
+    std::shared_ptr<DFlowNative::Pipeline> dflow;
     bool external_vae_is_invalid = false;
 
     bool circular_x = false;
@@ -212,6 +217,8 @@ public:
     bool executing_ = false;
     bool h3_local_ops_enabled_ = true;
     std::optional<bool> vae_conv_direct_override_;
+    bool flux2_ggml_fallback_ = false;
+    std::optional<std::vector<FluxCoreMLInputs>> flux2_coreml_inputs_;
 
     std::shared_ptr<Denoiser> denoiser;
     std::vector<float> file_alphas_cumprod;
@@ -234,6 +241,12 @@ public:
     bool reset_runners(const RunnerGroups& groups);
 
     bool refresh_model_sources();
+
+    bool prepare_flux2_fit(const sd_ctx_params_t& params);
+
+    bool select_flux2_image_backend(const FluxCoreMLInputs& inputs,
+                                    const std::optional<FluxCoreMLInputs>& hires_inputs,
+                                    bool coreml_compatible);
 
     bool apply_model_update(ModelLoader candidate,
                             std::unique_ptr<ModelConfig> next_config = nullptr,

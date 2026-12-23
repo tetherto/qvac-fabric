@@ -1685,6 +1685,10 @@ namespace sd::pipeline {
                         nlohmann::json* info_out) {
         if (info_out)
             *info_out = nlohmann::json();
+        if (sd_version_is_dflow(sd->version)) {
+            LOG_ERROR("DFlow supports text-to-image only");
+            return false;
+        }
         const auto reference_inputs = sd::validate_ltx_reference_inputs(
             sd_vid_gen_params->reference_images,
             sd_vid_gen_params->reference_images_count);

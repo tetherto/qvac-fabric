@@ -16,6 +16,14 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 #include "../src/llama-model.h"
+#include "../src/llama-memory-hybrid-idx.h"
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, int layers, int rows_max, const char * module);
+int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module);
+int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module);
+int test_vk_alloc_dep_nodes(ggml_cgraph * graph, const char * label, const char * module, std::vector<ggml_op> & order);
+#endif
 
 #include <algorithm>
 #include <bitset>
@@ -27,6 +35,9 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <regex>
@@ -201,6 +212,15 @@ static void usage(char ** argv) {
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+    LOG("  --qwen4-capture          Check Qwen4 layer features with fixed weights (CPU only)\n");
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+    LOG("  --vk-qwen4-order <module>  Check Vulkan ordering on one-token Qwen4 decode graphs (no GPU)\n");
+    LOG("  --vk-qwen4-order-identity <module>  Compare Vulkan order and allocator calls to the reference on decode/prefill; GGML_VK_ORDER_BENCH=1 times both\n");
+    LOG("  --vk-qwen4-indexer <module>  Check Vulkan indexer and selection-mask eligibility at depth (no GPU)\n");
+    LOG("  --vk-qwen4-hc-gemm <module>  Check HC GEMMs and count allocated NORM_F16 plans by producer (no GPU)\n");
+    LOG("  --vk-qwen4-output-deps <module>  Check that prompt graphs with and without outputs order and keep alike (no GPU)\n");
+    LOG("  --vk-qwen4-width-order <module>  Check that short and full prompt ubatches get the same Vulkan op order (no GPU)\n");
+#endif
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n");
     LOG("  --mtp-shared[-cpu]       Run only the shared native-MTP buffer test (must be the sole argument)\n");
@@ -209,9 +229,23 @@ static void usage(char ** argv) {
     LOG("  --glm5-invalid-metadata  Run only the GLM5 invalid-metadata rejection test\n");
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
+    LOG("  --qsa-dense-eval-cb      Run only the test that an eval callback keeps the QSA indexer on dense steps\n");
+#ifdef LLAMA_TEST_INTERNALS
+    LOG("  --idx-row-pad            Check indexer row pitch and session compatibility (CPU only)\n");
+#endif
+    LOG("  --rs-seq-cap             Run only the n_rs_seq ubatch cap test (CPU only)\n");
+    LOG("  --qwen4-packed           Compare Qwen4 packed and equal splits after speculative rollback\n");
+    LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
+    LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
+    LOG("  --tree-verify-support    Run only the test of which contexts take tree batches\n");
+    LOG("  --qsa-lists-plan         Run only the test of the compute buffer plans of the QSA row lists\n");
+    LOG("  --shexp-gate-up-repack   Run only the qwen4exp shared expert gate/up test on CPU-repacked weights and -sm tensor\n");
+    LOG("  --cohere-cross-attention-reuse  Compare decoder logits with and without graph reuse\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
-    LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
+    LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n");
+    LOG("  --conv-slot-order        Run only the one-slot-order-per-graph rollback test (must be the sole argument)\n\n");
+    LOG("  --qwen4-rs-inplace [file]  Check qwen4exp recurrent gathers; optionally dump logits and state for A/B\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
     LOG("  %s -a qwen35moe\n", argv[0]);
@@ -1076,6 +1110,58 @@ static bool check_causal_attn_toggle(
     return ok;
 }
 
+// speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
+// the logits of the token must match a decode without drafts
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens    = tokens.size();
+    const uint32_t n_draft_max = 2;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_rs_seq        = n_draft_max;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    common_batch batch(lctx.get());
+    for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
+        batch.add(tokens[pos], pos, 0, false);
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+
+    std::vector<float> logits;
+    std::vector<float> ref;
+    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+        batch.clear();
+        batch.add(tokens[pos], pos, 0, true);
+        const uint32_t n_draft = pos % (n_draft_max + 1);
+        for (uint32_t i = 1; i <= n_draft; i++) {
+            batch.add((tokens[pos] + i) % n_vocab, pos + i, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
+        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+            throw std::runtime_error("failed to reject the drafts");
+        }
+    }
+
+    return nmse(ref, logits);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1545,6 +1631,26 @@ static void set_env_var(const char * name, const char * value) {
 #endif
 }
 
+// sets a variable for the lifetime of the object and restores the previous value, or unsets it, afterwards
+struct scoped_env_var {
+    std::string name;
+    bool        had_value = false;
+    std::string previous;
+
+    scoped_env_var(const char * var, const char * value) : name(var) {
+        const char * current = std::getenv(var);
+        had_value = current != nullptr;
+        if (had_value) {
+            previous = current;
+        }
+        set_env_var(var, value);
+    }
+
+    ~scoped_env_var() {
+        set_env_var(name.c_str(), had_value ? previous.c_str() : nullptr);
+    }
+};
+
 // A one-sequence cache in a non-unified context takes the QSA row lists by default: they must give the logits of the
 // mask path (LLAMA_KV_ROWS_DISABLE), for a prompt and for single-token decode steps. A qwen4exp model without QSA
 // layers keeps the dense mask. CPU only, so the result does not depend on which backends support the row lists.
@@ -1621,6 +1727,514 @@ static int test_qsa_one_seq_rows(size_t seed, float stdev) {
     printf("QSA one-sequence row-list test passed\n");
     return 0;
 }
+
+// qwen4exp's dense QSA steps (graph cache entries, short sequences) skip the indexer query; a context with an eval
+// callback (imatrix, llama-eval-callback) keeps it, so its single-token steps still compute and show indexer_q
+static int test_qsa_dense_eval_cb(size_t seed, float stdev) {
+    struct observed_indexer {
+        bool q = false; // an indexer_q node was asked for
+    };
+
+    auto observe = [](ggml_tensor * tensor, bool ask, void * data) {
+        auto & obs = *static_cast<observed_indexer *>(data);
+        if (ask && std::strncmp(tensor->name, "indexer_q-", 10) == 0) {
+            obs.q = true;
+        }
+        return false;
+    };
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto gguf_sparse = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_sparse.get(), "qwen4exp.attention.indexer.top_k", 8);
+
+    // the graph cache (on by default with Metal layers), whose schedulers alone take dense steps
+    const char * prev = getenv("LLAMA_GRAPH_CACHE_TOKENS");
+    const std::string prev_value = prev ? prev : "";
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", "64");
+    observed_indexer obs;
+    auto mc = get_model_and_ctx(gguf_sparse.get(), nullptr, seed, stdev, { cpu }, LLAMA_SPLIT_MODE_LAYER,
+            false, nullptr, 0, 1, false, observe, &obs);
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", prev ? prev_value.c_str() : nullptr);
+
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(mc.first.get()));
+    const uint32_t n_prompt = 3; // one pool at most: below the indexer's picks, so a step without the callback is dense
+    const uint32_t n_steps  = 2;
+    const std::vector<llama_token> tokens = get_tokens(n_prompt + n_steps, n_vocab, seed);
+    get_logits(mc.first.get(), mc.second.get(), std::vector<llama_token>(tokens.begin(), tokens.begin() + n_prompt));
+
+    for (uint32_t i = 0; i < n_steps; ++i) {
+        obs.q = false;
+        common_batch batch(mc.second.get());
+        batch.add(tokens[n_prompt + i], n_prompt + i, 0, true);
+        if (llama_process(mc.second.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode a single token");
+        }
+        if (!obs.q) {
+            fprintf(stderr, "%s: single-token step %u skipped the indexer query under an eval callback\n", __func__, i);
+            return 1;
+        }
+    }
+
+    printf("QSA dense step eval callback test passed\n");
+    return 0;
+}
+
+struct qsa_indexer_nodes {
+    bool query = false;
+    bool score = false;
+    bool top_k = false;
+    bool grouped = false;
+    ggml_op selection = GGML_OP_NONE;
+};
+
+static bool observe_qsa_indexer(ggml_tensor * tensor, bool ask, void * data) {
+    if (ask) {
+        auto & nodes = *static_cast<qsa_indexer_nodes *>(data);
+        nodes.query |= std::strncmp(tensor->name, "indexer_q-", 10) == 0;
+        nodes.score |= tensor->op == GGML_OP_LIGHTNING_INDEXER;
+        nodes.top_k |= tensor->op == GGML_OP_TOP_K;
+        if (std::strncmp(tensor->name, "indexer_sel-", 12) == 0) {
+            nodes.selection = tensor->op;
+        }
+        if (tensor->op == GGML_OP_TOP_K_ROWS && tensor->type == GGML_TYPE_I32) {
+            nodes.grouped |= tensor->ne[1] < tensor->src[0]->ne[1];
+        }
+    }
+    return false;
+}
+
+
+struct qsa_output_rows {
+    std::string name;
+    int64_t     rows = -1;
+};
+
+static bool observe_qsa_output_rows(ggml_tensor * tensor, bool ask, void * data) {
+    auto & seen = *static_cast<qsa_output_rows *>(data);
+    if (ask && seen.name == tensor->name) {
+        seen.rows = tensor->ne[1];
+    }
+    return false;
+}
+
+static std::vector<uint8_t> qsa_seq_state(llama_context * ctx) {
+    std::vector<uint8_t> state(llama_state_seq_get_size(ctx, 0));
+    GGML_ASSERT(llama_state_seq_get_data(ctx, state.data(), state.size(), 0) == state.size());
+    return state;
+}
+
+struct qsa_rows_step {
+    uint32_t begin, end;
+    std::vector<uint32_t> outputs;
+};
+
+static void decode_qsa_rows_step(llama_context * ctx, common_batch & batch, const std::vector<llama_token> & tokens,
+        const qsa_rows_step & st) {
+    batch.clear();
+    for (uint32_t i = st.begin; i < st.end; ++i) {
+        batch.add(tokens[i], i, 0, std::find(st.outputs.begin(), st.outputs.end(), i) != st.outputs.end());
+    }
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+}
+
+// pruning changes the row count, which can change a GEMM's reduction order (ARM: 3.7e-8 of the row's peak) and the
+// flash attention kernel; a pruned logit may differ from its full-graph logit by this much of the reference row's peak
+static constexpr float qsa_rows_max_rel_diff = 1e-6f;
+
+static float finite_abs_peak(const float * x, uint32_t n) {
+    float peak = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        GGML_ASSERT(std::isfinite(x[i]));
+        peak = std::max(peak, std::fabs(x[i]));
+    }
+    return peak;
+}
+
+// false if a difference exceeds the bound or is NaN
+static bool all_within(const float * a, const float * b, uint32_t n, float bound) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(std::fabs(a[i] - b[i]) <= bound)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// a step whose rows are all outputs runs both graphs at the same width, so their logits must be byte-equal
+static void assert_qsa_rows_logits(llama_context * pruned, llama_context * full, const qsa_rows_step & st, uint32_t n_vocab) {
+    for (const uint32_t i : st.outputs) {
+        const float * actual   = llama_get_logits_ith(pruned, i - st.begin);
+        const float * expected = llama_get_logits_ith(full,   i - st.begin);
+        GGML_ASSERT(actual && expected);
+        const float peak = finite_abs_peak(expected, n_vocab);
+        if (st.outputs.size() == st.end - st.begin) {
+            GGML_ASSERT(std::memcmp(actual, expected, n_vocab*sizeof(float)) == 0);
+        } else {
+            GGML_ASSERT(all_within(actual, expected, n_vocab, qsa_rows_max_rel_diff*peak));
+        }
+    }
+}
+
+struct qsa_rows_pair {
+    llama_context * pruned;
+    llama_context * full;
+    qsa_output_rows * pruned_rows;
+    qsa_output_rows * full_rows;
+};
+
+static void run_qsa_rows_steps(const qsa_rows_pair & ctx, const std::vector<llama_token> & tokens,
+        const std::vector<qsa_rows_step> & steps, uint32_t n_vocab) {
+    common_batch pruned_batch(ctx.pruned), full_batch(ctx.full);
+    for (const qsa_rows_step & st : steps) {
+        ctx.pruned_rows->rows = ctx.full_rows->rows = -1;
+        decode_qsa_rows_step(ctx.pruned, pruned_batch, tokens, st);
+        decode_qsa_rows_step(ctx.full,   full_batch,   tokens, st);
+
+        const int64_t n_tokens  = st.end - st.begin;
+        const int64_t n_outputs = st.outputs.size();
+        // the full graph attends for every token; the pruned one for the outputs, or for one row when there are none
+        GGML_ASSERT(ctx.full_rows->rows == n_tokens);
+        GGML_ASSERT(ctx.pruned_rows->rows == std::max<int64_t>(n_outputs, 1));
+        GGML_ASSERT(qsa_seq_state(ctx.pruned) == qsa_seq_state(ctx.full));
+        assert_qsa_rows_logits(ctx.pruned, ctx.full, st, n_vocab);
+    }
+}
+
+// within the budget with two outputs, scored without outputs, scored with three, then one token that is all output
+static std::vector<qsa_rows_step> qsa_rows_steps(uint32_t n_ubatch) {
+    const uint32_t b = 16 + n_ubatch;
+    const uint32_t e = 16 + 2*n_ubatch;
+    return {
+        {  0, 16,    { 3, 15 } },
+        { 16, b,     {} },
+        {  b, e,     { b + 5, b + n_ubatch/2 + 6, e - 1 } },
+        {  e, e + 1, { e } },
+    };
+}
+
+static void test_qsa_rows_selection(llama_model * model, uint32_t n_ubatch, ggml_op selection,
+        const std::vector<llama_token> & tokens, const std::string & last_attn, uint32_t n_vocab) {
+    set_env_var("LLAMA_KV_ROWS_DISABLE", selection == GGML_OP_TOP_K_ROWS ? nullptr : "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", selection == GGML_OP_CONT ? "1" : nullptr);
+
+    llama_context_params params = llama_context_default_params();
+    params.n_ctx = 4*n_ubatch;
+    params.n_batch = params.n_ubatch = n_ubatch;
+    params.n_threads = params.n_threads_batch = 2;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.cb_eval = observe_qsa_output_rows;
+    qsa_output_rows pruned_rows { last_attn }, full_rows { last_attn };
+    params.cb_eval_user_data = &pruned_rows;
+    llama_context_ptr pruned(llama_init_from_model(model, params));
+    set_env_var("LLAMA_QSA_OUTPUT_ROWS_DISABLE", "1");
+    params.cb_eval_user_data = &full_rows;
+    llama_context_ptr full(llama_init_from_model(model, params));
+    set_env_var("LLAMA_QSA_OUTPUT_ROWS_DISABLE", nullptr);
+    set_env_var("LLAMA_KV_ROWS_DISABLE", nullptr);
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    GGML_ASSERT(pruned && full);
+
+    run_qsa_rows_steps({ pruned.get(), full.get(), &pruned_rows, &full_rows }, tokens, qsa_rows_steps(n_ubatch), n_vocab);
+}
+
+// The last QSA layer attends for the output rows only: a ubatch without outputs leaves the same state, and the output
+// rows keep their logits. LLAMA_QSA_OUTPUT_ROWS_DISABLE builds the full graph for reference.
+static int test_qsa_output_rows(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    constexpr uint32_t pool_size    = 2;
+    constexpr uint32_t token_budget = 32; // the first ubatch fits the budget (select all), the later ones score
+    kv_writer writer(LLM_ARCH_QWEN4EXP, gguf.get());
+    writer.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>{ pool_size, pool_size });
+    writer.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, token_budget);
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::string last_attn = "attn_pregate-" + std::to_string(llama_model_n_layer(model.get()) - 1);
+
+    const uint32_t ubatches[] = { 32, 64 };
+    const auto tokens = get_tokens(3*ubatches[1], n_vocab, seed);
+    for (const uint32_t n_ubatch : ubatches) {
+        for (ggml_op selection : { GGML_OP_TOP_K_ROWS, GGML_OP_TOP_K_MASK, GGML_OP_CONT }) {
+            test_qsa_rows_selection(model.get(), n_ubatch, selection, tokens, last_attn, n_vocab);
+        }
+    }
+    printf("QSA output rows test passed\n");
+    return 0;
+}
+
+static void append_log_text(ggml_log_level, const char * text, void * user_data) {
+    static_cast<std::string *>(user_data)->append(text);
+}
+
+// a ubatch below n_rs_seq + 2 lowers the rollback budget and says so
+// Compare unequal verification widths against equal splits, including a partial
+// prefill and a different rollback length for each active sequence. The next
+// step checks the histories and the deferred base states of returning sequences.
+static int test_qwen4_packed(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+    const uint32_t vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(512, vocab_size, seed);
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 1024;
+    cp.n_batch = cp.n_ubatch = 64;
+    cp.n_seq_max = 4;
+    cp.n_rs_seq = 7;
+    cp.kv_unified = true;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    // the reserve graph does not size the recurrent and PLE state gathers for the cells moved between ubatches
+    // (build_rs_inp_impl): the plan grows on the first steps
+    auto allow_plan_growth = std::make_unique<scoped_env_var>("GGML_SCHED_DEBUG_REALLOC", "0");
+    set_env_var("LLAMA_GDN_DEFERRED", "1");
+    set_env_var("LLAMA_RS_RAGGED", "1");
+    llama_context_ptr packed(llama_init_from_model(model.get(), cp));
+    set_env_var("LLAMA_RS_RAGGED", "0");
+    llama_context_ptr plain(llama_init_from_model(model.get(), cp));
+    allow_plan_growth.reset();
+    set_env_var("LLAMA_RS_RAGGED", nullptr);
+    set_env_var("LLAMA_GDN_DEFERRED", nullptr);
+    GGML_ASSERT(packed && plain);
+    GGML_ASSERT(llama_get_memory(packed.get())->get_ragged());
+    GGML_ASSERT(!llama_get_memory(plain.get())->get_ragged());
+
+    struct request {
+        llama_seq_id seq;
+        int count;
+        int rollback;
+    };
+
+    common_batch batch(packed.get()), reference(plain.get());
+    llama_pos pos[4] = {};
+    int generation = 0;
+    int compared = 0;
+    double worst = 0;
+    auto step = [&](std::initializer_list<request> requests) {
+        batch.clear();
+        reference.clear();
+        std::vector<int> outputs;
+        int index = 0;
+        for (const auto & req : requests) {
+            const int seq = req.seq;
+            for (int j = 0; j < req.count; ++j, ++index) {
+                const bool output = req.count <= 8 || j == req.count - 1;
+                const auto token = tokens[(pos[seq] + 61*seq + 29*generation) % tokens.size()];
+                batch.add(token, pos[seq], seq, output);
+                reference.add(token, pos[seq], seq, output);
+                ++pos[seq];
+                if (output) {
+                    outputs.push_back(index);
+                }
+            }
+        }
+        GGML_ASSERT(llama_process(packed.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        GGML_ASSERT(llama_process(plain.get(), LLAMA_PROCESS_TYPE_DECODE, reference.get()) == 0);
+        for (int i : outputs) {
+            const auto * a = llama_get_logits_ith(packed.get(), i);
+            const auto * b = llama_get_logits_ith(plain.get(), i);
+            GGML_ASSERT(a && b);
+            const double nmse = ::nmse(std::vector<float>(a, a + vocab_size), std::vector<float>(b, b + vocab_size));
+            GGML_ASSERT(nmse <= 1e-6);
+            worst = std::max(worst, nmse);
+            ++compared;
+        }
+        for (const auto & req : requests) {
+            if (req.rollback) {
+                pos[req.seq] -= req.rollback;
+                const llama_pos start = pos[req.seq];
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(packed.get()), req.seq, start, -1));
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(plain.get()), req.seq, start, -1));
+            }
+        }
+        ++generation;
+    };
+
+    step({ {0, 21, 0}, {1, 16, 0}, {2, 12, 0}, {3, 14, 0} });
+    step({ {1, 1, 0}, {2, 5, 2}, {3, 7, 5} });
+    step({ {0, 3, 1}, {2, 13, 0}, {1, 8, 7} });
+    for (int i = 0; i < 4; ++i) {
+        // Equal total token count, different internal offsets and lengths.
+        step({ {3, 2, 1}, {0, 4, 1}, {1, 7, 5}, {2, 6, 1} });
+        step({ {3, 8, 7}, {0, 2, 1}, {1, 6, 3}, {2, 3, 2} });
+        step({ {3, 5, 3}, {1, 5, 2} });
+    }
+    step({ {3, 1, 0}, {2, 1, 0}, {1, 1, 0}, {0, 1, 0} });
+    printf("Qwen4 packed rollback compared %d rows with worst NMSE %g\n", compared, worst);
+    return 0;
+}
+
+static int test_rs_seq_cap(size_t seed, float stdev) {
+    constexpr uint32_t n_rs_seq_requested = 7;
+    constexpr uint32_t rs_seq_ubatch_margin = 2;
+    const uint32_t ubatches[] = { 1, 2, 5, n_rs_seq_requested + rs_seq_ubatch_margin };
+
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+
+    for (const uint32_t n_ubatch : ubatches) {
+        llama_context_params params = llama_context_default_params();
+        params.n_ctx = 64;
+        params.n_batch = params.n_ubatch = n_ubatch;
+        params.n_rs_seq = n_rs_seq_requested;
+        params.n_threads = params.n_threads_batch = 2;
+
+        ggml_log_callback log_old_callback = nullptr;
+        void *            log_old_data     = nullptr;
+        llama_log_get(&log_old_callback, &log_old_data);
+        std::string log_text;
+        llama_log_set(append_log_text, &log_text);
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        llama_log_set(log_old_callback, log_old_data);
+        GGML_ASSERT(ctx);
+
+        const uint32_t expected = n_ubatch > 1 ? std::min(n_rs_seq_requested, n_ubatch - rs_seq_ubatch_margin) : 0;
+        GGML_ASSERT(llama_n_rs_seq(ctx.get()) == expected);
+        GGML_ASSERT((strstr(log_text.c_str(), "n_rs_seq lowered") != nullptr) == (expected < n_rs_seq_requested));
+    }
+    return 0;
+}
+
+#ifdef LLAMA_TEST_INTERNALS
+static bool idx_has_pitch(llama_context * ctx, uint32_t streams, size_t bytes) {
+    const auto * mem = static_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    const auto * idx = mem->get_mem_idx();
+    GGML_ASSERT(idx && mem->get_kpool() == 4 && idx->get_n_stream() == streams);
+    const auto layers = idx->get_layer_ids();
+    GGML_ASSERT(!layers.empty());
+    for (uint32_t il : layers) {
+        const auto * k = idx->get_k_storage(il);
+        if (k->nb[1] != bytes) {
+            printf("stream count %u, indexer layer %u: expected pitch %zu B, got %zu B\n", streams, il, bytes, k->nb[1]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int test_idx_row_pad() {
+    constexpr llama_pos prefix = 16; // four real pools compete for two slots
+    constexpr size_t seed = 1234;
+    constexpr float stdev = 0.1f;
+    init_normal_pool(seed, stdev);
+    auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, false);
+    kv_writer(LLM_ARCH_QWEN4EXP, meta.get()).add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, 8u);
+    auto model = get_model(meta.get(), nullptr, seed, stdev, {});
+    const uint32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    qsa_indexer_nodes nodes;
+
+    auto context = [&](llama_model * m, uint32_t streams, bool pad) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 256*streams;
+        cp.n_seq_max = streams;
+        cp.kv_unified = false;
+        cp.n_batch = cp.n_ubatch = 32;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.type_k = GGML_TYPE_F16;
+        cp.cb_eval = observe_qsa_indexer;
+        cp.cb_eval_user_data = &nodes;
+        set_env_var("LLAMA_IDX_ROW_PAD", pad ? nullptr : "0");
+        llama_context_ptr ctx(llama_init_from_model(m, cp));
+        GGML_ASSERT(ctx);
+        return ctx;
+    };
+    auto decode = [&](llama_context * ctx, llama_pos begin, llama_pos end, uint32_t streams, llama_seq_id first_seq = 0) {
+        common_batch batch(ctx);
+        for (uint32_t s = 0; s < streams; ++s) {
+            for (llama_pos p = begin; p < end; ++p) {
+                batch.add(1 + 32*s + p, p, first_seq + s, true);
+            }
+        }
+        nodes = {};
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        GGML_ASSERT(nodes.score && nodes.top_k);
+    };
+    auto save = [](llama_context * ctx) {
+        std::vector<uint8_t> bytes(llama_state_get_size(ctx));
+        GGML_ASSERT(!bytes.empty() && llama_state_get_data(ctx, bytes.data(), bytes.size()) == bytes.size());
+        return bytes;
+    };
+    auto same_logits = [&](llama_context * a, llama_context * b, uint32_t rows) {
+        for (uint32_t i = 0; i < rows; ++i) {
+            const float * x = llama_get_logits_ith(a, i);
+            const float * y = llama_get_logits_ith(b, i);
+            GGML_ASSERT(x && y && finite_abs_peak(y, vocab) > 0);
+            if (std::memcmp(x, y, vocab*sizeof(float)) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    bool ok = true;
+    auto check = [&](const char * name, bool pass) {
+        printf("%s: %s\n", name, pass ? "PASS" : "FAIL");
+        ok &= pass;
+    };
+
+    for (const uint32_t streams : { 1u, 2u }) {
+        auto off = context(model.get(), streams, false);
+        auto on  = context(model.get(), streams, true);
+        const bool pitch_off = idx_has_pitch(off.get(), streams, 512);
+        const bool pitch_on  = idx_has_pitch(on.get(),  streams, 576);
+        decode(off.get(), 0, prefix, streams);
+        decode(on.get(),  0, prefix, streams);
+        const auto bytes_off = save(off.get());
+        const auto bytes_on  = save(on.get());
+        printf("%u stream(s), full state: pad off %zu B, pad on %zu B\n", streams, bytes_off.size(), bytes_on.size());
+        decode(off.get(), prefix, prefix + 1, streams);
+        decode(on.get(),  prefix, prefix + 1, streams);
+        const bool layouts_match = bytes_off == bytes_on && same_logits(off.get(), on.get(), streams);
+
+        auto restore = [&](const std::vector<uint8_t> & bytes, bool pad) {
+            auto ctx = context(model.get(), streams, pad);
+            GGML_ASSERT(llama_state_set_data(ctx.get(), bytes.data(), bytes.size()) == bytes.size());
+            decode(ctx.get(), prefix, prefix + 1, streams);
+            return ctx;
+        };
+        auto restored = restore(bytes_on, true);
+        const bool restored_pitch = idx_has_pitch(restored.get(), streams, 576);
+        const bool roundtrip = pitch_on && restored_pitch && same_logits(restored.get(), on.get(), streams);
+        if (streams == 1) {
+            check("(a) padded round trip", roundtrip);
+            auto off_to_on = restore(bytes_off, true);
+            auto on_to_off = restore(bytes_on, false);
+            check("(b) both cross-format directions", pitch_off && pitch_on && layouts_match &&
+                    idx_has_pitch(off_to_on.get(), streams, 576) && idx_has_pitch(on_to_off.get(), streams, 512) &&
+                    same_logits(off_to_on.get(), off.get(), streams) && same_logits(on_to_off.get(), on.get(), streams));
+        } else {
+            check("(d) padded two-stream round trip", roundtrip && layouts_match);
+            auto mem = llama_get_memory(restored.get());
+            GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            GGML_ASSERT(llama_memory_seq_token_count(mem, 1) == prefix + 1);
+            GGML_ASSERT(llama_memory_seq_rm(mem, 1, 2, 4));
+            GGML_ASSERT(llama_memory_seq_token_count(mem, 1) == prefix - 1);
+            GGML_ASSERT(llama_memory_seq_token_count(mem, 0) == prefix + 1);
+            // The oracle never restored or copied: apply the same interior removal to its original sequence.
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(off.get()), 0, 2, 4));
+            decode(off.get(),      prefix + 1, prefix + 2, 1, 0);
+            decode(restored.get(), prefix + 1, prefix + 2, 1, 1);
+            check("(c) copied and shortened restored sequence", pitch_off && restored_pitch && same_logits(restored.get(), off.get(), 1));
+        }
+    }
+    auto glm_meta = get_gguf_ctx(LLM_ARCH_GLM5_NEXT, true);
+    auto glm = get_model(glm_meta.get(), nullptr, seed, stdev, {});
+    auto glm_ctx = context(glm.get(), 1, true);
+    check("(e) smallest pad and GLM5 exclusion", llama_idx_row_pad(512, 4, 2) == 32 &&
+            llama_idx_row_pad(576, 4, 2) == 0 && llama_idx_row_pad(512, 1, 2) == 0 &&
+            llama_idx_row_pad(512, 2, 2) == 64 && idx_has_pitch(glm_ctx.get(), 1, 768));
+    return ok ? 0 : 1;
+}
+#endif
 
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
@@ -1744,7 +2358,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             continue;
         }
 
-        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
         for (bool moe : {false, true}) {
             if (moe && !moe_implemented(arch)) {
                 continue;
@@ -1849,6 +2463,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 status_nmse = "\033[1;31mFAIL\033[0m (toggle)";
                             }
                             test_ok = false;
+                        }
+
+                        // the k-pool layout is updated in place when drafts are rejected
+                        // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(nmse_rollback <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
                         }
                     }
 
@@ -2090,7 +2716,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
             continue;
         }
-        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
         if (encode) {
             continue;
         }
@@ -2778,10 +3404,15 @@ static gguf_context_ptr get_borrowing_dflash_metadata() {
 }
 
 // a DFlash drafter as loaded from a file without token_embd and output, so it reads the target's through ctx_other
-static llama_model_ptr get_borrowing_dflash(size_t seed) {
+static llama_model_ptr get_borrowing_dflash(size_t seed, ggml_backend_dev_t dev = nullptr) {
     auto metadata = get_borrowing_dflash_metadata();
     tensor_data_params tensor_params = { seed, 0.1f };
-    llama_model_ptr draft(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, llama_model_default_params()));
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    if (dev) {
+        mp.devices = devices;
+    }
+    llama_model_ptr draft(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(draft);
     // user-initialized models create optional tensors too
     draft->tok_embd = nullptr;
@@ -3122,6 +3753,82 @@ static int test_glm5_kpool_sequences() {
         }
     }
 
+    // Prefix reuse vs a full rebuild: a context that keeps its k-pool layout across an edit (kpool 4 here) must decode
+    // like a fresh context restored from its state, which groups every sequence again and re-pools every row. The
+    // recurrent state refuses suffix edits past its rollback depth: check_draft_rollback covers the suffix ones
+    {
+        struct edit_case {
+            const char * name;
+            std::function<void(llama_memory_t)> edit;
+            std::vector<test_token> next; // one token per sequence, decoded after the edit
+        };
+        const llama_pos n_prefix = 37;
+        const llama_pos n_shared = 16;
+        const std::vector<edit_case> cases = {
+            { "interior from a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 24, 26)); },
+              { { 90, n_prefix, {0} } } },
+            { "interior across a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 15, 18)); },
+              { { 90, n_prefix, {0} } } },
+            { "interior up to a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 26, 28)); },
+              { { 90, n_prefix, {0} } } },
+            { "shift up", [](llama_memory_t mem) { llama_memory_seq_add(mem, 0, 21, -1, 3); },
+              { { 90, n_prefix + 3, {0} } } },
+            { "shift down", [](llama_memory_t mem) {
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 0, 10, 14));
+                  llama_memory_seq_add(mem, 0, 14, -1, -4);
+              }, { { 90, n_prefix - 4, {0} } } },
+            { "three sequences", [](llama_memory_t mem) {
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 1, 22, 27));
+                  llama_memory_seq_add(mem, 1, 27, -1, -2);
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 2, 29, 31));
+              }, { { 90, n_prefix, {0} }, { 91, n_prefix - 2, {1} }, { 92, n_prefix, {2} } } },
+        };
+
+        // logits of every token of the batch
+        auto decode_all = [n_vocab](llama_context * ctx, const std::vector<test_token> & entries) {
+            common_batch batch(ctx);
+            for (const auto & e : entries) {
+                batch.add(e.token, e.pos, e.seq_ids, true);
+            }
+            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            std::vector<float> res;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const float * logits = llama_get_logits_ith(ctx, (int32_t) i);
+                res.insert(res.end(), logits, logits + n_vocab);
+            }
+            return res;
+        };
+
+        for (const auto & c : cases) {
+            auto ctx = new_ctx(3);
+            run(ctx.get(), 0, n_shared, {0, 1, 2}, 10);
+            for (llama_seq_id s = 0; s < 3; ++s) {
+                run(ctx.get(), n_shared, n_prefix, {s}, 20 + 10*s);
+            }
+            c.edit(llama_get_memory(ctx.get()));
+
+            std::vector<uint8_t> state(llama_state_get_size(ctx.get()));
+            GGML_ASSERT(llama_state_get_data(ctx.get(), state.data(), state.size()) == state.size());
+            auto ref = new_ctx(3);
+            GGML_ASSERT(llama_state_set_data(ref.get(), state.data(), state.size()) == state.size());
+
+            std::string what = std::string("prefix reuse, ") + c.name;
+            const auto logits = decode_all(ctx.get(), c.next);
+            const auto scores = visible_scores();
+            ok &= check_close(decode_all(ref.get(), c.next), logits, (what + ": logits").c_str());
+            ok &= check(visible_scores().size() == scores.size() && nmse(visible_scores(), scores) < 1e-6, (what + ": scores").c_str());
+
+            // and the append after it
+            std::vector<test_token> next2 = c.next;
+            for (auto & e : next2) {
+                e.token += 5;
+                e.pos   += 1;
+            }
+            const auto logits2 = decode_all(ctx.get(), next2);
+            ok &= check_close(decode_all(ref.get(), next2), logits2, (what + ": next logits").c_str());
+        }
+    }
+
     if (!ok) {
         return 1;
     }
@@ -3165,19 +3872,25 @@ static constexpr llama_pos LAYER_INP_POS_MIN   = 80;  // skips the first ubatch 
 static constexpr float     LAYER_INP_STALE     = 1.0e30f;
 static constexpr float     LAYER_INP_TOLERANCE = 1.0e-4f;
 
-static void fill_layer_inp_stale(llama_context * ctx, size_t n_floats) {
-    std::fill_n(llama_get_embeddings_layer_inp(ctx, LAYER_INP_LID), n_floats, LAYER_INP_STALE);
+static void fill_layer_inp_stale(llama_context * ctx, size_t n_floats, uint32_t lid = LAYER_INP_LID) {
+    std::fill_n(llama_get_embeddings_layer_inp(ctx, lid), n_floats, LAYER_INP_STALE);
 }
 
-static std::vector<float> decode_layer_inp(llama_context * ctx, const std::vector<llama_token> & tokens, size_t n_floats) {
+// decodes the tokens from an empty memory, the last one the only output
+static void decode_layer_inp_tokens(llama_context * ctx, const std::vector<llama_token> & tokens) {
     llama_memory_clear(llama_get_memory(ctx), true);
     common_batch batch(ctx);
     for (size_t i = 0; i < tokens.size(); ++i) {
         batch.add(tokens[i], i, 0, i + 1 == tokens.size());
     }
     GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+}
 
-    const float * rows = llama_get_embeddings_layer_inp(ctx, LAYER_INP_LID);
+static std::vector<float> decode_layer_inp(llama_context * ctx, const std::vector<llama_token> & tokens, size_t n_floats,
+        uint32_t lid = LAYER_INP_LID) {
+    decode_layer_inp_tokens(ctx, tokens);
+
+    const float * rows = llama_get_embeddings_layer_inp(ctx, lid);
     return std::vector<float>(rows, rows + n_floats);
 }
 
@@ -3228,6 +3941,452 @@ static int test_layer_inp_pos_min() {
         printf("layer input pos_min tests passed\n");
     }
     return ok ? 0 : 1;
+}
+
+// qwen4exp hands a DFlash draft the mix of the residual streams each tapped layer's mixer reads
+// (llama_set_embeddings_layer_inp_mix, for drafts with dflash.target_hidden_reduction next_layer_mix) instead of their
+// mean: a row of n_embd per batch token, on the host and on the device path. The tap is on the last layer, which crops
+// its rows to the outputs, and only the last token is an output, so a tap moved below the crop fails here.
+static int test_layer_inp_mix() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+
+    // a model and context per configuration, set before the first decode as the DFlash setup does; same weights
+    auto mean_mc = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    auto mix_mc  = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    auto dev_mc  = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    llama_model * model = mean_mc.first.get();
+
+    const uint32_t lid      = llama_model_n_layer(model) - 1;
+    const size_t   n_embd   = llama_model_n_embd(model);
+    const size_t   n_floats = n_embd * LAYER_INP_N_TOKENS;
+    const auto     tokens   = get_tokens(LAYER_INP_N_TOKENS, llama_vocab_n_tokens(llama_model_get_vocab(model)), seed);
+
+    // the host rows of every batch token, stale until the decode writes them
+    const auto host_rows = [&](llama_context * ctx) {
+        decode_layer_inp_tokens(ctx, tokens); // allocates the host rows
+        fill_layer_inp_stale(ctx, n_floats, lid);
+        return decode_layer_inp(ctx, tokens, n_floats, lid);
+    };
+    const auto written = [](const std::vector<float> & rows) {
+        return std::all_of(rows.begin(), rows.end(), [](float v) { return std::isfinite(v) && v != LAYER_INP_STALE; });
+    };
+
+    llama_set_embeddings_layer_inp(mean_mc.second.get(), lid, true);
+    const std::vector<float> mean = host_rows(mean_mc.second.get());
+
+    llama_set_embeddings_layer_inp(mix_mc.second.get(), lid, true);
+    llama_set_embeddings_layer_inp_mix(mix_mc.second.get(), true);
+    const std::vector<float> mix = host_rows(mix_mc.second.get());
+
+    bool differs = false;
+    for (size_t i = 0; i < n_floats && !differs; ++i) {
+        differs = std::fabs(mix[i] - mean[i]) > LAYER_INP_TOLERANCE * std::max(1.0f, std::fabs(mean[i]));
+    }
+
+    // the device path writes the same rows to the device buffer, one row of n_embd per tapped layer at its batch index
+    llama_context * ctx_dev = dev_mc.second.get();
+    llama_set_embeddings_layer_inp(ctx_dev, lid, true);
+    llama_set_embeddings_layer_inp_mix(ctx_dev, true);
+    llama_set_embeddings_layer_inp_dev(ctx_dev, true);
+    const ggml_tensor * dev = ctx_dev->get_layer_inp_dev();
+    const bool dev_ok = dev != nullptr && dev->ne[0] == (int64_t) n_embd && dev->ne[1] >= (int64_t) LAYER_INP_N_TOKENS;
+    std::vector<float> mix_dev(n_floats, LAYER_INP_STALE);
+    if (dev_ok) {
+        decode_layer_inp_tokens(ctx_dev, tokens);
+        llama_synchronize(ctx_dev);
+        ggml_backend_tensor_get(dev, mix_dev.data(), 0, n_floats * sizeof(float));
+    }
+    const bool same = dev_ok && layer_inp_rows_match(mix_dev, mix, n_embd, 0);
+
+    const bool ok = written(mean) && written(mix) && differs && same;
+    if (!ok) {
+        printf("FAIL: qwen4exp layer %u input rows (stream mean written: %s, stream mix written: %s, mix differs from the "
+               "mean: %s, device rows: %s)\n", lid, written(mean) ? "yes" : "no", written(mix) ? "yes" : "no",
+               differs ? "yes" : "no", !dev_ok ? "no buffer of n_embd" : same ? "same" : "differ");
+        return 1;
+    }
+    printf("layer input stream-mix test passed\n");
+    return 0;
+}
+
+static llama_context_ptr tree_test_ctx(llama_model * model, uint32_t n_rs_seq, uint32_t n_ubatch, uint32_t n_seq_max = 1) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = 0;
+    cparams.n_threads       = 4;
+    cparams.n_threads_batch = 4;
+    cparams.n_ubatch        = n_ubatch;
+    cparams.n_rs_seq        = n_rs_seq;
+    cparams.n_seq_max       = n_seq_max;
+    llama_context_ptr ctx(llama_init_from_model(model, cparams));
+    if (!ctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    return ctx;
+}
+
+// a tree batch that the context cannot verify as one tree fails to decode (-1), without an abort and without a change to
+// the memory: a valid tree decodes after it. (A tree within the rollback slots also fits in one ubatch: the recurrent
+// split needs n_ubatch > n_rs_seq + 1)
+static int test_tree_verify_batches() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { cpu });
+    const auto tokens = get_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+
+    // entry: token index, position, sequence, tree parent (-2: none)
+    struct entry { int tok; llama_pos pos; llama_seq_id seq; int32_t parent; };
+    struct test_case {
+        const char *       name;
+        uint32_t           n_rs_seq;
+        uint32_t           n_ubatch;
+        std::vector<entry> entries;
+    };
+    const test_case cases[] = {
+        { "more tokens than rollback slots + 1", 2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 5, 0, 0 }, { 7, 6, 0, 1 } } },
+        { "an entry without a parent",           2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 6, 0, -2 } } },
+        { "a parent of another sequence",        2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 5, 1, 0 } } },
+        { "a child not one past its parent",     2, 64, { { 4, 4, 0, -1 }, { 5, 6, 0, 0 } } },
+        { "roots at two positions",              2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, -1 } } },
+    };
+
+    int n_fail = 0;
+    for (const test_case & tc : cases) {
+        llama_context_ptr ctx = tree_test_ctx(model.get(), tc.n_rs_seq, tc.n_ubatch, 2);
+        GGML_ASSERT(llama_tree_verify_supported(ctx.get()));
+
+        common_batch batch(ctx.get());
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            for (llama_pos p = 0; p < 4; ++p) {
+                batch.add(tokens[p], p, s, false);
+            }
+        }
+        const bool prompt_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        batch.clear();
+        for (const entry & e : tc.entries) {
+            batch.add(tokens[e.tok], e.pos, e.seq, true);
+            batch.tokens.back().tree_parent = e.parent;
+        }
+        const int32_t ret = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+        // the memory is as before: the valid tree of the support test decodes and is accepted
+        batch.clear();
+        batch.add(tokens[4], 4, 0, true);
+        batch.tokens.back().tree_parent = -1;
+        batch.add(tokens[5], 5, 0, true);
+        batch.tokens.back().tree_parent = 0;
+        const bool next_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 &&
+            llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 5;
+
+        const bool ok = prompt_ok && ret == -1 && next_ok;
+        printf("%s: tree batch with %s: decode returned %d (expected -1), valid tree after it %s\n", ok ? "ok" : "FAIL",
+               tc.name, ret, next_ok ? "ok" : "failed");
+        n_fail += ok ? 0 : 1;
+    }
+
+    if (n_fail > 0) {
+        printf("FAIL: invalid tree batches, %d of %zu cases\n", n_fail, sizeof(cases) / sizeof(cases[0]));
+        return 1;
+    }
+    printf("invalid tree batch test passed\n");
+    return 0;
+}
+
+// a tree whose accepted path is not the first branch, then a few tokens: the logits and the recurrent state equal those of
+// the path decoded as a chain. The tree: root r (pos 4) with children a and b (pos 5), a child c of b and a child d of a
+// (pos 6), in the batch order r a b c d. The accepted path r b c leaves a and d, the last of them after the path's end
+static int test_tree_verify_path() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { cpu });
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(12, n_vocab, seed);
+
+    // tokens: 0-3 prompt, r = 4, a = 5, b = 6, c = 7, d = 8, then 9-11
+    const int path[3] = { 4, 6, 7 };
+
+    llama_context_ptr ctx_tree  = tree_test_ctx(model.get(), 4, 64);
+    llama_context_ptr ctx_chain = tree_test_ctx(model.get(), 4, 64);
+
+    bool ok = true;
+    for (llama_context * ctx : { ctx_tree.get(), ctx_chain.get() }) {
+        common_batch batch(ctx);
+        for (llama_pos p = 0; p < 4; ++p) {
+            batch.add(tokens[p], p, 0, false);
+        }
+        ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        batch.clear();
+        if (ctx == ctx_tree.get()) {
+            const struct { int tok; llama_pos pos; int32_t parent; } tree[5] = {
+                { 4, 4, -1 }, { 5, 5, 0 }, { 6, 5, 0 }, { 7, 6, 2 }, { 8, 6, 1 },
+            };
+            for (const auto & e : tree) {
+                batch.add(tokens[e.tok], e.pos, 0, true);
+                batch.tokens.back().tree_parent = e.parent;
+            }
+            ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+            llama_memory_t mem = llama_get_memory(ctx);
+            const bool keep[5] = { true, false, true, true, false };
+            ok = ok && llama_memory_tree_accept(mem, 0, keep, 5, 6) && llama_memory_seq_rm(mem, 0, 7, -1);
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                batch.add(tokens[path[k]], 4 + k, 0, true);
+            }
+            ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        }
+    }
+    if (!ok) {
+        printf("FAIL: tree verify path: the tree or the chain did not decode\n");
+        return 1;
+    }
+
+    // one token at a time after the path, as decode steps run
+    std::vector<float> logits[2];
+    for (int i = 0; i < 2; ++i) {
+        llama_context * ctx = i == 0 ? ctx_tree.get() : ctx_chain.get();
+        common_batch batch(ctx);
+        for (int k = 0; k < 3 && ok; ++k) {
+            batch.clear();
+            batch.add(tokens[9 + k], 7 + k, 0, true);
+            ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            const float * l = ok ? llama_get_logits_ith(ctx, 0) : nullptr;
+            ok = ok && l != nullptr;
+            if (ok) {
+                logits[i].insert(logits[i].end(), l, l + n_vocab);
+            }
+        }
+    }
+    if (!ok) {
+        printf("FAIL: tree verify path: a token after the path did not decode\n");
+        return 1;
+    }
+
+    // the recurrent states (PARTIAL_ONLY: the KV cells, whose order differs, are left out)
+    std::vector<uint8_t> state[2];
+    for (int i = 0; i < 2; ++i) {
+        llama_context * ctx = i == 0 ? ctx_tree.get() : ctx_chain.get();
+        state[i].resize(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        state[i].resize(llama_state_seq_get_data_ext(ctx, state[i].data(), state[i].size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    }
+
+    // the last position of the sequence in each part of the memory
+    llama_memory_t mem_tree  = llama_get_memory(ctx_tree.get());
+    llama_memory_t mem_chain = llama_get_memory(ctx_chain.get());
+    const double err       = nmse(logits[1], logits[0]);
+    const bool   same_pos  = llama_memory_seq_pos_max(mem_tree, 0) == llama_memory_seq_pos_max(mem_chain, 0) &&
+                             llama_memory_seq_pos_min(mem_tree, 0) == llama_memory_seq_pos_min(mem_chain, 0) &&
+                             llama_memory_seq_pos_max(mem_tree, 0) == 9;
+    // the state blobs: the same header, then f32 states. The tree kernel may sum in another order than the chain one (it
+    // does on ARM CPUs), so the states compare by nmse, read as f32 words (equal words, the header among them, add 0)
+    double rs_err = state[0].size() == state[1].size() && !state[0].empty() ? 0.0 : INFINITY;
+    if (std::isfinite(rs_err)) {
+        const size_t n = state[0].size() / sizeof(float);
+        std::vector<float> a(n), b(n);
+        memcpy(a.data(), state[1].data(), n*sizeof(float));
+        memcpy(b.data(), state[0].data(), n*sizeof(float));
+        double sum_d = 0.0, sum_a = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (memcmp(&a[i], &b[i], sizeof(float)) == 0) {
+                continue;
+            }
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                sum_d = INFINITY;
+                break;
+            }
+            sum_d += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+            sum_a += (double) a[i] * a[i];
+        }
+        rs_err = sum_d == 0.0 ? 0.0 : sum_d / std::max(sum_a, 1e-30);
+    }
+    if (!(err < 1e-10) || !same_pos || !(rs_err < 1e-10)) {
+        printf("FAIL: tree verify path: logits after the path nmse %g, positions %s, recurrent state nmse %g (%zu vs %zu bytes)\n",
+               err, same_pos ? "ok" : "differ", rs_err, state[0].size(), state[1].size());
+        return 1;
+    }
+    printf("tree verify path test passed (logits nmse %.3g, recurrent state nmse %.3g)\n", err, rs_err);
+    return 0;
+}
+
+// tree verify where llama_tree_verify_supported(): qwen4exp with rollback slots. There a tree decodes and its accepted path
+// is kept; on any other context a batch with tree parents fails to decode, without an abort, and the next decode works
+static int test_tree_verify_support() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    struct test_case {
+        llm_arch arch;
+        bool     moe;
+        uint32_t n_rs_seq;
+        bool     supported;
+    };
+    const test_case cases[] = {
+        { LLM_ARCH_QWEN4EXP, true,  2, true  },
+        { LLM_ARCH_QWEN4EXP, true,  0, false }, // no rollback slots
+        { LLM_ARCH_QWEN35,   false, 2, false }, // the delta net's conv slides over the batch
+        { LLM_ARCH_INKLING2, true,  2, false }, // same for its conv
+        { LLM_ARCH_LLAMA,    false, 0, false }, // a KV cache only, but the graph is not checked
+    };
+
+    int n_fail = 0;
+    for (const test_case & tc : cases) {
+        auto metadata = get_gguf_ctx(tc.arch, tc.moe);
+        llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { cpu });
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 0;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_ubatch        = 64;
+        cparams.n_rs_seq        = tc.n_rs_seq;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        llama_memory_t mem = llama_get_memory(ctx.get());
+
+        const bool supported = llama_tree_verify_supported(ctx.get());
+        const auto tokens    = get_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+
+        common_batch batch(ctx.get());
+        for (llama_pos p = 0; p < 4; ++p) {
+            batch.add(tokens[p], p, 0, false);
+        }
+        const bool prompt_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        // a root after the prompt and two children of it (positions are depths)
+        batch.clear();
+        batch.add(tokens[4], 4, 0, true);
+        batch.tokens.back().tree_parent = -1;
+        batch.add(tokens[5], 5, 0, true);
+        batch.tokens.back().tree_parent = 0;
+        batch.add(tokens[6], 5, 0, true);
+        batch.tokens.back().tree_parent = 0;
+        const bool tree_decoded = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        // keep the root and the second child
+        const bool keep[3] = { true, false, true };
+        const bool tree_ok = supported ?
+            tree_decoded && llama_memory_tree_accept(mem, 0, keep, 3, 5) && llama_memory_seq_rm(mem, 0, 6, -1) :
+            !tree_decoded;
+
+        batch.clear();
+        batch.add(tokens[7], supported ? 6 : 4, 0, true);
+        const bool next_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        const bool ok = prompt_ok && supported == tc.supported && tree_ok && next_ok;
+        char arch_name[64] = {};
+        llama_model_meta_val_str(model.get(), "general.architecture", arch_name, sizeof(arch_name));
+        printf("%s: %s, n_rs_seq %u: tree verify %s (expected %s), tree batch %s, next decode %s\n", ok ? "ok" : "FAIL",
+               arch_name, tc.n_rs_seq, supported ? "supported" : "not supported",
+               tc.supported ? "supported" : "not supported", tree_decoded ? "decoded" : "rejected", next_ok ? "ok" : "failed");
+        n_fail += ok ? 0 : 1;
+    }
+
+    if (n_fail > 0) {
+        printf("FAIL: tree verify support, %d of %zu cases\n", n_fail, sizeof(cases) / sizeof(cases[0]));
+        return 1;
+    }
+    printf("tree verify support test passed\n");
+
+    return test_tree_verify_batches() + test_tree_verify_path();
+}
+
+static constexpr int LAYER_INP_READ_ROUNDS   = 4;
+static constexpr int LAYER_INP_READ_N_TOKENS = 4;
+static constexpr int DFLASH_FIXTURE_TAP      = 1; // dflash.target_layers of get_borrowing_dflash_metadata()
+
+static int n_device_event_waits = 0;
+
+// a GPU-typed CPU device with host no-op events (CPU compute is synchronous) that counts device-side event waits
+static ggml_backend_dev_t get_event_counting_gpu() {
+    static ggml_backend_device dev = [] {
+        ggml_backend_device copy = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        copy.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+        copy.iface.init_backend = [](ggml_backend_dev_t dev, const char * params) {
+            auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            auto backend = cpu->iface.init_backend(cpu, params);
+            backend->device = dev;
+            backend->iface.event_record = [](ggml_backend_t, ggml_backend_event_t) {};
+            backend->iface.event_wait   = [](ggml_backend_t, ggml_backend_event_t) { ++n_device_event_waits; };
+            return backend;
+        };
+        copy.iface.event_new         = [](ggml_backend_dev_t dev) { return new ggml_backend_event { dev, nullptr }; };
+        copy.iface.event_free        = [](ggml_backend_dev_t, ggml_backend_event_t event) { delete event; };
+        copy.iface.event_synchronize = [](ggml_backend_dev_t, ggml_backend_event_t) {};
+        return copy;
+    }();
+    return &dev;
+}
+
+// the target decodes a batch, the drafter absorbs its rows from the target's layer input device buffer
+static void decode_and_absorb(llama_context * target, llama_context * draft, int round, bool sync_draft) {
+    common_batch batch(target);
+    common_batch absorb(draft);
+    for (int i = 0; i < LAYER_INP_READ_N_TOKENS; ++i) {
+        const llama_pos pos = round * LAYER_INP_READ_N_TOKENS + i;
+        const llama_pos pos_arr[4] = { pos, pos, pos, 0 };
+        batch.add(pos % llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(target))), pos, 0,
+                  i == LAYER_INP_READ_N_TOKENS - 1);
+        absorb.add_embd_row(i, pos_arr, 0, false);
+    }
+    GGML_ASSERT(llama_process(target, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, absorb.get()) == 0);
+    if (sync_draft) {
+        llama_synchronize(draft);
+    }
+}
+
+// the target's device-side waits for the drafter's read of its layer inputs over all rounds
+static int count_layer_inp_read_waits(bool sync_draft) {
+    const size_t seed = 1234;
+    ggml_backend_dev_t dev = get_event_counting_gpu();
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false);
+    auto target = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, { dev });
+    llama_set_embeddings_layer_inp(target.second.get(), DFLASH_FIXTURE_TAP, true);
+    llama_set_embeddings_layer_inp_dev(target.second.get(), true);
+
+    llama_model_ptr draft_model = get_borrowing_dflash(seed, dev);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = cp.n_ubatch = LAYER_INP_READ_N_TOKENS;
+    cp.n_seq_max = 1;
+    cp.ctx_other = target.second.get();
+    llama_context_ptr draft(llama_init_from_model(draft_model.get(), cp));
+    GGML_ASSERT(draft && llama_supports_embd_row(draft.get()));
+
+    n_device_event_waits = 0;
+    for (int round = 0; round < LAYER_INP_READ_ROUNDS; ++round) {
+        decode_and_absorb(target.second.get(), draft.get(), round, sync_draft);
+    }
+    return n_device_event_waits;
+}
+
+// the target waits on the device for the drafter's read of its layer inputs only while that read may be pending
+static int test_layer_inp_read_event() {
+    init_normal_pool(1234, 0.1f); // fill_normal draws from the shared pool
+    const int waits_synced  = count_layer_inp_read_waits(true);
+    const int waits_pending = count_layer_inp_read_waits(false);
+    if (waits_synced != 0 || waits_pending != LAYER_INP_READ_ROUNDS - 1) {
+        printf("FAIL: layer input read waits %d after drafter synchronize (expected 0), %d without (expected %d)\n",
+               waits_synced, waits_pending, LAYER_INP_READ_ROUNDS - 1);
+        return 1;
+    }
+    printf("layer input read event: passed\n");
+    return 0;
 }
 
 // removes the files on every return from the test
@@ -3642,6 +4801,96 @@ static int test_moe_no_output_ubatches() {
     return 0;
 }
 
+#ifdef LLAMA_TEST_INTERNALS
+static void check_cohere_encode_retry(llama_context * ctx, llama_batch_ext * batch, ggml_backend_dev_t device) {
+    auto sched = ctx->get_sched();
+    if (!device) {
+        device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) != device) {
+            continue;
+        }
+        auto & probe = mtp_probes[backend];
+        probe.iface = backend->iface;
+        probe.fail = true;
+        backend->iface.graph_compute = mtp_graph_compute;
+        backend->iface.synchronize = mtp_synchronize;
+
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, batch) == -3);
+        GGML_ASSERT(!probe.fail && !probe.pending);
+        backend->iface = probe.iface;
+        mtp_probes.erase(backend);
+
+        const auto reused = llama_perf_context(ctx).n_reused;
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, batch) == 0);
+        GGML_ASSERT(llama_perf_context(ctx).n_reused == reused);
+        return;
+    }
+    GGML_ABORT("missing Cohere test backend");
+}
+#endif
+
+static void check_cross_attention_reuse(llm_arch arch, ggml_backend_dev_t device = nullptr) {
+    init_normal_pool(42, 0.1f);
+    auto metadata = get_gguf_ctx(arch, false);
+    std::vector<ggml_backend_dev_t> devices;
+    if (device) {
+        devices.push_back(device);
+    }
+    auto model = get_model(metadata.get(), nullptr, 42, 0.1f, devices);
+
+    const auto n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto decode = [&](bool reuse, bool retry = false) {
+        set_env_var("LLAMA_GRAPH_REUSE_DISABLE", reuse ? "0" : "1");
+        auto params = llama_context_default_params();
+        params.n_threads = params.n_threads_batch = 2;
+        params.no_perf = false;
+        if (device && !reuse) {
+            params.cb_eval = [](ggml_tensor *, bool, void *) { return false; };
+        }
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        GGML_ASSERT(ctx);
+
+        std::vector<float> logits;
+        size_t seed = 42;
+        for (const int n : {7, 3, 3}) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            const auto audio = get_tokens(n, n_vocab, seed++);
+            common_batch batch(ctx.get());
+            for (int i = 0; i < n; ++i) {
+                batch.add(audio[i], i, 0, true);
+            }
+#ifdef LLAMA_TEST_INTERNALS
+            if (retry) {
+                check_cohere_encode_retry(ctx.get(), batch.get(), device);
+            } else
+#endif
+            {
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) == 0);
+            }
+            for (int pos = 0; pos < 4; ++pos) {
+                common_batch step(ctx.get());
+                step.add(pos + 1, pos, 0, true);
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, step.get()) == 0);
+                const auto * row = llama_get_logits_ith(ctx.get(), 0);
+                logits.insert(logits.end(), row, row + n_vocab);
+            }
+        }
+        GGML_ASSERT((llama_perf_context(ctx.get()).n_reused > 0) == (reuse && arch == LLM_ARCH_COHERE_ASR_V2));
+        return logits;
+    };
+
+    const auto reference = decode(false);
+    GGML_ASSERT(nmse(reference, decode(true)) < 1e-6);
+#ifdef LLAMA_TEST_INTERNALS
+    if (arch == LLM_ARCH_COHERE_ASR_V2) {
+        GGML_ASSERT(nmse(reference, decode(true, true)) < 1e-6);
+    }
+#endif
+}
+
 static int test_hexagon_moe_overlap(const char * device, const char * model_path) {
     ggml_backend_load_all();
     ggml_backend_dev_t devices[] = {ggml_backend_dev_by_name(device), nullptr};
@@ -3715,11 +4964,978 @@ static int test_hexagon_moe_overlap(const char * device, const char * model_path
     return 0;
 }
 
+// qwen4exp's QSA row lists (decode-size ubatches on Metal) and dense mask (prompt-size ones) are graphs of two
+// topologies, each planned at its worst case (llama_context::sched_kind_shape): with GGML_SCHED_DEBUG_REALLOC=1 a
+// ubatch whose graph outgrows the plan of its kind aborts. The shapes are those that outgrew the old plans: more than
+// 64 sequences, 64 list tokens of fewer sequences than n_seq_max, a dense n_ubatch of at most 64 tokens, and ragged
+// verify blocks. On a device without the row lists (CPU) the same batches check the dense and ragged plans.
+static int test_qsa_lists_plan() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    set_env_var("GGML_SCHED_DEBUG_REALLOC", "1");
+
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf.get(), "qwen4exp.attention.indexer.top_k", 8);
+
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    tensor_data_params tensor_params = { seed, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    // {seq, n_tokens} per sequence of a batch
+    using step_t = std::vector<std::pair<int, int>>;
+    auto seqs = [](int n_seqs, int n_tokens, int first = 0) {
+        step_t r;
+        for (int s = first; s < first + n_seqs; ++s) {
+            r.emplace_back(s, n_tokens);
+        }
+        return r;
+    };
+
+    struct config {
+        const char *        name;
+        uint32_t            n_seq_max;
+        uint32_t            n_ubatch;
+        uint32_t            n_rs_seq;
+        std::vector<step_t> steps;
+    };
+    const config configs[] = {
+        // 64 list tokens of 64 of the 128 sequences, the lists then of 8 sequences of 8 tokens
+        { "n_seq_max 128",     128, 512, 0, { seqs(128, 4), seqs(64, 1), seqs(128, 1), seqs(64, 1, 64), seqs(8, 8) } },
+        // 64 list tokens of 8 of the 12 sequences: more than the 60 of 12 sequences of 5
+        { "n_seq_max 12",       12, 512, 0, { seqs(12, 10), seqs(12, 1), seqs(12, 5), seqs(8, 8), seqs(12, 1) } },
+        // n_ubatch 64: the dense prompt of one sequence is no larger than the lists of 8 sequences of 8
+        { "n_ubatch 64, 9 seqs", 9,  64, 0, { seqs(1, 64), seqs(9, 7), seqs(1, 64, 1), seqs(9, 1), seqs(8, 8) } },
+        { "n_ubatch 64, 8 seqs", 8,  64, 0, { seqs(1, 64), seqs(8, 8), seqs(1, 60, 1), seqs(8, 1) } },
+        // rollback slots: ragged verify blocks (3 and 1 tokens), ragged prompts, then the equal split
+        { "ragged",              4, 512, 7, { { { 0, 37 }, { 1, 101 }, { 2, 5 }, { 3, 64 } }, { { 0, 3 }, { 1, 8 }, { 2, 1 }, { 3, 5 } },
+                                              { { 0, 3 }, { 1, 1 } }, seqs(4, 1), seqs(4, 8) } },
+    };
+
+    int n_fail = 0;
+    for (const auto & cfg : configs) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx      = 8192;
+        cp.n_batch    = 1024;
+        cp.n_ubatch   = cfg.n_ubatch;
+        cp.n_seq_max  = cfg.n_seq_max;
+        cp.n_rs_seq   = cfg.n_rs_seq;
+        cp.kv_unified = true;
+        cp.n_threads  = cp.n_threads_batch = 4;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+
+        std::vector<llama_pos> n_past(cfg.n_seq_max, 0);
+        std::mt19937 rng(seed);
+        for (const auto & step : cfg.steps) {
+            int32_t n_tokens = 0;
+            for (const auto & sq : step) {
+                n_tokens += sq.second;
+            }
+            llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+            for (const auto & [seq, n] : step) {
+                for (int i = 0; i < n; ++i) {
+                    const int32_t j = batch.n_tokens++;
+                    batch.token[j]     = (llama_token) (rng() % n_vocab);
+                    batch.pos[j]       = n_past[seq]++;
+                    batch.n_seq_id[j]  = 1;
+                    batch.seq_id[j][0] = seq;
+                    batch.logits[j]    = cfg.n_rs_seq > 0 || i == n - 1;
+                }
+            }
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_batch_free(batch);
+            if (rc != 0) {
+                printf("FAIL: %s: decode of %d tokens returned %d\n", cfg.name, n_tokens, rc);
+                n_fail++;
+                break;
+            }
+            llama_synchronize(ctx.get());
+        }
+        printf("%s: %s\n", n_fail == 0 ? "ok" : "FAIL", cfg.name);
+    }
+
+    set_env_var("GGML_SCHED_DEBUG_REALLOC", nullptr);
+
+    if (n_fail == 0) {
+        printf("QSA row-list plan test passed\n");
+    }
+    return n_fail == 0 ? 0 : 1;
+}
+
+#ifdef LLAMA_TEST_INTERNALS
+// qwen4exp reads the shared expert's gate and up weights as one matrix over their bytes when they lie back to back
+// (qwen4exp_shexp_gate_up), which only holds for weights in the file layout. Q4_0 weights the CPU repacks into its own
+// layout (CPU_REPACK) keep their two matmuls: loaded with the extra buffer types, they give the logits of the same weights
+// loaded without them. The same holds for -sm tensor over the GPU devices (meta buffers). The model drops the gate and up
+// scales (.scale, .input_scale), which keep the two matmuls too
+static int test_shexp_gate_up_repack() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    // unique per run, so that concurrent runs do not share the files
+    const std::string prefix = (std::filesystem::temp_directory_path() /
+        ("test-shexp-gate-up-" + std::to_string(std::random_device{}()) + "-")).string();
+    temp_files files = { { prefix + "f32.gguf", prefix + "q4_0.gguf" } };
+    {
+        auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        auto model = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+        llama_model_save_to_file(model.first.get(), files.paths[0].c_str());
+    }
+    // the shared expert's gate and up weights in Q4_0, a type the CPU repacks, the rest as saved
+    {
+        ggml_context * ctx_data = nullptr;
+        gguf_context_ptr src(gguf_init_from_file(files.paths[0].c_str(), { /*.no_alloc =*/ false, /*.ctx =*/ &ctx_data }));
+        ggml_context_ptr ctx_data_ptr(ctx_data);
+        GGML_ASSERT(src && ctx_data);
+        gguf_context_ptr dst(gguf_init_empty());
+        gguf_set_kv(dst.get(), src.get());
+        std::vector<ggml_context_ptr> quantized_contexts;
+        for (int64_t i = 0; i < gguf_get_n_tensors(src.get()); ++i) {
+            const std::string name = gguf_get_tensor_name(src.get(), i);
+            ggml_tensor * t = ggml_get_tensor(ctx_data, name.c_str());
+            GGML_ASSERT(t != nullptr);
+            const bool gate_up = name.find("ffn_gate_shexp.") != std::string::npos || name.find("ffn_up_shexp.") != std::string::npos;
+            if (gate_up && (name.find(".scale") != std::string::npos || name.find(".input_scale") != std::string::npos)) {
+                continue;
+            }
+            if (!gate_up || name.find(".weight") == std::string::npos) {
+                gguf_add_tensor(dst.get(), t);
+                continue;
+            }
+            GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) == 0);
+            ggml_init_params params = { ggml_row_size(GGML_TYPE_Q4_0, t->ne[0])*ggml_nrows(t) + ggml_tensor_overhead(), nullptr, false };
+            ggml_context_ptr ctx(ggml_init(params));
+            GGML_ASSERT(ctx);
+            ggml_tensor * q = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, t->ne[0], t->ne[1]);
+            ggml_set_name(q, name.c_str());
+            ggml_quantize_chunk(GGML_TYPE_Q4_0, (const float *) t->data, q->data, 0, ggml_nrows(t), t->ne[0], nullptr);
+            gguf_add_tensor(dst.get(), q);
+            quantized_contexts.emplace_back(std::move(ctx));
+        }
+        GGML_ASSERT(gguf_write_to_file(dst.get(), files.paths[1].c_str(), false));
+    }
+
+    const auto logits_of = [&](llama_model * model) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 0;
+        cparams.n_ubatch        = 64;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.op_offload      = false;
+        llama_context_ptr lctx(llama_init_from_model(model, cparams));
+        if (!lctx) {
+            throw std::runtime_error("failed to create a context");
+        }
+        const auto tokens = get_tokens(16, llama_vocab_n_tokens(llama_model_get_vocab(model)), seed);
+        return get_logits(model, lctx.get(), tokens);
+    };
+
+    // the layers whose gate and up weights lie back to back in a backend layout, where the merged matrix would read them
+    const auto n_adjacent_in_backend_layout = [](const llama_model * model, int & n_shexp) {
+        int n = 0;
+        n_shexp = 0;
+        for (const auto & layer : model->layers) {
+            const ggml_tensor * gate = layer.ffn_gate_shexp;
+            const ggml_tensor * up   = layer.ffn_up_shexp;
+            if (gate == nullptr || up == nullptr) {
+                continue;
+            }
+            GGML_ASSERT(layer.ffn_gate_shexp_s == nullptr && layer.ffn_up_shexp_s == nullptr);
+            n_shexp++;
+            if ((model->has_backend_layout(gate) || model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) &&
+                gate->buffer == up->buffer && (const char *) up->data == (const char *) gate->data + ggml_nbytes(gate)) {
+                n++;
+            }
+        }
+        return n;
+    };
+
+    std::vector<float> logits_plain;
+    int n_fail = 0;
+    for (int extra = 0; extra <= 1; ++extra) {
+        // every layer on the CPU, through its buffer types: without a host buffer type the CPU weights take the extra
+        // buffer types, the repacking one included
+        ggml_backend_dev_t no_devs[] = { nullptr };
+        llama_model_params mparams = llama_model_default_params();
+        mparams.devices           = no_devs;
+        mparams.n_gpu_layers      = 0;
+        mparams.no_host           = true;
+        mparams.use_extra_bufts   = extra != 0;
+        mparams.progress_callback = silent_model_load_progress;
+        llama_model_ptr model(llama_model_load_from_file(files.paths[1].c_str(), mparams));
+        if (!model) {
+            printf("FAIL: could not load the Q4_0 model\n");
+            return 1;
+        }
+
+        int n_shexp = 0;
+        const int n_repacked_adjacent = n_adjacent_in_backend_layout(model.get(), n_shexp);
+        if (n_shexp == 0) {
+            printf("FAIL: the model has no shared expert weights\n");
+            return 1;
+        }
+        if (extra && n_repacked_adjacent == 0) {
+            printf("shared expert gate/up repack test skipped: this CPU repacks no Q4_0 weights, or not back to back\n");
+            continue;
+        }
+        GGML_ASSERT(extra || n_repacked_adjacent == 0);
+
+        const std::vector<float> logits = logits_of(model.get());
+        if (!extra) {
+            logits_plain = logits;
+            continue;
+        }
+
+        // the repacked kernels sum in another order: far below the error of reading repacked bytes as Q4_0 blocks
+        const double err = nmse(logits_plain, logits);
+        if (!(err < 1e-6)) {
+            printf("FAIL: shared expert gate/up repack test: logits with and without the extra buffer types differ, nmse %g\n", err);
+            n_fail++;
+        } else {
+            printf("shared expert gate/up repack test passed (nmse %.3g)\n", err);
+        }
+    }
+
+    // -sm tensor over the GPU devices: the meta buffer places gate and up at adjacent fake addresses and maps a tensor to
+    // its per-device parts by address, where the merged matrix would find the gate's parts alone
+    std::vector<ggml_backend_dev_t> devs_meta;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
+            devs_meta.push_back(dev);
+        }
+    }
+    if (devs_meta.empty()) {
+        printf("shared expert gate/up -sm tensor test skipped: no GPU device\n");
+    } else {
+        devs_meta.push_back(nullptr);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.devices           = devs_meta.data();
+        mparams.split_mode        = LLAMA_SPLIT_MODE_TENSOR;
+        mparams.progress_callback = silent_model_load_progress;
+        llama_model_ptr model(llama_model_load_from_file(files.paths[1].c_str(), mparams));
+        if (!model) {
+            printf("FAIL: could not load the Q4_0 model with -sm tensor\n");
+            return 1;
+        }
+        int n_shexp = 0;
+        const int n_adjacent = n_adjacent_in_backend_layout(model.get(), n_shexp);
+
+        // another backend's Q4_0 kernels round otherwise: far below the error of a missing up half
+        const double err = nmse(logits_plain, logits_of(model.get()));
+        if (!(err < 1e-3)) {
+            printf("FAIL: shared expert gate/up -sm tensor test: logits differ from the CPU's, nmse %g (%d of %d layers "
+                   "with gate and up back to back)\n", err, n_adjacent, n_shexp);
+            n_fail++;
+        } else {
+            printf("shared expert gate/up -sm tensor test passed (nmse %.3g, %d of %d layers with gate and up back to back)\n",
+                   err, n_adjacent, n_shexp);
+        }
+    }
+
+    return n_fail > 0 ? 1 : 0;
+}
+#endif // LLAMA_TEST_INTERNALS
+static constexpr size_t      SLOT_ORDER_SEED     = 4321;
+static constexpr uint32_t    SLOT_ORDER_N_LAYER  = 8; // 4 recurrent layers at the full attention interval of 2
+static constexpr uint32_t    SLOT_ORDER_N_RS_SEQ = 4;
+static constexpr uint32_t    SLOT_ORDER_N_TOKENS = 8; // more than n_rs_seq + 1, so every store writes all slots
+static constexpr uint32_t    SLOT_ORDER_N_CTX    = 64;
+static constexpr const char * SLOT_ORDER_TENSOR  = "s_slot_rev";
+
+struct slot_order_trace {
+    int  n_slot_order     = 0;
+    int  n_ops_before_set = 0; // compute ops between the slot order and the first store's SET_ROWS
+    bool store_reached    = false;
+};
+
+static bool is_layout_op(ggml_op op) {
+    return op == GGML_OP_NONE || op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE ||
+           op == GGML_OP_TRANSPOSE;
+}
+
+static bool trace_slot_order_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (!ask) {
+        return false;
+    }
+    auto * trace = (slot_order_trace *) user_data;
+    if (strcmp(t->name, SLOT_ORDER_TENSOR) == 0) {
+        ++trace->n_slot_order;
+    } else if (trace->n_slot_order > 0 && !trace->store_reached) {
+        if (t->op == GGML_OP_SET_ROWS) {
+            trace->store_reached = true;
+        } else if (!is_layout_op(t->op)) {
+            ++trace->n_ops_before_set;
+        }
+    }
+    return false;
+}
+
+// the rollback stores of all conv layers share one slot order per graph, which the first store adds to the graph
+static int test_conv_slot_order() {
+    init_normal_pool(SLOT_ORDER_SEED, 0.1f);
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false, SLOT_ORDER_N_LAYER);
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    tensor_data_params tensor_params = { SLOT_ORDER_SEED, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+
+    slot_order_trace trace;
+    auto cp = llama_context_default_params();
+    cp.n_ctx    = SLOT_ORDER_N_CTX;
+    cp.n_batch  = cp.n_ubatch = SLOT_ORDER_N_TOKENS;
+    cp.n_rs_seq = SLOT_ORDER_N_RS_SEQ;
+    cp.n_threads = cp.n_threads_batch = 4;
+    cp.cb_eval           = trace_slot_order_cb;
+    cp.cb_eval_user_data = &trace;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    if (llama_n_rs_seq(ctx.get()) == 0) {
+        printf("FAIL: the context has no rollback slots\n");
+        return 1;
+    }
+
+    const auto tokens = get_tokens(SLOT_ORDER_N_TOKENS, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), SLOT_ORDER_SEED);
+    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
+    add_tokens_last_output(batch.get(), tokens);
+    const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    if (rc != 0) {
+        printf("FAIL: decode with rollback slots returned %d\n", rc);
+        return 1;
+    }
+    if (trace.n_slot_order != 1) {
+        printf("FAIL: the graph holds %d rollback slot orders, expected 1 for all conv layers\n", trace.n_slot_order);
+        return 1;
+    }
+    if (!trace.store_reached || trace.n_ops_before_set != 0) {
+        printf("FAIL: %d ops run between the rollback slot order and the first store, expected 0\n", trace.n_ops_before_set);
+        return 1;
+    }
+    printf("one rollback slot order per graph, added by the first store, passed\n");
+    return 0;
+}
+
+static bool qwen4_rs_names(const ggml_tensor * t, const char * prefix) {
+    const ggml_tensor * source = t->view_src ? t->view_src : t;
+    return strncmp(source->name, prefix, strlen(prefix)) == 0;
+}
+
+struct qwen4_rs_trace {
+    int64_t ssm_rows          = 0;
+    int64_t conv_rows         = 0;
+    int     layers            = 0;
+    bool    conv_read_pending = false;
+    int     store_before_conv = 0;
+
+    static bool observe(ggml_tensor * t, bool ask, void * data) {
+        if (!ask || ggml_is_empty(t)) {
+            return false;
+        }
+        auto & trace = *static_cast<qwen4_rs_trace *>(data);
+        if (t->op == GGML_OP_GATED_DELTA_NET) {
+            ++trace.layers;
+        } else if (t->op == GGML_OP_GET_ROWS) {
+            if (qwen4_rs_names(t->src[0], "cache_s_l")) {
+                trace.ssm_rows += t->ne[1];
+            } else if (qwen4_rs_names(t->src[0], "cache_r_l")) {
+                trace.conv_rows += t->ne[1];
+            }
+        } else if (t->op == GGML_OP_CONCAT && qwen4_rs_names(t->src[0], "cache_r_l")) {
+            trace.conv_read_pending = true;
+        } else if (t->op == GGML_OP_SSM_CONV) {
+            trace.conv_read_pending = false;
+        } else if (trace.conv_read_pending && (t->op == GGML_OP_CPY || t->op == GGML_OP_SET_ROWS) &&
+                   qwen4_rs_names(t, "cache_r_l")) {
+            // Vulkan's direct conv reads an in-place state at the conv node, so the store must come after it
+            ++trace.store_before_conv;
+        }
+        return false;
+    }
+};
+
+static void dump_qwen4_rs_state(std::ostream & out, llama_context * ctx, llama_seq_id seq) {
+    constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx, seq, flags));
+    GGML_ASSERT(!state.empty());
+    GGML_ASSERT(llama_state_seq_get_data_ext(ctx, state.data(), state.size(), seq, flags) == state.size());
+    out.write(reinterpret_cast<const char *>(state.data()), state.size());
+}
+
+static int test_qwen4_rs_inplace(const char * dump_path) {
+    constexpr size_t seed = 4321;
+    constexpr float stdev = 0.1f;
+    init_normal_pool(seed, stdev);
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, false);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    mp.progress_callback = silent_model_load_progress;
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+
+    constexpr llama_pos prompt = 4;
+    constexpr llama_pos draft = 3;
+    constexpr uint32_t n_seqs = 3;
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(n_seqs * (prompt + draft + 3), n_vocab, seed);
+    std::ofstream dump;
+    if (dump_path) {
+        dump.exceptions(std::ios::failbit | std::ios::badbit);
+        dump.open(dump_path, std::ios::binary);
+    }
+    qwen4_rs_trace trace;
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 256;
+    cp.n_batch = cp.n_ubatch = 16;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.kv_unified = true;
+    cp.cb_eval = qwen4_rs_trace::observe;
+    cp.cb_eval_user_data = &trace;
+    bool ok = true;
+
+    const auto step = [&](llama_context * ctx, const char * phase, std::initializer_list<llama_seq_id> seqs,
+                          llama_pos first, llama_pos end, int64_t rows_per_layer) {
+        common_batch batch(ctx);
+        for (llama_seq_id seq : seqs) {
+            for (llama_pos pos = first; pos < end; ++pos) {
+                batch.add(tokens[n_seqs * pos + seq], pos, seq, true);
+            }
+        }
+        trace = {};
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        if (trace.store_before_conv != 0) {
+            printf("%s: %d conv stores between an in-place concat and its conv, expected 0\n", phase, trace.store_before_conv);
+            ok = false;
+        }
+        if (rows_per_layer >= 0) {
+            printf("%s: %d GDN layers, %" PRId64 " SSM and %" PRId64 " conv gathered rows (expected %" PRId64 " each)\n",
+                   phase, trace.layers, trace.ssm_rows, trace.conv_rows, rows_per_layer * trace.layers);
+            ok &= trace.layers > 0 && trace.ssm_rows == rows_per_layer * trace.layers &&
+                                      trace.conv_rows == rows_per_layer * trace.layers;
+        }
+        if (dump_path) {
+            for (size_t i = 0; i < seqs.size() * (end - first); ++i) {
+                const float * logits = llama_get_logits_ith(ctx, i);
+                GGML_ASSERT(logits);
+                dump.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
+            }
+            for (llama_seq_id seq : seqs) {
+                dump_qwen4_rs_state(dump, ctx, seq);
+            }
+        }
+    };
+
+    {
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+        step(ctx.get(), "single prompt", { 0 }, 0, prompt, -1);
+        step(ctx.get(), "single decode", { 0 }, prompt, prompt + 1, 0);
+    }
+    cp.n_seq_max = n_seqs;
+    {
+        // without partial rollback every sequence reads its state in place; a cell swap moves only the swapped rows
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+        step(ctx.get(), "multi prompt, no rollback", { 0, 1, 2 }, 0, prompt, -1);
+        step(ctx.get(), "multi decode, no rollback", { 0, 1, 2 }, prompt, prompt + 1, 0);
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, -1, -1));
+        step(ctx.get(), "swap, no rollback", { 0, 2 }, prompt + 1, prompt + 2, 2);
+    }
+    // with partial rollback the states are gathered, so a rollback leaves the graph reusable
+    cp.n_rs_seq = draft - 1;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx && llama_n_rs_seq(ctx.get()) == cp.n_rs_seq);
+    step(ctx.get(), "multi prompt", { 0, 1, 2 }, 0, prompt, -1);
+    step(ctx.get(), "multi decode", { 0, 1, 2 }, prompt, prompt + 1, n_seqs);
+    const llama_pos verify = prompt + 1;
+    step(ctx.get(), "verify middle sequence", { 1 }, verify, verify + draft, 1);
+    // Seq 2 takes seq 1's cell: the gather reads both sequences, seq 2's moved row and seq 1's rollback snapshots.
+    step(ctx.get(), "swap", { 0, 2 }, verify, verify + 1, -1);
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, verify + 1, -1));
+    if (dump_path) {
+        dump_qwen4_rs_state(dump, ctx.get(), 1);
+    }
+    step(ctx.get(), "rollback replay", { 1 }, verify + 1, verify + 2, 1);
+    if (dump_path) {
+        dump.close();
+    }
+    return ok ? 0 : 1;
+}
+
+// Zero block weights keep the residual equal to the token embedding. The attention gate is sigmoid(0).
+
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+static gguf_context_ptr qwen4_order_metadata(uint32_t layers) {
+    auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, layers);
+    kv_writer kv(LLM_ARCH_QWEN4EXP, meta.get());
+    kv.add_kv(LLM_KV_EMBEDDING_LENGTH,             2048u);
+    kv.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,    512u); // 4 PLE heads in the fixture
+    kv.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,     256u);
+    kv.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,           16u);
+    kv.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,         2u);
+    kv.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,          256u);
+    kv.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,        256u);
+    kv.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS,      0.0f);
+    kv.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,           64u);
+    kv.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,    4u);
+    kv.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,  128u);
+    kv.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      2048u); // 512 complete pools of four
+    kv.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,         4u);
+    // A non-initial PLE makes the preceding FFN post feed PLE instead of another HC mixer.
+    // Choose the first interior recurrent layer for this boundary; its checkpoint ID is not required.
+    kv.add_kv(LLM_KV_PLE_LAYERS, std::vector<uint32_t>{1});
+    std::vector<uint32_t> ratios(layers, 0);
+    for (uint32_t il = 3; il < layers; il += 4) {
+        ratios[il] = 4;
+    }
+    kv.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, ratios);
+    kv.add_kv(LLM_KV_SSM_GROUP_COUNT,                16u);
+    kv.add_kv(LLM_KV_SSM_TIME_STEP_RANK,             32u);
+    kv.add_kv(LLM_KV_SSM_INNER_SIZE,               4096u);
+    kv.add_kv(LLM_KV_EXPERT_COUNT,                  256u);
+    kv.add_kv(LLM_KV_EXPERT_USED_COUNT,               8u);
+    kv.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,    512u);
+    kv.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, 512u);
+    return meta;
+}
+
+static llama_model_ptr qwen4_vk_model(uint32_t layers, ggml_type hc_type) {
+    auto meta = qwen4_order_metadata(layers);
+
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    auto mp = llama_model_default_params();
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    mp.no_alloc = true;
+    mp.use_extra_bufts = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
+    llama_model_ptr shapes(llama_model_init_from_user(meta.get(), nullptr, nullptr, mp));
+    GGML_ASSERT(shapes);
+
+    // The virtual loader synthesizes optional scale tensors and skips merged weights. Emit a
+    // metadata-only GGUF in the converter's layout and reload it through the normal tensor loader.
+    gguf_context_ptr file(gguf_init_empty());
+    gguf_set_kv(file.get(), meta.get());
+    ggml_context_ptr headers(ggml_init({ 6*layers*ggml_tensor_overhead(), nullptr, true }));
+    std::set<const ggml_tensor *> replaced;
+    const auto tn = LLM_TN(LLM_ARCH_QWEN4EXP);
+    for (uint32_t il = 0; il < layers; ++il) {
+        const auto & l = shapes->layers[il];
+        auto merge = [&](llm_tensor name, const ggml_tensor * a, const ggml_tensor * b, ggml_type type) {
+            GGML_ASSERT(a->ne[0] == b->ne[0]);
+            auto * t = ggml_new_tensor_2d(headers.get(), type, a->ne[0], a->ne[1] + b->ne[1]);
+            ggml_set_name(t, tn(name, "weight", il).str().c_str());
+            gguf_add_tensor(file.get(), t);
+            replaced.insert(a);
+            replaced.insert(b);
+        };
+        merge(LLM_TENSOR_HC_ATTN_DOWN_INJECT, l.hc_attn_down, l.hc_attn_inject, hc_type);
+        merge(LLM_TENSOR_HC_FFN_DOWN_INJECT,  l.hc_ffn_down,  l.hc_ffn_inject,  hc_type);
+        if (shapes->hparams.is_recr(il)) {
+            merge(LLM_TENSOR_ATTN_QKV_GATE, l.wqkv, l.wqkv_gate, GGML_TYPE_Q8_0);
+            merge(LLM_TENSOR_SSM_BETA_ALPHA_CAT, l.ssm_beta, l.ssm_alpha, GGML_TYPE_BF16);
+        }
+        // Exercise separate routed projections, the converter's default without --fuse-gate-up-exps.
+        const auto * gu = l.ffn_gate_up_exps;
+        for (llm_tensor name : {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS}) {
+            auto * t = ggml_new_tensor_3d(headers.get(), GGML_TYPE_Q4_K, gu->ne[0], gu->ne[1]/2, gu->ne[2]);
+            ggml_set_name(t, tn(name, "weight", il).str().c_str());
+            gguf_add_tensor(file.get(), t);
+        }
+        replaced.insert(gu);
+    }
+    for (const auto & entry : shapes->tensors_by_name) {
+        const auto & name = entry.first;
+        if (name.find("scale") != std::string::npos || replaced.count(entry.second)) {
+            continue;
+        }
+        gguf_add_tensor(file.get(), entry.second);
+        if (name.find(".ffn_down_exps.weight") != std::string::npos) {
+            gguf_set_tensor_type(file.get(), name.c_str(), GGML_TYPE_Q6_K);
+        } else if (name.find(".hc_attn_up.weight") != std::string::npos || name.find(".hc_ffn_up.weight") != std::string::npos) {
+            gguf_set_tensor_type(file.get(), name.c_str(), hc_type);
+        }
+    }
+    std::vector<uint8_t> metadata(gguf_get_meta_size(file.get()));
+    gguf_get_meta_data(file.get(), metadata.data());
+    return llama_model_ptr(llama_model_load_from_buffer(std::move(metadata), mp));
+}
+
+// Apply the same cache slot bookkeeping as decode without executing the graph.
+static llama_memory_context_ptr qwen4_prepare_batch(llama_context * ctx, common_batch & batch,
+        llama_batch_allocr & balloc, int & next_pos, int n) {
+    batch.clear();
+    for (int i = 0; i < n; ++i) {
+        batch.add(1, next_pos++, 0, i == n - 1);
+    }
+    GGML_ASSERT(balloc.init(*batch.get(), llama_get_model(ctx)->vocab, false));
+    auto mctx = llama_get_memory(ctx)->init_batch(balloc, n, false);
+    GGML_ASSERT(mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS && mctx->apply());
+    return mctx;
+}
+
+static int test_qwen4_vk_graphs(const char * module, bool prefill, bool check_identity = false) {
+    // Match the Vulkan probe results: flash attention with the QSA TOP_K_MASK,
+    // not TOP_K_ROWS (unsupported on Vulkan). A CPU probe alone would select the latter.
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    auto model = qwen4_vk_model(40, prefill ? GGML_TYPE_Q8_0 : GGML_TYPE_BF16);
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = prefill ? 2048 : 1024 + 8; // decode: llama-bench -p 0 -d 1024 -n 8, padded to 1280 cells
+    cp.n_batch = prefill ? 2048 : 1024;
+    cp.n_ubatch = prefill ? 2048 : 1;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    const auto & c = ctx->get_cparams();
+    GGML_ASSERT(c.flash_attn && c.fused_dsv4_hc_pre && c.fused_dsv4_hc_post &&
+                !c.fused_kv_rows && c.fused_top_k_mask);
+
+    auto * mem = llama_get_memory(ctx.get());
+    if (prefill) {
+        // One requested logit: the last FFN mixer is cropped to one token, the other 79 run full width.
+        // Split only on the CPU: the fixture orders and places the graph once using the Vulkan
+        // capability model. No model weights, cache payloads or device pipelines are allocated.
+        const auto mctx = mem->init_full();
+        int status = 0;
+        for (const int n : {1, 8, 64, 257, 1033, 2048}) {
+            if (!check_identity && n < 1033) { continue; }
+            auto * graph = ctx->graph_reserve(n, 1, 1, mctx.get(), true);
+            GGML_ASSERT(graph);
+            status |= check_identity ? test_vk_order_identity(graph, "prefill", n, true, module)
+                                     : test_vk_qwen4_hc_gemm(graph, n, module);
+        }
+        return status;
+    }
+
+    // Apply the same cache slot bookkeeping as decode, but do not execute any graph.
+    // init_full() is not equivalent: it re-pools the entire cache and reserves recurrent copies.
+    llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
+    common_batch batch(ctx.get());
+    int next_pos = 0, status = 0;
+    auto append = [&](int n, int expected_kv) {
+        auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, n);
+        if (expected_kv) {
+            const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
+            const auto kv = hyb->get_attn()->get_n_kv();
+            GGML_ASSERT(n == 1 && kv == uint32_t(expected_kv));
+            printf("decode position=%d kv=%u padded QSA pools=%u/512 pool-update width=%u recurrent zero cell=%d\n",
+                    next_pos - 1, kv, hyb->get_n_kpool(), hyb->get_n_kpool_new(), hyb->get_recr()->get_rs_z());
+            // CPU graph_optimize is null. Split-only preserves the builder's order and use counts.
+            ggml_cgraph * graph = ctx->graph_reserve(1, 1, 1, mctx.get(), true);
+            GGML_ASSERT(graph);
+            status |= check_identity ? test_vk_order_identity(graph, "decode_kv", kv, true, module)
+                                     : test_vk_qwen4_order(graph, kv, module);
+        }
+        GGML_ASSERT(!mctx->next());
+    };
+    append(1, 256);   // warmup on an empty sequence
+    append(1022, 0);
+    append(1, 1024);  // requested exact KV width
+    append(1, 1280);  // first generated token after the benchmark's 1024-token prompt
+    return status;
+}
+
+static constexpr uint32_t OUTPUT_DEPS_N_TOKENS = 2048;
+
+static int count_prompt_dep_nodes(llama_context * ctx, const llama_memory_context_i * mctx, uint32_t n_outputs,
+                                  const char * module, std::vector<ggml_op> & order) {
+    ggml_cgraph * graph = ctx->graph_reserve(OUTPUT_DEPS_N_TOKENS, 1, n_outputs, mctx, true);
+    GGML_ASSERT(graph);
+    return test_vk_alloc_dep_nodes(graph, n_outputs == 0 ? "no output" : "one output", module, order);
+}
+
+// A prompt ubatch without outputs runs the cropped last layer on zero rows. Vulkan must add the same allocation
+// dependencies as for a ubatch with an output: otherwise the scheduler graph changes size at the first and the last
+// ubatch of every prompt, and the re-plan at the current cache size makes every later ubatch re-plan again.
+static int test_qwen4_vk_output_deps(const char * module) {
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    auto model = qwen4_vk_model(40, GGML_TYPE_Q8_0);
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = OUTPUT_DEPS_N_TOKENS;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    const auto mctx = llama_get_memory(ctx.get())->init_full();
+    std::vector<ggml_op> order_none, order_one;
+    const int none = count_prompt_dep_nodes(ctx.get(), mctx.get(), 0, module, order_none);
+    const int one  = count_prompt_dep_nodes(ctx.get(), mctx.get(), 1, module, order_one);
+    // the allocator plans by node index, so the ordered ops must match too
+    const bool same_order = order_none == order_one;
+    const bool ok = none >= 0 && none == one && same_order;
+    printf("prompt dependency nodes without / with an output: %d / %d, same op order %d: %s\n", none, one, int(same_order),
+            ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static constexpr uint32_t WIDTH_ORDER_N_TOKENS = 2048;
+// the largest query count for which the indexer reads its pooled keys through the row list, see build_qsa_sel
+static constexpr uint32_t INDEXER_ROWS_MAX_QUERIES = 63;
+static constexpr uint32_t WIDTH_ORDER_ROWS[]   = { 1, 8, INDEXER_ROWS_MAX_QUERIES };
+static constexpr uint32_t WIDTH_ORDER_GATHER[] = { INDEXER_ROWS_MAX_QUERIES + 1, 255 };
+
+static int prompt_order(llama_context * ctx, const llama_memory_context_i * mctx, uint32_t n_tokens, const char * module,
+                        std::vector<ggml_op> & ops) {
+    ggml_cgraph * graph = ctx->graph_reserve(n_tokens, 1, 1, mctx, true);
+    GGML_ASSERT(graph);
+    const int status = test_vk_alloc_dep_nodes(graph, "width order", module, ops) < 0 ? 1 : 0;
+    // a one-token graph reuses the shared indexer weights FILL in its output-row layer: one node fewer than a wider prompt
+    ops.erase(std::remove(ops.begin(), ops.end(), GGML_OP_FILL), ops.end());
+    return status;
+}
+
+// the graph whose output-row layer is as wide as the prompt (one output row) may order a few of that layer's nodes differently
+static constexpr uint32_t WIDTH_ORDER_OUTPUT_ROWS = 1;
+static constexpr size_t WIDTH_ORDER_SWAP_SPAN = 8;
+
+static bool orders_match_up_to_a_local_swap(const std::vector<ggml_op> & part, const std::vector<ggml_op> & base) {
+    if (part.size() != base.size()) {
+        return false;
+    }
+    const auto head = std::mismatch(part.begin(), part.end(), base.begin());
+    if (head.first == part.end()) {
+        return true;
+    }
+    const auto tail = std::mismatch(part.rbegin(), part.rend(), base.rbegin());
+    const size_t first = head.first - part.begin();
+    const size_t last  = part.size() - (tail.first - part.rbegin());
+    return last - first <= WIDTH_ORDER_SWAP_SPAN && std::is_permutation(part.begin() + first, part.begin() + last, base.begin() + first);
+}
+
+static int compare_orders_against(llama_context * ctx, const llama_memory_context_i * mctx, const char * kind, const char * module,
+                                  uint32_t base_tokens, const uint32_t * widths, size_t n_widths) {
+    std::vector<ggml_op> base, part;
+    int status = prompt_order(ctx, mctx, base_tokens, module, base);
+    for (size_t i = 0; i < n_widths; ++i) {
+        status |= prompt_order(ctx, mctx, widths[i], module, part);
+        const bool same = widths[i] == WIDTH_ORDER_OUTPUT_ROWS ? orders_match_up_to_a_local_swap(part, base) : part == base;
+        printf("%s prompt graph of %u tokens: same op order as %u tokens: %s\n", kind, widths[i], base_tokens, same ? "PASS" : "FAIL");
+        status |= same ? 0 : 1;
+    }
+    return status;
+}
+
+// Up to INDEXER_ROWS_MAX_QUERIES tokens the indexer reads its keys through the row list: one GET_ROWS fewer per indexer layer
+static int compare_scoring_orders(llama_context * ctx, const llama_memory_context_i * mctx, const char * module, uint32_t n_token_wide_layers) {
+    std::vector<ggml_op> rows, gather;
+    int status = prompt_order(ctx, mctx, INDEXER_ROWS_MAX_QUERIES, module, rows);
+    status |= prompt_order(ctx, mctx, WIDTH_ORDER_N_TOKENS, module, gather);
+    const auto delta = std::count(gather.begin(), gather.end(), GGML_OP_GET_ROWS) - std::count(rows.begin(), rows.end(), GGML_OP_GET_ROWS);
+    const bool exact = delta == (std::ptrdiff_t) n_token_wide_layers;
+    printf("scoring GET_ROWS of %u minus %u tokens: %td, token-wide indexer layers %u: %s\n", WIDTH_ORDER_N_TOKENS, INDEXER_ROWS_MAX_QUERIES, (ptrdiff_t) delta,
+            n_token_wide_layers, exact ? "PASS" : "FAIL");
+    status |= exact ? 0 : 1;
+    status |= compare_orders_against(ctx, mctx, "scoring", module, INDEXER_ROWS_MAX_QUERIES, WIDTH_ORDER_ROWS, std::size(WIDTH_ORDER_ROWS));
+    return status | compare_orders_against(ctx, mctx, "scoring", module, WIDTH_ORDER_N_TOKENS, WIDTH_ORDER_GATHER, std::size(WIDTH_ORDER_GATHER));
+}
+
+static uint32_t count_indexer_layers(const llama_model & model, uint32_t n_scanned) {
+    const auto & hp = model.hparams;
+    uint32_t n = 0;
+    for (uint32_t il = 0; il < n_scanned; ++il) {
+        n += !hp.is_recr(il) && hp.dsv4_compress_ratios[il] > 0 ? 1 : 0;
+    }
+    printf("test model: n_layer %u, n_layer_all %u, indexer layers among the first %u: %u\n", hp.n_layer(), hp.n_layer_all, n_scanned, n);
+    return n;
+}
+
+// The last layer attends for the output rows alone, so its query width does not follow the token count
+static uint32_t count_token_wide_indexer_layers(const llama_model & model) {
+    return count_indexer_layers(model, model.hparams.n_layer() - 1);
+}
+
+// Order classes: scoring graphs of up to 63 tokens form their own class, all others match the 2048-token order
+static int test_qwen4_vk_width_order(const char * module) {
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    auto model = qwen4_vk_model(40, GGML_TYPE_Q8_0);
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = WIDTH_ORDER_N_TOKENS;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    auto * mem = static_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
+    const auto scoring = mem->init_full();
+    return compare_scoring_orders(ctx.get(), scoring.get(), module, count_token_wide_indexer_layers(*model));
+}
+
+static int test_qwen4_indexer_graphs(const char * module) {
+    // Match Vulkan's mask route.
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    set_env_var("GGML_VK_FUSE_SELECT_MASK", "1");
+    auto model = qwen4_vk_model(40, GGML_TYPE_BF16); // ten QSA layers, H=4 D=128
+    GGML_ASSERT(model && model->no_alloc());
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 36864; // the cases below end at 36050 live cells
+    cp.n_batch = cp.n_ubatch = 2048;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    const auto & c = ctx->get_cparams();
+    GGML_ASSERT(c.flash_attn && !c.fused_kv_rows && c.fused_top_k_mask);
+
+    common_batch batch(ctx.get());
+    llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
+    int next_pos = 0, status = 0;
+    // Advance a single sequence without computing its activations. The measured-width
+    // prompt cases then end at 32768 and 34816 live cells, past the 2048-token budget.
+    constexpr int prefix = 32768 - 512;
+    while (next_pos < prefix) {
+        auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, std::min(2048, prefix - next_pos));
+        GGML_ASSERT(!mctx->next());
+    }
+    constexpr std::pair<int, bool> cases[] = {{512, true}, {2048, true}, {1033, true}, {65, true}, {64, true}, {1, false}, {8, false}, {63, false}};
+    constexpr int n_out = 1; // one requested logit
+    const int n_indexer_layers = count_indexer_layers(*model, model->hparams.n_layer());
+    for (auto [n, expect_fast] : cases) {
+        auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, n);
+        const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
+        printf("QSA live cells=%d padded KV=%u padded pools=%u N=%d\n", next_pos,
+                hyb->get_attn()->get_n_kv(), hyb->get_n_kpool(), n);
+        // Split only: the optimizer and both shape predicates need tensor headers, not activations.
+        auto * graph = ctx->graph_reserve(n, 1, n_out, mctx.get(), true);
+        GGML_ASSERT(graph);
+        status |= test_vk_qwen4_indexer_shape(graph, n, expect_fast, n_out, n_indexer_layers, INDEXER_ROWS_MAX_QUERIES, module);
+        GGML_ASSERT(!mctx->next());
+    }
+    return status;
+}
+#endif
+
+static constexpr int32_t every_layer = -1; // n_gpu_layers that offloads every layer, the output included
+
+// a dummy LLAMA model on devs with n_gpu_layers layers offloaded
+static llama_model_ptr load_offload_model(std::vector<ggml_backend_dev_t> devs, int32_t n_gpu_layers) {
+    auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    devs.push_back(nullptr);
+    mp.devices = devs.data();
+    mp.n_gpu_layers = n_gpu_layers;
+    tensor_data_params tensor_params = { 1234, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+    return model;
+}
+
+struct offload_case {
+    std::string what;
+    std::vector<ggml_backend_dev_t> devs;
+    int32_t n_gpu_layers;
+    bool all_layers;
+    bool radv_gfx1151;
+};
+
+static int check_offload_case(const offload_case & c) {
+    const auto model = load_offload_model(c.devs, c.n_gpu_layers);
+    const bool all_layers = llama_model_all_layers_on_devices(model.get());
+    const bool radv_gfx1151 = common_model_is_radv_gfx1151(model.get());
+    printf("%s: all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), all_layers, radv_gfx1151);
+    if (all_layers != c.all_layers || radv_gfx1151 != c.radv_gfx1151) {
+        fprintf(stderr, "FAIL: %s: expected all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), c.all_layers,
+                c.radv_gfx1151);
+        return 1;
+    }
+    return 0;
+}
+
+static int check_offload_cases(const std::vector<offload_case> & cases) {
+    int failures = 0;
+    for (const auto & c : cases) {
+        failures += check_offload_case(c);
+    }
+    return failures;
+}
+
+// two cases on each RADV gfx1151 device: -ngl 0 runs the target on the CPU, every layer offloaded runs it on the device
+static void add_radv_gfx1151_offload_cases(std::vector<offload_case> & cases) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (common_device_is_radv_gfx1151(dev)) {
+            cases.push_back({std::string(ggml_backend_dev_name(dev)) + ", ngl 0", {dev}, 0, false, false});
+            cases.push_back({std::string(ggml_backend_dev_name(dev)) + ", every layer", {dev}, every_layer, true, true});
+        }
+    }
+}
+
+// common_model_is_radv_gfx1151 needs every layer on the devices: the device list alone ignores -ngl
+static int test_radv_gfx1151_offload() {
+    ggml_backend_load_all();
+    init_normal_pool(1234, 0.1f);
+    // a CPU device that reports itself as a GPU, so that the model offloads layers to it
+    static ggml_backend_device gpu = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    gpu.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    const int32_t n_layer = llama_model_n_layer(load_offload_model({&gpu}, every_layer).get());
+    std::vector<offload_case> cases = {
+        {"no devices",                   {},     every_layer, false, false},
+        {"GPU, ngl 0",                   {&gpu}, 0,           false, false},
+        {"GPU, output layer on the CPU", {&gpu}, n_layer,     false, false},
+        {"GPU, every layer",             {&gpu}, every_layer, true,  false},
+    };
+    const size_t n_cpu_cases = cases.size();
+    add_radv_gfx1151_offload_cases(cases);
+    if (cases.size() == n_cpu_cases) {
+        printf("no RADV gfx1151 device: only the GPU-less and fake GPU cases ran\n");
+    }
+    return check_offload_cases(cases) == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
     common_init();
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+    const bool hc_gemm = argc == 3 && strcmp(argv[1], "--vk-qwen4-hc-gemm") == 0;
+    const bool indexer = argc == 3 && strcmp(argv[1], "--vk-qwen4-indexer") == 0;
+    const bool identity = argc == 3 && strcmp(argv[1], "--vk-qwen4-order-identity") == 0;
+    const bool output_deps = argc == 3 && strcmp(argv[1], "--vk-qwen4-output-deps") == 0;
+    const bool width_order = argc == 3 && strcmp(argv[1], "--vk-qwen4-width-order") == 0;
+    if (identity || hc_gemm || indexer || output_deps || width_order || (argc == 3 && strcmp(argv[1], "--vk-qwen4-order") == 0)) {
+        common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+        set_env_var("GGML_DISABLE_VULKAN", "1");
+        set_env_var("GGML_DISABLE_CUDA", "1");
+#ifdef LLAMA_TEST_CPU_MODULE
+        GGML_ASSERT(ggml_backend_load(LLAMA_TEST_CPU_MODULE));
+#endif
+        llama_backend_init();
+        if (output_deps) {
+            return test_qwen4_vk_output_deps(argv[2]);
+        }
+        if (width_order) {
+            return test_qwen4_vk_width_order(argv[2]);
+        }
+        if (identity) {
+            int status = test_qwen4_vk_graphs(argv[2], false, true);
+            return status | test_qwen4_vk_graphs(argv[2], true, true);
+        }
+        return indexer ? test_qwen4_indexer_graphs(argv[2]) : test_qwen4_vk_graphs(argv[2], hc_gemm);
+    }
+#endif
     llama_backend_init();
+
+#ifdef LLAMA_TEST_INTERNALS
+    if (argc == 2 && strcmp(argv[1], "--idx-row-pad") == 0) {
+        common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+        return test_idx_row_pad();
+    }
+#endif
 
     if (argc == 2 && (strcmp(argv[1], "--mtp-shared") == 0 || strcmp(argv[1], "--mtp-shared-cpu") == 0)) {
 #ifdef LLAMA_TEST_INTERNALS
@@ -3728,6 +5944,20 @@ int main(int argc, char ** argv) {
         printf("MTP shared compute: skipped, it needs llama internals this build does not export\n");
         return 0;
 #endif
+    }
+    if (argc == 2 && strcmp(argv[1], "--radv-gfx1151-offload") == 0) {
+        return test_radv_gfx1151_offload();
+    }
+    if (argc == 2 && strcmp(argv[1], "--cohere-cross-attention-reuse") == 0) {
+        check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2);
+        check_cross_attention_reuse(LLM_ARCH_T5);
+        ggml_backend_load_all();
+        for (const char * name : {"CUDA0", "Vulkan0"}) {
+            if (auto device = ggml_backend_dev_by_name(name)) {
+                check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2, device);
+            }
+        }
+        return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--hadamard-contracts") == 0) {
         return test_hadamard_contracts();
@@ -3740,6 +5970,23 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--layer-inp-pos-min") == 0) {
         return test_layer_inp_pos_min();
+    }
+    if (argc == 2 && strcmp(argv[1], "--layer-inp-mix") == 0) {
+        return test_layer_inp_mix();
+    }
+    if (argc == 2 && strcmp(argv[1], "--tree-verify-support") == 0) {
+        return test_tree_verify_support();
+    }
+    if (argc == 2 && strcmp(argv[1], "--shexp-gate-up-repack") == 0) {
+#ifdef LLAMA_TEST_INTERNALS
+        return test_shexp_gate_up_repack();
+#else
+        printf("shared expert gate/up repack test: skipped, it needs llama internals this build does not export\n");
+        return 0;
+#endif
+    }
+    if (argc == 2 && strcmp(argv[1], "--layer-inp-read-event") == 0) {
+        return test_layer_inp_read_event();
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();
@@ -3756,6 +6003,16 @@ int main(int argc, char ** argv) {
     if (argc == 4 && strcmp(argv[1], "--hexagon-moe-overlap") == 0) {
         return test_hexagon_moe_overlap(argv[2], argv[3]);
     }
+    if (argc == 2 && strcmp(argv[1], "--qsa-lists-plan") == 0) {
+        return test_qsa_lists_plan();
+    }
+    if (argc == 2 && strcmp(argv[1], "--conv-slot-order") == 0) {
+        return test_conv_slot_order();
+    }
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--qwen4-rs-inplace") == 0) {
+        common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+        return test_qwen4_rs_inplace(argc == 3 ? argv[2] : nullptr);
+    }
     std::random_device rd;
 
     std::string arch_filter;
@@ -3766,6 +6023,10 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
     bool qsa_unified_multiseq = false;
     bool qsa_one_seq_rows     = false;
+    bool qsa_dense_eval_cb    = false;
+    bool rs_seq_cap           = false;
+    bool qwen4_packed         = false;
+    bool qsa_output_rows      = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3777,6 +6038,14 @@ int main(int argc, char ** argv) {
             qsa_unified_multiseq = true;
         } else if (strcmp(argv[i], "--qsa-one-seq-rows") == 0) {
             qsa_one_seq_rows = true;
+        } else if (strcmp(argv[i], "--qsa-dense-eval-cb") == 0) {
+            qsa_dense_eval_cb = true;
+        } else if (strcmp(argv[i], "--rs-seq-cap") == 0) {
+            rs_seq_cap = true;
+        } else if (strcmp(argv[i], "--qwen4-packed") == 0) {
+            qwen4_packed = true;
+        } else if (strcmp(argv[i], "--qsa-output-rows") == 0) {
+            qsa_output_rows = true;
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];
@@ -3859,6 +6128,18 @@ int main(int argc, char ** argv) {
         }
         if (qsa_one_seq_rows) {
             return test_qsa_one_seq_rows(seed, stdev);
+        }
+        if (qsa_dense_eval_cb) {
+            return test_qsa_dense_eval_cb(seed, stdev);
+        }
+        if (qsa_output_rows) {
+            return test_qsa_output_rows(seed, stdev);
+        }
+        if (qwen4_packed) {
+            return test_qwen4_packed(seed, stdev);
+        }
+        if (rs_seq_cap) {
+            return test_rs_seq_cap(seed, stdev);
         }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);

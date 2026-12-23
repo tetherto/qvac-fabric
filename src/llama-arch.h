@@ -103,6 +103,7 @@ enum llm_arch {
     LLM_ARCH_BITNET,
     LLM_ARCH_T5,
     LLM_ARCH_T5ENCODER,
+    LLM_ARCH_COHERE_ASR_V2,
     LLM_ARCH_JAIS,
     LLM_ARCH_JAIS2,
     LLM_ARCH_NEMOTRON,
@@ -501,6 +502,7 @@ enum llm_kv {
     LLM_KV_DFLASH_SELECTOR_TOP_K,
     LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,
     LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION,
+    LLM_KV_DFLASH_TARGET_HIDDEN_REDUCTION,
     LLM_KV_DSPINE_HEAD_TOPK,
     LLM_KV_DSPINE_EPS,
     LLM_KV_LILICORR_HIDDEN_SIZE,
@@ -825,6 +827,8 @@ enum llm_tensor {
     LLM_TENSOR_DEC_CROSS_ATTN_V,
     LLM_TENSOR_DEC_CROSS_ATTN_OUT,
     LLM_TENSOR_DEC_CROSS_ATTN_REL_B,
+    LLM_TENSOR_DEC_CROSS_ATTN_Q_NORM,
+    LLM_TENSOR_DEC_CROSS_ATTN_K_NORM,
     LLM_TENSOR_DEC_FFN_NORM,
     LLM_TENSOR_DEC_FFN_GATE,
     LLM_TENSOR_DEC_FFN_DOWN,
@@ -1054,3 +1058,4 @@ bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
+bool llm_arch_supports_tree(const llm_arch & arch);

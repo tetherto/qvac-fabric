@@ -1,10 +1,14 @@
 #include "ggml-metal-common.h"
+#include "ggml-metal-impl.h"
 #include "ggml-metal-fusion.h"
+#include "ggml-metal-ops.h"
 
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <atomic>
+#include <cstdlib>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -50,17 +54,139 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+// -1 until a device sets it, then 1 while every Metal device has has_tensor_mmid
+static std::atomic<int> g_ggml_metal_tensor_mmid{-1};
+
+void ggml_metal_set_tensor_mmid(bool ok) {
+    if (!ok) {
+        g_ggml_metal_tensor_mmid = 0;
+        return;
+    }
+    int expected = -1;
+    g_ggml_metal_tensor_mmid.compare_exchange_strong(expected, 1);
+}
+
+bool ggml_metal_has_tensor_mmid(void) {
+    return g_ggml_metal_tensor_mmid.load() == 1;
+}
+
+bool ggml_metal_mmid_map0_ok(int64_t ne20) {
+    // the instantiations of kernel_mul_mm_id_map0 in kernels/mul_mm.metal
+    switch (ne20) {
+        case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
+        case 14: case 16: case 17: case 22: case 23:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool ggml_metal_gdn_c8_ok(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_GATED_DELTA_NET &&
+        op->src[0]->type == GGML_TYPE_F32 &&
+        op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[2]->type == GGML_TYPE_F32 &&
+        op->src[3]->type == GGML_TYPE_F32 &&
+        op->src[4]->type == GGML_TYPE_F32 &&
+        op->src[5]->type == GGML_TYPE_F32 &&
+        op->src[0]->ne[0] == 128 &&
+        op->src[1]->ne[0] == 128 &&
+        op->src[2]->ne[0] == 128 &&
+        op->src[3]->ne[0] == 1 &&
+        op->src[0]->ne[1] == op->src[1]->ne[1] &&
+        op->src[0]->ne[2] == op->src[2]->ne[2] &&
+        op->src[1]->ne[2] == op->src[2]->ne[2] &&
+        op->src[0]->ne[3] == op->src[2]->ne[3] &&
+        op->src[1]->ne[3] == op->src[2]->ne[3] &&
+        op->src[3]->ne[1] == op->src[2]->ne[1] &&
+        op->src[4]->ne[1] == op->src[2]->ne[1] &&
+        op->src[3]->ne[2] == op->src[2]->ne[2] &&
+        op->src[4]->ne[2] == op->src[2]->ne[2] &&
+        op->src[3]->ne[3] == op->src[2]->ne[3] &&
+        op->src[4]->ne[3] == op->src[2]->ne[3] &&
+        op->src[2]->ne[1] * op->src[2]->ne[3] >= 8 &&
+        op->src[2]->ne[2] >= GGML_METAL_GDN_C8_MIN_TOKENS &&
+        ggml_get_op_params_i32(op, 0) == 1 &&
+        ggml_is_contiguous(op->src[0]) &&
+        ggml_is_contiguous(op->src[1]) &&
+        op->src[2]->nb[0] == sizeof(float) &&
+        op->src[2]->nb[1] == 128*sizeof(float) &&
+        op->src[2]->nb[2] >= op->src[2]->ne[1]*op->src[2]->nb[1] &&
+        op->src[2]->nb[3] >= op->src[2]->ne[2]*op->src[2]->nb[2] &&
+        op->src[2]->nb[2] % sizeof(float) == 0 &&
+        op->src[2]->nb[3] % sizeof(float) == 0 &&
+        ggml_is_contiguous(op->src[3]) &&
+        ggml_is_contiguous(op->src[4]) &&
+        ggml_is_contiguous(op->src[5]);
+}
+
+int ggml_metal_gdn_scan_nt(void) {
+    // GGML_METAL_GDN_SCAN=0 keeps the chunked kernel; GGML_METAL_GDN_SCAN_NT: threads of a threadgroup (128, 256, 512),
+    // NT/8 state rows that share its staged keys
+    static const bool use_scan = getenv("GGML_METAL_GDN_SCAN") == nullptr || atoi(getenv("GGML_METAL_GDN_SCAN")) != 0;
+    static const int  scan_nt  = getenv("GGML_METAL_GDN_SCAN_NT") ? atoi(getenv("GGML_METAL_GDN_SCAN_NT")) : 128;
+
+    return use_scan && (scan_nt == 128 || scan_nt == 256 || scan_nt == 512) ? scan_nt : 0;
+}
+
+// the base of a tensor's buffer is aligned to 32 bytes (the Metal buffer types' alignment), so a view's offset decides
+// whether its first element is 16-byte aligned. unlike the data pointer, view_offs is set when the buffer sizes are
+// planned, so get_alloc_size and the encoder take the same decision
+static bool ggml_metal_view_offs_aligned16(const struct ggml_tensor * t) {
+    return t->view_offs % 16 == 0;
+}
+
+bool ggml_metal_gdn_scan_ok(const struct ggml_tensor * op, bool has_tensor) {
+    // devices with the tensor API (M5): on an M3 Ultra the chunked kernel is faster (Qwen4-35B-A3B Q8_0, llama-bench
+    // pp2048: 2240 with the scan, 2285 without at ub 2048; 1835 and 1868 at ub 512); the M5 numbers are in
+    // kernel_gated_delta_net_scan_impl's commit. The scan reads q, k and v as float4: the c8 conditions plus 16-byte
+    // aligned starts and token/seq strides
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+
+    return has_tensor && ggml_metal_gdn_scan_nt() > 0 && op->src[6] == nullptr && ggml_metal_gdn_c8_ok(op) &&
+        ggml_metal_view_offs_aligned16(q) && ggml_metal_view_offs_aligned16(k) && ggml_metal_view_offs_aligned16(v) &&
+        v->nb[2] % 16 == 0 && v->nb[3] % 16 == 0;
+}
+
+size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tensor) {
+    // only the chunked kernel reads the prepass scratch: none when the scan takes the op
+    if (op->src[6] != nullptr || !ggml_metal_gdn_c8_ok(op) || ggml_metal_gdn_scan_ok(op, has_tensor)) {
+        return 0;
+    }
+
+    const int64_t Hv = op->src[2]->ne[1];
+    const int64_t T  = op->src[2]->ne[2];
+    const int64_t B  = op->src[2]->ne[3];
+
+    // per chunk: W (8 x 128), T (8 x 8), masked Q K^T (8 x 8)
+    return (size_t) B*Hv*((T + 7)/8)*(128*8 + 8*8 + 8*8)*sizeof(float);
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 &&
+    // repacked weights: kernel_mul_mm_id decodes Q8_0 tiles only (the k-quant tiles run on the sorted kernel at any token
+    // count, see ggml_metal_op_mul_mat_id_use_srt, else on the tile mat-vec)
+    const bool r32_ok = !ggml_metal_tensor_is_r32(op->src[0]) || op->src[0]->type == GGML_TYPE_Q8_0;
+
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20) && r32_ok &&
            !(ne21 == 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32"));
 }
 
+// fewest tokens of q8_0 experts on the few-row MMA kernels
+static constexpr int64_t GGML_METAL_MMA_ID_Q8_0_MIN = 16;
+
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
+
+// MUL_MAT_ID on the few-row MMA kernels: the most (token, slot) pairs the kernels group by expert (32*MMID_GRP_H in
+// kernels/common.h)
+static constexpr int64_t GGML_METAL_MMA_ID_PAIRS_MAX = 256;
 
 // weights per K step of the q5_K, q6_K, pq2_0 and generic few-row MMA kernels, and of the iq4 kernel
 static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
@@ -170,6 +296,9 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
 // the most src1 rows of the few-row MMA kernels; rows past the 16 of one threadgroup run as more threadgroups. Measured on
 // an M3 Ultra over the FFN mat-muls of Qwen3.8-27B (gate/up 17408x5120, down 5120x17408), where they beat mul_mm; Q6_K and
 // the types not measured keep 16
+// bf16: the narrow mat-muls of Qwen4-35B-A3B (hyper-connection mixers, GDN beta/alpha, attention gates) on an M5 Ultra at
+// 24..48 rows, where mul_mm runs one or two threadgroups: [2048 x 64] 16.1 -> 5.6 us at 32 rows, [8192 x 260] 28.0 -> 23.2,
+// [256 x 8192] 15.1 -> 10.7, [2048 x 512] 17.0 -> 8.0; at 64 rows the mixer shapes lose (29.8 -> 34.9, 17.0 -> 18.2)
 static int64_t ggml_metal_mul_mv_mma_rows_max(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
@@ -178,6 +307,7 @@ static int64_t ggml_metal_mul_mv_mma_rows_max(enum ggml_type type) {
         case GGML_TYPE_Q4_K:
             return 64;
         case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
         case GGML_TYPE_Q5_K:
             return 48;
         default:
@@ -197,6 +327,247 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
          (src1->ne[1] <= 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32"))) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+}
+
+// groups of 8 pairs (one 8-column tile) at every batch size: the tokens of a batch rarely share an expert more than a few
+// times (Inkling 2 Mini, 128 experts, 8 used: ~2 pairs an expert at 8 to 24 tokens), so 16-column groups were mostly
+// padding. on an M5 Ultra 16-column groups ran a 12-token Inkling 2 Mini step in 43.3 ms against 34.1, a 24-token one in
+// 55.5 against 45.4; an expert that more pairs selected runs as several groups
+int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
+    GGML_UNUSED(op);
+    return 1;
+}
+
+// MUL_MAT_ID on the matrix units over the expert-sorted list of kernel_mul_mm_id_map0 (kernel_mul_mm_id_srt), on devices
+// with has_tensor_mmid: only the active (expert, 16-pair)
+// tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
+// expert to 32 tokens
+// kernel_moe_sp (Splash's few-row expert tiles on the r32 k-quant tiles), on devices with the tensor MUL_MAT_ID
+// kernels unless GGML_METAL_MOE_SP=0, from GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to
+// GGML_METAL_MOE_SP_MAX (256; the int8 tiles win from 384).
+// ggml_metal_has_tensor_mmid: devices with the tensor API (on by default on M5/M6 and A19/A20, GGML_METAL_TENSOR_ENABLE
+// elsewhere) whose tensor MUL_MAT_ID kernels compile
+
+static bool ggml_metal_moe_sp_type(enum ggml_type t) {
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
+}
+
+bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
+    static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
+    static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
+
+    if (!on || !ggml_metal_has_tensor_mmid() || gate->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    const ggml_tensor * w    = gate->src[0];
+    const ggml_tensor * src1 = gate->src[1];
+    const ggml_tensor * ids  = gate->src[2];
+
+    const int64_t ne21 = ids->ne[1];
+
+    // the sort into tiles needs a kernel_mul_mm_id_map0 instance for ne20; kernel_mul_mm_id_in_half reads src1 in float4
+    // loads (16-byte aligned rows, also for a view at an offset) into the GLU buffer's half copy, as for kernel_moe_i8
+    return ne21 >= mn && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
+        w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] <= 1024 && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
+        src1->type == GGML_TYPE_F32 && src1->ne[0] == w->ne[0] && src1->ne[1] == 1 && src1->ne[2] == ne21 &&
+        src1->nb[0] == sizeof(float) && src1->nb[2] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
+        ggml_metal_op_mul_mat_id_extra_in_half(gate) > 0 && ids->nb[0] == sizeof(int32_t);
+}
+
+bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_tensor * down) {
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+
+    if (!gate || !up || !ggml_metal_op_moe_sp_gate_ok(gate) || up->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    const ggml_tensor * wg = gate->src[0];
+    const ggml_tensor * wu = up->src[0];
+    const ggml_tensor * wd = down->src[0];
+
+    const int64_t nf = wg->ne[1];
+
+    // past GGML_METAL_MOE_SP_MAX tokens only for a q6_K down projection, which has no int8 tiles: its half kernels
+    // are slower (M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M q5_K/q6_K layers at 2048 tokens 3.64 -> 2.78 ms)
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
+    if (gate->src[2]->ne[1] > mx && wd->type != GGML_TYPE_Q6_K) {
+        return false;
+    }
+
+    // the sorted GLU rows may go in the GLU node's own output (ggml_metal_op_moe_sp_rows_in_glu): f32, gate's shape
+    if (glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || !ggml_are_same_shape(glu, gate)) {
+        return false;
+    }
+
+    return wu->type == wg->type && ggml_metal_tensor_is_r32(wu) && ggml_are_same_shape(wg, wu) && wg->nb[1] == wu->nb[1] &&
+        wg->nb[2] == wu->nb[2] && up->src[1] == gate->src[1] && up->src[2] == gate->src[2] &&
+        ggml_metal_moe_sp_type(wd->type) && ggml_metal_tensor_is_r32(wd) && wd->ne[0] == nf && nf % 256 == 0 &&
+        wd->ne[1] % 64 == 0 && wd->ne[2] == wg->ne[2] &&
+        down->type == GGML_TYPE_F32 && down->ne[0] == wd->ne[1] && down->ne[1] == gate->src[2]->ne[0] && ggml_is_contiguous(down);
+}
+
+// the half GLU rows by sorted entry (one padding entry an expert, 16 rows of slack): nf*(ne20*ne21 + ne02 + 16) halves
+static size_t ggml_metal_op_moe_sp_rows_size_n(const struct ggml_tensor * gate, int64_t ne21) {
+    const int64_t nf   = gate->src[0]->ne[1];
+    const int64_t ne02 = gate->src[0]->ne[2];
+    const int64_t ne20 = gate->src[2]->ne[0];
+
+    return sizeof(uint16_t)*nf*(ne20*ne21 + ne02 + 16);
+}
+
+// the half rows of ne21 tokens fit in the GLU node's f32 output
+static bool ggml_metal_op_moe_sp_rows_fit_n(const struct ggml_tensor * gate, int64_t ne21) {
+    return ggml_metal_op_moe_sp_rows_size_n(gate, ne21) <= sizeof(float)*gate->src[0]->ne[1]*gate->src[2]->ne[0]*ne21;
+}
+
+bool ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate) {
+    // kernel_moe_sp never writes the GLU node's f32 output (nf x ne20 x ne21): the half rows go there when they fit, that
+    // is from ne20*ne21 >= ne02 + 16 pairs (Qwen4-35B-A3B, 9 of 257 experts: from 31 tokens)
+    return ggml_metal_op_moe_sp_rows_fit_n(gate, gate->src[2]->ne[1]);
+}
+
+size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
+    if (!ggml_metal_op_moe_sp_gate_ok(gate)) {
+        return 0;
+    }
+
+    // the extra must not shrink as the token count grows: the scheduler reserves the compute buffers with the largest
+    // ubatch, and a smaller one must fit in that plan (GGML_SCHED_NO_REALLOC aborts otherwise). where the rows fit in the
+    // GLU output, keep the extra of the largest token count whose rows did not (Qwen4-35B-A3B UD-Q4_K_M, 8 of 257
+    // experts: 34 tokens, 0.53 MiB; without it a 26-token ubatch outgrew a 48-token reserve)
+    int64_t ne21 = gate->src[2]->ne[1];
+    if (ggml_metal_op_moe_sp_rows_fit_n(gate, ne21)) {
+        const int64_t ne20 = gate->src[2]->ne[0];
+        const int64_t ne02 = gate->src[0]->ne[2];
+        ne21 = (ne02 + 16 + ne20 - 1)/ne20 - 1; // the first count that fits, less one
+        if (ne21 < 1) {
+            return 0;
+        }
+    }
+
+    // after the half input rows, 16-byte aligned
+    return 32 + ggml_metal_op_moe_sp_rows_size_n(gate, ne21);
+}
+
+bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q8_0 ||
+        ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+          src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
+
+    // M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M (down: 512 inputs, q5_K/q6_K): an 8-token step 17.87 -> 16.95 ms, 6 tokens
+    // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0) with 8 simdgroups for its 2048-input
+    // experts (see GGML_METAL_MM_ID_GRP_NSG_LONG_K): 14 tokens 22.3 -> 21.7 ms, 16 tokens 24.2 -> 23.5, ties at 12; from
+    // 8 tokens it loses 4.6% at 8 and 1.5% at 10
+    // GGML_METAL_MMID_SRT_MAX: the most tokens of the sorted path (8192; with 1024, an M3 Ultra's llama-bench pp2048 at ub 2048
+    // drops from 2240 to 2217 t/s on Qwen4-35B-A3B Q8_0)
+    static const int64_t srt_max = getenv("GGML_METAL_MMID_SRT_MAX") ? atoi(getenv("GGML_METAL_MMID_SRT_MAX")) : GGML_METAL_MMID_SRT_MAX;
+
+    // GGML_METAL_MMID_SRT_MIN_KQ / _KQ_SHORT: the k-quant minimums (long and short rows)
+    static const int64_t min_kq  = getenv("GGML_METAL_MMID_SRT_MIN_KQ")       ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ"))       : GGML_METAL_MMID_SRT_MIN;
+    static const int64_t min_kqs = getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT") ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT")) : GGML_METAL_MMID_SRT_MIN_SHORT;
+
+    const int64_t min_tokens =
+        src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
+        src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? min_kqs : min_kq;
+
+    // k-quant tiles have no mul_mm_id kernel (it decodes Q8_0 tiles only): no upper bound for them
+    const bool max_ok = ne21 <= srt_max || (ggml_metal_tensor_is_r32(src0) && src0->type != GGML_TYPE_Q8_0);
+
+    return ggml_metal_has_tensor_mmid() && type_ok && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
+        src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
+        src0->ne[2] <= 1024 && ne21 >= min_tokens && max_ok &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
+}
+
+// MUL_MAT_ID on the matrix units grouped by expert (kernel_mul_mm_id_grp), on devices with has_tensor_mmid: iq4_nl, the
+// K-quants and iq4_xs, at most 256 (token, slot) pairs, fewer tokens than mul_mm_id takes
+bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne20 = ids->ne[0]; // n_expert_used
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    // an expert costs the same for 1 to 16 pairs, so this pays once the tokens share experts, from the same sharing as the
+    // grouped few-row MMA kernels (ggml_metal_op_mul_mat_id_use_mma): on an M5 Ultra with Inkling 2 Mini (128 experts, 8
+    // used) from 6 tokens
+    const bool shared = 8*ne20*ne21 >= 3*src0->ne[2];
+
+    // iq4_nl, and the K-quants and iq4_xs (K steps of 32 inside 256-value super-blocks); q8_0 loads twice the quant bytes
+    // per value of a lane, which on an M5 Ultra made its experts slower than on the few-row MMA kernels
+    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL ||
+        ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+          src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
+
+    return ggml_metal_has_tensor_mmid() && type_ok &&
+        src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
+        ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX && !ggml_metal_op_mul_mat_id_use_mm(op, true) &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
+}
+
+// q8_0 experts of short rows on kernel_mul_mv_q8_0_f32_rows_impl (a simdgroup per row group over all of K) instead of the
+// K split over the simdgroups: on an M5 Ultra the 512-input down projections of Qwen4-35B-A3B ran at half the bandwidth
+// of the 2048-input gate and up ones (4 tokens: 470 -> 710 GB/s, 1024 inputs 760 -> 880); from 1536 inputs it loses at 1
+// and 2 tokens
+bool ggml_metal_mul_mv_id_q8_0_rows(const struct ggml_tensor * op) {
+    return op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] >= 128 && op->src[0]->ne[0] <= GGML_METAL_Q8_0_ROWS_MAX_K;
+}
+
+// k-quant experts of rows of 2 super-blocks (the 512-input down projections of Qwen4-35B-A3B): the mat-vec kernels
+// split a row's super-blocks over 4 lane groups, so half of them idle; with 2 row groups a simdgroup each group of lanes
+// takes its own rows (kernel_mul_mv_*_rg_impl). 1 = the plain kernel
+int ggml_metal_mul_mv_id_kq_rg(const struct ggml_tensor * op) {
+    static const bool rg_off = getenv("GGML_METAL_KQ_RG_OFF") != nullptr;
+    if (rg_off) {
+        return 1;
+    }
+    switch (op->src[0]->type) {
+        case GGML_TYPE_Q5_K:
+            return op->src[0]->ne[0] == 512 ? 2 : 1; // 2 super-blocks of 256
+        default:
+            return 1;
+    }
+}
+
+bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne20 = ids->ne[0]; // n_expert_used
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    const int64_t step = ggml_metal_mul_mv_mma_k_step(src0->type, ggml_metal_mul_mv_mma_id_rt(op));
+
+    // an expert costs the same whether one or eight tokens selected it, so this pays once the tokens share experts. on an
+    // M3 Ultra with Inkling 2 Mini (128 experts, 8 used) it does from 6 tokens (48 pairs), where the 64 pairs of an
+    // 8-token batch select ~30 experts; models with more experts per selected one need more tokens for the same sharing
+    const bool shared = 8*ne20*ne21 >= 3*src0->ne[2];
+
+    // q8_0 experts of fewer tokens are faster on the mat-vec kernels (kernel_mul_mv_q8_0_f32_rows_impl, the fused gate/up):
+    // on an M5 Ultra with Qwen4-35B-A3B (256 experts, 8 used) a 12-token step 22.07 -> 21.56 ms, 14 tokens 23.05 -> 22.84
+    if (src0->type == GGML_TYPE_Q8_0 && ne21 < GGML_METAL_MMA_ID_Q8_0_MIN) {
+        return false;
+    }
+
+    return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type) &&
+        ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
@@ -225,17 +596,72 @@ struct ggml_mem_range {
     ggml_mem_range_type pt;
 };
 
+// the ranges are chained by buffer id in an open-addressing table, so a check visits only the ranges of its own buffer
+// (two ranges in different buffers never intersect), and a source range none of whose buffer's ranges is a destination
+// passes at once. A linear scan over all the ranges cost ~5 ms of host time each time a prefill graph of a new size was
+// reordered (ggml_graph_optimize, Qwen4-35B-A3B on an M5 Ultra), and it also runs for the barriers of every graph
 struct ggml_mem_ranges {
     std::vector<ggml_mem_range> ranges;
+    std::vector<int32_t>        next; // the previous range of the same buffer, -1 for none
+
+    // the table: slots live in the current generation only, so a reset clears it in O(1)
+    std::vector<uint64_t> tkey;
+    std::vector<int32_t>  thead;  // the last range of the buffer
+    std::vector<int32_t>  tn_dst; // its destination ranges
+    std::vector<uint32_t> tgen;
+    uint32_t              gen = 1;
 
     int debug = 0;
 };
+
+// initial slots of the table: a power of two (the slot index is masked), twice the 256 ranges reserved below so a
+// typical node set fits at half load; the table doubles when it gets more than half full
+static constexpr size_t GGML_MEM_RANGES_SLOTS_INIT = 512;
+
+static size_t ggml_mem_ranges_slot(const ggml_mem_ranges * mrs, uint64_t pb) {
+    const size_t mask = mrs->tkey.size() - 1;
+    // Fibonacci hashing: 2^64 / golden ratio, so nearby buffer pointers spread over the slots
+    uint64_t x = pb * 0x9E3779B97F4A7C15ull;
+    size_t   h = (size_t) (x ^ (x >> 32)) & mask;
+    while (mrs->tgen[h] == mrs->gen && mrs->tkey[h] != pb) {
+        h = (h + 1) & mask;
+    }
+    return h;
+}
+
+static void ggml_mem_ranges_table_insert(ggml_mem_ranges * mrs, int32_t i) {
+    const ggml_mem_range & mr = mrs->ranges[i];
+    const size_t h = ggml_mem_ranges_slot(mrs, mr.pb);
+    if (mrs->tgen[h] != mrs->gen) {
+        mrs->tgen  [h] = mrs->gen;
+        mrs->tkey  [h] = mr.pb;
+        mrs->thead [h] = -1;
+        mrs->tn_dst[h] = 0;
+    }
+    mrs->next[i]   = mrs->thead[h];
+    mrs->thead[h]  = i;
+    mrs->tn_dst[h] += mr.pt == MEM_RANGE_TYPE_DST;
+}
+
+static void ggml_mem_ranges_table_resize(ggml_mem_ranges * mrs, size_t n_slots) {
+    mrs->tkey  .assign(n_slots, 0);
+    mrs->thead .assign(n_slots, -1);
+    mrs->tn_dst.assign(n_slots, 0);
+    mrs->tgen  .assign(n_slots, 0);
+    mrs->gen = 1;
+    for (int32_t i = 0; i < (int32_t) mrs->ranges.size(); ++i) {
+        ggml_mem_ranges_table_insert(mrs, i);
+    }
+}
 
 ggml_mem_ranges_t ggml_mem_ranges_init(int debug) {
     auto * res = new ggml_mem_ranges;
 
     res->ranges.reserve(256);
+    res->next.reserve(256);
     res->debug = debug;
+
+    ggml_mem_ranges_table_resize(res, GGML_MEM_RANGES_SLOTS_INIT);
 
     return res;
 }
@@ -246,10 +672,22 @@ void ggml_mem_ranges_free(ggml_mem_ranges_t mrs) {
 
 void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs) {
     mrs->ranges.clear();
+    mrs->next.clear();
+    if (++mrs->gen == 0) {
+        ggml_mem_ranges_table_resize(mrs, mrs->tkey.size());
+    }
 }
 
 static bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
     mrs->ranges.push_back(mr);
+    mrs->next.push_back(-1);
+
+    // at most half full (one slot per buffer at most, so the ranges bound the buffers)
+    if (2*mrs->ranges.size() > mrs->tkey.size()) {
+        ggml_mem_ranges_table_resize(mrs, 2*mrs->tkey.size());
+    } else {
+        ggml_mem_ranges_table_insert(mrs, (int32_t) mrs->ranges.size() - 1);
+    }
 
     return true;
 }
@@ -331,13 +769,19 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
 }
 
 static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
-    for (size_t i = 0; i < mrs->ranges.size(); i++) {
-        const auto & cmp = mrs->ranges[i];
+    // two memory ranges cannot intersect if they are in different buffers
+    const size_t h = ggml_mem_ranges_slot(mrs, mr.pb);
+    if (mrs->tgen[h] != mrs->gen) {
+        return true;
+    }
 
-        // two memory ranges cannot intersect if they are in different buffers
-        if (mr.pb != cmp.pb) {
-            continue;
-        }
+    // intersecting source ranges are allowed
+    if (mr.pt == MEM_RANGE_TYPE_SRC && mrs->tn_dst[h] == 0) {
+        return true;
+    }
+
+    for (int32_t i = mrs->thead[h]; i >= 0; i = mrs->next[i]) {
+        const auto & cmp = mrs->ranges[i];
 
         // intersecting source ranges are allowed
         if (mr.pt == MEM_RANGE_TYPE_SRC && cmp.pt == MEM_RANGE_TYPE_SRC) {
@@ -472,73 +916,57 @@ static bool ggml_metal_graph_optimize_has_pending_partner(
 }
 
 static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf, const std::vector<node_info> & nodes) {
-    // helper to add node src and dst ranges
-    const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
-        // only external sources matter: sources produced by the fused group are internal
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
+    const int n = nodes.size();
+
+    // the memory ranges of each node, computed once (a node is checked against up to N_FORWARD windows): its external
+    // sources (sources produced by the fused group are internal), then its destinations (all fused tensors are
+    // produced by the fused kernel). Ranges of node i: [r_off[i], r_off[i] + r_nsrc[i]) sources, then up to r_off[i + 1]
+    std::vector<ggml_mem_range> r_all;
+    std::vector<int32_t>        r_off(n + 1, 0);
+    std::vector<int32_t>        r_nsrc(n, 0);
+    // a capacity hint only: a typical node has 2-3 sources and 1 destination, a fused group a few more
+    constexpr int n_ranges_per_node_est = 6;
+    r_all.reserve(n_ranges_per_node_est*n);
+    for (int i = 0; i < n; i++) {
+        const node_info & node = nodes[i];
+        r_off[i] = (int32_t) r_all.size();
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            const ggml_tensor * src = node.node->src[s];
             if (src && !node.is_output(src)) {
-                if (!ggml_mem_ranges_add_src(mrs, src)) {
-                    return false;
-                }
+                r_all.push_back(ggml_mem_range_from_tensor_src(src));
             }
         }
-
         for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
+            for (int s = 0; s < GGML_MAX_SRC; s++) {
+                const ggml_tensor * src = fused->src[s];
                 if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_add_src(mrs, src)) {
-                        return false;
-                    }
+                    r_all.push_back(ggml_mem_range_from_tensor_src(src));
                 }
             }
         }
-
-        // all fused tensors are produced by the fused kernel
-        if (!ggml_mem_ranges_add_dst(mrs, node.node)) {
-            return false;
-        }
+        r_nsrc[i] = (int32_t) r_all.size() - r_off[i];
+        r_all.push_back(ggml_mem_range_from_tensor_dst(node.node));
         for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_add_dst(mrs, fused)) {
-                return false;
-            }
+            r_all.push_back(ggml_mem_range_from_tensor_dst(fused));
         }
+    }
+    r_off[n] = (int32_t) r_all.size();
 
+    // helper to add node src and dst ranges
+    const auto & h_add = [&](ggml_mem_ranges_t mrs, int i) {
+        for (int32_t r = r_off[i]; r < r_off[i + 1]; r++) {
+            ggml_mem_ranges_add(mrs, r_all[r]);
+        }
         return true;
     };
 
     // helper to check if a node can run concurrently with the existing set of nodes
-    const auto & h_check = [](ggml_mem_ranges_t mrs, const node_info & node) {
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
-            if (src && !node.is_output(src)) {
-                if (!ggml_mem_ranges_check_src(mrs, src)) {
-                    return false;
-                }
-            }
-        }
-
-        for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
-                if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_check_src(mrs, src)) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        if (!ggml_mem_ranges_check_dst(mrs, node.node)) {
-            return false;
-        }
-        for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_check_dst(mrs, fused)) {
+    const auto & h_check = [&](ggml_mem_ranges_t mrs, int i) {
+        for (int32_t r = r_off[i]; r < r_off[i + 1]; r++) {
+            if (!ggml_mem_ranges_check(mrs, r_all[r])) {
                 return false;
             }
         }
-
         return true;
     };
 
@@ -581,8 +1009,6 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
         }
     };
 
-    const int n = nodes.size();
-
     std::vector<int> res;
     res.reserve(n);
 
@@ -605,13 +1031,13 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
         // but before we do that, look forward for some other nodes that can be added to the concurrent set mrs0
         //
         // note: we can always add empty nodes to the concurrent set as they don't read nor write anything
-        if (!node0.is_empty() && !h_check(mrs0, node0)) {
+        if (!node0.is_empty() && !h_check(mrs0, i0)) {
             // this will hold the set of memory ranges from the nodes that haven't been processed yet
             // if a node is not concurrent with this set, we cannot reorder it
             ggml_mem_ranges_reset(mrs1);
 
             // initialize it with the current node
-            h_add(mrs1, node0);
+            h_add(mrs1, i0);
 
             // that many nodes forward to search for a concurrent node
             constexpr int N_FORWARD = 64;
@@ -634,17 +1060,17 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
                 //   + empty or concurrent with all nodes in the existing concurrent set (mrs0)
                 //   + concurrent with all nodes prior to it that haven't been processed yet (mrs1)
                 //   + not the head of a fusion with the next pending unit
-                if ((is_empty || h_check(mrs0, node1)) && h_check(mrs1, node1) &&
+                if ((is_empty || h_check(mrs0, i1)) && h_check(mrs1, i1) &&
                         !ggml_metal_graph_optimize_has_pending_partner(gf, nodes, used, i1)) {
                     // add the node to the existing concurrent set (i.e. reorder it for early execution)
-                    h_add(mrs0, node1);
+                    h_add(mrs0, i1);
                     res.push_back(i1);
 
                     // mark as used, so we skip re-processing it later
                     used[i1] = true;
                 } else {
                     // expand the set of nodes that haven't been processed yet
-                    h_add(mrs1, node1);
+                    h_add(mrs1, i1);
                 }
             }
 
@@ -654,7 +1080,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
 
         // expand the concurrent set with the current node
         {
-            h_add(mrs0, node0);
+            h_add(mrs0, i0);
             res.push_back(i0);
         }
     }

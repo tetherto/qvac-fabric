@@ -1,7 +1,9 @@
 // Tests for the CoreML sidecars (SD_COREML builds).
 //
 // Unit tests run the tiny models from tests/coreml/make_fixtures.py through CoreMLUNet, CoreMLUNetModel,
-// CoreMLTAEDecoder, the FLUX.2 sidecar (flux_coreml_*) and the Qwen-Image-2.1 denoiser (qwen_image_coreml_*). Pipeline tests run only when SD_TEST_SDXS_DIR points at the SDXS artifacts from
+// CoreMLTAEDecoder, the FLUX.2 sidecar (flux_coreml_*) and the Qwen-Image-2.1 denoiser (qwen_image_coreml_*).
+// SD_TEST_FLUX2_DIR enables FLUX.2 fit tests with the artifacts listed in docs/coreml.md.
+// SD_TEST_SDXS_DIR enables the pipeline tests with the SDXS artifacts from
 // script/coreml/export_artifacts.py (sdxs-f16.gguf, sdxs_unet_fp16.mlmodelc, sdxs_tae_decoder.mlmodelc).
 //
 //   python tests/coreml/make_fixtures.py build/coreml-fixtures
@@ -10,16 +12,25 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "ggml_tensor_utils.h"
+#include "src/core/util.h"
 #include "src/coreml_tae.h"
 #include "src/coreml_unet.h"
 #include "src/flux_coreml.h"
+#ifdef GGML_USE_METAL
+#include "ggml-cpp.h"
+#include "ggml-metal.h"
+#include "src/dflow_coreml.h"
+#endif
 #include "src/qwen_image_coreml.h"
 #include "stable-diffusion.h"
 
@@ -82,6 +93,93 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     }
     return m;
 }
+
+#ifdef GGML_USE_METAL
+int64_t round_fusions(ggml_backend_t backend) {
+    auto dev = ggml_backend_get_device(backend);
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    auto get = (void* (*)(ggml_backend_dev_t))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get");
+    auto init = (void (*)(void*))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init");
+    auto stats = (int (*)(void*, const char**, uint64_t*, int))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get");
+    auto info = get ? get(dev) : nullptr;
+    if (!info || !init || !stats)
+        return -1;
+    init(info);
+    const int n = stats(info, nullptr, nullptr, 0);
+    if (n <= 0)
+        return -1;
+    std::vector<const char*> labels(n);
+    std::vector<uint64_t> counts(n);
+    stats(info, labels.data(), counts.data(), n);
+    for (int i = 0; i < n; ++i)
+        if (std::strcmp(labels[i], "CPY+CPY") == 0)
+            return counts[i];
+    return -1;
+}
+
+void test_dflow_prefix(const std::string& dir) {
+    // Match the DFlow fixture in make_fixtures.py.
+    constexpr int chunk_rows = 8, width = 2304, prefix_layers = 6;
+    constexpr int min_rows = 5;
+    ggml_backend_ptr backend(ggml_backend_metal_init());
+    CHECK(backend != nullptr);
+    if (!backend)
+        return;
+    auto prefix = DFlowNative::load_prefix(dir + "/dflow", backend.get());
+    for (int rows : {chunk_rows, 2 * chunk_rows + 3, min_rows}) {
+        ggml_context_ptr ctx(ggml_init({ggml_graph_overhead() + 64 * ggml_tensor_overhead(), nullptr, true}));
+        auto x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, rows);
+        auto down = ggml_cast(ctx.get(), x, GGML_TYPE_BF16);
+        auto up = ggml_cast(ctx.get(), down, GGML_TYPE_F32);
+        const bool bf16 = ggml_backend_supports_op(backend.get(), down) && ggml_backend_supports_op(backend.get(), up);
+        auto y = bf16 ? up : x;
+        std::vector<ggml_tensor*> mlps;
+        for (int layer = 0; layer < prefix_layers; ++layer) {
+            y = ggml_dup(ctx.get(), ggml_scale(ctx.get(), y, 2.f));
+            mlps.push_back(y);
+            if (bf16)
+                y = ggml_cast(ctx.get(), ggml_cast(ctx.get(), y, GGML_TYPE_BF16), GGML_TYPE_F32);
+        }
+        y = ggml_scale(ctx.get(), y, 0.5f);
+        auto graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        CHECK(buffer != nullptr);
+        if (!buffer)
+            return;
+
+        std::vector<float> expected(ggml_nelements(x)), actual(expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = float(i % 3);  // All intermediate integers stay exactly representable in BF16.
+        ggml_backend_tensor_set(x, expected.data(), 0, ggml_nbytes(x));
+        const auto before = round_fusions(backend.get());
+        DFlowNative::compute_prefix(*prefix, backend.get(), graph, mlps);
+        if (bf16 && before >= 0 && !getenv("GGML_METAL_FUSION_DISABLE") && !getenv("GGML_METAL_FUSION_ROUND_BF16_DISABLE")) {
+            const auto fused = round_fusions(backend.get()) - before;
+            printf("  %d rows: %lld round fusions\n", rows, (long long)fused);
+            CHECK(fused == prefix_layers + 1);
+        }
+        ggml_backend_tensor_get(y, actual.data(), 0, ggml_nbytes(y));
+        for (float& v : expected) {
+            for (int layer = 0; layer < prefix_layers; ++layer)
+                v = 2.f * v + float(layer + 1);
+            v *= 0.5f;
+        }
+        CHECK(actual == expected);
+
+        // The additive fixture propagates infinity through the final chunk.
+        const float inf = std::numeric_limits<float>::infinity();
+        ggml_backend_tensor_set(x, &inf, ggml_nbytes(x) - sizeof(inf), sizeof(inf));
+        bool overflow = false;
+        try {
+            DFlowNative::compute_prefix(*prefix, backend.get(), graph, mlps);
+        } catch (const std::overflow_error&) {
+            overflow = true;
+        }
+        CHECK(overflow);
+    }
+}
+#endif
 
 void test_unet_variants(const std::string& dir) {
     const int64_t x_shape[4]   = {1, C, H, W};
@@ -374,6 +472,12 @@ void test_tae(const std::string& dir) {
 // The FLUX.2 sidecar as one model and as two chunks passing an fp16 tensor: both compute
 // 0.5 * latent + sum(context * W) + 0.001 * timesteps (see make_fixtures.py).
 void test_flux(const std::string& dir) {
+    {
+        SDMetadataOnlyReadScope metadata_only;
+        g_log.clear();
+        CHECK(!flux_coreml_inspect_inputs((dir + "/flux.mlpackage").c_str()));
+        CHECK(log_has("requires a compiled Core ML bundle"));
+    }
     const std::vector<float> timestep = {0.75f};
     const FluxCoreMLTensor ts{timestep.data(), {1, 1, 1, 1}};
     auto context = ramp(T * D, 0.5f, 0.0f);
@@ -413,6 +517,8 @@ void test_flux(const std::string& dir) {
             continue;
         }
         const bool multi = std::strcmp(name, "flux_multi") == 0;
+        const auto inputs = flux_coreml_inspect_inputs((dir + "/" + name).c_str());
+        CHECK(inputs && *inputs == flux_coreml_input_shapes(model));
         CHECK(run(model, name, W) < 2e-3f);  // the chunks pass the hidden state in fp16
         if (multi) {
             // The second size, then the first again: each switch reloads that size's function.
@@ -427,6 +533,8 @@ void test_flux(const std::string& dir) {
     FluxCoreMLModel* reference_model = flux_coreml_open((dir + "/flux_reference.mlpackage").c_str(), &error);
     CHECK(reference_model != nullptr);
     if (reference_model) {
+        const auto inputs = flux_coreml_inspect_inputs((dir + "/flux_reference.mlpackage").c_str());
+        CHECK(inputs && inputs->size() == 1 && inputs->front().reference.has_value());
         CHECK(run(reference_model, "flux_reference", W, true) < 2e-3f);
         CHECK(std::isinf(run(reference_model, "flux_reference without reference", W)));
         flux_coreml_close(reference_model);
@@ -722,6 +830,73 @@ void test_pipeline(const std::string& dir) {
     remove(lora_path.c_str());
 }
 
+uint64_t fit_bytes(const sd_ctx_params_t& params, const sd_img_gen_params_t& request) {
+    sd_fit_workload_t workload;
+    sd_fit_workload_init(&workload);
+    workload.image_gen_params = &request;
+    sd_fit_result_t result{};
+    g_log.clear();
+    const auto status = sd_fit_params(&params, &workload, &result);
+    CHECK(status != SD_FIT_ERROR);
+    uint64_t total = 0;
+    for (int i = 0; i < result.device_count; ++i)
+        total += result.devices[i].used_bytes;
+    sd_fit_result_free(&result);
+    CHECK(total > 0);
+    return total;
+}
+
+void test_flux_fit(const std::string& dir) {
+    const auto dit     = dir + "/flux-2-klein-4b.safetensors";
+    const auto encoder = dir + "/qwen_3_4b.safetensors";
+    const auto vae     = dir + "/flux2-vae.safetensors";
+    const auto tae     = dir + "/taef2.safetensors";
+    const auto ml_dit  = dir + "/flux2-denoiser-512.mlmodelc-set";
+    const auto ml_te   = dir + "/flux2-text-encoder.mlmodelc-set";
+    const auto ml_tae  = dir + "/taef2_decoder_512.mlmodelc";
+    sd_ctx_params_t ggml;
+    sd_ctx_params_init(&ggml);
+    ggml.diffusion_model_path = dit.c_str();
+    ggml.llm_path             = encoder.c_str();
+    ggml.vae_path             = vae.c_str();
+    ggml.taesd_path           = tae.c_str();
+    ggml.diffusion_flash_attn = true;
+    ggml.enable_mmap          = true;
+    auto coreml = ggml;
+    coreml.coreml_diffusion_path   = ml_dit.c_str();
+    coreml.coreml_te_path          = ml_te.c_str();
+    coreml.coreml_tae_decoder_path = ml_tae.c_str();
+
+    sd_img_gen_params_t request;
+    sd_img_gen_params_init(&request);
+    request.prompt = "a ginger cat on a bench";
+    request.width  = 512;
+    request.height = 512;
+    request.sample_params.guidance.txt_cfg = 1;
+    request.sample_params.guidance.img_cfg = 1;
+    request.sample_params.sample_method    = EULER_SAMPLE_METHOD;
+    fit_bytes(coreml, request);
+    CHECK(log_has("FLUX.2 fit selected Core ML"));
+
+    auto denoiser_only = ggml;
+    denoiser_only.coreml_diffusion_path = ml_dit.c_str();
+    const auto check_fallback = [&] {
+        const auto expected = fit_bytes(ggml, request);
+        CHECK(fit_bytes(denoiser_only, request) == expected);
+        CHECK(fit_bytes(coreml, request) == expected);
+        CHECK(log_has("FLUX.2 fit selected the GGML fallback"));
+    };
+    request.width = 640;
+    check_fallback();
+
+    std::vector<uint8_t> pixels(512 * 512 * 3, 127);
+    sd_image_t refs[] = {{512, 512, 3, pixels.data()}, {512, 512, 3, pixels.data()}};
+    request.width            = 512;
+    request.ref_images       = refs;
+    request.ref_images_count = 2;
+    check_fallback();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -732,6 +907,9 @@ int main(int argc, char** argv) {
     sd_set_log_callback(log_cb, nullptr);
     const std::string dir = argv[1];
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+#ifdef GGML_USE_METAL
+        {"dflow prefix", [&] { test_dflow_prefix(dir); }},
+#endif
         {"unet variants", [&] { test_unet_variants(dir); }},
         {"unet shape rejection", [&] { test_unet_shape_rejection(dir); }},
         {"prediction metadata", [&] { test_prediction_metadata(dir); }},
@@ -746,6 +924,10 @@ int main(int argc, char** argv) {
     for (auto& [name, fn] : tests) {
         printf("%s\n", name);
         fn();
+    }
+    if (const char* flux = getenv("SD_TEST_FLUX2_DIR")) {
+        printf("FLUX.2 memory fit (SD_TEST_FLUX2_DIR=%s)\n", flux);
+        test_flux_fit(flux);
     }
     if (const char* sdxs = getenv("SD_TEST_SDXS_DIR")) {
         printf("pipeline (SD_TEST_SDXS_DIR=%s)\n", sdxs);

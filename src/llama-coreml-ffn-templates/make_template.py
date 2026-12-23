@@ -10,22 +10,25 @@ The bundled templates were made with coremltools 9.0 and numpy 2.0.2:
     make_template.py int8-c4608 --channels 4608
     make_template.py int8-c6144 --channels 6144
 
-The Qwen3.5-0.8B template uses coremltools 9.0 and numpy 1.26.4:
-    make_template.py int8-h1024-c2560 --hidden 1024 --channels 2560 --chunk 2048
+The Qwen3.5-0.8B, 2B, 4B and 9B templates add a 64-row function, "small", next to the 512-row "main"; both share
+one copy of the weights, so layout.txt is the same as for a single function. They use coremltools 9.0 and
+numpy 1.26.4:
+    make_template.py int8-h1024-c2560 --hidden 1024 --channels 2560 --chunk 2048 --small-tokens 64
+    make_template.py int8-h2048-c4096 --hidden 2048 --channels 4096 --chunk 2048 --small-tokens 64
+    make_template.py int8-h2048-c3072 --hidden 2048 --channels 3072 --chunk 2048 --small-tokens 64
+    make_template.py int8-h2048-c2048 --hidden 2048 --channels 2048 --chunk 2048 --small-tokens 64
+    make_template.py int8-h2560-c6656 --hidden 2560 --channels 6656 --chunk 2048 --small-tokens 64
+    make_template.py int8-h2560-c6144 --hidden 2560 --channels 6144 --chunk 2048 --small-tokens 64
+    make_template.py int8-h4096-c8192 --hidden 4096 --channels 8192 --chunk 2048 --small-tokens 64
 
-The Qwen3.5-2B templates use the same versions:
-    make_template.py int8-h2048-c4096 --hidden 2048 --channels 4096 --chunk 2048
-    make_template.py int8-h2048-c3072 --hidden 2048 --channels 3072 --chunk 2048
-    make_template.py int8-h2048-c2048 --hidden 2048 --channels 2048 --chunk 2048
-
-The Qwen3.5-4B and 9B templates use the same versions:
-    make_template.py int8-h2560-c6656 --hidden 2560 --channels 6656 --chunk 2048
-    make_template.py int8-h2560-c6144 --hidden 2560 --channels 6144 --chunk 2048
-    make_template.py int8-h4096-c8192 --hidden 4096 --channels 8192 --chunk 2048
-
-The Qwen3.5 vision encoder template (tools/mtmd, up projection with bias, tanh GELU, down projection) keeps FP16
-weights: int8 weights move the image embeddings too far. Same versions:
+The Qwen3.5 vision encoder templates (tools/mtmd, up projection with bias, tanh GELU, down projection) keep FP16
+weights: int8 weights move the image embeddings too far. h768 serves 0.8B, h1024 2B and 4B, h1152 9B. Same versions:
+    make_template.py gelu-f16-h768-c2304 --act gelu --weights f16 --hidden 768 --channels 2304 --chunk 2048
     make_template.py gelu-f16-h1024-c3072 --act gelu --weights f16 --hidden 1024 --channels 3072 --chunk 2048
+    make_template.py gelu-f16-h1152-c3072 --act gelu --weights f16 --hidden 1152 --channels 3072 --chunk 2048
+
+The Cohere Transcribe 2.0 audio encoder uses biased SwiGLU with FP16 weights:
+    make_template.py swiglu-f16-h1280-c2048-r256 --act swiglu-bias --weights f16 --hidden 1280 --channels 2048 --tokens 256 --chunk 1024
 """
 
 import argparse
@@ -58,6 +61,10 @@ def build(path, tokens, chunk, weights, act, int8=True):
                 z2 = mb.clip(x=mb.mul(x=mb.add(x=up, y=cube), y=float(2 * np.sqrt(2 / np.pi))), alpha=-30.0, beta=10.0)
                 e = mb.exp(x=z2)
                 activated = mb.mul(x=up, y=mb.real_div(x=e, y=mb.add(x=e, y=1.0)))
+            elif act == "swiglu-bias":
+                up = mb.conv(x=x, weight=weights["up"][start:end, :, None, None], bias=weights["upb"][start:end])
+                gate = mb.conv(x=x, weight=weights["gate"][start:end, :, None, None], bias=weights["gateb"][start:end])
+                activated = mb.mul(x=mb.mul(x=gate, y=mb.sigmoid(x=gate)), y=up)
             else:
                 up = mb.conv(x=x, weight=weights["up"][start:end, :, None, None])
                 gate = mb.conv(x=x, weight=weights["gate"][start:end, :, None, None])
@@ -76,6 +83,18 @@ def build(path, tokens, chunk, weights, act, int8=True):
     return model
 
 
+def build_multifunction(path, tokens, small_tokens, chunk, weights, act, int8=True):
+    # "main" takes `tokens` rows, "small" `small_tokens`; save_multifunction stores their identical weights once
+    parts = path.parent / "parts"
+    build(parts / "main.mlpackage", tokens, chunk, weights, act, int8)
+    build(parts / "small.mlpackage", small_tokens, chunk, weights, act, int8)
+    desc = ct.utils.MultiFunctionDescriptor()
+    desc.add_function(str(parts / "main.mlpackage"), src_function_name="main", target_function_name="main")
+    desc.add_function(str(parts / "small.mlpackage"), src_function_name="main", target_function_name="small")
+    desc.default_function_name = "main"
+    ct.utils.save_multifunction(desc, str(path))
+
+
 def quantize(w):
     # coremltools linear_symmetric per channel (axis 0), computed in FP16 like quantize_weight_by_dtype
     w = w.astype(np.float16)
@@ -91,23 +110,35 @@ def main():
     parser.add_argument("--channels", type=int, required=True)
     parser.add_argument("--hidden", type=int, default=5120)
     parser.add_argument("--tokens", type=int, default=512)
+    parser.add_argument("--small-tokens", type=int, default=0, help="also add a function \"small\" with this many rows")
     parser.add_argument("--chunk", type=int, default=2048)
-    parser.add_argument("--act", choices=("swiglu", "gelu"), default="swiglu")
+    parser.add_argument("--act", choices=("swiglu", "gelu", "swiglu-bias"), default="swiglu")
     parser.add_argument("--weights", choices=("int8", "f16"), default="int8")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     if args.output.exists():
         parser.error("output already exists")
-    if args.weights == "f16" and args.act != "gelu":
-        parser.error("--weights f16 needs --act gelu: the exporter writes FP16 up and down blobs only")
+    if args.act == "swiglu-bias" and args.weights != "f16":
+        parser.error("--act swiglu-bias needs --weights f16")
+    if args.act == "swiglu" and args.weights == "f16":
+        parser.error("--weights f16 needs --act gelu or --act swiglu-bias")
     C, H = args.channels, args.hidden
+    shapes: list[tuple[str, tuple[int, ...]]]
     rng = np.random.default_rng(11259)
-    shapes = (("gate", (C, H)), ("up", (C, H)), ("down", (H, C))) if args.act == "swiglu" else (("up", (C, H)), ("upb", (C,)), ("down", (H, C)))
+    if args.act == "gelu":
+        shapes = [("up", (C, H)), ("upb", (C,)), ("down", (H, C))]
+    else:
+        shapes = [("gate", (C, H)), ("up", (C, H)), ("down", (H, C))]
+    if args.act == "swiglu-bias":
+        shapes.extend([("upb", (C,)), ("gateb", (C,))])
     weights = {k: (rng.standard_normal(s) * 0.02).astype(np.float16) for k, s in shapes}
     work = args.output.with_name(args.output.name + ".build")
     shutil.rmtree(work, ignore_errors=True)
     package = work / "ffn.mlpackage"
-    build(package, args.tokens, args.chunk, weights, args.act, args.weights == "int8")
+    if args.small_tokens:
+        build_multifunction(package, args.tokens, args.small_tokens, args.chunk, weights, args.act, args.weights == "int8")
+    else:
+        build(package, args.tokens, args.chunk, weights, args.act, args.weights == "int8")
 
     # identify every blob by its contents: int8 data and FP16 scales of a weight chunk, or the zero conv bias
     blob = (package / "Data/com.apple.CoreML/weights/weight.bin").read_bytes()
@@ -118,10 +149,12 @@ def main():
     for start in range(0, C, args.chunk):
         end = min(start + args.chunk, C)
         roles = [("up", weights["up"][start:end]), ("down", weights["down"][:, start:end])]
-        if args.act == "swiglu":
-            roles.append(("gate", (weights["gate"][start:end] * np.float16(0.5)).astype(np.float16)))
-        else:
-            candidates.append(("upb", "data", start, end, weights["upb"][start:end]))
+        if "gate" in weights:
+            gate = weights["gate"][start:end]
+            roles.append(("gate", gate * np.float16(0.5) if args.act == "swiglu" else gate))
+        for bias in ("upb", "gateb"):
+            if bias in weights:
+                candidates.append((bias, "data", start, end, weights[bias][start:end]))
         for role, w in roles:
             if args.weights == "f16":
                 candidates.append((role, "data", start, end, np.ascontiguousarray(w)))
@@ -149,6 +182,9 @@ def main():
         offset += (-offset) % 64
     if offset != len(blob):
         raise ValueError("weight.bin has trailing data")
+    weight_keys = [tuple(line.split()[3:7]) for line in lines if line.split()[4] != "zero"]
+    if len(weight_keys) != len(set(weight_keys)):
+        raise ValueError("a weight blob is stored more than once")
 
     args.output.mkdir(parents=True)
     shutil.copy(package / "Manifest.json", args.output / "Manifest.json")

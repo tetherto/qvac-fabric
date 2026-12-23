@@ -443,8 +443,16 @@ static ggml_backend_t init_named_backend(const std::string& name) {
 
 static const char* const HEXAGON_DEVICE_NAME = "HTP";
 
-bool sd_backend_prefers_linear_pointwise_conv(ggml_backend_t backend) {
+bool sd_backend_is_metal(ggml_backend_t backend) {
+    return sd_backend_is(backend, "MTL");
+}
+
+bool sd_backend_is_hexagon(ggml_backend_t backend) {
     return sd_backend_is(backend, HEXAGON_DEVICE_NAME);
+}
+
+bool sd_backend_prefers_linear_pointwise_conv(ggml_backend_t backend) {
+    return sd_backend_is_hexagon(backend);
 }
 
 bool sd_backend_is_cpu(ggml_backend_t backend) {

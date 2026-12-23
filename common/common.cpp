@@ -1500,6 +1500,57 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
+void common_set_coreml_ffn(const common_params & params, const llama_model * model, llama_context * lctx) {
+    if (!params.coreml_ffn) {
+        return;
+    }
+    if (!llama_supports_coreml_ffn()) {
+        COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
+        return;
+    }
+    auto ffn_params = llama_coreml_ffn_default_params();
+    const std::string cache = common_coreml_ffn_cache(params);
+    ffn_params.cache_dir = cache.c_str();
+    char architecture[32] = {};
+    const int32_t hidden = llama_model_n_embd(model);
+    const int32_t n_layer = llama_model_n_layer(model);
+    // Qwen3.5-0.8B, 2B, 4B and 9B, whose programs also take 64-row chunks
+    const bool qwen35 = ((n_layer == 24 && (hidden == 1024 || hidden == 2048)) || (n_layer == 32 && (hidden == 2560 || hidden == 4096))) &&
+        llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+        std::strcmp(architecture, "qwen35") == 0;
+    if (params.coreml_ffn_packages > 0) {
+        ffn_params.metal_channels = params.coreml_ffn_metal;
+        ffn_params.n_packages     = params.coreml_ffn_packages;
+    } else if (qwen35) {
+        ffn_params.metal_channels = hidden;
+        ffn_params.n_packages     = 1;
+    }
+    if (params.coreml_ffn_min_tokens > 0) {
+        ffn_params.min_tokens = params.coreml_ffn_min_tokens;
+    } else if (qwen35) {
+        // measured on an M4, decode batches included: the sidecar beats Metal from 32 rows on 2B, 4B and 9B, and
+        // from 64 rows on 0.8B, which loses at 32
+        ffn_params.min_tokens = hidden == 1024 ? 64 : 32;
+    }
+    COM_INF("Core ML FFN: trying split %dx%d from %d tokens with cache %s (the first run exports and compiles the programs)\n",
+        ffn_params.metal_channels, ffn_params.n_packages, ffn_params.min_tokens, cache.c_str());
+    char error[512];
+    if (!llama_set_coreml_ffn(lctx, &ffn_params, error, sizeof(error))) {
+        COM_WRN("Core ML FFN could not be enabled: %s; using Metal\n", error);
+    }
+}
+
+bool common_model_has_metal_device(const llama_model * model) {
+    for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
+        ggml_backend_dev_t dev = llama_model_get_device(model, i);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 common_init_result_ptr common_init_from_model_and_params(llama_model* model, common_init_result_ptr res, common_params & params) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -1522,35 +1573,7 @@ common_init_result_ptr common_init_from_model_and_params(llama_model* model, com
         }
     }
 
-    if (params.coreml_ffn) {
-        if (!llama_supports_coreml_ffn()) {
-            COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
-        } else {
-            auto ffn_params = llama_coreml_ffn_default_params();
-            const std::string cache = common_coreml_ffn_cache(params);
-            ffn_params.cache_dir = cache.c_str();
-            if (params.coreml_ffn_packages > 0) {
-                ffn_params.metal_channels = params.coreml_ffn_metal;
-                ffn_params.n_packages     = params.coreml_ffn_packages;
-            } else {
-                char architecture[32] = {};
-                const int32_t hidden = llama_model_n_embd(model);
-                const int32_t n_layer = llama_model_n_layer(model);
-                if (((n_layer == 24 && (hidden == 1024 || hidden == 2048)) || (n_layer == 32 && (hidden == 2560 || hidden == 4096))) &&
-                        llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
-                        std::strcmp(architecture, "qwen35") == 0) {
-                    ffn_params.metal_channels = hidden;
-                    ffn_params.n_packages     = 1;
-                }
-            }
-            COM_INF("Core ML FFN: trying split %dx%d with cache %s (the first run exports and compiles the programs)\n",
-                ffn_params.metal_channels, ffn_params.n_packages, cache.c_str());
-            char error[512];
-            if (!llama_set_coreml_ffn(lctx, &ffn_params, error, sizeof(error))) {
-                COM_WRN("Core ML FFN could not be enabled: %s; using Metal\n", error);
-            }
-        }
-    }
+    common_set_coreml_ffn(params, model, lctx);
 
     if (!params.control_vectors.empty()) {
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
@@ -1636,6 +1659,36 @@ common_init_result_ptr common_init_from_model_and_params(llama_model* model, com
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         }
+
+        // Metal builds a kernel's pipeline on its first use, so the first prompt paid for the pipelines of the
+        // prefill kernels (mat-mat, expert tiles, chunked recurrent kernels): a prefill-sized warmup batch moves them
+        // to startup. Qwen4-35B-A3B on an M5 Ultra: the first ~1k-token prompt took 5-9 ms longer than the next.
+        // LLAMA_WARMUP_PREFILL=<n tokens> sets the size (0: off), the default is COMMON_WARMUP_PREFILL_DEFAULT with
+        // Metal layers. The batch goes to one sequence, so it is capped by the ubatch and the per-sequence context
+        // (-c 2048 -np 8 without a unified KV cache gives 256 cells per sequence)
+        {
+            // the default n_ubatch (common_params::n_ubatch): a full prompt ubatch, so its kernels are the prefill ones
+            constexpr int32_t COMMON_WARMUP_PREFILL_DEFAULT = 512;
+
+            const char * env = getenv("LLAMA_WARMUP_PREFILL");
+            int32_t n_wp = 0;
+            if (env != nullptr) {
+                n_wp = atoi(env);
+            } else if (params.n_gpu_layers != 0 && common_model_has_metal_device(model)) {
+                n_wp = COMMON_WARMUP_PREFILL_DEFAULT;
+            }
+            n_wp = std::min<int32_t>(n_wp, (int32_t) llama_n_ubatch(lctx));
+            n_wp = std::min<int32_t>(n_wp, (int32_t) llama_n_ctx_seq(lctx));
+            if (n_wp > (int32_t) tmp.size() && llama_model_has_decoder(model) && !llama_model_has_encoder(model)) {
+                llama_memory_clear(llama_get_memory(lctx), true);
+                std::vector<llama_token> wp(n_wp, tmp[0]);
+                common_batch batch = common_batch_get_one(lctx, wp);
+                std::vector<float> zeros;
+                common_batch_set_zero_state(batch, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
+        }
+
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);
@@ -1769,6 +1822,30 @@ std::string common_get_model_endpoint() {
         endpoint += '/';
     }
     return endpoint;
+}
+
+bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    using is_radv_gfx1151_t = bool (*)(ggml_backend_dev_t);
+    auto fn = (is_radv_gfx1151_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_device_is_radv_gfx1151");
+    return fn != nullptr && fn(dev);
+}
+
+static bool common_model_devices_are_radv_gfx1151(const llama_model * model, int32_t n_devices) {
+    for (int32_t i = 0; i < n_devices; ++i) {
+        if (!common_device_is_radv_gfx1151(llama_model_get_device(model, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_model_is_radv_gfx1151(const llama_model * model) {
+    const int32_t n_devices = model != nullptr ? llama_model_n_devices(model) : 0;
+    return n_devices > 0 && llama_model_all_layers_on_devices(model) && common_model_devices_are_radv_gfx1151(model, n_devices);
 }
 
 char * common_get_model_or_exit(int argc, char * argv[]) {
@@ -2410,6 +2487,39 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
     return true;
 }
 
+int32_t common_spec_lookup_n() {
+    static const int32_t n = [] {
+        const char * s = getenv("LLAMA_SPEC_LOOKUP_N");
+        return s ? std::max(0, std::min(atoi(s), COMMON_SPEC_LOOKUP_N_MAX)) : 0;
+    }();
+    return n;
+}
+
+const common_spec_tree_env & common_spec_tree_env_get() {
+    static const common_spec_tree_env env = [] {
+        const auto read = [](const char * name, int32_t & dst) {
+            const char * s = getenv(name);
+            if (s == nullptr) {
+                return;
+            }
+            char * end = nullptr;
+            const long long v = std::strtoll(s, &end, 10);
+            if (end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+                LOG_WRN("%s: %s=\"%s\" is not an integer, ignored\n", "common_spec_tree_env_get", name, s);
+                return;
+            }
+            dst = (int32_t) v;
+        };
+        common_spec_tree_env res;
+        read("LLAMA_SPEC_TREE", res.mode);
+        read("LLAMA_SPEC_TREE_N", res.n);
+        res.mode = res.mode < 0 ? -1 : res.mode > 0 ? 1 : 0;
+        res.n    = std::max(res.n, 0);
+        return res;
+    }();
+    return env;
+}
+
 common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx)) {
     const auto rope_type = llama_model_rope_type(llama_get_model(ctx));
     n_pos = rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE ? GGML_MROPE_SECTIONS : 1;
@@ -2544,6 +2654,13 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
+        }
+        if (t.tree_parent != -2) {
+            // a parent before the sub-batch is the token before it
+            const int32_t parent = t.tree_parent >= off ? t.tree_parent - off : -1;
+            if (!llama_batch_ext_set_tree_parent(res, idx, parent)) {
+                GGML_ABORT("%s: failed to set the tree parent %d of the entry at index %d\n", __func__, parent, i);
+            }
         }
     }
 

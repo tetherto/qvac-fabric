@@ -282,6 +282,8 @@ struct llama_layer {
     struct ggml_tensor * attn_post_norm  = nullptr;
     struct ggml_tensor * ffn_sub_norm    = nullptr;
     struct ggml_tensor * attn_norm_cross = nullptr;
+    struct ggml_tensor * attn_q_norm_cross = nullptr;
+    struct ggml_tensor * attn_k_norm_cross = nullptr;
     struct ggml_tensor * attn_norm_enc   = nullptr;
     struct ggml_tensor * ssm_norm        = nullptr;
     struct ggml_tensor * ssm_dt_norm     = nullptr;
@@ -397,6 +399,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_shexp     = nullptr;
     struct ggml_tensor * ffn_down_shexp     = nullptr;
     struct ggml_tensor * ffn_up_shexp       = nullptr;
+
+    // the shared expert is also the last expert of ffn_*_exps (TENSOR_PAD_EXPERT, see load_shexp_slots)
+    bool ffn_shexp_slot = false;
 
     // ff adjugate experts (chexps)
     struct ggml_tensor * ffn_gate_chexps     = nullptr;
@@ -989,6 +994,10 @@ struct llama_model {
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
 
+    // DFlash drafts of hyper-connected targets (qwen4exp): read at each target layer id the mix of the streams that
+    // layer's mixer reads (target_hidden_reduction next_layer_mix), not the mean of the streams entering it
+    bool target_hidden_next_mix = false;
+
     std::vector<llama_layer> layers;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
@@ -1146,6 +1155,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_SKIP_IF_VIRTUAL;
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
+    const int TENSOR_PAD_EXPERT;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;
@@ -1179,6 +1189,9 @@ struct llama_model_base : public llama_model {
 
     // helper: give FP8 weights their checkpoint's static input scale (op_params, read by the CUDA backend)
     void load_fp8_input_scales();
+
+    // helper: copy each shared expert into the extra expert slot of its layer's routed expert weights (TENSOR_PAD_EXPERT)
+    void load_shexp_slots();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

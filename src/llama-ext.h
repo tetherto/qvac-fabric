@@ -114,6 +114,9 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// whether n_gpu_layers places every repeating layer and the output layer on the model's devices
+LLAMA_API bool llama_model_all_layers_on_devices(const struct llama_model * model);
+
 // The weight ranges a load that maps the model file wraps in buffers of this type, one buffer per range,
 // as a load with no_alloc records them: it maps nothing itself. Weights such a load holds on the CPU are
 // recorded under the CPU's buffer type, whatever host buffer type the no_alloc load gave them.
@@ -134,6 +137,11 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 
 // whether the recurrent states run the deferred gated delta net commit; init turns a request off where a device lacks its ops
 LLAMA_API bool llama_memory_gdn_deferred(const llama_memory_t mem);
+// the deferred gdn commit also verifies trees (llama_batch_ext_set_tree_parent)
+LLAMA_API bool llama_memory_gdn_tree(const llama_memory_t mem);
+
+// whether the target can verify unequal recurrent sequences in one batch
+LLAMA_API bool llama_memory_gdn_packed(const llama_memory_t mem);
 
 // a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
 LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,
@@ -142,6 +150,34 @@ LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+
+// Also compute the arg-max of every logits row on the backend (a greedy sampler then skips its pass over the vocabulary)
+LLAMA_API void    llama_set_output_argmax(struct llama_context * ctx, bool value);
+// The arg-max of the logits row of output i of the last batch, -1 when the context did not compute it
+LLAMA_API int32_t llama_get_argmax_ith   (struct llama_context * ctx, int32_t i);
+
+// Device-side acceptance of greedy token trees (Metal). A target context keeps the arg-max of a batch whose rows are all
+// outputs in a device buffer too, which a draft context's next batches read before the host has the target's results
+LLAMA_API bool    llama_set_argmax_dev (struct llama_context * ctx, bool value);
+// Rows of the last batch of ctx whose arg-max is in the device buffer: all of them for one ubatch of outputs, else 0
+LLAMA_API int32_t llama_argmax_dev_rows(struct llama_context * ctx);
+
+struct llama_spec_accept_seq {
+    llama_seq_id seq_id;
+    int32_t      root;   // target batch row of the token sampled before the tree
+    int32_t      n_rows; // the root and the tree's nodes, consecutive rows
+};
+
+// For a draft context whose target (ctx_other) has just submitted a batch of token trees (tree: token and parent row of
+// each of its first n_rows rows, parent -1 at a root): its next two batches are an inject of k1 rows a sequence (embd
+// rows, placeholders) and a draft of nb rows a sequence (the tokens are placeholders, the positions continue after the
+// k1 inject rows), both in the order of seqs. They take the accepted path's rows, the next token, the positions, cells
+// and mask entries from the target's arg-max on the device (ggml_spec_accept), with no host step between the batches.
+// After the draft batch, the cells past each accepted path belong to that sequence until the caller removes them
+// (llama_memory_seq_rm from the root position + path length). Cleared by the draft batch
+LLAMA_API bool llama_spec_accept_set  (struct llama_context * ctx, const struct llama_spec_accept_seq * seqs, int32_t n_seq,
+        const int32_t * tree, int32_t n_rows, int32_t k1, int32_t nb, llama_token mask_token);
+LLAMA_API void llama_spec_accept_clear(struct llama_context * ctx);
 
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
@@ -156,6 +192,31 @@ enum llama_decision_order {
 };
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
+
+// Tree verify: entry idx follows entry parent (a batch index below idx) instead of the entry before it, -1 for an entry
+// that follows the last token before the batch. The entries of a tree share positions (pos = depth): each one attends to
+// its ancestors only, and the models with token convolutions read their windows along the path. Only for a context where
+// llama_tree_verify_supported(), llama_decode rejects the batch otherwise. A tree batch holds only the tree: one sequence,
+// every entry with a parent, the roots at one position and a child one past its parent, at most n_ubatch entries and, with
+// recurrent states, n_rs_seq + 1; llama_decode returns -1 for any other. After the verify, llama_memory_tree_accept()
+// keeps the accepted path
+LLAMA_API bool llama_batch_ext_set_tree_parent(struct llama_batch_ext * batch, int32_t idx, int32_t parent);
+
+// Whether ctx verifies trees: every op of its model's graph that mixes tokens reads along the tree paths (qwen4exp, the
+// Qwen4-35B-A3B arch), and every part of its memory implements llama_memory_tree_accept() (a KV cache; recurrent states
+// with rollback slots, n_rs_seq > 0, on the deferred gated delta net commit only where llama_memory_gdn_tree())
+LLAMA_API bool llama_tree_verify_supported(const struct llama_context * ctx);
+
+// Whether one verify batch can hold the trees of several sequences: the memory keeps the cells of a tree ubatch for
+// llama_memory_tree_accept() and the trees of a step must share one ubatch, which only the ragged split of a unified cache
+// does (each tree whole). The batch must also fit n_ubatch. Otherwise verify one sequence's tree at a time
+LLAMA_API bool llama_tree_verify_multi_seq(const struct llama_context * ctx);
+
+// After a tree verify of seq_id: keep[i] (n_tokens entries, in batch order) tells whether entry i is on the accepted
+// path, pos_last is the position of the last accepted entry. Call before llama_memory_seq_rm(mem, seq_id, pos_last + 1, -1).
+// Returns false, with the memory unchanged, if a part of the memory cannot keep the path (no rollback slot for it, or the
+// last ubatch was not a tree of n_tokens)
+LLAMA_API bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const bool * keep, int32_t n_tokens, llama_pos pos_last);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);

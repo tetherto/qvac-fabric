@@ -1,14 +1,15 @@
 // checks the MUL_MAT+ADD packs of the Metal graph reorder (devices, pack readers, src1 rows), and that the encoder fuses
 // no MUL_MAT+ADD the reorder leaves unpacked
-#include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
+#include "ggml.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 static constexpr int     n_tensors = 64;
@@ -321,13 +322,95 @@ static int run_norm_alloc_deps_cases() {
     return failures;
 }
 
+static int run_round_bf16_alloc_deps_cases() {
+    int failures = 0;
+    for (int mode = 0; mode < 5; ++mode) {
+        auto ctx = graph_ctx();
+        auto src = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 17, 19), scale);
+        auto down =
+            ggml_cast(ctx, mode == 3 ? ggml_transpose(ctx, src) : src, mode == 1 ? GGML_TYPE_F16 : GGML_TYPE_BF16);
+        auto up = ggml_cast(ctx, down, GGML_TYPE_F32);
+        if (mode == 2) {
+            ggml_set_output(down);
+        }
+        auto graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, up);
+        if (mode == 4) {
+            ggml_build_forward_expand(graph, ggml_cast(ctx, down, GGML_TYPE_F32));
+        }
+        std::vector<alloc_dep> deps;
+        ggml_metal_fusion_add_alloc_deps(
+            &deps,
+            [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
+                ((std::vector<alloc_dep> *) user_data)->push_back({ tensor, until });
+            },
+            graph);
+        bool retained = false;
+        for (const auto & dep : deps) {
+            retained |= dep.tensor == src && dep.until == up;
+        }
+        const bool expected = mode == 0 && std::getenv("GGML_METAL_FUSION_ROUND_BF16_DISABLE") == nullptr;
+        const bool ok       = retained == expected;
+        std::printf("BF16 round-trip alloc deps, mode %d: %s\n", mode, ok ? "OK" : "FAIL");
+        failures += !ok;
+        ggml_free(ctx);
+    }
+    return failures;
+}
+
+// the conv of a verify batch as build_conv_state_store builds it with rollback slots: the concat and the SET_ROWS of the
+// rollback windows come before a node that stands in for the gather of the ssm states, then the conv and the silu. the
+// sink moves the concat, the views and the SET_ROWS next to the conv (GGML_METAL_FUSION_SSM_CONV_VERIFY), unless a node
+// between reads the concat
+static bool check_conv_verify_sink(bool reader_between) {
+    ggml_context * ctx = graph_ctx();
+
+    const int64_t C = 64, n_t = 4, n_s = 2, K = 4, cells = n_s + 1;
+    const size_t  row = ggml_row_size(GGML_TYPE_F32, 3*C);
+
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*C, cells*K);
+    ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, C, n_s);
+    ggml_tensor * x     = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_t, n_s), 0.5f);
+    ggml_tensor * kern  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+
+    ggml_tensor * cc    = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+    ggml_tensor * rev   = ggml_cast(ctx, ggml_scale_bias(ctx, ggml_arange(ctx, 0.0f, (float) K, 1.0f), -1.0f, (float) (K - 1)), GGML_TYPE_I32);
+    ggml_tensor * win   = ggml_view_4d(ctx, cc, 3, K, C, n_s, ggml_element_size(cc), cc->nb[1], cc->nb[2], ggml_row_size(cc->type, n_t - (K - 1)));
+    ggml_tensor * slots = ggml_view_4d(ctx, cache, 3, K, C, n_s, cells*row, ggml_row_size(GGML_TYPE_F32, 3), row, row);
+    ggml_tensor * sr    = ggml_set_rows(ctx, slots, win, rev);
+
+    ggml_tensor * other = ggml_scale(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256), 2.0f);
+    ggml_tensor * conv  = ggml_ssm_conv(ctx, cc, kern);
+    ggml_tensor * out   = ggml_silu(ctx, conv);
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    std::vector<ggml_tensor *> outputs = { sr, other };
+    if (reader_between) {
+        outputs.push_back(ggml_scale(ctx, cc, 2.0f));
+    }
+    outputs.push_back(out);
+    expand_all(graph, outputs);
+
+    const int cc_before = node_index(graph, cc);
+    ggml_metal_fusion_sink_conv_copies(graph);
+
+    const int at = node_index(graph, conv);
+    const bool sunk = node_index(graph, cc) == at - 4 && node_index(graph, win) == at - 3 && node_index(graph, slots) == at - 2 &&
+        node_index(graph, sr) == at - 1 && node_index(graph, out) == at + 1;
+    const bool ok = reader_between ? node_index(graph, cc) == cc_before : sunk;
+    std::printf("verify conv sink, reader between %d: concat at %d, conv at %d: %s\n", reader_between, node_index(graph, cc), at, ok ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1) + run_norm_alloc_deps_cases();
+        (check_encoder_skips_weight_residual() ? 0 : 1) + run_norm_alloc_deps_cases() + run_round_bf16_alloc_deps_cases() +
+        (check_conv_verify_sink(false) ? 0 : 1) + (check_conv_verify_sink(true) ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }

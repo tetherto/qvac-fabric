@@ -2,6 +2,7 @@
 
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "ggml-cpp.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
@@ -39,6 +40,20 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_selector_softcap_after, false);
+
+    // how a hyper-connected target's streams become the rows the draft reads (see llama_model_target_hidden_next_mix):
+    // next_layer_mix, the mix of them each tapped layer's mixer reads, or stream_mean (also without the key), their mean.
+    // The converter writes the same two values (DFlashModel.TARGET_HIDDEN_REDUCTIONS).
+    {
+        std::string reduction;
+        if (ml.get_key(LLM_KV_DFLASH_TARGET_HIDDEN_REDUCTION, reduction, false)) {
+            if (reduction == "next_layer_mix") {
+                target_hidden_next_mix = true;
+            } else if (reduction != "stream_mean") {
+                throw std::runtime_error("unknown DFlash target_hidden_reduction '" + reduction + "'");
+            }
+        }
+    }
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
@@ -273,6 +288,16 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
         inp.embd_rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
         ggml_set_input(inp.embd_rows);
 
+        // a deferred acceptance (llama_spec_accept_set): the rows of each sequence's accepted path, k1 a sequence, from
+        // the target's arg-max on the device (the batch's rows are placeholders)
+        if (g.spec_accept != nullptr) {
+            const auto & sh = g.spec_accept->shape;
+            GGML_ASSERT((int64_t) g.n_tokens == (int64_t) sh.k1*sh.n_seq);
+
+            ggml_tensor * rows = g.build_spec_accept(g.build_inp_spec_accept(), GGML_SPEC_ACCEPT_PATH, inp.embd_rows);
+            return ggml_get_rows(g.ctx0, g.layer_inp_src, ggml_reshape_1d(g.ctx0, rows, g.n_tokens));
+        }
+
         return ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
     }
 
@@ -312,7 +337,11 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
 // a Hadamard-latent table (also the target's, borrowed) stores rotated rows; restore the primal basis
 ggml_tensor * llama_model_dflash::get_tok_rows(const llm_graph_context & g, const llama_model & model, ggml_tensor * ids) {
     ggml_tensor * tok_embd = get_tok_embd(g, model);
-    ggml_tensor * cur = ggml_get_rows(g.ctx0, tok_embd, ids);
+    // a deferred acceptance computes the ids on the device: read the rows there too (a host table would be read when
+    // the graph is submitted, before the ids exist)
+    ggml_tensor * table = g.spec_accept != nullptr && g.tok_embd_src != nullptr ? g.tok_embd_src : tok_embd;
+    GGML_ASSERT(table->type == tok_embd->type && ggml_are_same_shape(table, tok_embd));
+    ggml_tensor * cur = ggml_get_rows(g.ctx0, table, ids);
     if (g.hdmd) {
         if (const auto it = g.hdmd->inv.find(tok_embd); it != g.hdmd->inv.end()) {
             cur = llama_mul_mat_hadamard(g.ctx0, cur, it->second.rot);
@@ -776,7 +805,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 // the target token ids of the draft vocabulary, in draft-logit column order
 class llm_graph_input_draft_vocab : public llm_graph_input_i {
 public:
-    explicit llm_graph_input_draft_vocab(const std::vector<int32_t> & ranges) : ids_host(llama_draft_vocab_ids(ranges)) {}
+    explicit llm_graph_input_draft_vocab(const std::vector<int32_t> & ranges) : ranges(ranges), ids_host(llama_draft_vocab_ids(ranges)) {}
     virtual ~llm_graph_input_draft_vocab() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -784,8 +813,15 @@ public:
         ggml_backend_tensor_set(ids, ids_host.data(), 0, ggml_nbytes(ids));
     }
 
+    // the head views of the graph are the ranges' (llm_graph_params::allow_reuse compares only whether a vocabulary is
+    // set, so a graph that ignores it, see dflash_head_rows_viewable, is reused across the drafter's vocabulary tiers)
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.cparams.draft_vocab == ranges;
+    }
+
     ggml_tensor * ids = nullptr; // I32 [n_draft_vocab]
 
+    const std::vector<int32_t> ranges;
     const std::vector<int32_t> ids_host;
 };
 
@@ -801,10 +837,36 @@ static ggml_tensor * build_inp_draft_vocab(llm_graph_context & g, const std::vec
     return ids;
 }
 
+// whether the device of a head stored in a backend layout (repacked or split) runs a probe op on it: a mat-mul of a
+// row view of it (rows_view) or a GET_ROWS of it. The probe view gets the head's buffer, since backends tell a repacked
+// source by its buffer (CPU_REPACK) or its view_src's (Metal)
+static bool dflash_head_dev_supports(ggml_tensor * output, bool rows_view) {
+    ggml_backend_dev_t dev = output->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) : nullptr;
+    if (dev == nullptr || output->ne[1] < 2) {
+        return false;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead()*4,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * op = nullptr;
+    if (rows_view) {
+        ggml_tensor * w = ggml_view_2d(ctx.get(), output, output->ne[0], output->ne[1] - 1, output->nb[1], output->nb[1]);
+        w->buffer = output->buffer;
+        op = ggml_mul_mat(ctx.get(), w, ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, output->ne[0], 4));
+    } else {
+        op = ggml_get_rows(ctx.get(), output, ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 4));
+    }
+    return ggml_backend_dev_supports_op(dev, op);
+}
+
 // build_draft_vocab_logits views row ranges of the stored head: its owner must keep the row layout, and the view
 // skips the input rotation and LoRA delta of build_lora_mm
 static bool dflash_head_rows_viewable(const llm_graph_context & g, const llama_model & owner, ggml_tensor * output) {
-    if (owner.has_backend_layout(output)) {
+    // a repacked head: when its device runs mat-muls of row views of it (Metal's r32 LM heads)
+    if (owner.has_backend_layout(output) && !dflash_head_dev_supports(output, true)) {
         return false;
     }
     if (g.hdmd && g.hdmd->rot.count(output) > 0) {
@@ -853,14 +915,19 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     if (model.dspine_codebook && output->ne[1] != model.dspine_codebook->ne[1]) {
         throw std::runtime_error("DSpine draft codebook does not match the target vocabulary");
     }
-    // the lattice reads head rows with get_rows, which a repacked or row-split buffer does not store in row order
-    if (model.dspine_codebook && head_owner->has_backend_layout(output)) {
+    // the lattice reads head rows with get_rows, which a repacked or row-split buffer does not store in row order, unless
+    // the head's device gathers its rows itself (Metal's r32 LM heads)
+    if (model.dspine_codebook && head_owner->has_backend_layout(output) && !dflash_head_dev_supports(output, false)) {
         throw std::runtime_error("DSpine draft needs the target output head in a plain buffer, not a repacked or row-split one (load the target with --no-repack and without -sm row)");
     }
 
     // DFlash2 draft vocabulary: logits over row ranges of the head only
     const bool use_draft_vocab = !cparams.draft_vocab.empty() && dflash_head_rows_viewable(*this, *head_owner, output);
-    draft_ids = use_draft_vocab ? build_inp_draft_vocab(*this, cparams.draft_vocab) : nullptr;
+    // For a prefix the selector's column indices already are target token ids.
+    // Avoid uploading a potentially large identity map on every draft. Explicit
+    // logits still need the scatter to restore the full vocabulary width.
+    const bool identity = cparams.draft_vocab.size() == 2 && cparams.draft_vocab[0] == 0;
+    draft_ids = use_draft_vocab && (!identity || n_outputs > 0) ? build_inp_draft_vocab(*this, cparams.draft_vocab) : nullptr;
 
     cur = use_draft_vocab ? build_draft_vocab_logits(ctx0, output, output_s, cur, cparams.draft_vocab) : build_lora_mm(output, cur, output_s);
 

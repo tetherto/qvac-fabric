@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -252,6 +253,35 @@ static std::vector<int32_t> parse_token_ranges(const std::string & value) {
         ranges.push_back(parse_token_id(bounds[1]));
     }
     return ranges;
+}
+
+static std::vector<int32_t> parse_draft_widths(const std::string & value) {
+    std::vector<int32_t> widths;
+    if (value.empty()) {
+        return widths;
+    }
+
+    const char * pos = value.data();
+    const char * end = pos + value.size();
+    for (;;) {
+        int32_t width;
+        auto [next, ec] = std::from_chars(pos, end, width);
+        if (ec != std::errc{} || (next != end && *next != ',') || width <= 0 ||
+                (!widths.empty() && width <= widths.back())) {
+            throw std::invalid_argument("expected a strictly increasing comma-separated list of positive widths");
+        }
+        widths.push_back(width);
+        if (next == end) {
+            return widths;
+        }
+        pos = next + 1;
+    }
+}
+
+static void validate_draft_width_limit(const common_params_speculative_draft & draft) {
+    if (!draft.widths.empty() && draft.widths.back() > draft.n_max) {
+        throw std::invalid_argument("error: --spec-draft-widths cannot exceed --spec-draft-n-max");
+    }
 }
 
 // Helper function to parse tensor buffer override strings
@@ -762,6 +792,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 
     // the spec types are final here, including the ones inferred from the draft repo or GGUF above
     common_speculative_set_default_n_max(params.speculative);
+    validate_draft_width_limit(params.speculative.draft);
 }
 
 //
@@ -952,6 +983,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     const auto & draft = params.speculative.draft;
     if (draft.n_short > 0 && draft.n_short < draft.n_min) {
         throw std::invalid_argument("error: --spec-draft-n-short must be 0 or at least --spec-draft-n-min\n");
+    }
+    if (draft.n_auto_confidence && !draft.n_auto) {
+        throw std::invalid_argument("error: --spec-draft-n-auto-confidence requires --spec-draft-n-auto");
+    }
+    // An implicit limit can change when the server later resolves the draft model.
+    if (draft.n_max_explicit) {
+        validate_draft_width_limit(draft);
     }
 
     // default the mmproj device to the global device selection if not set explicitly with -mmdev
@@ -3106,7 +3144,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--coreml-ffn"},
         {"--no-coreml-ffn"},
-        string_format("whether to run part of each FFN through Core ML for prompts of 256+ tokens (Qwen3.5-0.8B/2B/4B/9B and Qwen3.8-27B, -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn ? "enabled" : "disabled"),
+        string_format("whether to run part of each FFN through Core ML for batches of 32+ tokens, decode batches of 32+ sequences included (Qwen3.5-2B/4B/9B; 64+ for 0.8B; 256+ for Qwen3.8-27B; -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.coreml_ffn = value;
         }
@@ -3114,7 +3152,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--coreml-ffn-vision"},
         {"--no-coreml-ffn-vision"},
-        string_format("whether to run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-2B/4B mmproj, -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn_vision ? "enabled" : "disabled"),
+        string_format("whether to run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-0.8B/2B/4B/9B mmproj, -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn_vision ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.coreml_ffn_vision = value;
         }
@@ -3139,6 +3177,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.coreml_ffn_packages = packages;
         }
     ).set_env("LLAMA_ARG_COREML_FFN_SPLIT"));
+    add_opt(common_arg(
+        {"--coreml-ffn-min-tokens"}, "N",
+        "smallest batch, in tokens, that runs part of its FFN through Core ML, 2 to 512 (defaults: 64 for Qwen3.5-0.8B, 32 for 2B/4B/9B, else 256)",
+        [](common_params & params, int value) {
+            if (value < 2 || value > 512) {
+                throw std::invalid_argument("--coreml-ffn-min-tokens must be between 2 and 512");
+            }
+            params.coreml_ffn_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_COREML_FFN_MIN_TOKENS"));
     add_opt(common_arg(
         {"-pw", "--prefetch-weights"}, "0|1|auto",
         "prefetch weight transfers to overlap CPU->GPU copies with compute (default: auto for fitted dense models)",
@@ -4428,6 +4476,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--spec-ngram-rs-max"}, "N",
+        string_format("cap n-gram rollback slots per sequence when a model drafter is configured (default: %d, 0 = model budget only); "
+                      "each slot holds one recurrent and conv state per sequence; n-gram-only decoding allocates no rollback slots", params.speculative.ngram_rs_max),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("ngram rollback limit must be non-negative");
+            }
+            params.speculative.ngram_rs_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_RS_MAX"));
+    add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding; greedy drafts only, a draft sampled with\n"
                       "--spec-draft-sampling probabilistic is kept at any length (default: %d)", params.speculative.draft.n_min),
@@ -4517,11 +4576,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_LONG_COST"));
     add_opt(common_arg(
-        {"--spec-draft-vocab"}, "B:E[,B:E...]",
-        "token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary\n"
-        "(default: full vocabulary)",
+        {"--spec-draft-vocab"}, "B:E[,B:E...]|all|auto:N",
+        "token id ranges [B, E) a DFlash2 drafter may propose, or auto:N for [0, N) with a full-vocabulary fallback on low coverage; "
+        "the target still verifies over the full vocabulary\n"
+        "(default: 0:148288,248000:248320 for the 248320-token Qwen vocabulary, as Splash does, else all; 'all' keeps every token)",
         [](common_params & params, const std::string & value) {
-            params.speculative.draft.vocab_ranges = parse_token_ranges(value);
+            auto & draft = params.speculative.draft;
+            draft.vocab_auto = value.compare(0, 5, "auto:") == 0;
+            if (value == "all") {
+                draft.vocab_ranges.clear();
+                draft.vocab_full = true;
+                return;
+            }
+            draft.vocab_full = false;
+            if (draft.vocab_auto) {
+                const int32_t limit = parse_token_id(value.substr(5));
+                if (limit <= 0) {
+                    throw std::invalid_argument("automatic draft vocabulary needs a positive prefix size");
+                }
+                draft.vocab_ranges = { 0, limit };
+            } else {
+                draft.vocab_ranges = parse_token_ranges(value);
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
     add_opt(common_arg(
@@ -4534,6 +4610,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_auto = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_AUTO"));
+    add_opt(common_arg(
+        {"--spec-draft-n-auto-confidence"},
+        {"--no-spec-draft-n-auto-confidence"},
+        "with --spec-draft-n-auto, use calibrated draft probabilities to choose the greedy DFlash2 verification "
+        "width for one generator, or jointly for packed greedy batches with unrestricted widths on a target fully offloaded "
+        "to RADV gfx1151 with fixed Strix Halo step costs; other devices choose each request's width alone from its learned rate (default: disabled)",
+        [](common_params & params, bool value) {
+            params.speculative.draft.n_auto_confidence = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_AUTO_CONFIDENCE"));
+    add_opt(common_arg(
+        {"--spec-draft-widths"}, "K[,K...]",
+        "allowed confidence widths in increasing order, from 1 to --spec-draft-n-max (default: empty = all)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.widths = parse_draft_widths(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_WIDTHS"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
@@ -4653,6 +4746,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size M must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_simple.size_m = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-simple-series"},
+        "let ngram-simple propose repeated patterns with progressing decimal fields (default: disabled)",
+        [](common_params & params) {
+            params.speculative.ngram_simple_series = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(

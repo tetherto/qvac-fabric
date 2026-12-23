@@ -1853,6 +1853,20 @@ struct llama_model_t5encoder : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_cohere_asr_v2 : public llama_model_base {
+    llama_model_cohere_asr_v2(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    template <bool is_enc>
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+        std::pair<ggml_tensor *, ggml_tensor *> project_audio(ggml_tensor * audio, int il) const;
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_jais : public llama_model_base {
     llama_model_jais(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -2989,6 +3003,8 @@ struct llama_model_clef : public llama_model_qwen35 {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+class llm_graph_input_qwen4exp_ple_ragged;
+
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
@@ -3026,12 +3042,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // out_ids: QSA attention for these rows only, null for every token
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor * out_ids,
                             int   il);
 
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
@@ -3049,16 +3067,46 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
+        // the rows a QSA last layer attends for, see llm_graph_input_kpool::attn_rows
+        ggml_tensor * build_inp_attn_rows(llm_graph_input_kpool * inp_kpool);
+
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
         // and each token's mask over its group's list [n_res, n_groups*n_group], the last group padded with -inf rows
+        // the query side of a QSA layer: every token, or the rows of out_ids
+        struct qsa_query {
+            ggml_tensor * cur;          // [n_embd, n_q]
+            ggml_tensor * pos;          // their positions
+            ggml_tensor * pool_mask;    // [n_pool, n_q]
+            ggml_tensor * tail_idxs;    // [kpool - 1, n_q]
+            ggml_tensor * dense_top_k;  // [n_top_pool, n_q] a dense step's picks
+        };
+
+        qsa_query build_qsa_query(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor * out_ids);
+
+        // cur: the block input of every token, for the indexer keys; qry: the rows that query
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
-                    ggml_tensor * inp_pos,
+              const qsa_query & qry,
                     ggml_tensor ** sel_rows,
                             int   il);
+
+        // constants every QSA layer reads, filled once per graph: the indexer head weights and the base of the mask
+        ggml_tensor * qsa_idx_weights = nullptr;
+        ggml_tensor * qsa_keep        = nullptr;
+
+        // a dense step's cell lists and their mask (llm_graph_input_kpool::dense), the same for every QSA layer
+        ggml_tensor * qsa_dense_rows = nullptr;
+        ggml_tensor * qsa_dense_sel  = nullptr;
+
+        // the expert slot of the shared expert (n_expert, see load_shexp_slots) for every token, I32 [1, n_tokens]
+        ggml_tensor * shexp_ids = nullptr;
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
@@ -3078,6 +3126,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         // build_rs writes the state tensor in place, so one gather per cache tensor is reused
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
 
+        // the column tables of the ragged PLE conv depend on the ubatch only: one input for all the PLE layers
+        llm_graph_input_qwen4exp_ple_ragged * ple_ragged = nullptr;
+
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
@@ -3094,6 +3145,15 @@ struct llama_model_qwen4exp : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * emb,
                     ggml_tensor * hidden,
+                            int   il);
+
+        // the dilated PLE conv of a ragged ubatch (seqs of different lengths), with its rollback windows stored
+        ggml_tensor * build_ple_conv_ragged(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * x,
+                        int64_t   hist,
+                        int64_t   kern,
+                        int64_t   dil,
                             int   il);
 
         // returns pair of qkv, z

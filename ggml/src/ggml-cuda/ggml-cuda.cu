@@ -9160,8 +9160,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0
-            return op->src[0]->ne[1] % 128 == 0;
+            // assumes d_inner % threads == 0; no tree windows (ggml_ssm_conv_tree) yet
+            return op->src[0]->ne[1] % 128 == 0 && op->src[2] == nullptr;
         }
         case GGML_OP_SSM_CONV_BACK_SX:
         case GGML_OP_SSM_CONV_BACK_C:
@@ -9249,16 +9249,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_RWKV_WKV7:
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            return true;
+            return op->src[6] == nullptr; // no trees (ggml_gated_delta_net_tree) yet
         case GGML_OP_GATED_DELTA_NET_DEFERRED: {
 #ifdef GGML_USE_MUSA
                 // the MUSA compiler crashes on the kernel, see gated_delta_net_deferred.cu
                 return false;
 #else
                 const int64_t S_v = op->src[2]->ne[0];
+                // no tree layout of rec_idx (tree verify) yet
                 return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[0]->nb[0] == sizeof(float) &&
                     op->src[1]->nb[0] == sizeof(float) && op->src[5]->nb[0] == sizeof(float) &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]);
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && op->src[7]->ne[0] == 3;
 #endif // GGML_USE_MUSA
             }
         case GGML_OP_GDN_CONV_DEFERRED: {
@@ -9268,7 +9269,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const int64_t head_dim = ggml_get_op_params_i32(op, 2);
                 return op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                     head_dim % WARP_SIZE == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0 &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]);
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && op->src[3]->ne[0] == 3;
 #endif // GGML_USE_MUSA
             }
         case GGML_OP_SSM_CONV_RAGGED: {

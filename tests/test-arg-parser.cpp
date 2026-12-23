@@ -244,7 +244,7 @@ static void test(void) {
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
     // draft vocabulary ranges are B:E pairs of integers (llama_set_draft_vocab checks their order and bounds)
-    for (const char * ranges : {"0:10:20", "7", "a:5", "5:9x", "0:10,"}) {
+    for (const char * ranges : {"0:10:20", "7", "a:5", "5:9x", "0:10,", "auto:0", "auto:-1", "auto:", "auto:5,8:11"}) {
         argv = {"binary_name", "--spec-draft-vocab", ranges};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
     }
@@ -293,6 +293,14 @@ static void test(void) {
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
+
+    for (auto example : { LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SPECULATIVE }) {
+        common_params series_params;
+        assert(!series_params.speculative.ngram_simple_series);
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", "ngram-simple", "--spec-ngram-simple-series"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), series_params, example));
+        assert(series_params.speculative.ngram_simple_series);
+    }
 
     {
         common_params dflash_params;
@@ -437,6 +445,17 @@ static void test(void) {
         // only tools that load a multimodal projector take the vision option
         argv = {"binary_name", "--coreml-ffn-vision"};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+
+        // the batch threshold takes 2 to 512 tokens
+        for (const char * accepted : {"2", "512"}) {
+            argv = {"binary_name", "--coreml-ffn-min-tokens", accepted};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+            assert(coreml_params.coreml_ffn_min_tokens == std::stoi(accepted));
+        }
+        for (const char * rejected : {"1", "513"}) {
+            argv = {"binary_name", "--coreml-ffn-min-tokens", rejected};
+            assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+        }
     }
 
     {
@@ -474,8 +493,14 @@ static void test(void) {
         assert(presets.at("new-arg").to_args("") == std::vector<std::string>{"--no-coreml-ffn"});
     }
 
+    argv = {"binary_name", "--spec-draft-vocab", "auto:98304"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert(params.speculative.draft.vocab_auto);
+    assert((params.speculative.draft.vocab_ranges == std::vector<int32_t>{0, 98304}));
+
     argv = {"binary_name", "--spec-draft-vocab", "0:98304,248032:248320"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert(!params.speculative.draft.vocab_auto);
     assert((params.speculative.draft.vocab_ranges == std::vector<int32_t>{0, 98304, 248032, 248320}));
 
     argv = {"binary_name", "-lm", "none"};
@@ -630,6 +655,13 @@ static void test(void) {
         argv = {"binary_name", "--coreml-ffn"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
         assert(coreml_params.coreml_ffn == true);
+
+        setenv("LLAMA_ARG_COREML_FFN_MIN_TOKENS", "64", true);
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn_min_tokens == 64);
+        setenv("LLAMA_ARG_COREML_FFN_MIN_TOKENS", "513", true);
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        unsetenv("LLAMA_ARG_COREML_FFN_MIN_TOKENS");
 
         unsetenv("LLAMA_ARG_COREML_FFN");
         unsetenv("LLAMA_ARG_NO_COREML_FFN");

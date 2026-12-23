@@ -7,6 +7,12 @@ SPEECH_SUBDIR="engines/speech"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 PASS=0
+readonly NEVER_A_PID=99999999
+readonly RUN_LOCK_CONTENDERS=8
+readonly RUN_LOCK_CONTESTS=20
+export HERE
+export CONTEST_POLLS=500
+export CONTEST_POLL_SECONDS=0.02
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
@@ -76,6 +82,7 @@ make_repo() {
 
 setup_home() {
   export BENCH_HOME="$TMP/home" CONFIG_FILE="$TMP/none" KILL_GRACE_SECONDS=1 DEADLINE_POLL_SECONDS=1 LOCK_POLL_SECONDS=1
+  export DEVICE_COOL_POLL_SECONDS=1
   mkdir -p "$BENCH_HOME/runs"
   make_repo "$BENCH_HOME/src/speech"
   mkdir -p "$BENCH_HOME/src/speech/$SPEECH_SUBDIR/parakeet/test/samples"
@@ -164,6 +171,56 @@ check_lib_lock() {
   ok "lock is taken atomically, released once, read only from regular files, and acquisition is bounded"
 }
 
+wait_for_path() {
+  local poll
+  for (( poll = 0; poll < CONTEST_POLLS; poll++ )); do
+    if [ -e "$1" ]; then return 0; fi
+    sleep "$CONTEST_POLL_SECONDS"
+  done
+  return 1
+}
+
+wait_for_lines() {
+  local poll
+  for (( poll = 0; poll < CONTEST_POLLS; poll++ )); do
+    if [ -f "$1" ] && [ "$(wc -l < "$1")" -ge "$2" ]; then return 0; fi
+    sleep "$CONTEST_POLL_SECONDS"
+  done
+  return 1
+}
+
+contend_for_run_lock() {
+  . "$HERE/weekly.sh"
+  wait_for_path "$1/start"
+  if take_run_lock; then echo won >> "$1/results"; wait_for_path "$1/over"; else echo lost >> "$1/results"; fi
+}
+
+start_run_lock_contenders() {
+  local contender
+  for (( contender = 0; contender < RUN_LOCK_CONTENDERS; contender++ )); do
+    bash -c "$(declare -f wait_for_path contend_for_run_lock); contend_for_run_lock \"\$1\"" contender "$1" > /dev/null 2>&1 &
+  done
+}
+
+run_lock_contest() {
+  local arena="$TMP/run-lock-contest-$1"
+  mkdir -p "$arena" "$BENCH_HOME/run.lock"
+  echo "$NEVER_A_PID stale" > "$BENCH_HOME/run.lock/owner"
+  start_run_lock_contenders "$arena"
+  touch "$arena/start"
+  wait_for_lines "$arena/results" "$RUN_LOCK_CONTENDERS" || true
+  touch "$arena/over"
+  wait
+  [ "$(grep -c won "$arena/results")" = 1 ] || fail "$(grep -c won "$arena/results") of $RUN_LOCK_CONTENDERS runs took one stale run lock over"
+  [ "$(grep -c lost "$arena/results")" = "$((RUN_LOCK_CONTENDERS - 1))" ] || fail "run lock contest results: $(tr '\n' ' ' < "$arena/results")"
+  [ ! -e "$BENCH_HOME/run.lock" ] || fail "the run that took the stale lock over left it behind"
+}
+
+check_stale_run_lock_has_one_taker() {
+  local contest
+  for (( contest = 0; contest < RUN_LOCK_CONTESTS; contest++ )); do run_lock_contest "$contest"; done
+}
+
 check_run_lock() {
   take_run_lock || fail "take_run_lock on a free bench home"
   [ -f "$BENCH_HOME/run.lock/owner" ] || fail "run lock owner file missing"
@@ -171,11 +228,15 @@ check_run_lock() {
   release_run_lock
   [ ! -e "$BENCH_HOME/run.lock" ] || fail "release_run_lock left the lock"
   mkdir "$BENCH_HOME/run.lock"
-  echo "99999999 stale" > "$BENCH_HOME/run.lock/owner"
+  echo "$NEVER_A_PID stale" > "$BENCH_HOME/run.lock/owner"
   take_run_lock || fail "take_run_lock did not reclaim a stale lock"
   release_run_lock
+  check_stale_run_lock_has_one_taker
   mkdir "$BENCH_HOME/run.lock"
   echo "$$ live" > "$BENCH_HOME/run.lock/owner"
+  if take_over_stale_run_lock; then fail "a takeover decided on an outdated stale check replaced a live lock"; fi
+  [ "$(cat "$BENCH_HOME/run.lock/owner")" = "$$ live" ] || fail "a refused takeover changed the live lock's owner"
+  [ -z "$(find "$BENCH_HOME/run.lock" -name 'owner.claim.*')" ] || fail "a refused takeover left its claim behind"
   local status=0
   bash "$HERE/weekly.sh" --no-update --no-mail --label concurrent > /dev/null 2>&1 || status=$?
   [ "$status" = 1 ] || fail "a second weekly.sh did not fail fast (exit $status)"
@@ -183,7 +244,7 @@ check_run_lock() {
   [ "$(cat "$BENCH_HOME/run.lock/owner")" = "$$ live" ] || fail "second run touched the live lock"
   rm -rf "${BENCH_HOME:?}/run.lock" "${BENCH_HOME:?}/runs/$(date +%F)-concurrent"
   trap 'rm -rf "$TMP"' EXIT
-  ok "a second weekly.sh on the same bench home fails fast; stale run locks are reclaimed"
+  ok "a second weekly.sh on the same bench home fails fast; a stale run lock is taken over by exactly one of the runs that find it"
 }
 
 check_cell_signature() {
@@ -397,7 +458,7 @@ check_default_source_layout() {
     . "$HERE/lib.sh"
     load_config
     local origin="$TMP/engine-origin"
-    [ "$ENGINE_REPO" = "https://github.com/tetherto/qvac-fabric-llm.cpp.git" ] || { echo "default engine repository: $ENGINE_REPO" >&2; exit 1; }
+    [ "$ENGINE_REPO" = "https://github.com/tetherto/qvac-fabric.git" ] || { echo "default engine repository: $ENGINE_REPO" >&2; exit 1; }
     [ "$ENGINE_SRC" = "$BENCH_HOME/src/speech/$SPEECH_SUBDIR" ] || { echo "default engine sources: $ENGINE_SRC" >&2; exit 1; }
     [ "$REPO" = "$(git -C "$REPO" rev-parse --show-toplevel)/$ENGINE_SUBDIR" ] || { echo "ENGINE_SUBDIR $ENGINE_SUBDIR is not where this tree lives: $REPO" >&2; exit 1; }
     [ -f "$(git -C "$REPO" rev-parse --show-toplevel)/$IN_TREE_GGML_SUBDIR/CMakeLists.txt" ] || { echo "this repository has no $IN_TREE_GGML_SUBDIR/ tree" >&2; exit 1; }
@@ -434,7 +495,7 @@ check_ggml_source() {
     . "$HERE/lib.sh"
     load_config
     local origin="$TMP/ggml-origin" first second
-    [ "$GGML_REPO" = "https://github.com/tetherto/qvac-fabric-llm.cpp.git" ] || { echo "default ggml repository: $GGML_REPO" >&2; exit 1; }
+    [ "$GGML_REPO" = "https://github.com/tetherto/qvac-fabric.git" ] || { echo "default ggml repository: $GGML_REPO" >&2; exit 1; }
     make_repo "$origin"
     add_in_tree_ggml "$origin"
     first="$(git -C "$origin" rev-parse HEAD)"
@@ -675,6 +736,295 @@ check_weekly_helpers() {
   ok "weekly.sh clears stale outputs, drops failed rows for a rerun and attaches only existing files"
 }
 
+make_fake_phone() {
+  local phone="$1"
+  mkdir -p "$phone/proc" "$phone/bin" "$phone/models/families/small" "$phone/models/families/large"
+  printf 'MemTotal:        8192 kB\n' > "$phone/proc/meminfo"
+  printf '1.50 1.00 0.50 1/100 1\n' > "$phone/proc/loadavg"
+  cat > "$phone/bin/dumpsys" <<'STUB'
+#!/bin/sh
+case "$1" in
+  thermalservice) echo "Thermal Status: ${FAKE_THERMAL_STATUS:-0}" ;;
+  SurfaceFlinger) echo "GLES: Test GPU" ;;
+esac
+STUB
+  cat > "$phone/bin/getprop" <<'STUB'
+#!/bin/sh
+case "$1" in
+  ro.product.model) echo "Test Phone" ;;
+  ro.build.version.release) echo "16" ;;
+  *) echo "value" ;;
+esac
+STUB
+  chmod +x "$phone/bin/dumpsys" "$phone/bin/getprop"
+  head -c 1048576 /dev/zero > "$phone/models/families/small/model.gguf"
+  head -c 6291456 /dev/zero > "$phone/models/families/large/model.gguf"
+}
+
+use_fake_phone() {
+  local phone="$1"
+  export ADB="$HERE/../mobile-weekly/test-support/adb" FAKE_DEVICE_PROC="$phone/proc" FAKE_DEVICE_BIN="$phone/bin"
+  export TARGET=android ANDROID_SERIAL=PHONE1 MACHINE_NAME=test-phone ANDROID_BENCH_DIR="$phone/bench"
+  GPU_LOCK="" BACKENDS=auto MODELS_DIR="$phone/models" MEMORY_SAMPLER=auto
+  load_config
+}
+
+assert_phone_locks_itself() {
+  nvidia-smi() { echo 4242; }
+  [ "$(resolve_backends)" = "cpu,opencl" ] || fail "phone backends: $(resolve_backends)"
+  [ "$GPU_LOCK" = "/tmp/phone-bench-PHONE1.lock" ] || fail "phone lock path: $GPU_LOCK"
+  if gpu_busy; then fail "a busy host GPU blocked a phone run"; fi
+  if BACKENDS=cuda needs_gpu_lease; then fail "a phone run asked for a host GPU lease"; fi
+  [ "$(memory_sampler_kind)" = "none" ] || fail "a phone run samples the host GPU: $(memory_sampler_kind)"
+  [ "$(machine_name)" = "test-phone" ] || fail "machine name: $(machine_name)"
+  target_is_reachable || fail "a phone that answers on adb counts as unreachable"
+  if ADB=/nonexistent/adb target_is_reachable 2> /dev/null; then fail "a phone without adb counts as reachable"; fi
+  case "$(build_signature cpu)" in *"target=android backend=cpu"*) ;; *) fail "phone build signature: $(build_signature cpu)" ;; esac
+}
+
+assert_phone_fit_rule() {
+  [ "$(device_model_budget_mib)" = 4 ] || fail "device model budget: $(device_model_budget_mib)"
+  [ "$(families_fitting_target small,large 2> "$TMP/fit.err")" = "small" ] || fail "fit rule kept: $(families_fitting_target small,large 2>/dev/null)"
+  grep -Eq "skip large \(models of [67] MiB exceed the device budget of 4 MiB\)" "$TMP/fit.err" || fail "fit rule log: $(cat "$TMP/fit.err")"
+}
+
+device_models_mirror() { echo "$ANDROID_BENCH_DIR/host$MODELS_DIR"; }
+
+assert_phone_storage_and_heat() {
+  link_mobile_tools
+  mkdir -p "$(device_models_mirror)"
+  release_target_storage
+  [ ! -e "$(device_models_mirror)" ] || fail "release_target_storage left the pushed models on the device"
+  [ -z "$(wait_for_cool_device)" ] || fail "a cool device made the run wait"
+  DEVICE_COOL_WAIT_MINUTES=0
+  FAKE_THERMAL_STATUS=2 wait_for_cool_device | grep -q "still warm" || fail "a warm device past the wait limit was not logged"
+  [ "$(load_average_one)" = "1.50" ] || fail "load average is not read from the device: $(load_average_one)"
+  ( export_target_environment cpu
+    [ "$TMPDIR" = "$BENCH_HOME/scratch" ] && [ -d "$TMPDIR" ] || fail "phone outputs do not get their own scratch directory: $TMPDIR"
+    [ "$BENCH_TIME_COMMAND" = "$ENGINE_SRC/scripts/benchmarks/mobile-weekly/android-exec.sh" ] || fail "time command: $BENCH_TIME_COMMAND" ) || exit 1
+}
+
+assert_phone_machine_info() {
+  bash "$HERE/machine-info.sh" > "$TMP/phone-machine.json" || fail "machine-info.sh failed for a phone"
+  jq -e '.os == "Android" and .hostname == "test-phone" and .device.model == "Test Phone" and .gpu.name == "Test GPU"
+    and .memory_gib != null and .os_version == "Android 16 (value)"' "$TMP/phone-machine.json" > /dev/null ||
+    fail "phone machine.json: $(cat "$TMP/phone-machine.json")"
+}
+
+check_phone_target() {
+  make_fake_phone "$TMP/phone"
+  ( use_fake_phone "$TMP/phone"
+    assert_phone_locks_itself
+    assert_phone_fit_rule
+    assert_phone_storage_and_heat
+    assert_phone_machine_info ) || exit 1
+  rm -f "$(mobile_tools_dir)"
+  [ "$(families_fitting_target small,large)" = "small,large" ] || fail "the fit rule filtered a host run"
+  case "$(build_signature cpu)" in *"target="*) fail "a host build signature changed: $(build_signature cpu)" ;; esac
+  ok "a phone target locks the phone, skips families over its memory budget, frees its storage and describes itself"
+}
+
+make_spaced_phone() {
+  local phone="$1"
+  mkdir -p "$phone/bin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\n' "$phone/pkill.arguments" > "$phone/bin/pkill"
+  chmod +x "$phone/bin/pkill"
+}
+
+use_spaced_phone() {
+  local phone="$1"
+  export ADB="$HERE/../mobile-weekly/test-support/adb" FAKE_DEVICE_BIN="$phone/bin"
+  export TARGET=android ANDROID_BENCH_DIR="$phone/bench dir"
+  GPU_LOCK="" BACKENDS=auto MODELS_DIR="$phone/model store"
+  load_config
+}
+
+assert_spaced_models_are_released() {
+  mkdir -p "$(device_models_mirror)/families"
+  echo "weights" > "$(device_models_mirror)/families/model.gguf"
+  release_target_storage
+  [ ! -e "$(device_models_mirror)" ] || fail "models under a device path with spaces were left on the phone"
+  [ -d "$ANDROID_BENCH_DIR" ] || fail "releasing the models removed the whole benchmark directory"
+}
+
+assert_spaced_stop_pattern_is_whole() {
+  stop_target_processes
+  [ "$(cat "$1/pkill.arguments")" = "-f"$'\n'"$ANDROID_BENCH_DIR/" ] ||
+    fail "the stop pattern for a directory with spaces reached the phone as: $(cat "$1/pkill.arguments")"
+}
+
+check_phone_cleanup_keeps_spaced_paths_whole() {
+  local phone="$TMP/spaced phone"
+  make_spaced_phone "$phone"
+  ( use_spaced_phone "$phone"
+    link_mobile_tools
+    assert_spaced_models_are_released
+    assert_spaced_stop_pattern_is_whole "$phone" ) || exit 1
+  rm -f "$(mobile_tools_dir)"
+  ok "cleanup on a phone keeps a model directory and a benchmark directory with spaces as one path each"
+}
+
+make_fake_iphone() {
+  local phone="$1"
+  mkdir -p "$phone/models/families/small" "$phone/models/families/large"
+  head -c 1048576 /dev/zero > "$phone/models/families/small/model.gguf"
+  head -c 6291456 /dev/zero > "$phone/models/families/large/model.gguf"
+}
+
+use_fake_iphone() {
+  local phone="$1"
+  export XCRUN="$HERE/../mobile-weekly/test-support/xcrun" FAKE_IOS_ROOT="$phone/device" FAKE_IOS_MEMORY_KIB=8192
+  export TARGET=ios IOS_BENCH_DEVICE=IPHONE1 MACHINE_NAME=test-iphone
+  GPU_LOCK="" BACKENDS=auto MODELS_DIR="$phone/models" MEMORY_SAMPLER=auto
+  load_config
+}
+
+link_mobile_tools() {
+  mkdir -p "$(dirname "$(mobile_tools_dir)")"
+  ln -sfn "$HERE/../mobile-weekly" "$(mobile_tools_dir)"
+}
+
+assert_iphone_locks_itself() {
+  nvidia-smi() { echo 4242; }
+  [ "$(resolve_backends)" = "cpu,metal" ] || fail "iOS backends: $(resolve_backends)"
+  [ "$GPU_LOCK" = "/tmp/phone-bench-IPHONE1.lock" ] || fail "iOS lock path: $GPU_LOCK"
+  if gpu_busy; then fail "a busy host GPU blocked an iOS run"; fi
+  if BACKENDS=cuda needs_gpu_lease; then fail "an iOS run asked for a host GPU lease"; fi
+  [ "$(memory_sampler_kind)" = "none" ] || fail "an iOS run samples the host GPU: $(memory_sampler_kind)"
+  [ "$IOS_BENCH_TRANSPORT" = "simulator" ] || fail "the transport does not follow the default platform: $IOS_BENCH_TRANSPORT"
+  case "$(build_signature cpu)" in *"target=ios platform=simulator backend=cpu"*) ;; *) fail "iOS build signature: $(build_signature cpu)" ;; esac
+  case "$(IOS_PLATFORM=device build_signature cpu)" in *"platform=device"*) ;; *) fail "the platform is not part of the build signature" ;; esac
+}
+
+assert_iphone_answers_through_host_app() {
+  target_is_reachable || fail "an iOS target without host app sources yet did not defer its check"
+  [ ! -e "$(ios_probe_app)" ] || fail "a probe app was built without sources"
+  link_mobile_tools
+  target_is_reachable || fail "an iOS target that answers the probe counts as unreachable: $(cat "$BUILDS_DIR/ios-probe/build.log" 2> /dev/null)"
+  [ "$(cat "$FAKE_IOS_ROOT/app/build-id")" = "$(cat "$(ios_probe_app)/build-id")" ] || fail "the probe app was not installed"
+  if XCRUN=/nonexistent/xcrun target_is_reachable 2> /dev/null; then fail "an iOS target without xcrun counts as reachable"; fi
+  case "$(unreachable_target_message)" in *"IOS_BENCH_DEVICE=IPHONE1"*) ;; *) fail "unreachable message: $(unreachable_target_message)" ;; esac
+  target_is_reachable || fail "the iOS target did not answer again"
+}
+
+assert_iphone_fit_rule() {
+  [ "$(device_model_budget_mib)" = 4 ] || fail "iOS model budget: $(device_model_budget_mib)"
+  [ "$(families_fitting_target small,large 2> "$TMP/ios-fit.err")" = "small" ] || fail "iOS fit rule kept: $(families_fitting_target small,large 2>/dev/null)"
+  grep -Eq "skip large \(models of [67] MiB exceed the device budget of 4 MiB\)" "$TMP/ios-fit.err" || fail "iOS fit rule log: $(cat "$TMP/ios-fit.err")"
+}
+
+assert_iphone_storage_and_heat() {
+  local mirror="$FAKE_IOS_ROOT/data/Documents/speech-bench/host$(cd "$MODELS_DIR" && pwd -P)"
+  mkdir -p "$mirror"
+  release_target_storage
+  [ ! -e "$mirror" ] || fail "release_target_storage left the pushed models in the app's container"
+  [ -z "$(wait_for_cool_device)" ] || fail "a cool iPhone made the run wait"
+  DEVICE_COOL_WAIT_MINUTES=0
+  FAKE_IOS_THERMAL_STATE=2 wait_for_cool_device | grep -q "still warm" || fail "a warm iPhone past the wait limit was not logged"
+  stop_target_processes || fail "stopping the host app failed"
+}
+
+assert_iphone_load_is_unsampled() {
+  write_host_load "$TMP/ios-load.json"
+  jq -e '.busy_before_pct == null and .load1_before == null and .cpu_count == 6' "$TMP/ios-load.json" > /dev/null ||
+    fail "iOS load sample: $(cat "$TMP/ios-load.json")"
+}
+
+assert_iphone_build_and_run_commands() {
+  ( bash() { echo "$*" > "$TMP/ios-build-args"; }
+    SELECTED_FAMILIES=parakeet-tdt build_backend_binaries cpu "$TMP" ) || exit 1
+  grep -q "mobile-weekly/build-ios.sh --ggml-source .* --out $BUILDS_DIR --backend cpu --targets parakeet-cli whisper-cli  *--platform simulator --jobs " \
+    "$TMP/ios-build-args" || fail "iOS build command: $(cat "$TMP/ios-build-args")"
+  ( export_target_environment cpu
+    [ "$TMPDIR" = "$BENCH_HOME/scratch" ] || fail "iOS outputs do not get their own scratch directory: $TMPDIR"
+    [ "$BENCH_TIME_COMMAND" = "$ENGINE_SRC/scripts/benchmarks/mobile-weekly/ios-exec.sh" ] || fail "iOS time command: $BENCH_TIME_COMMAND"
+    [ "$IOS_BENCH_APP" = "$BUILDS_DIR/cpu/SpeechBenchHost.app" ] || fail "iOS host app: $IOS_BENCH_APP"
+    [ "$BENCH_REFERENCE_ASR_BINARY" = "$(reference_asr_binary)" ] || fail "iOS runs do not score TTS with the host whisper-cli" ) || exit 1
+}
+
+assert_iphone_machine_info() {
+  bash "$HERE/machine-info.sh" > "$TMP/iphone-machine.json" || fail "machine-info.sh failed for an iPhone"
+  jq -e '.os == "iOS" and .hostname == "test-iphone" and .os_version == "iOS 26.5" and .kernel == "25.5.0" and .arch == "arm64"
+    and .cpu == "Apple A18 Pro" and .cpu_count == 6 and .memory_gib != null and .gpu.name == "Apple A18 Pro GPU"
+    and .device.model == "iPhone17,1" and .device.name == "Test iPhone" and .device.platform == "simulator"
+    and .tools.compiler == "Xcode 99.0 clang"' "$TMP/iphone-machine.json" > /dev/null ||
+    fail "iPhone machine.json: $(cat "$TMP/iphone-machine.json")"
+}
+
+assert_iphone_platform_rule() {
+  ( . "$HERE/weekly.sh"
+    FAMILIES_ARG="parakeet-mlx,parakeet-tdt"
+    [ "$(target_platform)" = "iOS" ] || fail "iOS target platform: $(target_platform)"
+    [ "$(selected_families 2>/dev/null)" = "parakeet-tdt" ] || fail "a macOS-only family was selected for iOS: $(selected_families 2>/dev/null)" ) || exit 1
+}
+
+check_ios_target() {
+  make_fake_iphone "$TMP/iphone"
+  ( use_fake_iphone "$TMP/iphone"
+    assert_iphone_locks_itself
+    assert_iphone_answers_through_host_app
+    assert_iphone_fit_rule
+    assert_iphone_storage_and_heat
+    assert_iphone_load_is_unsampled
+    assert_iphone_build_and_run_commands
+    assert_iphone_machine_info
+    assert_iphone_platform_rule ) || exit 1
+  rm -f "$(mobile_tools_dir)"
+  [ "$(load_average_one)" != "null" ] && [ "$(host_busy_percent)" != "null" ] || fail "a host run lost its load sample"
+  ok "an iOS target builds and runs through the host app, asks it for memory, heat and the device description, and reports no load"
+}
+
+run_weekly_against_busy_iphone() {
+  GPU_LOCK="$TMP/busy-iphone.lock" LOCK_WAIT_HOURS=0 FAKE_XCRUN_LOG="$TMP/busy-iphone-xcrun.log" \
+    bash "$HERE/weekly.sh" --no-update --no-mail --label busy-iphone > /dev/null 2>&1
+}
+
+check_busy_iphone_is_left_alone() {
+  local status=0 run="$BENCH_HOME/runs/$(date +%F)-busy-iphone"
+  echo "another benchmark" > "$TMP/busy-iphone.lock"
+  : > "$TMP/busy-iphone-xcrun.log"
+  ( use_fake_iphone "$TMP/iphone"
+    link_mobile_tools
+    run_weekly_against_busy_iphone ) || status=$?
+  rm -f "$(mobile_tools_dir)"
+  [ "$status" = 1 ] || fail "a weekly.sh run against an iPhone another run holds did not stop (exit $status)"
+  grep -q "IPHONE1 is in use by another benchmark (another benchmark)" "$run/FAILED" || fail "the busy iPhone was not named: $(cat "$run/FAILED" 2> /dev/null)"
+  [ ! -s "$TMP/busy-iphone-xcrun.log" ] || fail "the held iPhone was touched before its lock was taken: $(cat "$TMP/busy-iphone-xcrun.log")"
+  [ "$(cat "$TMP/busy-iphone.lock")" = "another benchmark" ] || fail "the other run's lock was changed"
+  [ ! -e "$BENCH_HOME/run.lock" ] || fail "the stopped run left its run lock"
+  rm -rf "${run:?}"
+  ok "a run against a phone another run holds stops before it probes the phone, so the running app is not restarted"
+}
+
+check_cooldown_stops_at_run_budget() {
+  make_fake_phone "$TMP/warm-phone"
+  ( use_fake_phone "$TMP/warm-phone"
+    export FAKE_THERMAL_STATUS=2
+    DEVICE_COOL_WAIT_MINUTES=20
+    RUN_DEADLINE_EPOCH=$(( $(epoch_now) + MIN_CELL_MINUTES * SECONDS_PER_MINUTE + 2 ))
+    mkdir -p "$TMP/warm-budget"
+    run_family parakeet-tdt cpu "$TMP/warm-budget" > "$TMP/warm-budget.log" 2>&1
+    [ "$(jq -r .status "$TMP/warm-budget/parakeet-tdt.json")" = "budget" ] ||
+      fail "a cell whose budget ran out while the phone cooled was recorded as $(jq -r .status "$TMP/warm-budget/parakeet-tdt.json")"
+    grep -q "still warm when the run's time budget ran out" "$TMP/warm-budget.log" || fail "the cut cooling wait was not logged: $(cat "$TMP/warm-budget.log")"
+    if grep -q "run parakeet-tdt on cpu" "$TMP/warm-budget.log"; then fail "the cell was started after its budget ran out"; fi ) || exit 1
+  ok "cooling stops when the run's time budget is spent and the cell is reported as over budget instead of started"
+}
+
+check_run_budget() {
+  ( [ "$(cell_timeout_minutes parakeet-tdt)" = 20 ] || fail "cell timeout without a run deadline"
+    if run_budget_spent; then fail "a run without a deadline reported a spent budget"; fi
+    RUN_DEADLINE_EPOCH=$(( $(epoch_now) + 10 * SECONDS_PER_MINUTE + 30 ))
+    [ "$(cell_timeout_minutes parakeet-tdt)" = 10 ] || fail "cell timeout was not capped by the run deadline: $(cell_timeout_minutes parakeet-tdt)"
+    if run_budget_spent; then fail "ten minutes left counted as a spent budget"; fi
+    RUN_DEADLINE_EPOCH=$(( $(epoch_now) + SECONDS_PER_MINUTE ))
+    run_budget_spent || fail "one minute left did not count as a spent budget"
+    mkdir -p "$TMP/budget"
+    run_family parakeet-tdt cpu "$TMP/budget" > "$TMP/budget.log" 2>&1
+    [ "$(jq -r .status "$TMP/budget/parakeet-tdt.json")" = "budget" ] || fail "a cell past the run deadline was started" ) || exit 1
+  ok "a run deadline caps each cell's timeout and cells past it are reported as over budget"
+}
+
 check_info_scripts() {
   bash "$HERE/machine-info.sh" > "$TMP/machine.json" || fail "machine-info.sh failed"
   [ "$(jq -r .hostname "$TMP/machine.json")" = "$(hostname -s)" ] || fail "machine.json hostname"
@@ -733,7 +1083,9 @@ check_input_validation() {
 check_entry_points() {
   bash "$HERE/weekly.sh" --help > /dev/null 2>&1 || fail "weekly.sh --help"
   bash "$HERE/install.sh" --help > /dev/null 2>&1 || fail "install.sh --help"
-  BENCH_HOME="$TMP/install" bash "$HERE/install.sh" --no-cron > /dev/null || fail "install.sh --no-cron"
+  BENCH_HOME="$TMP/install" bash "$HERE/install.sh" --no-cron > "$TMP/install.log" || fail "install.sh --no-cron"
+  grep -q -F "then try: BENCH_HOME=$TMP/install $TMP/install/tools/weekly.sh --quick --no-mail" "$TMP/install.log" ||
+    fail "the printed smoke command does not name the bench home: $(cat "$TMP/install.log")"
   mkdir -p "$TMP/stubcron"
   printf '#!/bin/sh\nexit 1\n' > "$TMP/stubcron/crontab"
   chmod +x "$TMP/stubcron/crontab"
@@ -788,6 +1140,12 @@ main() {
   check_resume_keeps_load_samples
   check_weekly_helpers
   check_info_scripts
+  check_phone_target
+  check_phone_cleanup_keeps_spaced_paths_whole
+  check_ios_target
+  check_busy_iphone_is_left_alone
+  check_run_budget
+  check_cooldown_stops_at_run_budget
   check_override_pins
   check_nvcc_release
   check_input_validation

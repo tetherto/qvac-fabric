@@ -104,7 +104,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_deferred(
     ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0,
         ggml_view_1d(ctx0, hist2, hist2->ne[0] * (rs_z >= 0), rs_z * hist2->nb[1] * (rs_z >= 0)), 0));
 
-    ggml_tensor * out = ggml_gdn_conv_deferred(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
+    // a ragged ubatch: qkv_mixed holds all the tokens in one sequence axis, rec_idx the tokens of each seq
+    ggml_tensor * out = ubatch.is_ragged()
+        ? ggml_gdn_conv_deferred_ragged(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
+            mctx_cur->get_gdn_k(), n_norm, head_dim, eps)
+        : ggml_gdn_conv_deferred(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
             mctx_cur->get_gdn_k(), n_norm, head_dim, eps);
     cb(out, "conv_deferred", il);
 
@@ -248,6 +252,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const bool keep = cparams.n_rs_seq > 0;
 
+    // the deferred commit verifies a tree with the tree layout of rec_idx (its path and parents, see ggml_gated_delta_net_deferred)
+    GGML_ASSERT((!ubatch.is_tree() || (keep && (!inp->rec_idx || inp->rec_idx->ne[0] > 3))) &&
+            "tree verify needs rollback snapshots or the tree layout of the deferred commit");
+
     if (inp->rec_idx) {
         // deferred commit: replay the kept rows of the previous ubatch, run the block, record its
         // last rows and store the new base state (see ggml_gated_delta_net_deferred)
@@ -256,18 +264,24 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
         ggml_tensor * rec = mctx_cur->get_d_l(il);
 
-        ggml_tensor * gdn_out = ggml_gated_delta_net_deferred(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K);
+        // a ragged ubatch: the inputs hold all the tokens in one sequence axis (n_seqs_x), rec_idx the tokens of each seq
+        const int64_t n_seqs_x = q->ne[3];
+        GGML_ASSERT(ubatch.is_ragged() ? n_seqs_x == 1 : n_seqs_x == n_seqs);
+
+        ggml_tensor * gdn_out = ubatch.is_ragged()
+            ? ggml_gated_delta_net_deferred_ragged(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K)
+            : ggml_gated_delta_net_deferred(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K);
         cb(gdn_out, "gdn_deferred_out", il);
 
         ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
-            S_v, H_v, n_seq_tokens, n_seqs,
+            S_v, H_v, n_seq_tokens, n_seqs_x,
             ggml_row_size(gdn_out->type, S_v),
             ggml_row_size(gdn_out->type, S_v * H_v),
             ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
             0);
         cb(output, "attn_output", il);
 
-        const int64_t n_attn = S_v * H_v * n_seq_tokens * n_seqs;
+        const int64_t n_attn = S_v * H_v * n_seq_tokens * n_seqs_x;
         const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
 
         ggml_tensor * base = ggml_view_2d(ctx0, gdn_out, D, n_seqs,
@@ -307,7 +321,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t K = cparams.n_rs_seq + 1;
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
-    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    // a tree (speculative verify) continues each token's state from its parent's, see ggml_gated_delta_net_tree
+    ggml_tensor * gdn_out = ubatch.is_tree() ?
+        ggml_gated_delta_net_tree(ctx0, q, k, v, g, b, s, K, build_tree_parents()) :
+        ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
 

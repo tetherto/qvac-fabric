@@ -33,6 +33,7 @@ typedef enum ggml_metal_fusion_mode {
 // identifier of each fusion pattern so the op encoders know which kernel to use
 typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_NONE = 0,
+    GGML_METAL_FUSION_ROUND_BF16,   // F32 -> BF16 -> F32
     GGML_METAL_FUSION_NORM_MUL,     // NORM/RMS_NORM + MUL
     GGML_METAL_FUSION_NORM_MUL_ADD, // NORM/RMS_NORM + MUL + ADD
     GGML_METAL_FUSION_NORM_SCALE,   // NORM/RMS_NORM + SCALE
@@ -49,7 +50,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_UNARY_MUL,    // UNARY (silu/sigmoid/softplus) + MUL
     GGML_METAL_FUSION_GDN_DEFERRED_CACHE, // GATED_DELTA_NET_DEFERRED + CPY (write the new base into the recurrent cache)
     GGML_METAL_FUSION_FWHT_SIGNED,  // MUL + MUL_MAT(hadamard) (sign vector folded into the FWHT)
-    GGML_METAL_FUSION_RMS_NORM_GATE, // RMS_NORM + MUL + UNARY(silu) + MUL (gated norm)
+    GGML_METAL_FUSION_RMS_NORM_GATE, // RMS_NORM + MUL + UNARY(silu or sigmoid) + MUL (gated norm)
     GGML_METAL_FUSION_RMS_NORM_FWHT, // RMS_NORM + MUL + MUL + MUL_MAT(hadamard) (norm folded into the signed FWHT)
     GGML_METAL_FUSION_CONT_FWHT,     // CONT + MUL + MUL_MAT(hadamard) (gather folded into the signed FWHT)
     GGML_METAL_FUSION_RMS_NORM_MUL_MV, // RMS_NORM + MUL + MUL_MAT x N (norm folded into each single-row mat-vec)
@@ -62,7 +63,23 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SITU,            // (SCALE + UNARY(tanh) + SCALE) x 2 + UNARY(sigmoid) + MUL x 2 (MoE situ on the gate_up halves)
     GGML_METAL_FUSION_DEPTH_MIX,       // [RMS_NORM] [CONCAT] [REPEAT] MUL_MAT + SOFT_MAX + CONT + MUL_MAT [+ CONT] (Inkling 2's depth mix)
     GGML_METAL_FUSION_LOOP_CTRL,       // CONCAT + RMS_NORM + MUL_MAT x 3 + UNARY(tanh) x 2 + MUL x 2 + SUB + ADD (Inkling 2 loop controller)
+    GGML_METAL_FUSION_HC_POST_GATE,    // UNARY(sigmoid) + SCALE + DSV4_HC_POST (the scatter weights activated in the combine)
+    GGML_METAL_FUSION_HC_POST_NORM,    // HC_POST_GATE + RMS_NORM + MUL: the combine and the next mixer's norm in one kernel
+    GGML_METAL_FUSION_SSM_CONV_VERIFY, // CONCAT + SET_ROWS + SSM_CONV + UNARY(silu) (the conv of a verify batch with its rollback slot writes)
+    GGML_METAL_FUSION_HC_PRE_MM,       // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (the up projection of a hyper-connection mixer)
+    GGML_METAL_FUSION_DFLASH2_CONV,    // REPEAT + ADD + (MUL, PAD + MUL) + ADD (the DFlash2 drafter's dynamic short conv, kernel 2)
+    GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, // CONCAT + GET_ROWS + SET_ROWS + SSM_CONV(tree) + UNARY(silu) (the same for a tree verify)
+    GGML_METAL_FUSION_SHEXP_GATE,      // MUL_MAT(f32 [K, 1]) + UNARY(sigmoid) + MUL + ADD (a gated shared expert added to the MoE output)
+    GGML_METAL_FUSION_HC_MIX,          // MUL_MAT + HC_PRE_MM (the mixer down projection in K slices, added up by the tail)
+    GGML_METAL_FUSION_GLU_MUL_MAT,     // GLU(swiglu, one [gate | up] tensor) + MUL_MAT (silu(gate)*up made in the mat-mul's loads)
+    GGML_METAL_FUSION_MOE_SRT,         // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), one sort of the pairs for both passes
+    GGML_METAL_FUSION_KPOOL_ROPE,      // GET_ROWS + ADD x (kpool - 1) or CONT + RMS_NORM + MUL + ROPE + SET_ROWS (qwen4exp's pooled indexer keys)
+    GGML_METAL_FUSION_ROUND_GELU_ERF, // BF16 -> F32 + GELU_ERF + F32 -> BF16 -> F32
 } ggml_metal_fusion_id;
+
+// the most tokens of a GGML_METAL_FUSION_HC_PRE_MM group: on the scalar kernel, and on kernel_hc_pre_mm_mma (4 streams)
+#define GGML_METAL_HC_PRE_MM_MAX_TOKENS     8
+#define GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA 64
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
 
@@ -74,7 +91,8 @@ ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * f
 // identifier of the idx-th table entry (same indexing as the fusion info counters)
 ggml_metal_fusion_id ggml_metal_fusion_id_at(int idx);
 
-// move the state copy of each decode short conv next to its SSM_CONV, so GGML_METAL_FUSION_SSM_CONV_STATE_RESID matches
+// move the state copy of each decode short conv next to its SSM_CONV, so GGML_METAL_FUSION_SSM_CONV_STATE_RESID matches,
+// and the concat and the rollback slot writes of each verify conv, so GGML_METAL_FUSION_SSM_CONV_VERIFY matches
 void ggml_metal_fusion_sink_conv_copies(struct ggml_cgraph * gf);
 
 // apply any alloc-dependencies required by the fused kernels during graph optimize
@@ -135,6 +153,21 @@ struct ggml_metal_depth_mix_nodes {
 };
 
 struct ggml_metal_depth_mix_nodes ggml_metal_fusion_depth_mix_nodes(const struct ggml_tensor * const * nodes, int n);
+
+// the hyper-connection mixer (GGML_METAL_FUSION_HC_MIX): its tail fuses up to this many tokens on the skinny path; past
+// it, from ggml_metal_fusion_hc_mix_big_min_tokens(), the prompt-size path takes the whole mixer
+#define GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA 64
+
+// the devices of the process can run the prompt-size mixer (has_tensor_mmid; called when a Metal device is initialized,
+// all of them must support it).
+// Both the fusion check and the encoder (ggml_metal_op_sk_mix_check) read it through
+// ggml_metal_fusion_hc_mix_big_min_tokens, so a device without it never matches the pattern past
+// GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens
+void ggml_metal_fusion_set_hc_mix_big_supported(bool supported);
+
+// the fewest tokens of a prompt-size mixer: GGML_METAL_HC_MIX_BIG_MINT (65, at least 65); INT64_MAX when
+// GGML_METAL_HC_MIX_BIG=0 or the device does not support it
+int64_t ggml_metal_fusion_hc_mix_big_min_tokens(void);
 
 // optimize phase: maximum number of nodes starting at idx (a raw sequential graph index) that
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.

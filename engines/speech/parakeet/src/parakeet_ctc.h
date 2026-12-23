@@ -559,13 +559,15 @@ constexpr int kGgufLoadNoEncoderWeights = 17;
 // holds no Clean Mode adapter, or it is not a TDT model with encoder weights.
 constexpr int kGgufLoadNoCleanMode = 18;
 
-// load_from_gguf result for a Clean Mode request that also requires Core ML:
-// Clean Mode runs on ggml, so the two cannot be combined.
+// load_from_gguf result for a Clean Mode request that also requires Core ML
+// where no encoder sidecar next to the GGUF carries the Clean Mode function.
 constexpr int kGgufLoadCleanModeNeedsGgml = 19;
 
-inline bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml) {
-    return clean_mode && coreml.use == CoremlOptions::Use::require;
-}
+// True for that request: Clean Mode with coreml.use = require runs only from
+// a dual-mode encoder sidecar (scripts/export-encoder-coreml-ane.py
+// --clean-mode), which no build without Core ML can load.
+bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml,
+                                      const std::string & gguf_path);
 
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel  & out_model,
@@ -583,8 +585,8 @@ int load_from_gguf(const std::string & gguf_path,
 // environment. `memory_degraded` resolves use = off with the reason "memory"
 // (the Core ML-inclusive fit failed where the ggml-only one passed).
 // `clean_mode` loads the model with its Clean Mode adapter applied
-// (EngineOptions::clean_mode); the Core ML sidecars hold the verbatim weights,
-// so it also resolves use = off.
+// (EngineOptions::clean_mode); a Core ML sidecar then serves only through its
+// Clean Mode function, and one without it counts as absent.
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel & out_model,
                    int n_threads, int n_gpu_layers, bool verbose,
@@ -607,7 +609,10 @@ struct GgufLoadMeasure {
 // parsing, and tensor wiring, but every allocation a real load makes is
 // *sized* into `out_measure` instead of performed, and no tensor data is ever
 // read (weight upload, mel filterbank/window, Core ML sidecar, and the
-// Sortformer CPU head copy are all skipped). On success every weight tensor
+// Sortformer CPU head copy are all skipped). An encoder-less GGUF loads when
+// `coreml` and the metadata of its encoder sidecar say the real load's
+// sidecar would own the encoder (model_encoder_owned_by_coreml then holds,
+// and the ggml encoder cannot be measured). On success every weight tensor
 // is marked externally-allocated (dummy non-NULL `data`), so the model can
 // build and measure compute graphs -- ggml_gallocr then excludes the weights
 // from the measured compute buffers -- but it must NEVER be used for
@@ -619,7 +624,8 @@ int load_from_gguf_metadata_only(const std::string & gguf_path,
                                  bool                verbose,
                                  GgufLoadMeasure   & out_measure,
                                  const std::string & backend = "auto",
-                                 bool                clean_mode = false);
+                                 bool                clean_mode = false,
+                                 const CoremlOptions & coreml = {});
 
 // Measure the compute buffer the offline encoder graph at `n_mel_frames`
 // would allocate on the model's active backend, without allocating or
@@ -756,6 +762,24 @@ EncoderRoute acquire_encoder_route(ParakeetCtcModel & m,
 // model (encoder windows, diarizer passes, AOSC steps), so a cancelled call
 // stops waiting for a sidecar that is still loading.
 void model_set_cancel_flag(ParakeetCtcModel & m, const std::atomic<bool> * cancel);
+// acquire_encoder_route for a call whose whole input is `mel` (`n_mel_frames`
+// rows of n_mels; null acquires as acquire_encoder_route). A short input that
+// a generated CTC or Unified RNN-T encoder leaves on ggml in automatic mode
+// (short_input_skips_encoder_wait) gets the ggml route without waiting and
+// without coreml_pending, whatever the wait mode, and requests the encoder so
+// it is prepared for later calls.
+EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float * mel, int n_mel_frames,
+                                             const std::atomic<bool> * cancel = nullptr);
+// Whether this model's push-stream windows run on Core ML zero-padded on
+// `route` (stream_window_pads): under use = require or on an encoder Core ML
+// owns, for CTC and RNN-T. Engine::stream_start checks the windows with the
+// same contract (model_coreml_check_stream_window).
+bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route);
+
+// acquire_encoder_route for one push-stream window. A window that cannot run
+// on the generated CTC or Unified RNN-T encoder (stream_window_skips_encoder_wait)
+// gets the ggml route without waiting; the encoder is still requested.
+EncoderRoute acquire_stream_window_route(ParakeetCtcModel & m, const std::atomic<bool> * cancel = nullptr);
 // The route only if the sidecar is ready now; requests nothing, never waits
 // (the ggml prewarm pass).
 EncoderRoute encoder_route_if_ready(ParakeetCtcModel & m);
@@ -792,6 +816,11 @@ CoremlCallStats model_coreml_call_stats(ParakeetCtcModel & m);
 #ifdef PARAKEET_USE_COREML
 class CoremlDiarizers;
 CoremlDiarizers * model_coreml_diarizers(const ParakeetCtcModel & m);
+// The operations on a loaded Core ML encoder model (coreml/parakeet-encoder.mm)
+// that route_from_acquired takes, shared by every encoder slot of the
+// library: Parakeet's encoder and MOSS-Transcribe's.
+struct EncoderModelOps;
+const EncoderModelOps & coreml_encoder_model_ops();
 // Tests: called with "open" just before load_from_gguf opens the GGUF (its
 // one open: metadata and tensor data are read through that descriptor), with
 // "opened" once the descriptor's identity is taken, and with "read" after its
@@ -912,6 +941,11 @@ struct EncoderOutputs {
 using EncoderOutputConsumer = std::function<int(ggml_tensor *, ggml_backend_t)>;
 constexpr int kEncoderOutputHost = 0;
 constexpr int kEncoderOutputConsumed = 1;
+
+// The valid frames of `n_mel_frames` mel rows (`n_mels` wide): everything
+// before the trailing all-zero rows, or every row when all are zero. The mel
+// preprocessor zeroes the frames past the audio's length (signal_mel_frames).
+int valid_mel_frames(const float * mel, int n_mel_frames, int n_mels);
 
 // `route` is required (no default): the unit's acquired route. Pass
 // EncoderRoute::ggml() for paths that always run on ggml (per-stage parity

@@ -342,6 +342,10 @@ struct ParakeetCtcModel::Impl {
     // and runs on ggml with today's ggml plan until its slot is ready.
     std::unique_ptr<CoremlSidecars> coreml;
     std::shared_ptr<pcm::Slot> encoder_slot;
+    // The capacity in mel frames of the template the encoder slot generates
+    // from (generated_encoder_mel_frames): set when the slot's route is
+    // generate, 0 when it loads a prebuilt bundle or has no route.
+    int encoder_generated_mel_frames = 0;
     std::shared_ptr<pcm::Slot> bypass_slot;
     // Synchronous encoder sidecar that owns the encoder: loaded before
     // weight allocation when the GGUF has no encoder weights or
@@ -373,6 +377,9 @@ struct ParakeetCtcModel::Impl {
     // decode of the engine's offline transcribe path (tdt_decode_lanes);
     // streaming paths keep the sequential decoder.
     parakeet_coreml_decoder * ctx_coreml_dec = nullptr;
+    // The function the encoder and TDT decoder sidecars are loaded by: the
+    // bundle's default, or the Clean Mode one of a dual-mode bundle.
+    std::string coreml_function = kCoremlDefaultFunction;
     std::unique_ptr<CoremlDiarizers> coreml_diarizers;
     // The identity (fstat) of the one descriptor the GGUF's metadata and
     // tensor data were read through: a generated diarizer is prepared only
@@ -1911,6 +1918,19 @@ static bool path_is_directory(const std::string & path) {
     return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+static bool is_default_function(const std::string & function) {
+    return function == kCoremlDefaultFunction;
+}
+
+static const char * function_argument(const std::string & function) {
+    return is_default_function(function) ? nullptr : function.c_str();
+}
+
+static bool sidecar_serves_function(const std::string & path, const std::string & function) {
+    return path_is_directory(path) &&
+           (is_default_function(function) || parakeet_coreml_bundle_serves_function(path.c_str(), function.c_str()));
+}
+
 static constexpr const char * kCoremlOnlyEnv    = "PARAKEET_COREML_ONLY";
 static constexpr const char * kCoremlDecoderUnitsEnv = "PARAKEET_COREML_DECODER_COMPUTE_UNITS";
 
@@ -1925,8 +1945,12 @@ static void maybe_init_coreml_decoder(const std::string & gguf_path,
     if (model.model_type != ParakeetModelType::TDT) return;
 
     const std::string path = coreml_decoder_sidecar_path(gguf_path);
-    if (!path_is_directory(path)) {
-        if (verbose) PARAKEET_LOG_INFO("parakeet: no Core ML decoder at '%s'; using ggml decoder\n", path.c_str());
+    const std::string & function = model.impl->coreml_function;
+    if (!sidecar_serves_function(path, function)) {
+        if (verbose) {
+            PARAKEET_LOG_INFO("parakeet: no Core ML decoder with function '%s' at '%s'; using ggml decoder\n",
+                              function.c_str(), path.c_str());
+        }
         return;
     }
     // Synchronous, with the resolved units like every other loader, after
@@ -1939,8 +1963,8 @@ static void maybe_init_coreml_decoder(const std::string & gguf_path,
     if (resolved.units_source != pcm::Source::explicit_field) {
         if (const char * decoder_units = std::getenv(kCoremlDecoderUnitsEnv)) units = decoder_units;
     }
-    model.impl->ctx_coreml_dec = parakeet_coreml_decoder_init_with_units(
-        path.c_str(), units, model.model_variant == "transcribepsy-250m-eu");
+    model.impl->ctx_coreml_dec = parakeet_coreml_decoder_init_function(
+        path.c_str(), function_argument(function), units, model.model_variant == "transcribepsy-250m-eu");
     if (model.impl->ctx_coreml_dec == nullptr) {
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML decoder at '%s'; falling back to ggml decoder\n", path.c_str());
         return;
@@ -2056,6 +2080,36 @@ static parakeet_coreml_context * init_eu_coreml_owner(
     return english;
 }
 
+static constexpr const char * kTdtModelType = "tdt";
+static constexpr int kFixedWindowExportKind = 1;
+static constexpr int kOtherExportKind = 0;
+
+static std::string gguf_model_type(const gguf_context * g) {
+    return get_str(g, "parakeet.model.type", "ctc");
+}
+
+static bool gguf_supports_coreml_only_encoder(const gguf_context * g) {
+    const std::string type = gguf_model_type(g);
+    return (type == kTdtModelType || type == "ctc" || type == "rnnt") && gguf_encoder_is_offline(g);
+}
+
+// What the owner load below establishes by loading, read from the bundle's
+// metadata for the memory-fit projection, which never loads Core ML: the
+// sidecar serves the function and, for a TDT model, is the fixed-window
+// export (the one with a validated seam policy). TranscribePsy EU's route
+// programs are checked against each other only once loaded, so its
+// encoder-less GGUF is not projected.
+static bool coreml_sidecar_would_own_encoder(const gguf_context * g, const std::string & gguf_path,
+                                             const CoremlOptions & coreml, const std::string & function) {
+    if (!resolve_parakeet_coreml(coreml).enabled()) return false;
+    if (get_str(g, "parakeet.model_variant", "") == kTranscribePsyEuVariant) return false;
+    if (!gguf_supports_coreml_only_encoder(g)) return false;
+    const std::string path = coreml_encoder_sidecar_path(gguf_path);
+    if (!sidecar_serves_function(path, function)) return false;
+    return gguf_model_type(g) != kTdtModelType ||
+           parakeet_coreml_encoder_export_kind(path.c_str()) == kFixedWindowExportKind;
+}
+
 // Loads the encoder sidecar before weight allocation so the `encoder.*`
 // tensors can be skipped. Only the offline fixed-capacity families qualify
 // (the same ones coreml_encoder_eligibility pads); returns null, after logging
@@ -2073,15 +2127,16 @@ static parakeet_coreml_context * init_coreml_only_encoder(const gguf_context * g
     }
     if (get_str(g, "parakeet.model_variant", "") == "transcribepsy-250m-eu")
         return init_eu_coreml_owner(g, gguf_path, loader_units(coreml), impl);
-    const std::string type = get_str(g, "parakeet.model.type", "ctc");
-    if ((type != "tdt" && type != "ctc" && type != "rnnt") || !gguf_encoder_is_offline(g)) {
+    const std::string type = gguf_model_type(g);
+    if (!gguf_supports_coreml_only_encoder(g)) {
         PARAKEET_LOG_WARN("parakeet: a Core ML-only encoder needs an offline CTC, RNN-T or TDT "
                           "model; '%s' keeps its ggml encoder\n", type.c_str());
         return nullptr;
     }
     const std::string path = coreml_encoder_sidecar_path(gguf_path);
-    if (!path_is_directory(path)) {
-        PARAKEET_LOG_WARN("parakeet: no Core ML encoder at '%s'\n", path.c_str());
+    if (!sidecar_serves_function(path, impl->coreml_function)) {
+        PARAKEET_LOG_WARN("parakeet: no Core ML encoder with function '%s' at '%s'\n",
+                          impl->coreml_function.c_str(), path.c_str());
         return nullptr;
     }
     // A standard TDT sidecar owns the encoder only with a validated seam
@@ -2091,14 +2146,15 @@ static parakeet_coreml_context * init_coreml_only_encoder(const gguf_context * g
     // full GGUF gets the background encoder slot and an encoder-less one is
     // rejected, as after the load. A bundle whose metadata is missing,
     // unreadable or does not list its inputs is loaded to find out.
-    if (type == "tdt" && parakeet_coreml_encoder_export_kind(path.c_str()) == 0) {
+    if (type == kTdtModelType && parakeet_coreml_encoder_export_kind(path.c_str()) == kOtherExportKind) {
         PARAKEET_LOG_WARN("parakeet: TDT sidecar has no validated seam policy; native encoder "
                           "weights are required for oversized inputs and push streaming\n");
         return nullptr;
     }
     // Synchronous on purpose: ownership fixes how the weights are
     // allocated, so it is decided before allocation and never in the background.
-    parakeet_coreml_context * ctx = parakeet_coreml_init_with_units(path.c_str(), loader_units(coreml));
+    parakeet_coreml_context * ctx = parakeet_coreml_init_function_with_units_error(
+        path.c_str(), function_argument(impl->coreml_function), loader_units(coreml), nullptr);
     if (ctx == nullptr) {
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML encoder at '%s'\n", path.c_str());
         return nullptr;
@@ -2203,17 +2259,23 @@ static void init_eu_coreml_encoders(const std::string & path, ParakeetCtcModel &
     }
 }
 
-// Runs on the runtime's load lane with the resolved compute units.
+// Runs on the runtime's load lane with the resolved compute units. A
+// generated bundle (request.tmpl set) loads under its cache entry's lease.
 static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
     pcm::LoadResult result;
+    if (!pcm::generation::begin_load(request, result)) return result;
     parakeet_coreml_load_error error{};
-    parakeet_coreml_context * ctx = parakeet_coreml_init_with_units_error(
-        request.artifact_path.c_str(), pcm::to_string(request.units), &error);
+    parakeet_coreml_context * ctx = parakeet_coreml_init_function_with_units_error(
+        request.artifact_path.c_str(), function_argument(request.function), pcm::to_string(request.units), &error);
     if (ctx == nullptr) {
         result.error = sidecar_load_error("Core ML " + request.stage, error);
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML %s at '%s' (%s); falling back to ggml\n",
                           request.stage.c_str(), request.artifact_path.c_str(),
                           result.error.message.c_str());
+        // The framework refused a generated bundle: end_load quarantines it,
+        // unless the error is a resource one, and the slot prepares it again.
+        result.rejected = request.tmpl != nullptr;
+        pcm::generation::end_load(request, result);
         return result;
     }
     PARAKEET_LOG_INFO("parakeet: Core ML %s loaded from '%s'\n",
@@ -2221,24 +2283,26 @@ static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
     result.model = std::shared_ptr<void>(ctx, [](void * p) {
         parakeet_coreml_free(static_cast<parakeet_coreml_context *>(p));
     });
+    pcm::generation::end_load(request, result);
     return result;
 }
 
-static SidecarRequest encoder_sidecar_request(const char * stage, const std::string & path,
-                                              bool minimal) {
-    SidecarRequest request;
-    request.stage = stage;
-    request.path = path;
-    request.present = path_is_directory(path);
+// `function`: the function the bundle at `path` is loaded by (the Clean
+// Mode one of a dual-mode bundle, or the default); a bundle that does not
+// serve it counts as absent. `generated`: the encoder template probed
+// against the GGUF (may be null), used only when no bundle sits at `path`
+// and the function is the default, the only one a generated bundle has.
+static SidecarRequest encoder_sidecar_request(const char * stage, const std::string & path, bool minimal,
+                                              const std::string & function = kCoremlDefaultFunction,
+                                              const pcm::generation::Candidate * generated = nullptr,
+                                              const pcm::SourceStat & source = {}) {
+    const bool present = sidecar_serves_function(path, function);
     // The fixed-window Neural Engine export is pinned to CPU and Neural
     // Engine; every other export keeps all processors (today's defaults).
-    request.stage_default = request.present && parakeet_coreml_encoder_prefers_ane(path.c_str())
-        ? pcm::ComputeUnits::cpu_and_ane
-        : pcm::ComputeUnits::all;
-    request.load_fn = &load_encoder_sidecar;
-    request.geometry = sidecar_geometry(std::string(stage) == "bypass-encoder" ? SidecarLoader::bypass_encoder
-                                                                               : SidecarLoader::encoder);
-    request.minimal = minimal;
+    SidecarRequest request =
+        encoder_request(stage, path, present, present && parakeet_coreml_encoder_prefers_ane(path.c_str()), minimal,
+                        &load_encoder_sidecar, is_default_function(function) ? generated : nullptr, source);
+    request.function = function;
     return request;
 }
 
@@ -2299,8 +2363,27 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
         model.impl->coreml_diarizers ? model.impl->coreml_diarizers->capacities() : std::vector<int>());
 
     const std::string path = coreml_encoder_sidecar_path(gguf_path);
-    model.impl->encoder_slot = model.impl->coreml->add(
-        encoder_sidecar_request("encoder", path, encoder_minimal));
+    // With no bundle beside the GGUF, the encoder is generated from the
+    // embedded template that matches it (prepared only from the file the
+    // weights were read from: without its identity nothing is generated).
+    // Clean Mode loads the Clean Mode function, which a generated bundle
+    // lacks, so it never generates.
+    const std::string & function = model.impl->coreml_function;
+    std::vector<pcm::generation::Candidate> probed;
+    if (coreml_encoder_template_family(model.model_type, model.model_variant) && is_default_function(function) &&
+        !path_is_directory(path)) {
+        probed = probe_encoder_templates(*model.impl->coreml, gguf_path);
+    }
+    pcm::SourceStat loaded = model.impl->source;
+    loaded.changed = loaded.changed || !model.impl->source_ok;
+    const SidecarRequest request =
+        encoder_sidecar_request("encoder", path, encoder_minimal, function,
+                                pick_encoder_template(probed, model_type_name(model.model_type)), loaded);
+    model.impl->encoder_slot = model.impl->coreml->add(request);
+    // From the request and route that registered the slot, not the probe: a
+    // bundle published beside the GGUF after the probe wins (route prebuilt).
+    model.impl->encoder_generated_mel_frames =
+        generated_encoder_mel_frames(request, model.impl->encoder_slot->spec().route);
     if (verbose) {
         PARAKEET_LOG_INFO("parakeet: Core ML encoder at '%s': %s\n", path.c_str(),
                           pcm::state_label(model.impl->encoder_slot->state(), "").c_str());
@@ -2488,7 +2571,7 @@ static ggml_backend_buffer_t alloc_ctx_tensors_without_encoder(ggml_context * ct
     size_t bytes = 0;
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
         if (t->data || t->view_src)              continue;
-        if (tensor_is_encoder(ggml_get_name(t))) continue;
+        if (tensor_is_encoder(ggml_get_name(t)) || is_clean_mode_encoder_tensor(t)) continue;
         keep.push_back(t);
         bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
     }
@@ -2661,20 +2744,31 @@ static void load_transcribepsy_eu_weights(const gguf_context * g,
     gate.mlp3_b = read("mlp.3.bias", 1);
 }
 
-static CoremlOptions coreml_switched_off(CoremlOptions coreml) {
-    coreml.use = CoremlOptions::Use::off;
-    return coreml;
-}
-
 static void bind_clean_mode_blocks(ggml_context * ctx, std::vector<BlockWeights> & blocks, int64_t rank) {
     for (size_t layer = 0; layer < blocks.size(); ++layer) {
         blocks[layer].clean = load_clean_mode_block(ctx, static_cast<int>(layer), rank);
     }
 }
 
-static void bind_clean_mode_weights(const gguf_context * gguf, ggml_context * ctx, ParakeetCtcModel & model) {
+static bool coreml_sidecar_serves_clean_mode(const std::string & gguf_path) {
+#ifdef PARAKEET_USE_COREML
+    return sidecar_serves_function(coreml_encoder_sidecar_path(gguf_path), kCleanModeCoremlFunction);
+#else
+    (void) gguf_path;
+    return false;
+#endif
+}
+
+bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml,
+                                      const std::string & gguf_path) {
+    return clean_mode && coreml.use == CoremlOptions::Use::require &&
+           !coreml_sidecar_serves_clean_mode(gguf_path);
+}
+
+static void bind_clean_mode_weights(const gguf_context * gguf, ggml_context * ctx, ParakeetCtcModel & model,
+                                    bool encoder_on_ggml) {
     if (model.tdt.lstm.empty()) throw std::runtime_error("gguf: Clean Mode needs a TDT prediction network");
-    bind_clean_mode_blocks(ctx, model.blocks, clean_mode_rank(gguf));
+    if (encoder_on_ggml) bind_clean_mode_blocks(ctx, model.blocks, clean_mode_rank(gguf));
     ggml_tensor *& lstm_input_bias = model.tdt.lstm.front().b_ih;
     lstm_input_bias        = load_clean_mode_bias(ctx, kCleanModeLstmInputBias, lstm_input_bias);
     model.tdt.joint_pred_b = load_clean_mode_bias(ctx, kCleanModeJointPredictionBias, model.tdt.joint_pred_b);
@@ -2695,17 +2789,17 @@ static int load_from_gguf_impl(const std::string & gguf_path,
                                const CoremlOptions & coreml = {},
                                bool memory_degraded = false,
                                bool clean_mode = false) {
-    if (clean_mode_conflicts_with_coreml(clean_mode, coreml)) {
-        PARAKEET_LOG_ERROR("gguf: Clean Mode runs on ggml and cannot be combined with a required "
-                           "Core ML sidecar\n");
+    if (clean_mode_conflicts_with_coreml(clean_mode, coreml, gguf_path)) {
+        PARAKEET_LOG_ERROR("gguf: Clean Mode with a required Core ML sidecar needs an encoder sidecar "
+                           "exported with --clean-mode next to %s\n", gguf_path.c_str());
         return kGgufLoadCleanModeNeedsGgml;
     }
     auto impl = std::make_shared<ParakeetCtcModel::Impl>();
 #ifdef PARAKEET_USE_COREML
+    if (clean_mode) impl->coreml_function = kCleanModeCoremlFunction;
     // Resolved once; a metadata-only load never touches Core ML.
     if (!measure) {
-        impl->coreml = std::make_unique<CoremlSidecars>(clean_mode ? coreml_switched_off(coreml) : coreml,
-                                                        nullptr, memory_degraded);
+        impl->coreml = std::make_unique<CoremlSidecars>(coreml, nullptr, memory_degraded);
     }
 #else
     (void) coreml;
@@ -2839,8 +2933,9 @@ static int load_from_gguf_impl(const std::string & gguf_path,
     // only with its encoder sidecar, which then has to load before allocation
     // so the `encoder.*` tensors get no memory. PARAKEET_COREML_ONLY requests the
     // same for a full GGUF when its sidecar preserves the required routing.
-    // The memory-fit projection never loads Core ML and cannot project an
-    // encoder-less GGUF.
+    // The memory-fit projection never loads Core ML: for an encoder-less GGUF
+    // it reads from the sidecar's metadata whether that load would own the
+    // encoder.
     const bool gguf_has_encoder = gguf_has_encoder_weights(g);
 #ifdef PARAKEET_USE_COREML
     if (!measure && coreml_must_own_encoder(gguf_has_encoder)) {
@@ -2856,6 +2951,10 @@ static int load_from_gguf_impl(const std::string & gguf_path,
             parakeet_coreml_free(impl->ctx_coreml);
             impl->ctx_coreml = nullptr;
         }
+    }
+    if (measure && !gguf_has_encoder) {
+        impl->coreml_owns_encoder =
+            coreml_sidecar_would_own_encoder(g, gguf_path, coreml, impl->coreml_function);
     }
 #endif
     if (!gguf_has_encoder && !impl->coreml_owns_encoder) {
@@ -3303,11 +3402,11 @@ static int load_from_gguf_impl(const std::string & gguf_path,
     }
 
     if (clean_mode) {
-        if (out_model.model_type != ParakeetModelType::TDT || owns_encoder) {
-            PARAKEET_LOG_ERROR("gguf: Clean Mode needs a TDT model that runs its ggml encoder\n");
+        if (out_model.model_type != ParakeetModelType::TDT) {
+            PARAKEET_LOG_ERROR("gguf: Clean Mode needs a TDT model\n");
             return kGgufLoadNoCleanMode;
         }
-        bind_clean_mode_weights(g, impl->ctx, out_model);
+        bind_clean_mode_weights(g, impl->ctx, out_model, /*encoder_on_ggml=*/!owns_encoder);
         if (verbose) PARAKEET_LOG_INFO("parakeet: Clean Mode adapter applied\n");
     }
 
@@ -3416,10 +3515,11 @@ int load_from_gguf_metadata_only(const std::string & gguf_path,
                                  bool                verbose,
                                  GgufLoadMeasure   & out_measure,
                                  const std::string & backend,
-                                 bool                clean_mode) {
+                                 bool                clean_mode,
+                                 const CoremlOptions & coreml) {
     out_measure = GgufLoadMeasure{};
     return load_from_gguf_impl(gguf_path, out_model, n_threads, n_gpu_layers,
-                               verbose, &out_measure, backend, /*coreml=*/{},
+                               verbose, &out_measure, backend, coreml,
                                /*memory_degraded=*/false, clean_mode);
 }
 
@@ -3498,12 +3598,6 @@ int encode_on_context(void *, parakeet_coreml_context * ctx, int n_mel_frames, i
                                         n_enc_frames, d_model, encoder_out);
 }
 
-const EncoderModelOps & encoder_ops() {
-    static const EncoderModelOps ops{&encoder_context_of, &describe_encoder, &encoder_label,
-                                     &encode_on_context};
-    return ops;
-}
-
 // The synchronous context as a route. The owner never retires, and a
 // failure is an error (there are no ggml encoder weights to fall back to).
 // Under use = require it is strict like a slot's route: a dispatch it cannot
@@ -3521,6 +3615,16 @@ EncoderRoute synchronous_route(const ParakeetCtcModel & m, bool strict) {
                                 strict);
 }
 
+}  // namespace
+
+const EncoderModelOps & coreml_encoder_model_ops() {
+    static const EncoderModelOps ops{&encoder_context_of, &describe_encoder, &encoder_label,
+                                     &encode_on_context};
+    return ops;
+}
+
+namespace {
+
 bool resolved_strict(const ParakeetCtcModel & m) {
     return m.impl && m.impl->coreml && m.impl->coreml->resolved().strict();
 }
@@ -3532,7 +3636,7 @@ EncoderRoute ready_encoder_route(const ParakeetCtcModel & m) {
     if (!m.impl) return {};
     if (m.impl->ctx_coreml != nullptr) return synchronous_route(m, /*strict=*/false);
     if (!m.impl->encoder_slot) return {};
-    return route_from_acquired(acquire_if_ready(*m.impl->encoder_slot), encoder_ops(), m.mel_cfg.n_mels,
+    return route_from_acquired(acquire_if_ready(*m.impl->encoder_slot), coreml_encoder_model_ops(), m.mel_cfg.n_mels,
                                /*strict=*/false);
 }
 
@@ -3548,12 +3652,62 @@ EncoderRoute acquire_encoder_route(ParakeetCtcModel & m, const std::atomic<bool>
     // One acquisition per unit: raised to `now`, then the resolved wait mode
     // (none: no blocking; call: until ready or terminal; strict throws).
     return route_from_acquired(m.impl->encoder_slot->acquire(pcm::Demand::now, std::nullopt, cancel),
-                               encoder_ops(), m.mel_cfg.n_mels, m.impl->coreml->resolved().strict());
+                               coreml_encoder_model_ops(), m.mel_cfg.n_mels, m.impl->coreml->resolved().strict());
 #else
     (void) m;
     (void) cancel;
     return {};
 #endif
+}
+
+// The model families whose generated encoder takes no valid-frame mask, so
+// the short-input rule (generated_short_input_on_ggml) applies to them: CTC
+// (the English 0.6B model) and Unified RNN-T.
+[[maybe_unused]] static bool unmasked_generated_family(const ParakeetCtcModel & model) {
+    return model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT;
+}
+
+// The capacity-bound offline families: a fixed-capacity encoder pads a
+// shorter input of theirs and cannot serve a longer one.
+static bool capacity_bound_family(const ParakeetCtcModel & model) {
+    return model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT ||
+           model.model_type == ParakeetModelType::TDT;
+}
+
+EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float * mel, int n_mel_frames,
+                                             const std::atomic<bool> * cancel) {
+#ifdef PARAKEET_USE_COREML
+    // A short input to a generated CTC or Unified RNN-T encoder runs on ggml
+    // whether or not the encoder is ready (generated_short_input_on_ggml), so
+    // under wait = call it does not wait for one it will not use. It still
+    // requests the encoder, so its generation and load go on for later calls.
+    if (m.impl && m.impl->coreml && m.impl->encoder_slot && m.impl->ctx_coreml == nullptr && mel != nullptr &&
+        short_input_skips_encoder_wait(m.impl->encoder_generated_mel_frames, unmasked_generated_family(m),
+                                       m.impl->coreml->resolved().strict(), m.encoder_cfg.subsampling_factor,
+                                       valid_mel_frames(mel, n_mel_frames, m.mel_cfg.n_mels), n_mel_frames)) {
+        m.impl->encoder_slot->request(pcm::Priority::now);
+        return EncoderRoute::ggml(/*pending=*/false);
+    }
+#else
+    (void) mel;
+    (void) n_mel_frames;
+#endif
+    return acquire_encoder_route(m, cancel);
+}
+
+EncoderRoute acquire_stream_window_route(ParakeetCtcModel & m, const std::atomic<bool> * cancel) {
+#ifdef PARAKEET_USE_COREML
+    // Off use = require no window to a generated CTC or Unified RNN-T encoder
+    // runs on it (model_stream_window_pads), so under wait = call a window
+    // does not wait for it. It still requests the encoder.
+    if (m.impl && m.impl->coreml && m.impl->encoder_slot && m.impl->ctx_coreml == nullptr &&
+        stream_window_skips_encoder_wait(m.impl->encoder_generated_mel_frames, unmasked_generated_family(m),
+                                         m.impl->coreml->resolved().strict())) {
+        m.impl->encoder_slot->request(pcm::Priority::now);
+        return EncoderRoute::ggml(/*pending=*/false);
+    }
+#endif
+    return acquire_encoder_route(m, cancel);
 }
 
 void model_set_cancel_flag(ParakeetCtcModel & m, const std::atomic<bool> * cancel) {
@@ -5597,9 +5751,33 @@ static bool coreml_encoder_takes_shape(const ParakeetCtcModel & model,
 // route usable (a capacity miss is not a prediction failure), or throws on a
 // strict route. EOU, Nemotron and the AOSC bypass need the exact compiled
 // shape, so any other length is simply a ggml dispatch.
+//
+// generated_short_input_on_ggml for this model's encoder slot: an input of
+// `n_mel_frames` stored rows, the first `mel_valid` valid, runs on ggml in
+// automatic mode when it leaves a generated CTC or Unified RNN-T encoder's
+// capacity mostly zero padding. The long-form windows fill the capacity and
+// stay on Core ML.
+static bool generated_encoder_leaves_on_ggml(const ParakeetCtcModel & model, const EncoderRoute & route,
+                                             int mel_valid, int n_mel_frames) {
+#ifdef PARAKEET_USE_COREML
+    return model.impl && generated_short_input_on_ggml(route, model.impl->encoder_generated_mel_frames > 0,
+                                                       unmasked_generated_family(model),
+                                                       model.encoder_cfg.subsampling_factor, mel_valid, n_mel_frames);
+#else
+    (void) model;
+    (void) route;
+    (void) mel_valid;
+    (void) n_mel_frames;
+    return false;
+#endif
+}
+
+// `mel_valid`: the input's valid frames (run_encoder's reverse scan); the
+// short-input rule counts them, the capacity check counts the stored rows.
 static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & model,
                                                      const EncoderRoute & route,
                                                      int n_mel_frames,
+                                                     int mel_valid,
                                                      bool all_valid,
                                                      bool capture_intermediates,
                                                      bool allow_coreml_padded) {
@@ -5607,13 +5785,16 @@ static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & mo
                                     capture_intermediates, allow_coreml_padded)) {
         return EncoderEligibility::ggml;
     }
-    const bool capacity_bound = model.model_type == ParakeetModelType::CTC ||
-                                model.model_type == ParakeetModelType::RNNT ||
-                                model.model_type == ParakeetModelType::TDT;
-    if (capacity_bound && !route_fits_capacity(route, n_mel_frames)) {
+    if (generated_encoder_leaves_on_ggml(model, route, mel_valid, n_mel_frames)) return EncoderEligibility::ggml;
+    if (capacity_bound_family(model) && !route_fits_capacity(route, n_mel_frames)) {
         return EncoderEligibility::cannot_serve;
     }
     return EncoderEligibility::coreml;
+}
+
+bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route) {
+    const bool padded_window_family = m.model_type == ParakeetModelType::CTC || m.model_type == ParakeetModelType::RNNT;
+    return stream_window_pads(route, padded_window_family);
 }
 
 void model_coreml_check_stream_window(ParakeetCtcModel & m, int window_mel_frames,
@@ -5625,11 +5806,13 @@ void model_coreml_check_stream_window(ParakeetCtcModel & m, int window_mel_frame
     const bool owned = m.impl->ctx_coreml != nullptr && m.impl->coreml_owns_encoder;
     if (!owned && !m.impl->coreml->resolved().strict()) return;
     const EncoderRoute route = acquire_encoder_route(m, cancel);
-    // The same eligibility the window's run_encoder computes (every frame
-    // valid, no capture, no padding).
-    const EncoderEligibility eligibility = coreml_encoder_eligibility(
-        m, route, window_mel_frames, /*all_valid=*/true, /*capture_intermediates=*/false,
-        /*allow_coreml_padded=*/false);
+    // The eligibility a window's run_encoder computes (no capture), with the
+    // padding contract process_window applies (model_stream_window_pads): a
+    // CTC or RNN-T window that runs padded is checked by its length alone;
+    // another family's window as a full all-valid window, as before.
+    const EncoderEligibility eligibility =
+        coreml_encoder_eligibility(m, route, window_mel_frames, window_mel_frames, /*all_valid=*/true,
+                                   /*capture_intermediates=*/false, model_stream_window_pads(m, route));
     const std::string reason = strict_stream_window_refusal(route, eligibility, window_mel_frames);
     if (!reason.empty()) route.refuse("Engine::stream_start: " + reason, false);
 #else
@@ -6013,6 +6196,19 @@ static int run_encoder_ggml(ParakeetCtcModel & model, const float * mel, int n_m
                             bool capture_intermediates, const EncoderOutputConsumer & consumer,
                             int mel_valid, bool all_valid);
 
+int valid_mel_frames(const float * mel, int n_mel_frames, int n_mels) {
+    // The rows before the trailing all-zero ones; every row when all are zero.
+    int mel_valid = 0;
+    for (int t = n_mel_frames - 1; t >= 0; --t) {
+        const float * row = mel + (size_t) t * n_mels;
+        for (int m = 0; m < n_mels; ++m) {
+            if (row[m] != 0.0f) { mel_valid = t + 1; break; }
+        }
+        if (mel_valid != 0) break;
+    }
+    return mel_valid == 0 ? n_mel_frames : mel_valid;
+}
+
 int run_encoder(ParakeetCtcModel   & model,
                 const float        * mel,
                 int                  n_mel_frames,
@@ -6030,23 +6226,7 @@ int run_encoder(ParakeetCtcModel   & model,
     out.encoder_consumed = false;
     if (!model.impl || !model.impl->backend_active) return -1;
 
-    // Scan from the end for the last non-zero mel frame: the mel
-    // pre-processor zeros out trailing pad frames (per-feature CMVN
-    // sets them to 0), and `compute_log_mel` always produces at least
-    // one valid frame. Reverse-scan with early-exit replaces the
-    // worst-case O(n_mel_frames * n_mels) full sweep with the typical
-    // case "the last frame is valid -> 1 inner iteration only" path
-    // -- the fast path for non-streaming `Engine::transcribe()` calls
-    // and the tail of any chunk in Mode 2 / Mode 3 streaming.
-    int mel_valid = 0;
-    for (int t = n_mel_frames - 1; t >= 0; --t) {
-        const float * row = mel + (size_t) t * n_mels;
-        for (int m = 0; m < n_mels; ++m) {
-            if (row[m] != 0.0f) { mel_valid = t + 1; break; }
-        }
-        if (mel_valid != 0) break;
-    }
-    if (mel_valid == 0) mel_valid = n_mel_frames;
+    int mel_valid = valid_mel_frames(mel, n_mel_frames, n_mels);
     if (valid_mel_frames_override > 0 && valid_mel_frames_override <= n_mel_frames)
         mel_valid = valid_mel_frames_override;
     const bool all_valid = (mel_valid == n_mel_frames);
@@ -6082,9 +6262,15 @@ int run_encoder(ParakeetCtcModel   & model,
     // rest of the unit run on ggml with the plan already chosen. A pass over
     // only the first layers (a tap) never goes to the sidecar.
     const bool partial_layers = max_layers >= 0 && max_layers < model.encoder_cfg.n_layers;
+    // An EOU stream window whose last mel frame the preprocessor zeroed is
+    // a full exact-shape call for the Core ML encoder, not a padded one
+    // (coreml_full_window).
+    const bool coreml_all_valid = coreml_full_window(model.model_type == ParakeetModelType::EOU,
+                                                     model.encoder_cfg.causal_downsampling, mel_valid,
+                                                     n_mel_frames);
     const EncoderEligibility eligibility = partial_layers
         ? EncoderEligibility::ggml
-        : coreml_encoder_eligibility(model, route, n_mel_frames, all_valid,
+        : coreml_encoder_eligibility(model, route, n_mel_frames, mel_valid, coreml_all_valid,
                                      capture_intermediates, allow_coreml_padded);
     bool used_coreml = false;
     int coreml_rc = 0;
