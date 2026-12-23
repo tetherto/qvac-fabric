@@ -1132,6 +1132,19 @@ static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, 
     }
 }
 
+// a lattice score with NaN and -INF mapped to -1e30, +INF to +1e30, finite ones clamped to that range, as the SPEC_TREE
+// op does on the CPU and Metal (by its bits, so fast-math cannot drop the check): every estimate is then ordered, and
+// the host tree matches the device one
+static float lattice_tree_score(float x) {
+    static constexpr float score_max = 1e30f;
+    uint32_t b;
+    memcpy(&b, &x, sizeof(b));
+    if ((b & 0x7f800000u) == 0x7f800000u) {
+        return b == 0x7f800000u ? score_max : -score_max;
+    }
+    return std::min(std::max(x, -score_max), score_max);
+}
+
 void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
         llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est) {
     result.clear();
@@ -1178,14 +1191,17 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
     std::vector<int32_t> by_q(top_k);
     auto log_probs = [&](int32_t i, int32_t pred) {
         const float * s = rows + (size_t) i * row_stride + top_k + (size_t) pred * top_k;
-        const float m = *std::max_element(s, s + top_k);
+        for (int32_t k = 0; k < top_k; ++k) {
+            lp[k] = lattice_tree_score(s[k]);
+        }
+        const float m = *std::max_element(lp.begin(), lp.end());
         float sum = 0.0f;
         for (int32_t k = 0; k < top_k; ++k) {
-            sum += std::exp(s[k] - m);
+            sum += std::exp(lp[k] - m);
         }
         const float lse = m + std::log(sum);
         for (int32_t k = 0; k < top_k; ++k) {
-            lp[k] = s[k] - lse;
+            lp[k] = lp[k] - lse;
         }
         if (cal.size() < 2) {
             return;

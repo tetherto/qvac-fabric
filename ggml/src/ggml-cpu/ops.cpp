@@ -10091,7 +10091,8 @@ static float spec_tree_score(float x) {
     return std::min(std::max(x, -score_max), score_max);
 }
 
-// common_speculative_lattice_tree (common/speculative.cpp) for one sequence; the Metal kernel follows the same steps
+// common_speculative_lattice_tree (common/speculative.cpp) for one sequence, with the same score mapping; the Metal
+// kernel follows the same steps
 void ggml_compute_forward_spec_tree(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
