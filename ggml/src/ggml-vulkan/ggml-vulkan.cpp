@@ -4813,6 +4813,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                 matmul_bf16_f16_wmma_hc_pre_cm1_len, matmul_bf16_f16_wmma_hc_pre_cm1_data, "main",
                                                 hc_pre_bf16_bindings, sizeof(vk_hc_pre_push_constants), base->wg_denoms, {},
                                                 base->align, false, true, wmma_subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_bf16_wmma, "matmul_bf16_f16_wmma",
+                                                matmul_bf16_f16_wmma_cm1_len, matmul_bf16_f16_wmma_cm1_data, "main",
+                                                base->parameter_count + 1, base->push_constant_size, base->wg_denoms, {},
+                                                base->align, false, true, wmma_subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_f32_wmma, "matmul_f32_f16_wmma",
+                                                matmul_f32_f16_wmma_cm1_len, matmul_f32_f16_wmma_cm1_data, "main",
+                                                base->parameter_count, base->push_constant_size, base->wg_denoms, {},
+                                                base->align, false, true, wmma_subgroup_size);
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
                         if (device->hc_gemm_integer_types && device->vulkan_memory_model && device->coopmat_int_support &&
                             device->coopmat_int_m == 16 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16 &&
@@ -10993,6 +11001,25 @@ static bool ggml_vk_can_quantize_y(const ggml_backend_vk_context * ctx, const gg
            ggml_vk_src1_prec_allows_q8(dst) && !x_non_contig;
 }
 
+// GGML_VK_FLOAT_WMMA=0 keeps the GEMMs of BF16 and F32 weights on the generic tile
+static bool ggml_vk_float_wmma_device(const vk_device & device) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_FLOAT_WMMA");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on && ggml_vk_is_gfx1151(device) && device->pipeline_bf16_wmma && device->pipeline_f32_wmma;
+}
+
+// The dense Q8_0 tile with a float weight, which it reads as f16 like the generic tile: the same sums in the same order.
+static vk_pipeline ggml_vk_float_wmma_tile(const vk_device & device, const ggml_tensor * w, const ggml_tensor * b) {
+    const bool fits = w->ne[1] >= wmma_tile_m && w->ne[0] % wmma_k_step == 0 && b->ne[1] >= wmma_tile_n && b->ne[2] * b->ne[3] == 1 &&
+                      ggml_nbytes(w) <= device->properties.limits.maxStorageBufferRange;
+    if (!fits || !ggml_vk_float_wmma_device(device)) {
+        return nullptr;
+    }
+    return w->type == GGML_TYPE_BF16 ? device->pipeline_bf16_wmma : w->type == GGML_TYPE_F32 ? device->pipeline_f32_wmma : nullptr;
+}
+
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_dense_q8_0_wmma_map(
         const vk_device & device, const ggml_tensor * a, const ggml_tensor * b) {
     // a ragged last row tile is bounds-checked, but a projection under one whole tile stays on MMQ
@@ -11364,6 +11391,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                uint64_t(ne10) < dense_q8_0_wmma_pw_wide_below_k && ctx->device->pipeline_q8_0_wmma_pw_wide) {
         pipeline = ctx->device->pipeline_q8_0_wmma_pw_wide;
         ctx->dense_q8_0_wmma_pw_wide_count.fetch_add(1, std::memory_order_relaxed);
+    } else if (!hc_pre.out && y_kernel_type == GGML_TYPE_F16 && !qx_needs_dequant && !use_stream_k && !do_tiling) {
+        if (vk_pipeline tile = ggml_vk_float_wmma_tile(ctx->device, src0, src1)) {
+            pipeline = tile;
+            ctx->float_wmma_count.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     // TBQ QJL (Stage 2) correction pass gate, computed once and shared by the
@@ -14345,10 +14377,76 @@ static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context
     }
 }
 
-// One GEMM per column chunk, each converting its own B and splitting K as the whole GEMM would. The chunk copies share
-// one address, which the B cache would take for the B it already holds, so the cache is dropped before every chunk.
-static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src0,
-                                      ggml_tensor * src1, ggml_tensor * dst, int64_t chunk) {
+// The n0..n0+width columns of a product with src1_chunk, those columns of its src1.
+static void ggml_vk_mul_mat_columns(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst, ggml_tensor * src1_chunk,
+                                    int64_t n0) {
+    ggml_tensor dst_chunk = *dst;
+    dst_chunk.view_src = dst->view_src ? dst->view_src : dst;
+    dst_chunk.view_offs += n0 * dst->nb[1];
+    dst_chunk.ne[1] = src1_chunk->ne[1];
+    if (dst->ne[0] > 1) {
+        ggml_vk_mul_mat_row_blocks(ctx, subctx, dst->src[0], src1_chunk, &dst_chunk, ggml_vk_dense_row_block(dst->src[0]), dst->ne[1]);
+        return;
+    }
+    dst_chunk.src[1] = src1_chunk;
+    ggml_tensor * node = &dst_chunk;
+    ggml_cgraph graph {};
+    graph.nodes   = &node;
+    graph.n_nodes = 1;
+    ggml_vk_mul_mat_vec_q_f16(ctx, subctx, &graph, 0, true);
+}
+
+// GGML_VK_SHARED_B=0 runs neighbouring wide GEMMs with the same activations one after the other
+static bool ggml_vk_shared_b_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_SHARED_B");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// A one-row F32 product, which reads its activations as they are: they are still in the cache after their conversion.
+static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+    return dst->ne[0] == 1 && dst->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(dst) && ggml_is_contiguous(dst) &&
+           ggml_is_vector(dst->src[0]) && get_misalign_bytes(ctx, dst->src[0]) == 0 && get_misalign_bytes(ctx, dst->src[1]) == 0 &&
+           get_misalign_bytes(ctx, dst) == 0;
+}
+
+// The number of products from node_idx on that read the same activations and can take turns on each converted chunk of them
+static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
+    constexpr int max_products = 8;
+    const ggml_tensor * first = cgraph->nodes[node_idx];
+    if (first->op != GGML_OP_MUL_MAT || !ggml_vk_shared_b_enabled() || !ggml_vk_is_gfx1151(ctx->device)) {
+        return 0;
+    }
+    const int64_t chunk = ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx, true);
+    if (chunk <= dense_n_chunk_cols_radv_rdna3) {
+        return 0;
+    }
+    // a product may only write what no product of the group still reads or writes
+    const auto writes_apart = [&](const ggml_tensor * dst, int span) {
+        return std::all_of(cgraph->nodes + node_idx, cgraph->nodes + node_idx + span, [&](const ggml_tensor * t) {
+            return !ggml_vk_tensors_overlap(dst, t, false) && !ggml_vk_tensors_overlap(dst, t->src[0], false) && !ggml_vk_tensors_overlap(t, dst->src[0], false);
+        }) && !ggml_vk_tensors_overlap(dst, dst->src[1], false);
+    };
+    int span = 1;
+    while (span < max_products && node_idx + span < cgraph->n_nodes) {
+        const ggml_tensor * next = cgraph->nodes[node_idx + span];
+        if (next->op != GGML_OP_MUL_MAT || next->src[1] != first->src[1] || ctx->skip_node[node_idx + span] || !writes_apart(next, span) ||
+            (!ggml_vk_shared_b_row(ctx, next) && ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx + span, true) != chunk)) {
+            break;
+        }
+        ++span;
+    }
+    return span > 1 ? span : 0;
+}
+
+// Products of the same src1 take turns on every column chunk: the first converts the chunk's B, the others find it in the B
+// cache. All chunks share one address, so the cache is dropped before each. K is split as in the whole GEMM.
+static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * const * nodes, int n_nodes, int64_t chunk) {
+    ggml_tensor * dst  = nodes[0];
+    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor * src1 = dst->src[1];
     const bool wide = chunk != dense_n_chunk_cols_radv_rdna3;
     ctx->dense_n_chunk_count.fetch_add(1, std::memory_order_relaxed);
     if (wide) {
@@ -14363,14 +14461,13 @@ static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context 
     for (int64_t n0 = 0, width = 0; n0 < src1->ne[1]; n0 += width) {
         width = ggml_vk_dense_n_chunk_width(src1->ne[1] - n0, chunk);
         ggml_tensor src1_chunk = *src1;
-        ggml_tensor dst_chunk  = *dst;
         src1_chunk.view_src = src1->view_src ? src1->view_src : src1;
-        dst_chunk.view_src  = dst->view_src ? dst->view_src : dst;
         src1_chunk.view_offs += n0 * src1->nb[1];
-        dst_chunk.view_offs  += n0 * dst->nb[1];
-        src1_chunk.ne[1] = dst_chunk.ne[1] = width;
+        src1_chunk.ne[1] = width;
         ctx->prealloc_y_last_tensor_used = nullptr;
-        ggml_vk_mul_mat_row_blocks(ctx, subctx, src0, &src1_chunk, &dst_chunk, ggml_vk_dense_row_block(src0), src1->ne[1]);
+        for (int i = 0; i < n_nodes; ++i) {
+            ggml_vk_mul_mat_columns(ctx, subctx, nodes[i], &src1_chunk, n0);
+        }
     }
     ctx->prealloc_y_last_tensor_used = nullptr;
 }
@@ -14484,6 +14581,13 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         ggml_vk_mul_mat_gdn_f16b(ctx, subctx, cgraph, node_idx);
         return;
     }
+    if (ctx->fused_shared_b) {
+        const int span = std::exchange(ctx->num_additional_fused_ops, 0) + 1; // each product runs on its own
+        ggml_vk_mul_mat_n_chunked(ctx, subctx, &cgraph->nodes[node_idx], span, ggml_vk_dense_n_chunk_cols(ctx, cgraph, node_idx));
+        ctx->num_additional_fused_ops = span - 1;
+        ctx->shared_b_count.fetch_add(span - 1, std::memory_order_relaxed);
+        return;
+    }
 
     // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
     // where the M dimension is very large.
@@ -14569,7 +14673,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     } else if (ggml_vk_dense_q8_0_few_cols(ctx, src0, src1, dst)) {
         ggml_vk_mul_mat_few_cols(ctx, subctx, src0, src1, dst);
     } else if (const int64_t chunk = ggml_vk_dense_n_chunk_cols(ctx, cgraph, node_idx)) {
-        ggml_vk_mul_mat_n_chunked(ctx, subctx, src0, src1, dst, chunk);
+        ggml_vk_mul_mat_n_chunked(ctx, subctx, &cgraph->nodes[node_idx], 1, chunk);
     } else {
         ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false, cgraph, node_idx);
     }
@@ -29929,6 +30033,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_ssm_in_conv = false;
         ctx->fused_ffn_router = false;
         ctx->fused_head_screen = false;
+        ctx->fused_shared_b = false;
         ctx->fused_ssm_gates = false;
         ctx->fused_gdn_l2 = false;
         ctx->moe_hc_write_slots = false;
@@ -30006,6 +30111,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_ffn_router = true;
                 ctx->fused_ops_write_mask = (1 << 0) | (1 << 1) | (1 << 3);
                 fusion_string = "FFN_ROUTER";
+            } else if (const int span = ggml_vk_shared_b_span(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = span - 1;
+                ctx->fused_shared_b = true;
+                ctx->fused_ops_write_mask = (1 << span) - 1;
+                fusion_string = "MUL_MAT_SHARED_B";
+                std::fill_n(op_srcs_fused_elementwise, span, false);
             } else if (ggml_vk_can_fuse_head_screen(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_head_screen = true;
@@ -30408,7 +30519,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // (their state may be the cache rows they rewrite); the MoE consumer checks its physical inputs.
         if (ctx->num_additional_fused_ops && ctx->fused_gdn_cache == nullptr && ctx->routed_pair_output != GGML_TYPE_F16 &&
             !ctx->fused_ssm_conv_silu_state && !ctx->fused_ssm_in_conv && !ctx->fused_ffn_router &&
-            !ctx->fused_ssm_gates && ctx->moe_hc.hc != i &&
+            !ctx->fused_ssm_gates && !ctx->fused_shared_b && ctx->moe_hc.hc != i &&
             hc_writer != i && ctx->moe_gate_add.first != i) {
             // There are up to two output nodes - topk_moe has two.
             uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
@@ -34373,6 +34484,28 @@ static bool ggml_backend_vk_f32_weight_f16_b_supported(ggml_backend_t backend) {
     return ggml_vk_f32_weight_f16_b_device(((ggml_backend_vk_context *) backend->context)->device);
 }
 
+static uint64_t ggml_backend_vk_shared_b_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->shared_b_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_shared_b_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return ggml_vk_shared_b_enabled() && !device->disable_fusion && ggml_vk_is_gfx1151(device) && ggml_vk_dense_n_chunk_device(device) &&
+           ggml_vk_dense_n_chunk_wide_cols() > dense_n_chunk_cols_radv_rdna3;
+}
+
+static uint64_t ggml_backend_vk_float_wmma_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->float_wmma_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_float_wmma_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_float_wmma_device(((ggml_backend_vk_context *) backend->context)->device);
+}
+
 static uint64_t ggml_backend_vk_dense_q8_0_few_cols_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_few_cols_count.load(std::memory_order_relaxed);
@@ -35359,6 +35492,18 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_dense_n_chunk_wide_supported") == 0) {
         return (void *) ggml_backend_vk_dense_n_chunk_wide_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_shared_b_count") == 0) {
+        return (void *) ggml_backend_vk_shared_b_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_shared_b_supported") == 0) {
+        return (void *) ggml_backend_vk_shared_b_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_float_wmma_count") == 0) {
+        return (void *) ggml_backend_vk_float_wmma_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_float_wmma_supported") == 0) {
+        return (void *) ggml_backend_vk_float_wmma_supported;
     }
     if (strcmp(name, "ggml_backend_vk_dense_q8_0_few_cols_count") == 0) {
         return (void *) ggml_backend_vk_dense_q8_0_few_cols_count;

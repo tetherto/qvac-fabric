@@ -27823,8 +27823,13 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     test_mul_mat_dense_n_chunk_bit_exact(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
         m(m), n(n), k(k), type_a(type_a), wide(wide) {}
 
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+    // Vulkan reads a BF16 weight as f16, as in a model, only from a weights buffer
+    bool use_weight_context() override { return type_a == GGML_TYPE_BF16; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, nullptr); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx_weights ? ctx_weights : ctx, type_a, k, m);
         ggml_set_name(a, "a");
         ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, 2);
         ggml_set_name(b, "b");
@@ -27863,6 +27868,104 @@ struct test_mul_mat_dense_q8_0_few_cols : public test_mul_mat_dense_n_chunk_bit_
     bool expect_fusion() override { return has_counter && supported && n <= max_n; }
 
     int expected_fusion_delta() override { return has_counter && supported ? (n <= max_n ? 1 : 0) : -1; }
+};
+
+// A GEMM of a BF16 or F32 weight on the dense Q8_0 tile, against the generic tile, which runs it as batch 0 of two: bit for bit
+struct test_mul_mat_float_wmma : public test_mul_mat_dense_n_chunk_bit_exact {
+    test_mul_mat_float_wmma(ggml_type type_a, int64_t m, int64_t n, int64_t k) : test_mul_mat_dense_n_chunk_bit_exact(m, n, k, type_a, true) {}
+
+    std::string vars() override { return VARS_TO_STR4(type_a, m, n, k) + ",float_wmma=1"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_float_wmma_supported");
+        return support == nullptr || !support(backend);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_float_wmma_count", "ggml_backend_vk_float_wmma_supported", has_counter, supported);
+    }
+
+    bool expect_fusion() override { return has_counter && supported; }
+
+    int expected_fusion_delta() override { return -1; }
+};
+
+// Neighbouring products of the same activations, which Vulkan runs in turns on every converted chunk, must equal the same
+// products of a view each, bit for bit. Shapes: the MoE router and the shared expert of Qwen4-35B-A3B.
+struct test_mul_mat_shared_b : public test_case {
+    static constexpr int64_t k = 2048;
+    static constexpr int64_t chunk_cols = 2048;
+    const int64_t n;
+    const bool with_row;
+    ggml_tensor * candidate = nullptr;
+    ggml_tensor * reference = nullptr;
+    bool has_counter = false;
+    bool supported = false;
+
+    test_mul_mat_shared_b(int64_t n, bool with_row) : n(n), with_row(with_row) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SHARED_B";
+    }
+
+    std::string vars() override { return VARS_TO_STR2(n, with_row); }
+
+    bool run_whole_graph() override { return true; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_shared_b_supported");
+        return support == nullptr || !support(backend);
+    }
+
+    double max_nmse_err() override { return 0.0; }
+
+    double err(const float * a, const float * b, size_t count) override { return (double) count_bit_differences(a, b, count); }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return {candidate, reference}; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_shared_b_count", "ggml_backend_vk_shared_b_supported", has_counter, supported);
+    }
+
+    int products() const { return with_row ? 3 : 2; }
+
+    bool expect_fusion() override { return has_counter && supported && n > chunk_cols; }
+
+    int expected_fusion_delta() override { return has_counter && supported ? (n > chunk_cols ? products() - 1 : 0) : -1; }
+
+    ggml_tensor * multiply(ggml_context * ctx, const std::vector<ggml_tensor *> & weights, ggml_tensor * x, bool share) {
+        ggml_tensor * res = nullptr;
+        std::vector<ggml_tensor *> outs;
+        for (ggml_tensor * w : weights) {
+            outs.push_back(ggml_mul_mat(ctx, w, share ? x : ggml_view_2d(ctx, x, k, n, x->nb[1], 0)));
+            if (gf) {
+                ggml_build_forward_expand(gf, outs.back());
+            }
+        }
+        for (ggml_tensor * out : outs) {
+            res = res ? ggml_concat(ctx, res, out, 0) : out;
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, res);
+        }
+        return res;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        std::vector<ggml_tensor *> weights = { ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 256) };
+        if (with_row) {
+            weights.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1));
+        }
+        weights.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 1024));
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        candidate = multiply(ctx, weights, x, true);
+        ggml_set_name(candidate, "candidate");
+        reference = multiply(ctx, weights, x, false);
+        ggml_set_name(reference, "reference");
+        return reference;
+    }
 };
 
 // The wide F32 B of an F32 weight, rounded to f16 before the GEMM, against the same GEMM reading F32 as batch 0 of two
@@ -31222,6 +31325,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, n, 2048, type_a, true));
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));
         }
+    }
+    // 2048 columns stay whole; a ragged last chunk; whole chunks
+    for (int64_t n : {2048, 4500, 8192}) {
+        for (bool with_row : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_shared_b(n, with_row));
+        }
+    }
+    // float weights on the dense Q8_0 tile: the Qwen4-35B-A3B indexer, k/v and PLE projections, ragged rows and columns, split K
+    for (int64_t m : {128, 200, 512, 1024, 8192}) {
+        for (int64_t n : {129, 500, 2048}) {
+            test_cases.emplace_back(new test_mul_mat_float_wmma(GGML_TYPE_BF16, m, n, 2048));
+        }
+    }
+    for (auto [m, n] : std::vector<std::pair<int64_t, int64_t>>{{256, 2048}, {300, 2100}, {256, 8192}}) {
+        test_cases.emplace_back(new test_mul_mat_float_wmma(GGML_TYPE_F32, m, n, 2048));
     }
     // the f16 rounding of a wide F32 B starts at 16 MiB and needs more than one M tile
     for (auto [m, n] : std::vector<std::pair<int64_t, int64_t>>{{256, 2048}, {256, 2047}, {257, 2048}, {128, 2048}}) {

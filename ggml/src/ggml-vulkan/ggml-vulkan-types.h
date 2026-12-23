@@ -1097,6 +1097,7 @@ struct vk_device_struct {
                 pipeline_hc_producer_moe_norm_f16;
     vk_pipeline pipeline_hc_producer_post_defer[2]; // F32/F16 normalized side output
     vk_pipeline pipeline_bf16_wmma_hc_pre;
+    vk_pipeline pipeline_bf16_wmma, pipeline_f32_wmma; // the dense Q8_0 tile for float weights
     vk_pipeline pipeline_bf16_exp_scan;  // the largest exponent of a BF16 weight, for the f16 route's scale
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
@@ -2142,6 +2143,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_act {};
     bool fused_ffn_router {};
     bool fused_head_screen {};
+    bool fused_shared_b {};
     bool fused_ssm_gates {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
@@ -2262,6 +2264,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> gdn_l2_count {};
     std::atomic<uint64_t> dense_q8_0_few_cols_count {};  // Q8_0 GEMMs of 9 to 48 columns on the few-column tiles
     std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
+    std::atomic<uint64_t> float_wmma_count {};  // BF16 and F32 weight GEMMs on the tile of the dense Q8_0 GEMMs
+    std::atomic<uint64_t> shared_b_count {};  // GEMMs that ran on the converted chunks of the GEMM before them
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
