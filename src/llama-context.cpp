@@ -2427,6 +2427,13 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
         return false;
     }
 
+    // a pending reserve (e.g. a draft vocabulary that left the reserved one, set by a draft() that read a deferred
+    // lattice and decoded nothing) would build its reserve graphs with the accept, which they cannot take
+    // (build_spec_accept_draft): the host accepts, and that step's draft decode reserves
+    if (sched_need_reserve) {
+        return false;
+    }
+
     // the anchors are rows of ctx_other's token embeddings (llama_model_dflash::get_tok_rows reads tok_embd_src): a draft
     // with a table of its own accepts on the host
     if (model.tok_embd != nullptr) {

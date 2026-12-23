@@ -19,7 +19,7 @@ N_PREDICT = 192
 PROMPT = "Count upwards, separated by commas: " + ", ".join(str(i) for i in range(1, 1101)) + ","
 
 
-def run(tree_dev: str | None, log_path: str) -> tuple[list[int], dict[str, float], int]:
+def run(tree_dev: str | None, log_path: str, prompt: str = PROMPT, draft_vocab: str | None = None) -> tuple[list[int], dict[str, float], int]:
     server = ServerProcess()
     server.model_hf_repo = None
     server.model_hf_file = None
@@ -39,13 +39,16 @@ def run(tree_dev: str | None, log_path: str) -> tuple[list[int], dict[str, float
     saved = os.environ.pop("LLAMA_TREE_DEV", None)
     if tree_dev is not None:
         os.environ["LLAMA_TREE_DEV"] = tree_dev
+    saved_vocab = os.environ.pop("LLAMA_ARG_SPEC_DRAFT_VOCAB", None)
+    if draft_vocab is not None:
+        os.environ["LLAMA_ARG_SPEC_DRAFT_VOCAB"] = draft_vocab
     try:
         server.start(timeout_seconds=1800)
         res = server.make_request(
             "POST",
             "/completion",
             data={
-                "prompt": PROMPT,
+                "prompt": prompt,
                 "temperature": 0.0,
                 "top_k": 1,
                 "n_predict": N_PREDICT,
@@ -68,6 +71,9 @@ def run(tree_dev: str | None, log_path: str) -> tuple[list[int], dict[str, float
         os.environ.pop("LLAMA_TREE_DEV", None)
         if saved is not None:
             os.environ["LLAMA_TREE_DEV"] = saved
+        os.environ.pop("LLAMA_ARG_SPEC_DRAFT_VOCAB", None)
+        if saved_vocab is not None:
+            os.environ["LLAMA_ARG_SPEC_DRAFT_VOCAB"] = saved_vocab
 
     with open(log_path) as f:
         n_dev = len(re.findall(r"device trees: trees of", f.read()))
@@ -104,3 +110,28 @@ def test_spec_device_tree_wider_than_selector(tmp_path):
     with open(log_path) as f:
         assert "selector_top_k" in f.read()
     assert tok_wide == tok_host
+
+
+# --spec-draft-vocab auto:N: the drafter starts on the prefix [0, N) and switches to the full vocabulary once the recent
+# tokens miss it. The prompt's tail is digits, commas and spaces (ids below 256 in the Qwen vocabulary), the sentence the
+# pattern continues with is not, so the switch comes at a device tree's step. A switch re-reserves the drafter's
+# scheduler, which a pending device accept cannot take: that step falls back to the host's, whose draft() switches.
+# The host trees (LLAMA_TREE_DEV=0) switch in a draft() that may read a deferred lattice and decode nothing: the next
+# deferred accept is refused while the reserve is pending
+VOCAB_BLOCK = ", ".join(str(i) for i in range(1, 31)) + ". The quick brown fox jumps over the lazy dog.\n"
+VOCAB_PROMPT = VOCAB_BLOCK * 45 + ", ".join(str(i) for i in range(1, 31))
+
+
+@pytest.mark.heavy
+@pytest.mark.slow
+@pytest.mark.skipif(not TARGET or not DRAFT, reason="needs SPEC_TREE_DEV_TARGET and SPEC_TREE_DEV_DRAFT")
+def test_spec_device_tree_auto_vocab(tmp_path):
+    tok_dev, m_dev, n_dev = run(None, str(tmp_path / "dev.log"), VOCAB_PROMPT, "auto:256")
+    tok_host, _, _ = run("0", str(tmp_path / "host.log"), VOCAB_PROMPT, "auto:256")
+
+    assert n_dev == 1
+    assert len(tok_dev) == N_PREDICT
+    assert m_dev["drafts"] >= 8
+    # the output leaves the prefix: the drafter switched to the full vocabulary
+    assert any(t >= 256 for t in tok_dev)
+    assert tok_dev == tok_host

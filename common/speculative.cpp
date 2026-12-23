@@ -2292,6 +2292,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return false;
         }
 
+        // --spec-draft-vocab auto: a device tree's step never calls draft(), so its sequence's recent tokens decide here,
+        // as select_vocab would at the step's draft (one step behind). A switch between the prefix and the full
+        // vocabulary re-reserves the scheduler, whose reserve graphs cannot take a pending accept
+        // (build_spec_accept_draft): the host step's draft() switches, with no accept pending
+        if (params.vocab_auto && tree_dev) {
+            const auto & sq = seqs[0];
+            if (!needs_full_vocab[sq.seq_id] && sq.recent != nullptr && !sq.recent->empty()) {
+                needs_full_vocab[sq.seq_id] = vocab_needs_full(sq.recent->back(), *sq.recent, 1);
+            }
+            if (needs_full_vocab[sq.seq_id] != full_vocab) {
+                return false;
+            }
+        }
+
         std::vector<llama_spec_accept_seq> sa(seqs.size());
         for (size_t i = 0; i < seqs.size(); ++i) {
             sa[i] = { seqs[i].seq_id, seqs[i].root, seqs[i].n_rows };
@@ -2327,15 +2341,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         // the draft: nb rows a sequence, placed after the inject rows; the device moves them after the accepted path.
         // The accepted path's tokens are the tree's, the token after it is not known yet
-        // --spec-draft-vocab auto: a device tree's step never calls draft(), so its sequence's recent tokens decide here,
-        // as select_vocab would at the step's draft (one step behind)
-        if (params.vocab_auto && tree_dev) {
-            const auto & sq = seqs[0];
-            if (!needs_full_vocab[sq.seq_id] && sq.recent != nullptr && !sq.recent->empty()) {
-                needs_full_vocab[sq.seq_id] = vocab_needs_full(sq.recent->back(), *sq.recent, 1);
-            }
-            set_full_vocab(needs_full_vocab[sq.seq_id]);
-        }
         if (vocab_tiers) {
             bool narrow = true;
             for (const auto & sq : seqs) {
