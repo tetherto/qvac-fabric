@@ -26540,6 +26540,84 @@ struct test_fuse_select_mask : public test_case {
     }
 };
 
+// The pass that also lists the kept cells for the attention over the mask (GGML_VK_SELECT_LIST). A replay with separate
+// passes must give the same mask and attention bytes.
+struct test_select_list : public test_fuse_select_mask {
+    static constexpr int head = 256, kv_heads = 2, gqa = 8, list_width = 4*k + 3;
+    using switch_fn = bool (*)(ggml_backend_t, bool);
+
+    ggml_tensor * query, * key, * value, * attn;
+    backend_dispatch_counter selections{"ggml_backend_vk_select_list_count"};
+    backend_dispatch_counter lists_read{"ggml_backend_vk_key_list_count"};
+
+    using test_fuse_select_mask::test_fuse_select_mask;
+
+    std::string op_desc(ggml_tensor *) override { return "SELECT_LIST"; }
+    bool use_host_reference() override { return true; } // the reference is the replay on the same device
+    bool skip_backend(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_select_list_supported");
+        return test_fuse_select_mask::skip_backend(backend) || !vulkan || !support || !support(backend);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mask = test_fuse_select_mask::build_graph(ctx);
+        query = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head, queries, kv_heads*gqa);
+        key   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head, cells, kv_heads);
+        value = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head, cells, kv_heads);
+        attn  = ggml_flash_attn_ext(ctx, query, key, value, mask, 1.0f/16, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(attn, list_width);
+        ggml_prec_set_acc(attn, GGML_PREC_F32);
+        return attn;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_fuse_select_mask::initialize_tensors(ctx);
+        for (auto * t : {query, key, value}) { init_tensor_uniform(t); }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        selections.sample(backend);
+        lists_read.sample(backend);
+        return selections.before;
+    }
+
+    static std::vector<uint8_t> tensor_bytes(const ggml_tensor * t) {
+        std::vector<uint8_t> bytes(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
+        return bytes;
+    }
+
+    std::string check_counts(ggml_backend_t backend, uint64_t expected) {
+        const uint64_t selected = selections.read(backend) - selections.before;
+        const uint64_t read     = lists_read.read(backend) - lists_read.before;
+        return selected == expected && read == expected ? "" :
+               "selections " + std::to_string(selected) + ", lists read " + std::to_string(read) + ", expected " + std::to_string(expected);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        const auto set = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_select_list");
+        const auto fusions = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
+        if (!selections.read || !lists_read.read || !set || !fusions) { return "missing Vulkan select-list test proc"; }
+        std::string error = check_counts(backend, fusions(backend) && kind != offset_view);
+        if (error.empty()) { error = check_mask(true); }
+        if (!error.empty()) { return error; }
+
+        const auto mask_bytes = tensor_bytes(out);
+        const auto attn_bytes = tensor_bytes(attn);
+        poison_outputs();
+        ggml_backend_tensor_memset(attn, 0xff, 0, ggml_nbytes(attn));
+        begin_fusion_check(backend);
+        const bool original = set(backend, false);
+        const auto status = ggml_backend_graph_compute(backend, gf);
+        set(backend, original);
+        if (status != GGML_STATUS_SUCCESS) { return "replay failed"; }
+        error = check_counts(backend, 0);
+        if (!error.empty()) { return "replay: " + error; }
+        if (tensor_bytes(out) != mask_bytes) { return "the replay changed mask bytes"; }
+        return tensor_bytes(attn) == attn_bytes ? "" : "the replay changed attention bytes";
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -29377,6 +29455,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_fuse_select_mask(4352, 512, test_fuse_select_mask::offset_view));
     test_cases.emplace_back(new test_fuse_select_mask(4352, 512, test_fuse_select_mask::second_reader));
+    // the smallest cache with sparse attention, both sides of each shader size, and a width that is no multiple of the lanes
+    for (int pools : {1088, 3840, 4096, 4352, 8192, 10248, 16384}) {
+        for (int queries : {1, 3, 8}) {
+            test_cases.emplace_back(new test_select_list(pools, queries));
+        }
+        test_cases.emplace_back(new test_select_list(pools, 2, test_fuse_select_mask::cutoff_tie));
+    }
+    test_cases.emplace_back(new test_select_list(4352, 16));
+    test_cases.emplace_back(new test_select_list(4352, 2, test_fuse_select_mask::offset_view));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

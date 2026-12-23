@@ -626,6 +626,7 @@ static constexpr uint32_t num_topk_moe_pipelines = 10;
 static constexpr uint32_t num_topk_pipelines = 11;
 
 static constexpr std::array<uint32_t, 3> select_mask_capacities = { 5120, 9216, 12288 };
+static constexpr std::array<uint32_t, 3> select_list_capacities = { 4096, 8192, 16384 };
 
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
@@ -1358,6 +1359,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
+    std::array<vk_pipeline, select_list_capacities.size()> pipeline_select_list;
     vk_pipeline pipeline_hc_act_f32;
     vk_pipeline pipeline_hc_act_q8_f32;
     vk_pipeline pipeline_situ_f32;
@@ -2008,6 +2010,12 @@ struct ggml_backend_vk_context {
     // HC tiles survive unrelated GEMMs between the grouped norm and the down projection.
     vk_buffer hc_producer_tiles;
     size_t hc_producer_bytes = 0;
+    // The key list SELECT_LIST wrote last, for the attention that reads key_list_mask.
+    vk_buffer key_list;
+    size_t key_list_bytes = 0;
+    const ggml_tensor * key_list_mask = nullptr;
+    int64_t key_list_width = 0;
+    bool key_list_need_sync = false;
     // Optional, private inter-layer activation buffer for wide HC prefill.
     vk_buffer hc_residual_buffer;
     size_t hc_residual_bytes = 0;
@@ -2038,6 +2046,7 @@ struct ggml_backend_vk_context {
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     bool select_mask_enabled = true;
+    bool select_list_enabled = true;
     bool fa_mr_vstage_enabled = true; // test switch: off makes the group-list kernel read the V^T scratch
     bool fa_mr_list4_enabled = true;  // test switch: off keeps 8-token lists at every KV length
     bool fa_direct_enabled = true;    // test switch: off keeps grouped-query attention on flash_attn_cm1
@@ -2141,6 +2150,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     vk_pipeline fused_select_mask;
+    vk_pipeline fused_select_list;
     bool fused_attn_gate_pack {};
     bool fused_hc_act {};
     bool fused_ffn_router {};
@@ -2329,6 +2339,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> indexer_rows_plain_count {};
     std::atomic<uint64_t> indexer_rows_fast_count {};
     std::atomic<uint64_t> select_mask_count {};
+    std::atomic<uint64_t> select_list_count {};
+    std::atomic<uint64_t> key_list_count {}; // attentions that read the list of a SELECT_LIST
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> hc_down_act_fusion_count {};
