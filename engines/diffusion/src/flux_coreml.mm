@@ -221,6 +221,23 @@ namespace flux_coreml_detail {
     }
 #endif
 
+    static NSArray<MLModel*>* load_stages(const FluxCoreMLModel& model, MLModelConfiguration* config, std::string* error) {
+        @autoreleasepool {
+            NSMutableArray<MLModel*>* stages = [NSMutableArray arrayWithCapacity:model.urls.size()];
+            for (NSURL* url : model.urls) {
+                NSError* ns_error = nil;
+                MLModel* stage    = [MLModel modelWithContentsOfURL:url configuration:config error:&ns_error];
+                if (!stage) {
+                    *error = std::string(url.path.UTF8String) + ": " +
+                             (ns_error ? ns_error.localizedDescription.UTF8String : "Core ML model load failed");
+                    return nil;
+                }
+                [stages addObject:stage];
+            }
+            return stages;
+        }
+    }
+
     // Loads f's chunks and releases the other functions', so one resolution's Core ML programs are
     // resident at a time (iOS counts them against the app's memory limit).
     bool load_function(FluxCoreMLModel* model, FluxFunction& f, std::string* error) {
@@ -235,20 +252,22 @@ namespace flux_coreml_detail {
         }
         for (FluxFunction& other : model->functions)
             other.stages = nil;
-        const auto start                 = std::chrono::steady_clock::now();
-        NSMutableArray<MLModel*>* stages = [NSMutableArray arrayWithCapacity:model->urls.size()];
-        std::vector<MLModelDescription*> descriptions;
-        for (size_t i = 0; i < model->urls.size(); ++i) {
-            NSError* ns_error = nil;
-            MLModel* stage    = [MLModel modelWithContentsOfURL:model->urls[i] configuration:config error:&ns_error];
-            if (!stage) {
-                *error = std::string(model->urls[i].path.UTF8String) + ": " +
-                         (ns_error ? ns_error.localizedDescription.UTF8String : "Core ML model load failed");
-                return false;
-            }
-            [stages addObject:stage];
-            descriptions.push_back(stage.modelDescription);
+        const auto start = std::chrono::steady_clock::now();
+        NSArray<MLModel*>* stages = load_stages(*model, config, error);
+#if TARGET_OS_OSX
+        if (!stages && model->automatic_compute_units && !f.name.empty() && units == MLComputeUnitsCPUAndNeuralEngine) {
+            LOG_WARN("coreml flux: cannot load %s with cpu_ne (%s), retrying with cpu_gpu", f.name.c_str(), error->c_str());
+            error->clear();
+            units = MLComputeUnitsCPUAndGPU;
+            config.computeUnits = units;
+            stages = load_stages(*model, config, error);
         }
+#endif
+        if (!stages)
+            return false;
+        std::vector<MLModelDescription*> descriptions;
+        for (MLModel* stage in stages)
+            descriptions.push_back(stage.modelDescription);
         if (!check_stages(descriptions, "Core ML FLUX.2 model", error))
             return false;
         f.latent    = input_shape(descriptions, @"latent");
