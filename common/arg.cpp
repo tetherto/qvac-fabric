@@ -1815,7 +1815,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--pp-chunk-gen"}, "N",
         string_format("while slots generate, take at most N prompt tokens per step, so the generating requests decode "
-            "between the chunks; trades aggregate throughput and TTFT for per-request decode speed (default: %d, 0 = n_batch)", params.pp_chunk_gen),
+            "between the chunks; a multimodal chunk is not split; trades aggregate throughput and TTFT for per-request decode "
+            "speed (default: %d, 0 = n_batch)", params.pp_chunk_gen),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("pp-chunk-gen must be non-negative");

@@ -5072,9 +5072,11 @@ private:
         const bool pp_ok = !pp_gen || pp_gap_us <= 0 || ggml_time_us() - pp_end_us >= pp_gap_us;
         const int32_t n_batch_gen = batch.size();
 
-        // multimodal chunks that process_mtmd_chunk() decoded on their own in this step while slots generate: they
-        // count as prompt tokens for the cap and the gap, though they are not in the batch
+        // multimodal chunks that process_mtmd_chunk() decoded on their own in this step: they are not in the batch, but
+        // with --pp-chunk-gen they count as prompt tokens for the cap while slots generate (n_pp_mtmd), and they always
+        // count for the gap (pp_mtmd)
         int32_t n_pp_mtmd = 0;
+        bool    pp_mtmd   = false;
 
         // next, batch any pending prompts without exceeding n_batch
         if (pp_ok && (params_base.cont_batching || batch.size() == 0)) {
@@ -5527,9 +5529,10 @@ private:
                         }
 
                         metrics_queue_prompt(n_tokens_out);
-                        if (pp_gen) {
+                        if (pp_gen && pp_chunk > 0) {
                             n_pp_mtmd += (int32_t) n_tokens_out;
                         }
+                        pp_mtmd = true;
                         slot.stats.n_prompt_processed += n_tokens_out;
                         slot.stats.update_prompt_last();
 
@@ -5673,6 +5676,10 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
+                    // nor when the slot added nothing in this step (e.g. --pp-chunk-gen stopped it at a multimodal chunk
+                    // because another slot decoded one): the state is the same as in the step before
+                    do_checkpoint = do_checkpoint && n_tokens_cur > 0;
+
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
@@ -5692,7 +5699,7 @@ private:
                 }
             });
         }
-        pp_prev = batch.size() > n_batch_gen || n_pp_mtmd > 0;
+        pp_prev = batch.size() > n_batch_gen || pp_mtmd;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
