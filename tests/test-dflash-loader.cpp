@@ -743,7 +743,9 @@ static bool check_fused_encoder() {
 
 // The first layer captures a different one-hot input vector for each test token.
 static void fill_injection_target(ggml_tensor * t, void *) {
-    std::vector<float> data(ggml_nelements(t), 0.0f);
+    // a zero rope factor would make every position NaN
+    const float value = std::strcmp(t->name, "rope_freqs.weight") == 0 ? 1.0f : 0.0f;
+    std::vector<float> data(ggml_nelements(t), value);
     if (std::strcmp(t->name, "token_embd.weight") == 0) {
         for (int64_t id = 0; id < N_VOCAB; ++id) {
             data[id * N_EMBD + id % N_EMBD] = 1.0f;
@@ -1390,6 +1392,19 @@ static void process_accepted_paths(llama_context * target, common_speculative * 
     GGML_ASSERT(common_speculative_process_rows(spec, paths, rows));
 }
 
+static bool predicts_next_ids(llama_context * target, const chain_verify & verify) {
+    bool ok = true;
+    for (int32_t i = 0; i < verify.batch.size(); ++i) {
+        const llama_token next = verify.tree[2 * i] + 1;
+        const llama_token id   = llama_get_argmax_ith(target, i);
+        if (id != next) {
+            printf("  the arg-max of verified row %d is %d, not %d\n", i, id, next);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 static std::vector<tree_draft> draft_after_paths(llama_context * draft, common_speculative * spec) {
     std::vector<tree_draft> res(VERIFIED_CHAINS.size());
     for (size_t s = 0; s < res.size(); ++s) {
@@ -1417,12 +1432,8 @@ static std::vector<tree_draft> draft_after_paths(llama_context * draft, common_s
     return res;
 }
 
-// how the device accepts: right behind the verify, or once the host has waited for the verify
-enum class accept_mode { host, device, device_after_wait };
-
 // the trees drafted after the accepted paths of VERIFIED_CHAINS, empty when the device cannot take the acceptance
-static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_model * draft_model, accept_mode mode) {
-    const bool on_device = mode != accept_mode::host;
+static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_model * draft_model, bool on_device) {
     auto cp = llama_context_default_params();
     cp.n_ctx = 4 * N_EMBD;
     cp.n_batch = cp.n_ubatch = N_EMBD;
@@ -1452,9 +1463,6 @@ static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_mo
 
     chain_verify verify = make_chain_verify(target.get());
     GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, verify.batch.get()) == 0);
-    if (mode == accept_mode::device_after_wait) {
-        llama_synchronize(target.get());
-    }
     if (on_device) {
         GGML_ASSERT(llama_argmax_dev_rows(target.get()) == verify.batch.size());
         GGML_ASSERT(common_speculative_draft_deferred(spec.get(), verify.seqs, verify.tree, params.draft.n_max));
@@ -1462,6 +1470,7 @@ static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_mo
         process_accepted_paths(target.get(), spec.get(), verify);
     }
     llama_synchronize(target.get());
+    GGML_ASSERT(predicts_next_ids(target.get(), verify));
     return draft_after_paths(draft.get(), spec.get());
 }
 
@@ -1487,76 +1496,6 @@ static bool same_drafts(const std::vector<tree_draft> & a, const std::vector<tre
     return std::equal(a.begin(), a.end(), b.begin(), b.end(), same_draft);
 }
 
-static void print_drafts(const char * name, const std::vector<tree_draft> & drafts) {
-    for (const auto & d : drafts) {
-        printf("  %s:", name);
-        for (size_t i = 0; i < d.tokens.size(); ++i) {
-            printf(" %d<%d (%.4f)", d.tokens[i], d.parents[i], i < d.est.size() ? d.est[i] : 0.0f);
-        }
-        printf("; lattice %g %g %g\n", d.lattice[0], d.lattice[N_EMBD], d.lattice[2 * N_EMBD]);
-    }
-}
-
-// rows of the device's token embeddings, read by the device
-static std::vector<float> read_embd_rows(ggml_backend_dev_t dev, ggml_tensor * embd, const std::vector<int32_t> & ids) {
-    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
-    ggml_context_ptr ctx(ggml_init({ 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
-    ggml_tensor * idx  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, (int64_t) ids.size());
-    ggml_tensor * rows = ggml_get_rows(ctx.get(), embd, idx);
-    ggml_cgraph * gf   = ggml_new_graph(ctx.get());
-    ggml_build_forward_expand(gf, rows);
-    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
-    GGML_ASSERT(buffer);
-    ggml_backend_tensor_set(idx, ids.data(), 0, ggml_nbytes(idx));
-    GGML_ASSERT(ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS);
-    std::vector<float> res(ggml_nelements(rows));
-    ggml_backend_tensor_get(rows, res.data(), 0, ggml_nbytes(rows));
-    return res;
-}
-
-// what the device accept reads: the arg-max of the verified rows and the token embeddings
-static void print_device_inputs(llama_model * target_model, ggml_backend_dev_t dev) {
-    auto cp = llama_context_default_params();
-    cp.n_ctx = 4 * N_EMBD;
-    cp.n_batch = cp.n_ubatch = N_EMBD;
-    cp.n_seq_max = (uint32_t) VERIFIED_CHAINS.size();
-    cp.kv_unified = true;
-    llama_context_ptr target(llama_init_from_model(target_model, cp));
-    llama_set_output_argmax(target.get(), true);
-    GGML_ASSERT(target && llama_set_argmax_dev(target.get(), true));
-
-    chain_verify verify = make_chain_verify(target.get());
-    GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, verify.batch.get()) == 0);
-    llama_synchronize(target.get());
-    std::vector<int32_t> argmax(verify.batch.size());
-    ggml_backend_tensor_get(target->get_argmax_dev(), argmax.data(), 0, argmax.size() * sizeof(int32_t));
-    for (int32_t i = 0; i < verify.batch.size(); ++i) {
-        printf("  row %d: token %d, arg-max %d on the host, %d on the device\n", i, verify.tree[2 * i],
-               llama_get_argmax_ith(target.get(), i), argmax[i]);
-    }
-
-    const std::vector<int32_t> ids = { 0, 1, 8, 11, N_EMBD };
-    const std::vector<float> device = read_embd_rows(dev, target->get_tok_embd_dev(), ids);
-    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    const std::vector<float> host = read_embd_rows(cpu, target_model->tok_embd, ids);
-    printf("  token embeddings: %s on the host, %s on the device, rows differ by %g\n",
-           ggml_backend_buffer_name(target_model->tok_embd->buffer), ggml_backend_buffer_name(target->get_tok_embd_dev()->buffer),
-           max_diff(host, device));
-}
-
-// which step a wrong deferred draft comes from: the order of the two GPU streams, the concurrency inside one, or an op
-static void explain_deferred_draft(llama_model * target, llama_model * draft, const std::vector<tree_draft> & deferred,
-        const std::vector<tree_draft> & expected, ggml_backend_dev_t dev) {
-    print_device_inputs(target, dev);
-    print_drafts("host accept", expected);
-    print_drafts("device accept", deferred);
-    print_drafts("device accept after a wait", draft_chains(target, draft, accept_mode::device_after_wait));
-    set_env("GGML_METAL_CONCURRENCY_DISABLE", "1");
-    print_drafts("device accept without concurrency", draft_chains(target, draft, accept_mode::device));
-    set_env("GGML_METAL_CONCURRENCY_DISABLE", nullptr);
-    print_drafts("device accept again", draft_chains(target, draft, accept_mode::device));
-}
-
 // the drafts queued behind a verify, from the paths the device accepts, are those drafted after the host accepts them
 static bool check_deferred_draft(ggml_backend_dev_t dev) {
     if (!write_model(case_type::deferred_draft, true)) {
@@ -1571,13 +1510,9 @@ static bool check_deferred_draft(ggml_backend_dev_t dev) {
     if (!target || !draft) {
         return false;
     }
-    const auto deferred = draft_chains(target.get(), draft.get(), accept_mode::device);
+    const auto deferred = draft_chains(target.get(), draft.get(), true);
     const bool skipped = deferred.empty();
-    const auto expected = skipped ? deferred : draft_chains(target.get(), draft.get(), accept_mode::host);
-    const bool ok = skipped || same_drafts(deferred, expected);
-    if (!ok) {
-        explain_deferred_draft(target.get(), draft.get(), deferred, expected, dev);
-    }
+    const bool ok = skipped || same_drafts(deferred, draft_chains(target.get(), draft.get(), false));
     printf("DFlash2 deferred draft on %s: %s\n", ggml_backend_dev_name(dev), skipped ? "skipped (not supported)" : ok ? "OK" : "FAIL");
     return ok;
 }
