@@ -1033,6 +1033,7 @@ struct vk_device_struct {
 
     // GGML_VK_IRQ_KEEPER: keeps the CPU that takes the completion interrupts awake while the host waits
     vk_irq_keeper * irq_keeper {};
+    int64_t wait_spin_us = 0;
 
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;

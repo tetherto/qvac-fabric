@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
@@ -26,6 +27,26 @@ static inline bool ggml_vk_irq_keeper_wanted(const char * env, bool default_on) 
 // the part the default-on setting was measured on
 static inline bool ggml_vk_irq_keeper_measured_part(bool amd, const char * device_name) {
     return amd && strstr(device_name, "GFX1151") != nullptr;
+}
+
+static constexpr int64_t VK_WAIT_SPIN_US = 20000;
+
+// GGML_VK_WAIT_SPIN_US: how long a host wait polls before it sleeps; unset: VK_WAIT_SPIN_US on the measured part, else 0
+static inline int64_t ggml_vk_wait_spin_us(const char * env, bool measured_part) {
+    if (env) {
+        return std::max<int64_t>(0, atoll(env));
+    }
+    return measured_part ? VK_WAIT_SPIN_US : 0;
+}
+
+// polls until pending() is false, for at most spin_us. a core that slept through a short wait comes back at a low
+// clock and is slow to record the next graph
+template<typename Pending, typename Pause>
+static inline void ggml_vk_spin_while(int64_t spin_us, Pending pending, Pause pause) {
+    const int64_t start_us = ggml_time_us();
+    while (ggml_time_us() - start_us < spin_us && pending()) {
+        pause();
+    }
 }
 
 // the first CPU of a kernel CPU list such as "12", "12-13" or "0-3,8"; -1 when the list names none

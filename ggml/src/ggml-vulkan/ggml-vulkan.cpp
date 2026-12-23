@@ -388,23 +388,24 @@ static uint64_t ggml_backend_vk_irq_keeper_spin_count() {
     return vk_irq_keeper_spins.load();
 }
 
+static constexpr int VK_SPIN_BATCH = 64;
+
+static void ggml_vk_spin_batch() {
+    for (int i = 0; i < VK_SPIN_BATCH; ++i) {
+        YIELD();
+    }
+}
+
 // Bionic defines __linux__ but has no pthread_setaffinity_np
 #if defined(__linux__) && !defined(__ANDROID__)
 static std::string ggml_backend_vk_get_device_pci_id(int device_idx);
 
 static constexpr int64_t VK_IRQ_KEEPER_SPIN_CAP_US = 50000;
 static constexpr int64_t VK_IRQ_KEEPER_GRACE_US    = 2000;
-static constexpr int     VK_IRQ_KEEPER_SPIN_BATCH  = 64;
-
-static void ggml_vk_irq_keeper_spin_batch() {
-    for (int i = 0; i < VK_IRQ_KEEPER_SPIN_BATCH; ++i) {
-        YIELD();
-    }
-}
 
 static void ggml_vk_irq_keeper_run(vk_irq_keeper * k) {
     while (!k->stop.load()) {
-        ggml_vk_irq_keeper_cycle(k, vk_irq_keeper_spins, ggml_vk_irq_keeper_spin_batch);
+        ggml_vk_irq_keeper_cycle(k, vk_irq_keeper_spins, ggml_vk_spin_batch);
     }
 }
 
@@ -442,13 +443,17 @@ static void ggml_vk_start_irq_keeper(vk_device & device) {
 }
 #endif
 
-// waits until status() is eSuccess, asleep while most of the graph runs and spinning at its end
+// waits until status() is eSuccess: spinning at the start of the graph, asleep while most of a long one runs and
+// spinning at its end
 template <typename F> static void ggml_vk_wait_until(ggml_backend_vk_context * ctx, const char * what, const F & status) {
     vk_irq_keeper_wait keeper_wait(ctx->device->irq_keeper);
 
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
     if (ctx->almost_ready_fence_pending) {
+        ggml_vk_spin_while(ctx->device->wait_spin_us, [&] {
+            return ctx->device->device.getFenceStatus(ctx->almost_ready_fence) == vk::Result::eNotReady;
+        }, ggml_vk_spin_batch);
         VK_CHECK(ctx->device->device.waitForFences({ ctx->almost_ready_fence }, true, UINT64_MAX), "almost_ready_fence", ctx->device);
         ctx->device->device.resetFences({ ctx->almost_ready_fence });
         ctx->almost_ready_fence_pending = false;
@@ -8648,6 +8653,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         ggml_vk_start_irq_keeper(device);
+        device->wait_spin_us = ggml_vk_wait_spin_us(getenv("GGML_VK_WAIT_SPIN_US"),
+            ggml_vk_irq_keeper_measured_part(device->vendor_id == VK_VENDOR_ID_AMD, device->properties.deviceName.data()));
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
