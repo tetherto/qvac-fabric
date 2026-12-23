@@ -353,8 +353,8 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
     // the tensor in one piece.
     const int64_t        heads = channels / D;
     struct ggml_tensor * split = ggml_reshape_3d(ctx, mixed, D, heads, S);
-    auto *               reg     = ggml_backend_dev_backend_reg(ggml_backend_get_device(m->backends.backend));
-    const bool           use_rms = &t == &m->backbone && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    auto *               norm_backend = ggml_backend_dev_backend_reg(ggml_backend_get_device(m->backends.backend));
+    const bool           use_rms = &t == &m->backbone && std::strcmp(ggml_backend_reg_name(norm_backend), "CUDA") == 0;
     auto *               unit    = dit_normalize_heads(ctx, split, use_rms);
     const size_t         nb = mixed->nb[0], row = mixed->nb[1];
     struct ggml_tensor * q = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, 0);
