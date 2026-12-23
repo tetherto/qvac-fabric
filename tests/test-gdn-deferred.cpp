@@ -474,9 +474,9 @@ static bool run_gated_prompt(ggml_backend_t backend, int n_prompt, int n_seqs, i
     for (const int T : { n_prompt, 3 }) {
         deferred.rec_idx = make_rec_idx(pending, half, std::vector<bool>(n_seqs, false));
         const auto x  = random_layer_inputs(rng, plain, T);
-        const auto ya = plain.run(backend, T, x);
-        const auto yb = deferred.run(backend, T, x);
-        if (ya.empty() || yb.empty()) {
+        const auto yb = deferred.run(backend, T, x); // first: a backend without the op need not run the reference
+        const auto ya = yb.empty() ? yb : plain.run(backend, T, x);
+        if (ya.empty()) {
             printf("  prompt of %d: not supported, skipped\n", n_prompt);
             return true;
         }

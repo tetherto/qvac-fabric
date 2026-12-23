@@ -1458,11 +1458,26 @@ static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_mo
     return draft_after_paths(draft.get(), spec.get());
 }
 
+static float max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    float res = a.size() == b.size() ? 0.0f : INFINITY;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        res = std::max(res, std::fabs(a[i] - b[i]));
+    }
+    return res;
+}
+
+static bool same_draft(const tree_draft & a, const tree_draft & b) {
+    const bool same_tree = !a.tokens.empty() && a.tokens == b.tokens && a.parents == b.parents;
+    const bool ok = same_tree && values_match(a.est, b.est) && values_match(a.lattice, b.lattice);
+    if (!ok) {
+        printf("  drafts of %zu and %zu tokens: tree %s, estimates differ by %g, lattice by %g\n", a.tokens.size(), b.tokens.size(),
+               same_tree ? "same" : "differs", max_diff(a.est, b.est), max_diff(a.lattice, b.lattice));
+    }
+    return ok;
+}
+
 static bool same_drafts(const std::vector<tree_draft> & a, const std::vector<tree_draft> & b) {
-    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const tree_draft & x, const tree_draft & y) {
-        return !x.tokens.empty() && x.tokens == y.tokens && x.parents == y.parents && values_match(x.est, y.est) &&
-               values_match(x.lattice, y.lattice);
-    });
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), same_draft);
 }
 
 // the drafts queued behind a verify, from the paths the device accepts, are those drafted after the host accepts them

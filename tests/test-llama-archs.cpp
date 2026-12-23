@@ -2228,6 +2228,8 @@ struct gdn_append_pair {
 
 static llama_context_ptr init_gdn_append_ctx(llama_model * model, llama_context_params params, uint32_t n_rs_seq, const char * rows) {
     params.n_rs_seq = n_rs_seq;
+    // the plan grows on the first steps, see compare_qwen4_packed
+    const scoped_env_var allow_plan_growth("GGML_SCHED_DEBUG_REALLOC", "0");
     set_env_var("LLAMA_GDN_APPEND_ROWS", rows);
 
     ggml_log_callback log_old_callback = nullptr;
@@ -4499,6 +4501,7 @@ static int test_tree_verify_path() {
     return 0;
 }
 
+#ifdef LLAMA_TEST_INTERNALS
 // one verify step of a sequence: its tree (the position of each token in the batch follows from its depth) and the kept path
 struct tree_round {
     std::vector<int32_t> parents;
@@ -4655,6 +4658,7 @@ static int test_tree_append() {
     }
     return n_fail;
 }
+#endif // LLAMA_TEST_INTERNALS
 
 // tree verify where llama_tree_verify_supported(): qwen4exp with rollback slots. There a tree decodes and its accepted path
 // is kept; on any other context a batch with tree parents fails to decode, without an abort, and the next decode works
@@ -4739,7 +4743,10 @@ static int test_tree_verify_support() {
     }
     printf("tree verify support test passed\n");
 
-    return test_tree_verify_batches() + test_tree_verify_path() + test_tree_append();
+#ifdef LLAMA_TEST_INTERNALS
+    n_fail += test_tree_append();
+#endif
+    return n_fail + test_tree_verify_batches() + test_tree_verify_path();
 }
 
 static constexpr int LAYER_INP_READ_ROUNDS   = 4;

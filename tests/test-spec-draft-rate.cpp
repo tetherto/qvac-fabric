@@ -93,12 +93,15 @@ static void test_implicit_limit() {
 
 static void test_packed() {
     common_spec_draft_rate a(false), b(false), c(false);
-    a.probs.assign(7, 1.0f);
+    a.probs.assign(6, 1.0f);
     b.probs.assign(7, 0.01f);
     const auto choose = common_spec_draft_rate::choose_packed;
-    // the seventh sure draft would take the step past the kernel change above 8 rows
+    // weak drafts do not pay for their rows
     assert(choose({ &a, &b }) == std::vector<std::size_t>({6, 0}));
     assert(choose({ &b, &a }) == std::vector<std::size_t>({0, 6}));
+    // steps have an even number of rows: a seventh sure draft takes one weak draft along
+    a.probs.assign(7, 1.0f);
+    assert(choose({ &a, &b }) == std::vector<std::size_t>({7, 1}));
     // A slot can run up against its remaining token budget.
     a.probs.resize(4);
     b.probs.assign(1, 1.0f);
@@ -108,7 +111,7 @@ static void test_packed() {
     c.probs.assign(7, 1.0f);
     c.probs.front() = 0;
     a.probs.assign(7, 1.0f);
-    b.probs = a.probs;
+    b.probs.assign(6, 1.0f);
     assert(choose({ &a, &b, &c }) == std::vector<std::size_t>({7, 6, 0}));
     assert(c.probs.size() == 7);
 }
@@ -140,9 +143,9 @@ static void test_other_devices_keep_the_learned_rate() {
     common_spec_draft_rate a(false), b(false);
     a.probs.assign(7, 0.9f);
     b.probs.assign(7, 0.9f);
-    // off RADV gfx1151 each policy chooses alone from its learned rate; the fixed step costs would give 3 and 3
+    // off RADV gfx1151 each policy chooses alone from its learned rate; the fixed step costs would give 6 and 6
     assert(a.choose({}) == 7 && b.choose({}) == 7);
-    assert(common_spec_draft_rate::choose_packed({ &a, &b }) == std::vector<std::size_t>({3, 3}));
+    assert(common_spec_draft_rate::choose_packed({ &a, &b }) == std::vector<std::size_t>({6, 6}));
 }
 
 static void test_packed_step_cost() {
@@ -154,7 +157,8 @@ static void test_packed_step_cost() {
         assert(near(rate::packed_step_ms(2, points[i].rows), fixed(2) + points[i].ms));
         assert(i == 0 || (points[i].rows > points[i - 1].rows && points[i].ms > points[i - 1].ms));
     }
-    assert(near(rate::packed_step_ms(8, 9.0), fixed(8) + (points[1].ms + points[2].ms) / 2));
+    const double midway = (points[1].rows + points[2].rows) / 2;
+    assert(near(rate::packed_step_ms(8, midway), fixed(8) + (points[1].ms + points[2].ms) / 2));
     // both ends extend their segment
     assert(rate::packed_step_ms(2, 2.0) < rate::packed_step_ms(2, 4.0));
     assert(rate::packed_step_ms(8, 72.0) > rate::packed_step_ms(8, 64.0));
@@ -164,14 +168,14 @@ static void test_packed_step_cost() {
 static void test_packed_skips_weak_drafts() {
     common_spec_draft_rate weak(false), strong(false);
     weak.probs.assign(7, 0.1f);
-    strong.probs.assign(7, 0.985f);
+    strong.probs.assign(6, 0.985f); // an even number of rows with the four anchors
     const auto widths = common_spec_draft_rate::choose_packed({ &weak, &weak, &weak, &strong });
     assert(widths[0] == 0 && widths[1] == 0 && widths[2] == 0 && widths[3] >= 4);
     assert(common_spec_draft_rate::choose_packed({ &weak, &weak }) == std::vector<std::size_t>({0, 0}));
 }
 
-// eight uncertain drafts do not stop at the kernel change above 16 rows: the rows after it are cheap
-static void test_packed_fills_the_flat_part() {
+// rows are cheap in a wide step: eight uncertain drafts all get some
+static void test_packed_widens_uncertain_drafts() {
     std::vector<common_spec_draft_rate> policies(8, common_spec_draft_rate(false));
     std::vector<common_spec_draft_rate *> refs;
     for (auto & policy : policies) {
@@ -212,7 +216,7 @@ int main() {
     test_packed_rows();
     test_packed_step_cost();
     test_packed_skips_weak_drafts();
-    test_packed_fills_the_flat_part();
+    test_packed_widens_uncertain_drafts();
     test_split_draft_warning_once();
     test_joint_pricing_only_on_radv_gfx1151();
     test_other_devices_keep_the_learned_rate();
