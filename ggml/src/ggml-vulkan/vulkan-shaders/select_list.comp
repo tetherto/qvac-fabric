@@ -1,0 +1,264 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// TOP_K, TOP_K_MASK and the key list of the attention, one workgroup per row. All loads go out first, the rest runs on
+// registers and shared memory. The list holds the finite cells of the mask in ascending order, padded with -1.
+layout(constant_id = 0) const uint CAPACITY = 8192;   // pools
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+const uint BLOCK_SIZE = 1024;
+
+layout(push_constant) uniform parameter {
+    uint n_kv, n_top, n_pick, n_blk, n_extra, has_score, ninf;
+    uint ne1, ne2;
+    uint m1, m2, m3;
+    uint nbm1, nbm2, nbm3;
+    uint nbd1, nbd2, nbd3;
+    uint m_offset, k_offset, s_offset, b_offset, e_offset, d_offset;
+};
+
+layout(binding = 0) readonly buffer M { uint data_m[]; };   // two cells a word
+layout(binding = 1) writeonly buffer L { int data_l[]; };
+layout(binding = 2) readonly buffer S { uint data_s[]; };
+layout(binding = 3) readonly buffer B { int data_b[]; };    // the four cells of each pool
+layout(binding = 4) readonly buffer E { int data_e[]; };
+layout(binding = 5) writeonly buffer D { uint data_d[]; };
+
+const uint BLK = 4;
+const uint WORD = 32;
+const uint SLOTS = (CAPACITY + BLOCK_SIZE - 1) / BLOCK_SIZE;                  // pools a lane
+const uint WORDS = (CAPACITY * BLK / WORD + BLOCK_SIZE - 1) / BLOCK_SIZE;     // words of 32 cells a lane
+const uint BIN_BITS = 10;
+const uint BINS = 1u << BIN_BITS;                                             // one a lane
+const uint MAX_PASSES = 4;                                                    // of BIN_BITS each, for a key of 32 bits
+const uint SUBGROUPS = BLOCK_SIZE / 64;                                       // the pipeline asks for 64 lanes
+const uint DEAD = 1;                                                          // key of -inf and NaN, 0 pads
+
+const uint WORK_SIZE = WORDS * BLOCK_SIZE > BINS ? WORDS * BLOCK_SIZE : BINS;
+shared uint work[WORK_SIZE];  // histogram, then tie bitset, then cell bitset
+shared uint sg_count[SUBGROUPS];
+shared uint sg_low[SUBGROUPS];
+shared uint sg_high[SUBGROUPS];
+shared uint hit_bin, hit_rank, hit_count;
+
+uint tid;
+uint keys[SLOTS];
+ivec4 cells[SLOTS];
+uint mask_in[WORDS * WORD / 2];
+uint finite[WORDS];                               // the cells of the list
+
+// the order of TOP_K: +0 above -0, -inf and NaN lowest
+uint score_key(const uint s) {
+    if (s == 0xff800000u || (s & 0x7fffffffu) > 0x7f800000u) {
+        return DEAD;
+    }
+    return (s & 0x80000000u) != 0u ? ~s : (s ^ 0x80000000u);
+}
+
+void load_inputs(const uint row, const uint i1, const uint i2, const uint i3) {
+    const uint s_row = s_offset + row * n_pick;
+    const uint m_row = (m_offset + (i1 % m1) * nbm1 + (i2 % m2) * nbm2 + (i3 % m3) * nbm3) / 2;
+    [[unroll]] for (uint j = 0; j < SLOTS; ++j) {
+        const uint p = min(j * BLOCK_SIZE + tid, n_pick - 1);
+        const uint b = b_offset + p * BLK;
+        keys[j] = data_s[s_row + p];
+        cells[j] = ivec4(data_b[b], data_b[b + 1], data_b[b + 2], data_b[b + 3]);
+    }
+    [[unroll]] for (uint i = 0; i < mask_in.length(); ++i) {
+        const uint word = (i / (WORD / 2)) * BLOCK_SIZE + tid;
+        mask_in[i] = data_m[m_row + min(word * (WORD / 2) + i % (WORD / 2), n_kv / 2 - 1)];
+    }
+    [[unroll]] for (uint j = 0; j < SLOTS; ++j) {
+        keys[j] = j * BLOCK_SIZE + tid < n_pick ? score_key(keys[j]) : 0;
+    }
+}
+
+void clear_work(const uint n) {
+    for (uint i = tid; i < n; i += BLOCK_SIZE) {
+        work[i] = 0;
+    }
+    barrier();
+}
+
+// sum of the counts of all lanes before this one, and of all lanes
+uvec2 lanes_before(const uint count) {
+    sg_count[gl_SubgroupID] = subgroupAdd(count);
+    const uint in_subgroup = subgroupExclusiveAdd(count);
+    barrier();
+    const uint s = gl_SubgroupInvocationID;
+    const uint c = s < SUBGROUPS ? sg_count[s] : 0;
+    const uvec2 sums = subgroupAdd(uvec2(s < gl_SubgroupID ? c : 0, c));
+    barrier();
+    return uvec2(in_subgroup + sums.x, sums.y);
+}
+
+// the entry of work[] that holds the rank-th count (one-based), one entry a lane
+void locate(const uint rank, const uint count) {
+    const uint before = lanes_before(count).x;
+    if (before < rank && rank <= before + count) {
+        hit_bin = tid;
+        hit_rank = rank - before;
+        hit_count = count;
+    }
+    barrier();
+}
+
+// number, lowest and highest of the live keys
+uvec3 live_range() {
+    uint low = 0xffffffffu, high = 0, live = 0;
+    [[unroll]] for (uint j = 0; j < SLOTS; ++j) {
+        if (keys[j] > DEAD) {
+            low = min(low, keys[j]);
+            high = max(high, keys[j]);
+            ++live;
+        }
+    }
+    sg_count[gl_SubgroupID] = subgroupAdd(live);
+    sg_low[gl_SubgroupID] = subgroupMin(low);
+    sg_high[gl_SubgroupID] = subgroupMax(high);
+    barrier();
+    const uint s = min(gl_SubgroupInvocationID, SUBGROUPS - 1);
+    const uint count = gl_SubgroupInvocationID < SUBGROUPS ? sg_count[s] : 0;
+    const uvec3 r = uvec3(subgroupAdd(count), subgroupMin(sg_low[s]), subgroupMax(sg_high[s]));
+    barrier();
+    return r;
+}
+
+// the last pool that is in among those of the cutoff key: the lowest pools win
+uint last_tie(const uint key, const uint rank) {
+    clear_work(BLOCK_SIZE);
+    [[unroll]] for (uint j = 0; j < SLOTS; ++j) {
+        if (keys[j] == key) {
+            const uint p = j * BLOCK_SIZE + tid;
+            atomicOr(work[p / WORD], 1u << (p % WORD));
+        }
+    }
+    barrier();
+    locate(rank, bitCount(work[tid]));
+    uint bits = work[hit_bin];
+    for (uint i = 1; i < hit_rank; ++i) {
+        bits &= bits - 1;
+    }
+    return hit_bin * WORD + findLSB(bits);
+}
+
+// (lowest key that is in, last pool that is in at that key)
+uvec2 find_cutoff() {
+    const uvec3 live = live_range();
+    if (live.x <= n_top) {
+        return uvec2(DEAD + 1, 0xffffffffu);
+    }
+    uint low = live.y, high = live.z, rank = n_top;
+    for (uint pass = 0; pass < MAX_PASSES; ++pass) {
+        const uint span = high - low;
+        const uint shift = span < BINS ? 0 : findMSB(span) + 1 - BIN_BITS;
+        clear_work(BINS);
+        [[unroll]] for (uint j = 0; j < SLOTS; ++j) {
+            const uint above = keys[j] - low; // a key below low wraps around past the span
+            if (above <= span) {
+                atomicAdd(work[BINS - 1 - (above >> shift)], 1);
+            }
+        }
+        barrier();
+        locate(rank, work[tid]);
+        low += (BINS - 1 - hit_bin) << shift;
+        rank = hit_rank;
+        if (rank == hit_count) {
+            return uvec2(low, 0xffffffffu);
+        }
+        if (shift == 0) {
+            return uvec2(low, last_tie(low, rank));
+        }
+        high = low + (1u << shift) - 1;
+    }
+    return uvec2(low, 0xffffffffu);
+}
+
+void mark(const int c) {
+    if (c >= 0 && uint(c) < n_kv) {
+        atomicOr(work[uint(c) / WORD], 1u << (uint(c) % WORD));
+    }
+}
+
+// the cells of a pool are mostly neighbours: one atomic for those in the word of the first
+void mark_pool(const ivec4 c) {
+    const bvec4 used = lessThan(uvec4(c), uvec4(n_kv)); // negative cells wrap around
+    const uvec4 word = uvec4(c) / WORD;
+    const bvec4 together = equal(word, word.xxxx);
+    const uvec4 bits = mix(uvec4(0), uvec4(1) << (uvec4(c) % WORD), used);
+    const uvec4 near = mix(uvec4(0), bits, together);
+    if (used.x) {
+        atomicOr(work[word.x], near.x | near.y | near.z | near.w);
+    }
+    if (!all(together) || !used.x) {
+        [[unroll]] for (uint i = 1; i < BLK; ++i) {
+            mark(c[i]);
+        }
+    }
+}
+
+void mark_cells(const uvec2 cutoff, const uint row) {
+    clear_work(WORDS * BLOCK_SIZE);
+    [[unroll]] for (uint j = 0; j < SLOTS; ++j) {
+        if (keys[j] > cutoff.x || (keys[j] == cutoff.x && j * BLOCK_SIZE + tid <= cutoff.y)) {
+            mark_pool(cells[j]);
+        }
+    }
+    if (tid < n_extra) {
+        mark(data_e[e_offset + row * n_extra + tid]);
+    }
+    barrier();
+}
+
+// writes the mask words of the lane, returns one bit per finite cell
+uint write_mask_word(const uint d_row, const uint w) {
+    const uint word = w * BLOCK_SIZE + tid;
+    if (word * WORD >= n_kv) {
+        return 0;
+    }
+    const uint bits = work[word];
+    uint listed = 0;
+    [[unroll]] for (uint i = 0; i < WORD / 2; ++i) {
+        const uint pair = bits >> (2 * i);
+        const uint keep = ((pair & 1) != 0 ? 0xffffu : 0) | ((pair & 2) != 0 ? 0xffff0000u : 0);
+        const uint v = (mask_in[w * WORD / 2 + i] & keep) | ((ninf * 0x10001u) & ~keep);
+        listed |= (uint((v & 0x7c00u) != 0x7c00u) | uint((v & 0x7c000000u) != 0x7c000000u) << 1) << (2 * i);
+        data_d[d_row + word * (WORD / 2) + i] = v;
+    }
+    return listed;
+}
+
+void write_list(const uint row) {
+    const uint n_list = n_top * BLK + n_extra;
+    const uint l_row = row * n_list;
+    uint used = 0;
+    [[unroll]] for (uint w = 0; w < WORDS; ++w) {
+        const uvec2 r = lanes_before(bitCount(finite[w]));
+        uint at = used + r.x;
+        for (uint bits = finite[w]; bits != 0; bits &= bits - 1) {
+            data_l[l_row + at++] = int((w * BLOCK_SIZE + tid) * WORD + findLSB(bits));
+        }
+        used += r.y;
+    }
+    for (uint i = used + tid; i < n_list; i += BLOCK_SIZE) {
+        data_l[l_row + i] = -1;
+    }
+}
+
+void main() {
+    tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    const uint i1 = gl_WorkGroupID.x, i2 = gl_WorkGroupID.y, i3 = gl_WorkGroupID.z;
+    const uint row = i1 + ne1 * (i2 + ne2 * i3);
+    const uint d_row = (d_offset + i1 * nbd1 + i2 * nbd2 + i3 * nbd3) / 2;
+
+    load_inputs(row, i1, i2, i3);
+    mark_cells(find_cutoff(), row);
+    [[unroll]] for (uint w = 0; w < WORDS; ++w) {
+        finite[w] = write_mask_word(d_row, w);
+    }
+    write_list(row);
+}

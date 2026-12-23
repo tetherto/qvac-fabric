@@ -728,6 +728,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FA_DEBUG` | Set: print the flash-attention override and tuning state |
 | `GGML_VK_FA_DEQUANT` | 1: always dequantize quantized K and V once per layer for flash attention; 0: never; unset: by shape |
 | `GGML_VK_FA_DEQUANT_RESERVE_MB` | Memory in MiB kept free when deciding to dequantize K and V; default 1024 |
+| `GGML_VK_FA_DIRECT` | 0: grouped-query attention stages K and V in shared memory; default on for Strix Halo loads them straight into the products |
 | `GGML_VK_FA_DSPLIT` | Flash-attention split override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FA_F16ACC` | 1: force f16 accumulation in flash attention |
 | `GGML_VK_FA_F32_KV_FP16` | Set: allow f16 staging for F32 K and V with f32 accumulation |
@@ -749,6 +750,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FA_WAVE32` | Wave32 pin for flash attention: 1 applies the rule (default), 0 off, 2 forces it; diagnostic |
 | `GGML_VK_FA_WG` | Flash-attention workgroup-size override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FIRST_NODES_PER_SUBMIT` | Nodes in the first command-buffer submit of a graph, clamped to the per-submit maximum |
+| `GGML_VK_FLOAT_WMMA` | 0: keep the GEMMs of BF16 and F32 weights on the generic tile on Strix Halo; same bits; default on |
 | `GGML_VK_FORCE_BF16_COPY_FAIL` | Non-zero: fail every BF16 weight-copy allocation, to test the F32 fallback |
 | `GGML_VK_FORCE_FA_FLIP` | Set: allow the flipped-ownership flash-attention kernel on every architecture |
 | `GGML_VK_FORCE_MAX_ALLOCATION_SIZE` | Override the maximum single allocation size, in bytes |
@@ -829,8 +831,10 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_Q8_0_WMMA_FEW_COLS` | 0: keep Q8_0 GEMMs of up to 48 columns on the dense and int8 tiles on Strix Halo; same bits; default on |
 | `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
 | `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
+| `GGML_VK_SELECT_LIST` | 0: pick the top keys, build their mask and list the visible cells for the attention in separate passes; default: on Strix Halo one pass does all three for fewer than 512 rows; same bits |
 | `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
 | `GGML_VK_SHARED_AVAIL_REWRITE` | 0: keep the per-access shared availability operations on Mesa before 25.3; default on |
+| `GGML_VK_SHARED_B` | 0: run neighbouring wide GEMMs with the same activations one after the other; default: on Strix Halo they take turns on each converted chunk of the activations; same bits |
 | `GGML_VK_SSMCONV_DIRECT` | 0: keep the CONCAT before SSM_CONV; default reads the state directly for ubatches of 8 or more tokens |
 | `GGML_VK_SUBALLOCATION_BLOCK_SIZE` | Suballocation block size, in bytes |
 | `GGML_VK_SYNC_LOGGER` | Set: log queue synchronization |

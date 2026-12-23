@@ -770,6 +770,8 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             string_to_spv("matmul_q8_0_f16_wmma_few_cols", "mul_mat_vecq_wmma_wide_f16.comp", merge_maps(base_dict, {{"GEMM_K_ORDER", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_q8_1_few_cols", "mul_mm_q8_0_q8_1_few_cols.comp", base_dict, fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_hc_pre", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"HC_PRE", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            string_to_spv("matmul_bf16_f16_wmma", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"DATA_A_BF16", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            string_to_spv("matmul_f32_f16_wmma", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"DATA_A_F32", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_bf16_f16_wmma_hc_pre", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"HC_PRE", "1"}, {"DATA_A_BF16", "1"}}), fp16, coopmat, coopmat2, f16acc);
         }
     }
@@ -995,8 +997,11 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
-                // multi-row prefill flash attention (GGML_VK_FA_MR): f32 accumulation only
                 if (!f16acc) {
+                    // single tokens of grouped-query attention (GGML_VK_FA_DIRECT)
+                    string_to_spv("flash_attn_f32_f16_direct", "flash_attn_cm1_direct.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                    // multi-row prefill flash attention (GGML_VK_FA_MR): f32 accumulation only
                     string_to_spv("flash_attn_f32_f16_mr", "flash_attn_cm1_mr.comp",
                         merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
                     // its group-list route with staged V, built apart so the other multi-row variants keep their code
@@ -1684,6 +1689,7 @@ void process_shaders() {
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
     string_to_spv("select_mask_f16", "select_mask.comp", {{"MASK_TYPE", "uint16_t"}});
+    string_to_spv("select_list_f16", "select_list.comp", {});
     string_to_spv("situ_f32", "situ.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"SITU_FUSION", "1"}});
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
