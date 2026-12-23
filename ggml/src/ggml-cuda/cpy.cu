@@ -225,7 +225,7 @@ static __global__ void cpy_scalar_contiguous(const char * cx, char * cdst, const
     dst_t *     dst = (dst_t *) cdst;
 
     ggml_cuda_pdl_sync();
-    dst[i] = ggml_cuda_cast<dst_t>(x[i]);
+    dst[i] = ggml_cuda_cpy_cast<dst_t>(x[i]);
 }
 
 template<typename src_t, typename dst_t>
