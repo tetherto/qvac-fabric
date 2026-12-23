@@ -12640,7 +12640,8 @@ struct test_ssm_deferred : test_ssm_in_conv {
         read_index = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, packed ? 5 : 3);
         ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
         ggml_tensor * qkv = ggml_view_2d(ctx, mm, c, n, mm->nb[1], 0);
-        silu = ggml_gdn_conv_deferred(ctx, qkv, kernel, history, read_index, rollback, 32, 128, 1e-6f);
+        const auto conv = packed ? ggml_gdn_conv_deferred_ragged : ggml_gdn_conv_deferred;
+        silu = conv(ctx, qkv, kernel, history, read_index, rollback, 32, 128, 1e-6f);
         ggml_set_name(silu, "normalized_qk_and_v");
         ggml_set_name(history, "deferred_history_cells");
         if (gf) {
