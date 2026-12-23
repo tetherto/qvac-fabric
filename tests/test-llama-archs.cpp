@@ -5264,6 +5264,18 @@ static kv_pad_result kv_pad_decode(llama_model * model, const std::vector<llama_
              std::vector<float>(logits, logits + llama_vocab_n_tokens(llama_model_get_vocab(model))) };
 }
 
+#ifdef LLAMA_TEST_INTERNALS
+// the wider window goes with the graph cache: not without a device it was measured on, nor when graphs are not reused
+static bool wide_kv_pad_follows_graph_cache(const llama_model & model) {
+    scoped_env_var tokens("LLAMA_GRAPH_CACHE_TOKENS", nullptr);
+    bool ok = llama_graph_cache_tokens(model) == 0 && llama_wide_kv_pad_tokens(model) == 0;
+    scoped_env_var tokens_on("LLAMA_GRAPH_CACHE_TOKENS", "64");
+    ok = ok && llama_wide_kv_pad_tokens(model) == 64;
+    scoped_env_var no_reuse("LLAMA_GRAPH_REUSE_DISABLE", "1");
+    return ok && llama_graph_cache_tokens(model) == 0 && llama_wide_kv_pad_tokens(model) == 0;
+}
+#endif
+
 // a growing context rebuilds the graph of a small ubatch once per 1024 cells with the graph cache, else once per 256
 static int test_graph_cache_kv_pad() {
     init_normal_pool(KV_PAD_SEED, 0.1f);
@@ -5285,6 +5297,12 @@ static int test_graph_cache_kv_pad() {
                 cached.n_reused, uncached.n_reused, prompt.n_reused, err);
         return 1;
     }
+#ifdef LLAMA_TEST_INTERNALS
+    if (!wide_kv_pad_follows_graph_cache(*model)) {
+        fprintf(stderr, "%s: the wide KV padding does not follow the graph cache\n", __func__);
+        return 1;
+    }
+#endif
     printf("graph cache KV padding test passed\n");
     return 0;
 }

@@ -163,7 +163,7 @@ LLAMA_API void    llama_set_output_logits(struct llama_context * ctx, bool value
 // Whether a backend of the context finds the arg-max of a large output head faster than the logits
 LLAMA_API bool    llama_screens_argmax   (const struct llama_context * ctx);
 
-// Device-side acceptance of greedy token trees (Metal). A target context keeps the arg-max of a batch whose rows are all
+// Device-side acceptance of greedy token trees (Metal, Vulkan). A target context keeps the arg-max of a batch whose rows are all
 // outputs in a device buffer too, which a draft context's next batches read before the host has the target's results
 LLAMA_API bool    llama_set_argmax_dev (struct llama_context * ctx, bool value);
 // Rows of the last batch of ctx whose arg-max is in the device buffer: all of them for one ubatch of outputs, else 0

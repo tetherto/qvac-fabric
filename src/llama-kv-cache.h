@@ -313,8 +313,8 @@ private:
 
     const bool is_indexer = false;
 
-    // see llama_graph_cache_tokens
-    const uint32_t graph_cache_tokens = 0;
+    // see llama_wide_kv_pad_tokens
+    const uint32_t wide_pad_tokens = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;

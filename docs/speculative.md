@@ -186,8 +186,8 @@ Greedy requests draft a tree instead of a chain where the target verifies trees:
 A tree holds the most likely tokens of the block, also second choices, and the target keeps the one path that matches.
 With the confidence flag on a target fully offloaded to RADV gfx1151, the rule above sizes the trees too, also next to an n-gram drafter.
 Otherwise `n-auto` sizes them, and only when DFlash2 is the only drafter. Set `LLAMA_SPEC_TREE=0` to draft chains.
-On Metal and on integrated Vulkan GPUs, the GPU itself accepts the paths of greedy trees and drafts the next blocks right behind the verify step, without waiting for the host.
-An integrated Vulkan GPU keeps a copy of the target's token embeddings for this (286 MB for Qwen4-35B-A3B Q4_K_M). Set `LLAMA_SPEC_GPU_ACCEPT=0` to accept on the host.
+On Metal and on Strix Halo with Vulkan, the GPU itself accepts the paths of greedy trees and drafts the next blocks right behind the verify step, without waiting for the host.
+Strix Halo keeps a copy of the target's token embeddings for this (286 MB for Qwen4-35B-A3B Q4_K_M). Set `LLAMA_SPEC_GPU_ACCEPT=0` to accept on the host.
 
 See:
 

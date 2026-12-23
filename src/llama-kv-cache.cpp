@@ -15,8 +15,8 @@
 #include <unordered_map>
 
 // n_kv is a multiple of this, so that consecutive ubatches can share a graph
-static constexpr uint32_t N_KV_PAD        = 256;
-static constexpr uint32_t N_KV_PAD_CACHED = 1024; // ubatches that run from the graph cache
+static constexpr uint32_t N_KV_PAD      = 256;
+static constexpr uint32_t N_KV_PAD_WIDE = 1024; // see llama_wide_kv_pad_tokens
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -97,7 +97,7 @@ llama_kv_cache::llama_kv_cache(
                  uint32_t   k_pad) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
-    graph_cache_tokens(llama_graph_cache_tokens(model)),
+    wide_pad_tokens(llama_wide_kv_pad_tokens(model)),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -1521,8 +1521,8 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // each new size rebuilds every cached graph of the small ubatches, so these take fewer sizes
-    const bool     cached    = !sinfo.empty() && sinfo.size()*sinfo.n_stream() <= graph_cache_tokens;
-    const uint32_t n_pad_min = cached ? N_KV_PAD_CACHED : N_KV_PAD;
+    const bool     wide      = !sinfo.empty() && sinfo.size()*sinfo.n_stream() <= wide_pad_tokens;
+    const uint32_t n_pad_min = wide ? N_KV_PAD_WIDE : N_KV_PAD;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)

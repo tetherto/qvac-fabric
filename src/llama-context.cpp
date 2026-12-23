@@ -44,31 +44,51 @@ static bool llama_mobile_target() {
 #endif
 }
 
-static bool llama_has_graph_cache_layer(const llama_model & model) {
+static bool llama_dev_is_strix_halo(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using is_radv_gfx1151_t = bool (*)(ggml_backend_dev_t);
+    auto * is_radv_gfx1151 = reg ? (is_radv_gfx1151_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_device_is_radv_gfx1151") : nullptr;
+    return is_radv_gfx1151 != nullptr && is_radv_gfx1151(dev);
+}
+
+// the devices that the graph cache and the second stream of the drafts were measured on
+static bool llama_dev_is_metal_or_strix_halo(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) || llama_dev_is_strix_halo(dev);
+}
+
+static bool llama_has_layer_on(const llama_model & model, bool (*is_dev)(ggml_backend_dev_t)) {
     for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
-        ggml_backend_dev_t dev = model.dev_layer(il);
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (reg == nullptr) {
-            continue;
-        }
-        const char * name = ggml_backend_reg_name(reg);
-        if (strcmp(name, "MTL") == 0 || strcmp(name, "Vulkan") == 0) {
+        if (is_dev(model.dev_layer(il))) {
             return true;
         }
     }
     return false;
 }
 
+static bool llama_graph_reuse_disabled() {
+    const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
+    return LLAMA_GRAPH_REUSE_DISABLE != nullptr && atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0;
+}
+
 uint32_t llama_graph_cache_tokens(const llama_model & model) {
+    if (llama_graph_reuse_disabled()) {
+        return 0;
+    }
     const char * LLAMA_GRAPH_CACHE_TOKENS = getenv("LLAMA_GRAPH_CACHE_TOKENS");
     if (LLAMA_GRAPH_CACHE_TOKENS) {
         return (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE_TOKENS));
     }
-    // on by default on desktops with layers on a backend where it was measured: drafts change the verify size from step
+    // on by default on desktops with layers on a device where it was measured: drafts change the verify size from step
     // to step, and each change rebuilt the graph
     // not on mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's node budget, which
     // there can exhaust the memory of the process
-    return !llama_mobile_target() && llama_has_graph_cache_layer(model) ? LLAMA_GRAPH_CACHE_TOKENS_DEFAULT : 0;
+    return !llama_mobile_target() && llama_has_layer_on(model, llama_dev_is_metal_or_strix_halo) ? LLAMA_GRAPH_CACHE_TOKENS_DEFAULT : 0;
+}
+
+uint32_t llama_wide_kv_pad_tokens(const llama_model & model) {
+    const bool wide = getenv("LLAMA_GRAPH_CACHE_TOKENS") != nullptr || llama_has_layer_on(model, llama_dev_is_strix_halo);
+    return wide ? llama_graph_cache_tokens(model) : 0;
 }
 
 //
@@ -513,8 +533,7 @@ llama_context::llama_context(
     cparams.training = false;
 
     {
-        const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
-        graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
+        graph_reuse_disable = llama_graph_reuse_disabled();
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
@@ -779,8 +798,7 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_auto);
         }
 
-        // DFlash drafts run their embd graphs on a second stream of the GPU, see graph_stream. Only Metal and integrated
-        // Vulkan GPUs so far: the stream was measured and tested on these
+        // DFlash drafts run their embd graphs on a second stream of the GPU, see graph_stream
         if (model.arch == LLM_ARCH_DFLASH && !cparams.pipeline_parallel && !cparams.training && !moe_cache) {
             int  n_gpu = 0;
             bool streams = false;
@@ -788,11 +806,8 @@ llama_context::llama_context(
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend);
                 const auto type = ggml_backend_dev_type(dev);
                 if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                     n_gpu++;
-                    const char * name = reg != nullptr ? ggml_backend_reg_name(reg) : "";
-                    streams = std::strcmp(name, "MTL") == 0 ||
-                              (std::strcmp(name, "Vulkan") == 0 && type == GGML_BACKEND_DEVICE_TYPE_IGPU);
+                    streams = llama_dev_is_metal_or_strix_halo(dev);
                 }
             }
 
@@ -2162,7 +2177,9 @@ bool llama_context::set_argmax_dev(bool value) {
         tok_embd_dev_copy(dev);
     }
     if (tok_embd_dev == nullptr) {
-        LLAMA_LOG_WARN("%s: the token embeddings are not readable on the device: a draft context cannot take its anchors there\n", __func__);
+        LLAMA_LOG_INFO("%s: the token embeddings are not readable on the device, drafts are accepted on the host\n", __func__);
+        set_argmax_dev(false);
+        return false;
     }
 
     // the graphs that compute the arg-max now also write it to the buffer: graph_params() differ, so none is reused
@@ -2172,9 +2189,9 @@ bool llama_context::set_argmax_dev(bool value) {
 
 void llama_context::tok_embd_dev_copy(ggml_backend_dev_t dev) {
     const ggml_tensor * src = model.tok_embd;
-    // only in memory that the device shares with the host: on a discrete GPU the table is worth more than the host step
+    // only in memory that the device shares with the host, and where accepting on the device was measured to pay for it
     if (src == nullptr || src->buffer == nullptr || !ggml_backend_buffer_is_host(src->buffer) ||
-            ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU || !llama_dev_is_metal_or_strix_halo(dev)) {
         return;
     }
 
