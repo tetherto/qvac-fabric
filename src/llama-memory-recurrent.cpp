@@ -113,9 +113,9 @@ static bool llama_rs_ragged_supported(ggml_backend_dev_t dev, const llama_hparam
     return ggml_backend_dev_supports_op(dev, conv) && ggml_backend_dev_supports_op(dev, gdn);
 }
 
-// LLAMA_GDN_APPEND_ROWS: the rows a gated delta net replays at most before it commits its state (0: commit every ubatch)
+// LLAMA_GDN_APPEND_ROWS: a gated delta net commits its state once this many rows wait for it (0: commit every ubatch)
 static uint32_t gdn_append_rows_wanted() {
-    static constexpr int default_rows = 8;
+    static constexpr int default_rows = 12;
     const char * env = getenv("LLAMA_GDN_APPEND_ROWS");
     return (uint32_t) std::max(0, env ? atoi(env) : default_rows);
 }
@@ -246,6 +246,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     if (gdn_tree) {
         rec_tree.assign(mem_size, 0);
         rec_plen.assign(mem_size, -1);
+        rec_pre .assign(mem_size, 0);
         rec_path.assign((size_t) mem_size * gdn_k, 0);
         rec_par .assign((size_t) mem_size * gdn_k, 0);
     }
@@ -440,7 +441,7 @@ bool llama_memory_recurrent::tree_accept_check(llama_seq_id seq_id, const std::v
     // so the mask has to be one root-to-node path of the tree that the last ubatch verified
     if (gdn_tree) {
         const uint32_t K = gdn_k;
-        if (!rec_tree[tail_id] || keep.size() != rec_rows[tail_id]) {
+        if (!rec_tree[tail_id] || keep.size() != rec_last[tail_id]) {
             LLAMA_LOG_ERROR("%s: the last ubatch of seq %d was not a tree of %zu tokens\n", __func__, seq_id, keep.size());
             return false;
         }
@@ -475,10 +476,11 @@ bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const std::vector<
     cells[tail_id].rs_tree = tree_accept_rollback(keep);
 
     if (gdn_tree) {
-        int32_t n = 0;
+        const int32_t first = (int32_t) (rec_rows[tail_id] - rec_last[tail_id]);
+        int32_t n = rec_pre[tail_id];
         for (size_t i = 0; i < keep.size(); ++i) {
             if (keep[i]) {
-                rec_path[(size_t) tail_id * K + n++] = (int32_t) i;
+                rec_path[(size_t) tail_id * K + n++] = first + (int32_t) i;
             }
         }
         rec_plen[tail_id] = n;
@@ -1198,7 +1200,7 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
     const int64_t  n_idx   = gdn_n_idx();
     const int64_t  n_row   = n_idx + (seq_off ? 2 : 0); // a ragged row ends with {tok_off, n_tok}
 
-    const bool can_append = gdn_append_rows > 0 && !tree_parent && gdn_cells_stay(n_rs);
+    const bool can_append = gdn_append_rows > 0 && gdn_cells_stay(n_rs);
 
     // read everything before the metadata moves on: a cell can be both a source and a destination
     std::vector<uint8_t>  slot_new(n_rs);
@@ -1206,6 +1208,7 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
     std::vector<uint32_t> last_new(n_rs);
     std::vector<uint8_t>  tree_new(n_rs, 0);
     std::vector<int32_t>  plen_new(n_rs, -1);
+    std::vector<int32_t>  pre_new (n_rs, 0);
     std::vector<int32_t>  path_new(gdn_tree ? (size_t) n_rs * K : 0, 0);
     std::vector<int32_t>  par_new (gdn_tree ? (size_t) n_rs * K : 0, 0);
 
@@ -1245,7 +1248,9 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
             }
             r[0] = (int32_t) replay.size();
             r[1] = 2*src0 + rec_slot[src0];
-            const bool append = can_append && !src_tree && replay.size() + n_tok <= gdn_append_rows;
+            // new rows go behind the last replayed one. a chain has no path to keep, so it commits the path of a tree
+            const uint32_t first  = replay.empty() ? 0 : (uint32_t) replay.back() + 1;
+            const bool     append = can_append && (tree_parent || !src_tree) && replay.size() < gdn_append_rows && first + n_tok <= K;
             r[2] = append ? r[1] : (int32_t) (2*cell_id + 1 - rec_slot[cell_id]);
             if (gdn_tree) {
                 for (uint32_t k = 0; k < K; ++k) {
@@ -1268,8 +1273,12 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
 
             slot_new[i] = append ? rec_slot[cell_id] : 1 - rec_slot[cell_id];
             last_new[i] = std::min(n_tok, K);
-            rows_new[i] = append ? (uint32_t) replay.size() + n_tok : last_new[i];
+            rows_new[i] = append ? first + n_tok : last_new[i];
             tree_new[i] = tree_parent != nullptr;
+            if (tree_parent && append) {
+                pre_new[i] = (int32_t) replay.size();
+                std::copy(replay.begin(), replay.end(), path_new.begin() + (size_t) i * K);
+            }
         } else if (src_tree) {
             // extra cells get a copy of both record slots of their source (see build_conv_deferred and build_recurrent_attn),
             // and of the tree whose accepted path is still to be replayed
@@ -1278,6 +1287,7 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
             last_new[i] = rec_last[src0];
             tree_new[i] = 1;
             plen_new[i] = rec_plen[src0];
+            pre_new[i]  = rec_pre[src0];
             std::copy_n(rec_path.data() + (size_t) src0 * K, K, path_new.data() + (size_t) i * K);
             std::copy_n(rec_par .data() + (size_t) src0 * K, K, par_new .data() + (size_t) i * K);
         } else {
@@ -1294,6 +1304,7 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
         if (gdn_tree) {
             rec_tree[head + i] = tree_new[i];
             rec_plen[head + i] = plen_new[i];
+            rec_pre [head + i] = pre_new[i];
             std::copy_n(path_new.data() + (size_t) i * K, K, rec_path.data() + (size_t) (head + i) * K);
             std::copy_n(par_new .data() + (size_t) i * K, K, rec_par .data() + (size_t) (head + i) * K);
         }

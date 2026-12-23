@@ -111,8 +111,8 @@ public:
     int64_t gdn_rec_size = 0; // floats per record slot
     uint32_t gdn_k       = 0; // rows per record slot, at least n_rs_seq + 1
 
-    // a ubatch whose rows fit behind the pending ones within this many rows is only recorded: the base states, which are
-    // much larger than the rows, are then written once every few tokens (0: every ubatch commits, see ggml_gdn_deferred_set_append)
+    // with fewer pending rows than this a ubatch is only recorded: the base states, which are much larger than the rows, are
+    // then written once every few tokens (0: every ubatch commits, see ggml_gdn_deferred_set_append)
     uint32_t gdn_append_rows = 0;
 
     // no cell of the ubatch starts from another cell (or the zeroed state), so no one else reads their record slots
@@ -121,13 +121,14 @@ public:
     int64_t gdn_conv_channels() const { return hparams.ssm_d_inner + 2*hparams.ssm_n_group*hparams.ssm_d_state; }
 
     std::vector<uint8_t>  rec_slot; // per cell: the record slot holding the current rows
-    std::vector<uint32_t> rec_rows; // per cell: rows recorded since its base was committed
+    std::vector<uint32_t> rec_rows; // per cell: the used rows of its slot, those of the last ubatch at the end
     std::vector<uint32_t> rec_last; // per cell: rows of these that the last ubatch recorded, the most a rollback drops
 
     // gdn_tree only (empty otherwise), per cell: the rows of the last ubatch form a tree, its parents, and the accepted
     // path that tree_accept() keeps of it (rec_plen rows of rec_path, -1 before tree_accept())
     std::vector<uint8_t>  rec_tree;
     std::vector<int32_t>  rec_plen;
+    std::vector<int32_t>  rec_pre;  // the first rows of rec_path that were pending before the last ubatch
     std::vector<int32_t>  rec_path; // [size * gdn_k]
     std::vector<int32_t>  rec_par;  // [size * gdn_k]
 

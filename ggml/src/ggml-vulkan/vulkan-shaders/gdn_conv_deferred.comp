@@ -112,9 +112,9 @@ void main() {
 
     data_dst[(off + t) * s1 + batch * s2 + c] = y;
 
-    // the window columns and the pending rows stay, see ggml_gdn_deferred_set_append
+    // the window columns and the replayed rows stay, see ggml_gdn_deferred_set_append
     if (append != 0 && h_in == h_out) {
-        data_hist[h_out + (pending + t + 3) * C + c] = ci[3];
+        data_hist[h_out + (window_column(idx, pending, 2) + 1 + t) * C + c] = ci[3];
         return;
     }
 

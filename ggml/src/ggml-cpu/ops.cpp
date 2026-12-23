@@ -13454,13 +13454,13 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
 
         float * base_out = base_out_base + (iv3 * H + iv1) * S_v * S_v;
 
-        // append: the rows go behind the pending ones and the base stays (ggml_gdn_deferred_set_append)
-        const bool append = ggml_gdn_deferred_can_append(dst) && idx[1] == idx[2];
+        // append: the rows go behind the last replayed one and the base stays (ggml_gdn_deferred_set_append)
+        const bool    append = ggml_gdn_deferred_can_append(dst) && idx[1] == idx[2];
+        const int64_t r0     = append && pending > 0 ? path_row(pending - 1) + 1 : 0;
         if (append) {
-            GGML_ASSERT(pending + ntok <= K);
+            GGML_ASSERT(r0 + ntok <= K);
             memcpy(base_out, s, S_v * S_v * sizeof(float));
         }
-        const int64_t r0 = append ? pending : 0;
 
         for (int64_t p = 0; p < pending; ++p) {
             const int64_t r = path_row(p);
@@ -13689,11 +13689,12 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
             }
         }
 
-        // append: the window columns and the pending rows stay, the new inputs go behind them
+        // append: the window columns and the replayed rows stay, the new inputs go behind the last of them
         const bool append = ggml_gdn_deferred_can_append(dst) && idx[1] == idx[2];
         if (append) {
-            GGML_ASSERT(pending + n_tokens <= K);
-            h_out += pending * C;
+            const int64_t r0 = win_col(n_win - 1) + 1 - n_win; // behind the last window column
+            GGML_ASSERT(r0 + n_tokens <= K);
+            h_out += r0 * C;
         }
 
         // keep the last R + n_win conv input columns

@@ -152,11 +152,11 @@ uint tree_depth(uint parents, int t) {
     return depth;
 }
 
-// The state token t of a tree continues: the new base, then the tokens from the root to its parent.
-void restore_parent_state(uint base, uint parents, uint seq, uint xoff, uint head, uint col, uint lane, int t,
+// The state token t of a tree continues: the state the block starts from, then the tokens from the root to its parent.
+void restore_parent_state(const FLOAT_TYPE s_root[ROWS_PER_LANE], uint parents, uint seq, uint xoff, uint head, uint col, uint lane, int t,
                           FLOAT_TYPE dt, FLOAT_TYPE a) {
     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-        s_shard[r] = data_base_out[base + r * LANES_PER_COLUMN + lane];
+        s_shard[r] = s_root[r];
     }
     for (uint steps = tree_depth(parents, t); steps > 0; steps--) {
         FLOAT_TYPE k_reg[ROWS_PER_LANE], g_exp[ROWS_PER_LANE];
@@ -209,7 +209,8 @@ void main() {
             data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
         }
     }
-    const uint r0 = append ? pending : 0;
+    // the new rows go behind the last replayed one
+    const uint r0 = append && pending > 0 ? (TREE != 0 ? uint(data_idx[idx + N_IDX + pending - 1]) + 1 : pending) : 0;
 
     FLOAT_TYPE k_reg[ROWS_PER_LANE];
     FLOAT_TYPE q_reg[ROWS_PER_LANE];
@@ -232,6 +233,11 @@ void main() {
             }
         }
         gdn_step(k_reg, g_exp, data_rec[rin + rec_v + (p * H + head_id) * S_V + col], data_rec[rin + rec_b + p * H + head_id]);
+    }
+
+    FLOAT_TYPE s_root[ROWS_PER_LANE];
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+        s_root[r] = s_shard[r];
     }
 
     if (count == 0) {
@@ -276,7 +282,7 @@ void main() {
         // A block of more than K tokens is a chain.
         const uint parents = idx + N_IDX + K;
         if (TREE != 0 && t > 0 && count <= K && tree_parent(parents, int(t)) != int(t) - 1) {
-            restore_parent_state(base_base, parents, xseq, xoff, head_id, col, lane, int(t), dt_h, a_h);
+            restore_parent_state(s_root, parents, xseq, xoff, head_id, col, lane, int(t), dt_h, a_h);
         }
 
         const uint qo = q_off + xseq * sq3 + (t + xoff) * sq2 + hk * sq1;

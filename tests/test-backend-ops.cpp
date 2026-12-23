@@ -10528,15 +10528,31 @@ static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_s
     return idx;
 }
 
-// turns rec_idx rows of gdn_deferred_rec_idx(_ragged) into appends: every seq reads and writes the same row, as a chain
-// whose pending rows leave room for its tokens (see ggml_gdn_deferred_set_append)
-static void gdn_deferred_append_rec_idx(std::vector<int32_t> & idx, int64_t n_seqs, int64_t K, bool tree, int64_t max_tokens) {
+// a replay path of n rising rows below n_rows, with holes where a tree verify left its other branches
+static std::vector<int32_t> gdn_deferred_rising_path(std::mt19937 & rng, int64_t n, int64_t n_rows) {
+    std::vector<int32_t> rows(n_rows);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::shuffle(rows.begin(), rows.end(), rng);
+    rows.resize(n);
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+// turns rec_idx rows of gdn_deferred_rec_idx(_ragged) into appends: every seq reads and writes the same row, and its
+// pending rows leave room for its tokens (see ggml_gdn_deferred_set_append). With tree the even seqs are chains, the odd
+// ones keep their random parents behind a path with holes
+static void gdn_deferred_append_rec_idx(std::mt19937 & rng, std::vector<int32_t> & idx, int64_t n_seqs, int64_t K, bool tree, int64_t max_tokens) {
     const size_t n_idx = idx.size() / n_seqs;
     GGML_ASSERT(max_tokens <= K);
     for (int64_t s = 0; s < n_seqs; ++s) {
         int32_t * r = idx.data() + n_idx * s;
         r[0] = (int32_t) (r[0] % (K - max_tokens + 1));
         r[2] = r[1];
+        if (tree && s % 2 == 1) {
+            const std::vector<int32_t> path = gdn_deferred_rising_path(rng, r[0], K - max_tokens);
+            std::copy(path.begin(), path.end(), r + 3);
+            continue;
+        }
         for (int64_t i = 0; tree && i < K; ++i) {
             r[3 + i]     = (int32_t) i;
             r[3 + K + i] = (int32_t) i - 1;
@@ -10800,7 +10816,7 @@ struct test_gated_delta_net_deferred : public test_case {
                     gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending, n_seq_tokens) :
                     gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
                 if (append) {
-                    gdn_deferred_append_rec_idx(idx, n_seqs, K, tree,
+                    gdn_deferred_append_rec_idx(rng, idx, n_seqs, K, tree,
                         seq_lens.empty() ? n_seq_tokens : *std::max_element(seq_lens.begin(), seq_lens.end()));
                 }
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
@@ -10821,15 +10837,16 @@ struct test_gdn_conv_deferred : public test_case {
     const int64_t K;
     const bool    tree; // the tree layout of rec_idx: a window path and the parents of the block's tokens
     const std::vector<int64_t> seq_lens; // ragged (ggml_gdn_conv_deferred_ragged): the token counts of the seqs
+    const bool    append; // the inputs are recorded behind the pending rows
 
     std::string vars() override {
         return VARS_TO_STR6(C, head_dim, n_norm, n_tokens, n_seqs, K) + (tree ? ",tree=1" : "") +
-            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens));
+            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens)) + (append ? ",append=1" : "");
     }
 
     test_gdn_conv_deferred(int64_t C = 256, int64_t head_dim = 32, int64_t n_norm = 4, int64_t n_tokens = 4, int64_t n_seqs = 1, int64_t K = 4,
-            bool tree = false, std::vector<int64_t> seq_lens = {})
-        : C(C), head_dim(head_dim), n_norm(n_norm), n_tokens(n_tokens), n_seqs(n_seqs), K(K), tree(tree), seq_lens(std::move(seq_lens)) {
+            bool tree = false, std::vector<int64_t> seq_lens = {}, bool append = false)
+        : C(C), head_dim(head_dim), n_norm(n_norm), n_tokens(n_tokens), n_seqs(n_seqs), K(K), tree(tree), seq_lens(std::move(seq_lens)), append(append) {
         GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
     }
 
@@ -10841,17 +10858,23 @@ struct test_gdn_conv_deferred : public test_case {
         ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + 3) * C, 2 * n_seqs);
         ggml_tensor * idx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (tree ? 3 + 2 * K : 3) + (ragged ? 2 : 0), n_seqs);
         ggml_set_name(idx, "rec_idx");
-        return ragged ?
+        ggml_tensor * out = ragged ?
             ggml_gdn_conv_deferred_ragged(ctx, x, w, hist, idx, K, n_norm, head_dim, 1e-6f) :
             ggml_gdn_conv_deferred       (ctx, x, w, hist, idx, K, n_norm, head_dim, 1e-6f);
+        ggml_gdn_deferred_set_append(out, append);
+        return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 rng(7);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "rec_idx") == 0) {
-                const std::vector<int32_t> idx = seq_lens.empty() ?
-                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, n_tokens) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
+                std::vector<int32_t> idx = seq_lens.empty() ?
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, false, n_tokens) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
+                if (append) {
+                    gdn_deferred_append_rec_idx(rng, idx, n_seqs, K, tree,
+                        seq_lens.empty() ? n_tokens : *std::max_element(seq_lens.begin(), seq_lens.end()));
+                }
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -34752,6 +34775,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 3, 2, false, 8, true, true, src,
             true, { 1, 4, 2 }, false, 1, false, true));
+        // several trees behind paths with holes
+        for (int64_t n : { 1, 3, 5 }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 4, 2, false, 16, true, true, src,
+                true, {}, false, 1, false, true));
+        }
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 6, 2, false, 16, true, true, src,
+            true, { 1, 4, 2, 7, 1, 3 }, false, 1, false, true));
+    }
+    for (bool tree : { false, true }) {
+        for (int64_t n : { 1, 3, 5 }) {
+            test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, n, 4, 16, tree, {}, true));
+        }
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 6, 16, tree, { 1, 4, 2, 7, 1, 3 }, true));
     }
     test_cases.emplace_back(new test_gated_delta_net_deferred_bounds());
     test_cases.emplace_back(new test_gdn_conv_deferred_bounds());

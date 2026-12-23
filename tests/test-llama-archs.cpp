@@ -4290,7 +4290,7 @@ static int test_layer_inp_mix() {
     return 0;
 }
 
-static llama_context_ptr tree_test_ctx(llama_model * model, uint32_t n_rs_seq, uint32_t n_ubatch, uint32_t n_seq_max = 1) {
+static llama_context_ptr tree_test_ctx(llama_model * model, uint32_t n_rs_seq, uint32_t n_ubatch, uint32_t n_seq_max = 1, bool kv_unified = false) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = 0;
     cparams.n_threads       = 4;
@@ -4298,6 +4298,7 @@ static llama_context_ptr tree_test_ctx(llama_model * model, uint32_t n_rs_seq, u
     cparams.n_ubatch        = n_ubatch;
     cparams.n_rs_seq        = n_rs_seq;
     cparams.n_seq_max       = n_seq_max;
+    cparams.kv_unified      = kv_unified;
     llama_context_ptr ctx(llama_init_from_model(model, cparams));
     if (!ctx) {
         throw std::runtime_error("failed to create llama context");
@@ -4498,6 +4499,163 @@ static int test_tree_verify_path() {
     return 0;
 }
 
+// one verify step of a sequence: its tree (the position of each token in the batch follows from its depth) and the kept path
+struct tree_round {
+    std::vector<int32_t> parents;
+    std::vector<bool>    keep;
+    int32_t              n_keep;
+};
+
+static int32_t tree_depth_of(const tree_round & round, int32_t t) {
+    int32_t depth = 0;
+    for (int32_t p = round.parents[t]; p >= 0; p = round.parents[p]) {
+        ++depth;
+    }
+    return depth;
+}
+
+// a random tree of 1 to max_tokens tokens in the order of their depth, as a batch needs them, and a random path from its root
+static tree_round random_tree_round(std::mt19937 & rng, int32_t max_tokens) {
+    tree_round round;
+    const int32_t n = 1 + (int32_t) (rng() % max_tokens);
+    round.parents.push_back(-1);
+    for (int32_t t = 1; t < n; ++t) {
+        const int32_t first = std::max(0, round.parents.back()); // no parent before the previous token's
+        round.parents.push_back(first + (int32_t) (rng() % (t - first)));
+    }
+    round.keep.assign(n, false);
+    round.n_keep = 0;
+    for (int32_t t = (int32_t) (rng() % n); t >= 0; t = round.parents[t]) {
+        round.keep[t] = true;
+        ++round.n_keep;
+    }
+    return round;
+}
+
+static void add_tree_round(common_batch & batch, const tree_round & round, const std::vector<llama_token> & tokens,
+        llama_pos pos, llama_seq_id seq, uint32_t offset) {
+    for (int32_t t = 0; t < (int32_t) round.parents.size(); ++t) {
+        batch.add(tokens[(offset + t) % tokens.size()], pos + tree_depth_of(round, t), seq, true);
+        batch.tokens.back().tree_parent = round.parents[t] < 0 ? -1 : (int32_t) offset + round.parents[t];
+    }
+}
+
+static void accept_tree_round(llama_context * ctx, const tree_round & round, llama_pos pos, llama_seq_id seq) {
+    const std::unique_ptr<bool[]> keep(new bool[round.keep.size()]);
+    std::copy(round.keep.begin(), round.keep.end(), keep.get());
+    const llama_pos pos_last = pos + round.n_keep - 1;
+    llama_memory_t mem = llama_get_memory(ctx);
+    GGML_ASSERT(llama_memory_tree_accept(mem, seq, keep.get(), round.keep.size(), pos_last));
+    if (!round.keep.back()) {
+        GGML_ASSERT(llama_memory_seq_rm(mem, seq, pos_last + 1, -1));
+    }
+}
+
+static llama_context_ptr tree_append_ctx(llama_model * model, const char * append_rows, uint32_t n_seqs) {
+    set_env_var("LLAMA_GDN_DEFERRED", "1");
+    set_env_var("LLAMA_GDN_APPEND_ROWS", append_rows);
+    llama_context_ptr ctx = tree_test_ctx(model, 15, 64, n_seqs, true);
+    set_env_var("LLAMA_GDN_APPEND_ROWS", nullptr);
+    set_env_var("LLAMA_GDN_DEFERRED", nullptr);
+    return ctx;
+}
+
+static const llama_memory_recurrent * tree_append_memory(llama_context * ctx) {
+    const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    GGML_ASSERT(mem != nullptr);
+    return mem->get_mem_recr();
+}
+
+// the sequences whose base state is older than their last tree: the tree was recorded behind the rows of earlier steps
+static int count_appended(const llama_memory_recurrent & mem) {
+    int n = 0;
+    for (size_t i = 0; i < mem.rec_rows.size(); ++i) {
+        n += mem.rec_rows[i] > mem.rec_last[i];
+    }
+    return n;
+}
+
+// steps of random trees of several sequences, then a chain: recording the trees behind the accepted rows gives the bits of
+// committing the states at every step, on each device that verifies trees with the deferred commit
+static bool compare_tree_append(ggml_backend_dev_t dev) {
+    constexpr uint32_t n_seqs = 3, n_prompt = 5, n_rounds = 12, max_tokens = 5;
+    const size_t seed = 1234;
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { dev });
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(64, n_vocab, seed);
+
+    const llama_context_ptr ctxs[2] = { tree_append_ctx(model.get(), "0", n_seqs), tree_append_ctx(model.get(), "8", n_seqs) };
+    if (!tree_append_memory(ctxs[1].get())->gdn_tree || tree_append_memory(ctxs[1].get())->gdn_append_rows == 0) {
+        printf("tree append: %s does not record trees, skipped\n", ggml_backend_dev_name(dev));
+        return true;
+    }
+
+    int n_appended[2] = { 0, 0 };
+    std::vector<float> logits[2];
+    std::vector<uint8_t> state[2];
+    for (int i = 0; i < 2; ++i) {
+        llama_context * ctx = ctxs[i].get();
+        std::mt19937 rng(seed);
+        common_batch batch(ctx);
+        std::vector<llama_pos> pos(n_seqs, n_prompt);
+        auto decode = [&]() {
+            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            const float * l = llama_get_logits_ith(ctx, -1);
+            logits[i].insert(logits[i].end(), l, l + n_vocab);
+        };
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            for (uint32_t p = 0; p < n_prompt; ++p) {
+                batch.add(tokens[s*n_prompt + p], p, s, p + 1 == n_prompt);
+            }
+        }
+        decode();
+        for (uint32_t r = 0; r < n_rounds; ++r) {
+            std::vector<tree_round> rounds;
+            batch.clear();
+            uint32_t n_batch = 0;
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                rounds.push_back(random_tree_round(rng, max_tokens));
+                add_tree_round(batch, rounds[s], tokens, pos[s], s, n_batch);
+                n_batch += rounds[s].parents.size();
+            }
+            decode();
+            n_appended[i] += count_appended(*tree_append_memory(ctx));
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                accept_tree_round(ctx, rounds[s], pos[s], s);
+                pos[s] += rounds[s].n_keep;
+            }
+        }
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            batch.clear();
+            batch.add(tokens[s], pos[s], s, true);
+            decode();
+        }
+        state[i].resize(llama_state_get_size(ctx));
+        state[i].resize(llama_state_get_data(ctx, state[i].data(), state[i].size()));
+    }
+
+    const bool same_logits = logits[0].size() == logits[1].size() &&
+        memcmp(logits[0].data(), logits[1].data(), logits[0].size()*sizeof(float)) == 0;
+    const bool ok = same_logits && state[0] == state[1] && n_appended[0] == 0 && n_appended[1] > 0;
+    printf("%s: tree append on %s: logits %s, state %s, %d trees recorded behind earlier rows (0 expected without: %d)\n",
+           ok ? "ok" : "FAIL", ggml_backend_dev_name(dev), same_logits ? "same" : "differ", state[0] == state[1] ? "same" : "differs",
+           n_appended[1], n_appended[0]);
+    return ok;
+}
+
+static int test_tree_append() {
+    init_normal_pool(1234, 0.1f);
+    int n_fail = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+            n_fail += compare_tree_append(dev) ? 0 : 1;
+        }
+    }
+    return n_fail;
+}
+
 // tree verify where llama_tree_verify_supported(): qwen4exp with rollback slots. There a tree decodes and its accepted path
 // is kept; on any other context a batch with tree parents fails to decode, without an abort, and the next decode works
 static int test_tree_verify_support() {
@@ -4581,7 +4739,7 @@ static int test_tree_verify_support() {
     }
     printf("tree verify support test passed\n");
 
-    return test_tree_verify_batches() + test_tree_verify_path();
+    return test_tree_verify_batches() + test_tree_verify_path() + test_tree_append();
 }
 
 static constexpr int LAYER_INP_READ_ROUNDS   = 4;
