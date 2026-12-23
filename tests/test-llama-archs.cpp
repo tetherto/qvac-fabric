@@ -2318,6 +2318,38 @@ static void decode_all_outputs(llama_context * ctx, const std::vector<llama_toke
     GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
 }
 
+// a sampler that does not read the logits (common_sampler_reads_logits) samples the arg-max of a row without them
+static void check_sample_without_logits(const llama_model * model, llama_context * ctx, common_params_sampling params, bool reads_logits,
+        int32_t row, llama_token argmax) {
+    common_sampler_ptr sampler(common_sampler_init(model, params));
+    GGML_ASSERT(common_sampler_reads_logits(sampler.get()) == reads_logits);
+    GGML_ASSERT(reads_logits || common_sampler_sample(sampler.get(), ctx, row) == argmax);
+}
+
+static void check_samplers_without_logits(const llama_model * model, llama_context * ctx, int32_t row, llama_token argmax) {
+    common_params_sampling greedy;
+    greedy.temp = 0.0f;
+    check_sample_without_logits(model, ctx, greedy, false, row, argmax);
+
+    common_params_sampling top_k; // an arg-max chain that still takes the logits
+    top_k.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    top_k.top_k    = 1;
+    GGML_ASSERT(common_sampler_params_is_argmax(top_k));
+    check_sample_without_logits(model, ctx, top_k, true, row, argmax);
+
+    common_params_sampling backend = greedy;
+    backend.backend_sampling = true;
+    check_sample_without_logits(model, ctx, backend, true, row, argmax);
+
+    common_params_sampling lowered = greedy; // when the lowered token wins, the chain picks from the logits
+    lowered.logit_bias = { { argmax, -1.0f } };
+    check_sample_without_logits(model, ctx, lowered, true, row, argmax);
+
+    common_params_sampling random;
+    random.temp = 0.8f;
+    check_sample_without_logits(model, ctx, random, true, row, argmax);
+}
+
 // llama_set_output_logits(ctx, false) keeps the arg-max of every row and takes the logits away, until it is set again
 static int test_output_logits_off(size_t seed, float stdev) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
@@ -2345,6 +2377,7 @@ static int test_output_logits_off(size_t seed, float stdev) {
     GGML_ASSERT(llama_get_logits(ctx) == nullptr && llama_get_logits_ith(ctx, 0) == nullptr);
     GGML_ASSERT(get_argmax_rows(ctx, n) == argmax);
     GGML_ASSERT(common_sampler_sample(sampler.get(), ctx, n - 1) == sampled && sampled == argmax[n - 1]);
+    check_samplers_without_logits(model, ctx, n - 1, argmax[n - 1]);
 
     llama_set_output_logits(ctx, true);
     llama_memory_clear(llama_get_memory(ctx), true);

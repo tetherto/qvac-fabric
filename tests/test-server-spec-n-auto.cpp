@@ -449,7 +449,8 @@ static bool check_k_max() {
     return sa.pick(seqs, 7) == 7;
 }
 
-// the rate policy sizes trees only when it sizes every slot; one slot prices with its own rate, several share a row budget
+// the rate policy sizes trees only when it sizes every slot; one slot prices with its own rate, several share a row
+// budget, and the caller's limit holds for both
 static bool check_tree_nodes() {
     common_params_speculative_draft draft;
     draft.n_auto = draft.n_auto_confidence = true;
@@ -462,8 +463,10 @@ static bool check_tree_nodes() {
     }
     width.begin_request(3, draft, sampling, true);
     const std::vector<double> weak(4, 0.01);
-    return width.all_rated({1, 3}) && width.tree_nodes({1}, weak) == 0 && width.tree_nodes({1, 3}, weak) == 0 &&
-           width.tree_nodes({1}, {0.9, 0.8}) == 2 && width.tree_nodes({1, 3}, {0.9, 0.8}) == 2;
+    const std::vector<double> strong = { 0.9, 0.8 };
+    return width.all_rated({1, 3}) && width.tree_nodes({1}, weak, 8) == 0 && width.tree_nodes({1, 3}, weak, 8) == 0 &&
+           width.tree_nodes({1}, strong, 8) == 2 && width.tree_nodes({1, 3}, strong, 8) == 2 &&
+           width.tree_nodes({1}, strong, 1) == 1 && width.tree_nodes({1, 3}, strong, 0) == 0;
 }
 
 int main(int argc, char ** argv) {

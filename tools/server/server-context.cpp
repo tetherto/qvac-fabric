@@ -2327,15 +2327,15 @@ private:
     }
 
     // whether the slot samples from the logits: a greedy text request reads the arg-max only
-    static bool slot_reads_logits(const server_slot & slot, const llama_vocab * vocab) {
+    static bool slot_reads_logits(const server_slot & slot) {
         const auto & task = slot.task;
         const bool is_text = task && (task->type == SERVER_TASK_TYPE_COMPLETION || task->type == SERVER_TASK_TYPE_INFILL);
-        return !is_text || !slot.smpl || task->params.sampling.n_probs > 0 || !common_sampler_is_argmax(slot.smpl.get(), vocab);
+        return !is_text || !slot.smpl || common_sampler_reads_logits(slot.smpl.get());
     }
 
     bool batch_reads_logits() const {
-        return std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
-            return slot.is_processing() && slot_reads_logits(slot, vocab);
+        return std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.is_processing() && slot_reads_logits(slot);
         });
     }
 
@@ -2452,7 +2452,12 @@ private:
         slot.n_max_prompt_copy = 0;
         if (task.need_sampling()) {
             try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                auto & sampling = task.params.sampling;
+                // the sampler takes the context's arg-max of the row, which stands in for a backend chain
+                if (argmax_rows_tgt && sampling.backend_sampling_auto && common_sampler_params_is_argmax(sampling)) {
+                    sampling.backend_sampling = false;
+                }
+                slot.smpl.reset(common_sampler_init(model_tgt, sampling));
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -2473,8 +2478,8 @@ private:
             // a greedy request, backend sampling asked or not, takes the argmax chain: no new chain, no reserve
             bool sampler_attached;
             if (can_sample_argmax_on_backend(slot, task)) {
-                task.params.sampling.backend_sampling = slot.resume_backend_argmax();
-                sampler_attached = task.params.sampling.backend_sampling;
+                sampler_attached = slot.resume_backend_argmax();
+                task.params.sampling.backend_sampling = sampler_attached || !common_sampler_reads_logits(slot.smpl.get());
             } else if (use_backend_sampling) {
                 sampler_attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
@@ -4782,7 +4787,9 @@ private:
             if (rated_trees && !all_nodes.empty()) {
                 std::vector<double> values(all_nodes.size());
                 std::transform(all_nodes.begin(), all_nodes.end(), values.begin(), [](const auto & nd) { return nd.first; });
-                const size_t n_all = spec_width.tree_nodes(tree_seqs, values);
+                // with the n_gen sampled tokens, the trees verify in one ubatch
+                const int32_t n_max = std::max(0, (int32_t) llama_n_ubatch(ctx_tgt) - n_gen);
+                const size_t  n_all = spec_width.tree_nodes(tree_seqs, values, n_max);
                 for (size_t j = 0; j < n_all; ++j) {
                     n_keep[all_nodes[j].second]++;
                 }
@@ -5723,6 +5730,7 @@ private:
         llama_set_output_logits(ctx_tgt, batch_reads_logits());
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            llama_set_output_logits(ctx_tgt, true); // the slots with their own decode loops always sample from the logits
             // a batch of greedy trees: the drafter accepts the paths on the device, injects them and drafts the next
             // blocks behind the verify, before the host has the target's results
             if (ret == 0) {

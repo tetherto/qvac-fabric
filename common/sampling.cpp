@@ -756,6 +756,10 @@ bool common_sampler_is_argmax(const struct common_sampler * gsmpl, const struct 
     return !gsmpl->grmr && !gsmpl->rbudget && n_suppress == 0 && common_sampler_params_is_argmax(gsmpl->params);
 }
 
+bool common_sampler_reads_logits(const struct common_sampler * gsmpl) {
+    return !gsmpl->greedy || !gsmpl->greedy_lowered.empty();
+}
+
 struct llama_sampler * common_sampler_init_argmax_backend() {
     llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
 

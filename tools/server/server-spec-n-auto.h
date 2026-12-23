@@ -273,10 +273,12 @@ struct server_spec_width {
         return !seqs.empty() && std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; });
     }
 
-    // The nodes that the trees of a step keep in all, a prefix of values: the acceptance probabilities, largest first.
-    size_t tree_nodes(const std::vector<int32_t> & seqs, const std::vector<double> & values) {
-        return seqs.size() == 1 ? rate_for(seqs[0])->choose_nodes(values) :
-                                  common_spec_draft_rate::packed_rows(seqs.size(), values);
+    // The nodes that the trees of a step keep in all, at most n_max: a prefix of values, the acceptance probabilities,
+    // largest first.
+    size_t tree_nodes(const std::vector<int32_t> & seqs, const std::vector<double> & values, size_t n_max) {
+        const size_t n = seqs.size() == 1 ? rate_for(seqs[0])->choose_nodes(values) :
+                                            common_spec_draft_rate::packed_rows(seqs.size(), values);
+        return std::min(n, n_max);
     }
 
     void begin_request(int32_t seq, const common_params_speculative_draft & draft,

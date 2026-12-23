@@ -62,6 +62,10 @@ bool common_sampler_params_is_argmax(const common_params_sampling & params);
 // as above, and no grammar, no reasoning budget and no model suppress tokens: the backend argmax gives the same token
 bool common_sampler_is_argmax(const struct common_sampler * gsmpl, const struct llama_vocab * vocab);
 
+// false when common_sampler_sample needs only the arg-max of a row (llama_get_argmax_ith). Stricter than
+// common_sampler_is_argmax: a chain can return the most likely token and still read the logits, such as top-k 1
+bool common_sampler_reads_logits(const struct common_sampler * gsmpl);
+
 // backend sampler chain that picks the most likely token, all chains from it have the same backend graph
 struct llama_sampler * common_sampler_init_argmax_backend();
 
