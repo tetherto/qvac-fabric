@@ -60,3 +60,9 @@ jobs:
       - name: Converter tests
         working-directory: engines/diffusion
         run: ../../venv/bin/python -m unittest script/coreml/test_convert_unet.py script/coreml/test_export_artifacts.py script/coreml/test_export_qwen_image_21.py
+      - name: DFlow converter test
+        # gguf-py needs NumPy 2, while the other converters pin NumPy 1.
+        run: |
+          python3 -m venv dflow-venv
+          dflow-venv/bin/pip install coremltools==8.3.0 numpy==2.2.6 ./gguf-py
+          dflow-venv/bin/python -m unittest engines/diffusion/script/coreml/test_export_dflow_prefix.py

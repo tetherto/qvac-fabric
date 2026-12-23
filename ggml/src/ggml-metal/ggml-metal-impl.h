@@ -69,7 +69,36 @@
 // m0 = (l%8)/2 + 4*(l/16), kb = 4*(l%2) + 8*((l/8)%2)), then the 32 scales of the tile ordered (m0, t). The lane of
 // (m0, kb) is 16*(m0/4) + 8*(kb/8) + 2*(m0%4) + (kb/4)%2
 #define GGML_METAL_R32_TILE_Q8_0 1088
+// q4_K and q5_K experts the same way, a tile per 32 rows and super-block of 256 values (the same bytes as the 32 rows'
+// blocks): for each unit u of 64 values (sub-blocks 2*u and 2*u + 1, the low and high nibbles of quant bytes 32*u ..)
+// 1024 bytes, 32 for each lane l (the quant bytes 2*kb .. 2*kb + 7 of the unit for its rows m0 + 8*t, t = 0..3 in order,
+// m0 and kb as above), then for q5_K the high bits, 32 bytes a lane (qh bytes 2*kb .. 2*kb + 7 of its 4 rows), then the
+// 16-byte heads of the 32 rows (d, dmin and the 12 scale bytes), row r at HEAD + 16*r
+#define GGML_METAL_R32_TILE_Q4_K 4608
+#define GGML_METAL_R32_TILE_Q5_K 5632
+// the offsets in such a tile: a unit, a lane's bytes in a unit (and in the q5_K high bits), where the high bits start,
+// a row's head and where the heads start (tile = heads + 32 heads)
+#define GGML_METAL_R32_KQ_UNIT   1024 // the bytes of a 64-value unit (q4_K/q5_K) or a 32-byte ql/qh group (q6_K)
+#define GGML_METAL_R32_KQ_LANE   32
+#define GGML_METAL_R32_KQ_QH     4096 // q5_K: the high bits
+#define GGML_METAL_R32_KQ_HEAD_SIZE 16
+#define GGML_METAL_R32_Q4_K_HEAD 4096 // the 16-byte row heads
+#define GGML_METAL_R32_Q5_K_HEAD 5120
+// q6_K: for each of the 4 groups g of 32 ql bytes (ql bytes 32*g .., sub-blocks i and i + 2 of half g/2) 1024 bytes, 32
+// a lane (bytes kb .. kb + 3 and 16 + kb .. 19 + kb of its 4 rows), then for each half the same of its 32 qh bytes, then
+// the 16 scales of each row (row r at SC + 16*r) and the d of each (D + 2*r)
+#define GGML_METAL_R32_TILE_Q6_K 6720
+#define GGML_METAL_R32_Q6_K_QH   4096
+#define GGML_METAL_R32_Q6_K_SC   6144
+#define GGML_METAL_R32_Q6_K_D    6656
+// iq4_xs: for each sub-block j 512 bytes, 16 a lane (qs bytes 16*j + kb .. kb + 3 of its 4 rows), then the 8-byte heads
+// (d, scales_h, scales_l) of the rows, row r at HEAD + 8*r
+#define GGML_METAL_R32_TILE_IQ4_XS 4352
+#define GGML_METAL_R32_IQ4_XS_SUB  512
+#define GGML_METAL_R32_IQ4_XS_HEAD 4096
 #define GGML_METAL_R32_ROWS 32
+// the most byte runs of a block that the CPU repack copies (q6_K: 48 of ql/qh, the scales and d)
+#define GGML_METAL_R32_RUNS_MAX 72
 
 // the int8 prompt kernels (kernel_moe_i8, kernel_mul_mm_i8_q8_0): tiles of up to NP tokens or (token, slot) pairs, a
 // double-buffered stage of the tile's int8 activations [NP][32], the 4 simdgroups' int8 weights [4][32][32], the
@@ -78,11 +107,17 @@
 #define GGML_METAL_MOE_I8_NP       64
 #define GGML_METAL_MOE_I8_BUF      (GGML_METAL_MOE_I8_NP*32 + 4*32*32 + GGML_METAL_MOE_I8_NP*4 + 4*32*2)
 #define GGML_METAL_MOE_I8_SMEM     (2*GGML_METAL_MOE_I8_BUF)
-#define GGML_METAL_MOE_I8_SMEM_GU  (2*GGML_METAL_MOE_I8_BUF > 2*GGML_METAL_MOE_I8_NP*32*4 ? 2*GGML_METAL_MOE_I8_BUF : 2*GGML_METAL_MOE_I8_NP*32*4)
+// the k-quant tiles (q4_K/q5_K): two activation scale arrays (scale, int sum) and float2 weight scales/mins
+#define GGML_METAL_MOE_I8_BUF_KQ   (GGML_METAL_MOE_I8_NP*32 + 4*32*32 + GGML_METAL_MOE_I8_NP*4*2 + 4*32*8)
+#define GGML_METAL_MOE_I8_SMEM_KQ  (2*GGML_METAL_MOE_I8_BUF_KQ)
+#define GGML_METAL_MOE_I8_SMEM_GU  (GGML_METAL_MOE_I8_SMEM_KQ > 2*GGML_METAL_MOE_I8_NP*32*4 ? GGML_METAL_MOE_I8_SMEM_KQ : 2*GGML_METAL_MOE_I8_NP*32*4)
 // simdgroups of the tile mat-vec, which split K: M5 Ultra, Qwen4-35B-A3B Q8_0 (gate and up [2048 -> 512] fused with the GLU,
 // down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8
 #define N_SG_Q8_0_R32     4
 #define N_SG_Q8_0_R32_GLU 8
+// the k-quant tile mat-vecs: simdgroups splitting the units of K (GGML_METAL_KQ_R32_NSG: a divisor of 32)
+#define N_SG_KQ_R32     4
+#define N_SG_KQ_R32_GLU 8
 
 // kernel_shexp_gate_f32: the threads of a token's threadgroup, and its simdgroups of 32 threads (N_SIMDWIDTH), whose
 // partial sums over K meet in threadgroup memory, one float per simdgroup
@@ -156,6 +191,15 @@
 
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
+
+// the MUL_MAT_ID mat-vec of k-quant experts in the file layout (kernel_mul_mv_id_*, also fused with the GLU): rows per
+// simdgroup. M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M (256 experts, 8 used): q5_K down [512 -> 2048] at 1/2/4 tokens 16.1/28.8/
+// 54.2 -> 8.9/13.9/23.8 us, q6_K down 13.0/22.7/42.2 -> 9.1/14.9/26.4, q4_K gate [2048 -> 512] at 4 tokens 20.6 -> 16.2,
+// iq4_xs 25.5 -> 17.6. The dense mat-vec keeps N_R0_* above
+#define N_R0_Q4_K_ID   4
+#define N_R0_Q5_K_ID   4
+#define N_R0_Q6_K_ID   4
+#define N_R0_IQ4_XS_ID 4
 
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
@@ -561,6 +605,32 @@ typedef struct {
     int32_t  sect_3;
 } ggml_metal_kargs_norm_rope;
 
+// the k-pool indexer upkeep of qwen4exp (kernel_kpool_rope_multi): a pool's kpool member rows of the f16 key cache
+// gathered and summed, RMS_NORM + MUL + multi-section ROPE, and the f16 result set into the pool's slot
+typedef struct {
+    int32_t  ne00;     // row width
+    int32_t  n_pool;   // pools
+    int32_t  kpool;    // members a pool
+    uint64_t nb_g;     // key cache row stride
+    uint64_t nb_set;   // pooled slot row stride
+    int32_t  g_i32;    // member indices are I32 (else I64)
+    int32_t  r_i32;    // slot indices are I32 (else I64)
+    float    eps;
+    int32_t  n_ctx_orig;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    int32_t  src2;
+    int32_t  n_dims;
+    int32_t  sect_0;
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
+} ggml_metal_kargs_kpool_rope;
+
 typedef struct {
     int32_t  ne0;
     int32_t  ne1;
@@ -803,6 +873,8 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    int16_t  nsplit; // K slices (the tensor-API kernel): an argument, not a function constant, so that a new split
+                     // does not build a new pipeline (3-5 ms each, on the first prompt of a new length)
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
@@ -911,6 +983,10 @@ typedef struct {
     float    s_bias;
     int32_t  n_lo;
     int32_t  ld_lo;
+    // r32 tiles (kernel_mul_mm_sk_q8_0_r32): threadgroup x reads tile r32_t0 + x, whose rows are dst rows 32 x - r32_sh ..
+    // (a row view of the tiles from row 32 r32_t0 + r32_sh); the rows outside 0 .. ne01 are dropped
+    int32_t  r32_t0;
+    int32_t  r32_sh;
 } ggml_metal_kargs_mul_mm_sk;
 
 typedef struct {
@@ -926,6 +1002,11 @@ typedef struct {
     int32_t  ig_off;
     int32_t  ig_x0;
     int32_t  ig_x1;
+    // kernel_moe_sp_ch: its grid {ig_ch*tiles, 1, 1} after the two (0: none), and its ch_words counters a tile zeroed
+    // from u32 index ch_off of the tile list's buffer
+    int32_t  ig_ch;
+    int32_t  ch_off;
+    int32_t  ch_words;
 } ggml_metal_kargs_mul_mm_id_map0;
 
 // the four passes of the whole-GPU entry map (kernel_mul_mm_id_map_*)
@@ -972,6 +1053,35 @@ typedef struct {
     uint64_t nb01;
     uint64_t nb02;
 } ggml_metal_kargs_moe_i8;
+
+// kernel_moe_sp: ne00 inputs, ne0 outputs of the pass, ne20 slots, ne21 tokens, the weights' nb01/nb02 (r32 tiles)
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne0;
+    int32_t  ne20;
+    int32_t  ne21;
+    int32_t  ncol;  // tiles of at most ncol pairs (at most 4) take the column tile
+    int32_t  pad0;
+    uint64_t nb01;
+    uint64_t nb02;
+} ggml_metal_kargs_moe_sp;
+
+// kernel_moe_sp_ch: at most this many down column tiles of 64 rows (the kernel's per-tile marks[], one a thread of its
+// 128-thread threadgroup), so a down weight of at most 64*64 outputs
+#define GGML_METAL_MOE_SP_CH_MAX_DN 64
+
+// kernel_moe_sp_ch: the gate/up and down passes of kernel_moe_sp in one dispatch (Splash 1.8.1's chained passes):
+// threadgroup i < ngu*tiles runs gate/up column tile i % ngu of tile i / ngu, the rest down column tile j % ndn of tile
+// j / ndn (j = i - ngu*tiles); cnt is the u32 index of the tiles' counters (1 + ndn words a tile) in the tile list's
+// buffer, polls the down threadgroups' loads of their word before they hand their tile to the last gate/up one
+typedef struct {
+    ggml_metal_kargs_moe_sp gu;
+    ggml_metal_kargs_moe_sp dn;
+    int32_t  ngu;
+    int32_t  ndn;
+    int32_t  cnt;
+    int32_t  polls;
+} ggml_metal_kargs_moe_sp_ch;
 
 // kernel_mul_mm_i8_q8_0: q8_0 weights in the file layout (rows nb01 bytes apart), ne00 inputs in nkb blocks of 32, ne01
 // rows, ne1 tokens, dst rows nb1 bytes apart

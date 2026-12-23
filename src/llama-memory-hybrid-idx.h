@@ -110,6 +110,9 @@ public:
     // idx K rows for pooled keys: all cells, then the spare streams
     uint64_t get_kpool_n_rows() const { return (uint64_t) mem_idx->get_size()*mem_idx->get_n_stream() + n_kpool_spare; }
 
+    // the most pools a graph scores, which the reserve sizes the indexer for: see the definition
+    uint32_t get_kpool_n_graph_max() const;
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It lives here because it outlives the batch: a ubatch only appends to it, and a sequence edit drops it from the
     // stale position on, or all of it for an edit at or before the first position (mem_idx_stale). It also holds the
@@ -171,6 +174,7 @@ public:
     class kpool_access {
     public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
+        ggml_tensor * scatter_key(ggml_tensor * values, ggml_tensor * idxs) const; // per-token part only (no gate)
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 

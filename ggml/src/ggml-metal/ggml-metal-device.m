@@ -765,6 +765,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
         /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
@@ -786,6 +787,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
         /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
@@ -1532,8 +1534,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->props.use_shared_buffers = true;
                 }
 
-                // the REPACK buffer type holds Q8_0 MUL_MAT_ID weights in the tile layout of kernel_mul_mm_id_grp, which
-                // needs has_tensor_mmid. Repacked weights are copied at load instead of mapped from the file, so they are
+                // the REPACK buffer type holds MUL_MAT_ID weights (q8_0, q4_K, q5_K, q6_K, iq4_xs) in the tile layouts of
+                // kernel_mul_mm_id_grp, which needs has_tensor_mmid. Repacked weights are copied at load instead of mapped from the file, so they are
                 // the process's own memory (its footprint): iOS counts that against an app's memory limit, where pages
                 // mapped from the file do not count, so there the REPACK is opt-in
                 dev->props.use_repack = dev->props.has_tensor_mmid;

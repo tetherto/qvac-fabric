@@ -428,6 +428,27 @@ static void check_mixed(const char * path) {
     GGML_ASSERT(proposals[1].empty() && planned(1, 0) && llama_memory_seq_pos_max(mem, 1) == anchor - 1);
 }
 
+// a table wider than the step's drafts (tree steps reach past the drafter's n_max by the lookup chain): a chain step's
+// picks stay at most k_max, and once 0..k_max are timed it adapts instead of returning an untimed larger k
+static bool check_k_max() {
+    server_spec_n_auto sa;
+    sa.init(1, 10, 0);
+    const auto seqs = seqs_of(1);
+    for (int32_t step = 0; step < 200; ++step) {
+        const int32_t k = sa.pick(seqs, 7);
+        if (k > 7) {
+            fprintf(stderr, "step %d: picked k = %d > 7\n", step, k);
+            return false;
+        }
+        sa.observe_step(k + 1, t_m3(k + 1), 1);
+        if (k > 0) {
+            sa.observe_verify(0, k, k);
+        }
+    }
+    // every draft accepted: the longest allowed one
+    return sa.pick(seqs, 7) == 7;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2) {
         llama_backend_init();
@@ -452,6 +473,7 @@ int main(int argc, char ** argv) {
         { check_reset_seq,    "a new task drops the slot's acceptance" },
         { check_shape,        "a (slots, k) time wins over the row count's" },
         { check_converges,    "converges on the M3 cost model" },
+        { check_k_max,        "picks stay within the step's k_max" },
     };
 
     int failures = 0;

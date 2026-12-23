@@ -2113,18 +2113,6 @@ static bool common_qwen_draft_vocab_layout(const llama_model * model) {
     return eot != nullptr && ims != nullptr && strcmp(eot, "<|endoftext|>") == 0 && strcmp(ims, "<|im_start|>") == 0;
 }
 
-// the drafter runs on Metal, where the narrower tier was measured (and Splash, Metal only, drafts from it)
-static bool common_model_has_metal_device(const llama_model * model) {
-    for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
-        ggml_backend_dev_t dev = llama_model_get_device(model, i);
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -4176,7 +4164,9 @@ uint32_t common_params_speculative::need_n_rs_seq() const {
     const common_spec_tree_env & tree = common_spec_tree_env_get();
     const int32_t n_tree = tree.mode != 0 ? tree.n : 0;
 
-    return (uint32_t) std::max({ limits.model, std::min(limits.ngram, ngram_rs_max), n_tree });
+    // the server's prompt-lookup chain adds up to LLAMA_SPEC_LOOKUP_N nodes to a tree (common_spec_lookup_n)
+    return (uint32_t) (std::max({ limits.model, std::min(limits.ngram, ngram_rs_max), n_tree }) +
+                       (tree.mode != 0 ? common_spec_lookup_n() : 0));
 }
 
 int32_t common_speculative_n_max(const common_params_speculative * spec, bool include_prompt_copy) {

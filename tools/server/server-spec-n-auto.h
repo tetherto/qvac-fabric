@@ -67,9 +67,10 @@ struct server_spec_n_auto {
         n_hit_seq    .assign((size_t) n_seq * n_max, 0.0);
     }
 
-    void init(int32_t n_seq_, const common_speculative * spec, int32_t n_min_) {
+    // n_extra: draft nodes past the drafter's n_max (the server's prompt-lookup chain in tree steps)
+    void init(int32_t n_seq_, const common_speculative * spec, int32_t n_min_, int32_t n_extra = 0) {
         const int32_t model_max = common_speculative_n_max_mixed_model(spec);
-        init(n_seq_, model_max >= 0 ? model_max : common_speculative_n_max(spec, false), n_min_);
+        init(n_seq_, (model_max >= 0 ? model_max : common_speculative_n_max(spec, false)) + n_extra, n_min_);
         model_only = model_max >= 0;
     }
 
@@ -154,16 +155,17 @@ struct server_spec_n_auto {
         return e;
     }
 
-    // seqs: the generating slots
-    int32_t pick(const std::vector<int32_t> & seqs) {
+    // seqs: the generating slots; k_max: the longest draft of the step (n_max can be larger, for tree steps)
+    int32_t pick(const std::vector<int32_t> & seqs, int32_t k_max = INT32_MAX) {
         const int32_t n_gen = std::min((int32_t) seqs.size(), n_seq);
         if (n_gen < 1) {
             return 0;
         }
+        const auto allowed_pick = [&](int32_t k) { return allowed(k) && k <= k_max; };
 
         // a k not yet timed on this many slots is tried (twice: the first step of a shape is not timed)
         for (int32_t k = 0; k <= n_max; ++k) {
-            if (allowed(k) && t_meas_gk(n_gen, k) <= 0.0) {
+            if (allowed_pick(k) && t_meas_gk(n_gen, k) <= 0.0) {
                 return k;
             }
         }
@@ -171,7 +173,7 @@ struct server_spec_n_auto {
         int32_t k_best = 0;
         double  r_best = -1.0;
         for (int32_t k = 0; k <= n_max; ++k) {
-            if (!allowed(k)) {
+            if (!allowed_pick(k)) {
                 continue;
             }
             const double r = len(seqs, k) / t_est_gk(n_gen, k);
@@ -183,7 +185,7 @@ struct server_spec_n_auto {
 
         // steps in the same row tiles cost about the same, do not flip between them on noise
         int32_t & k_prev = k_last[n_gen - 1];
-        if (k_prev >= 0 && k_prev != k_best && allowed(k_prev) && len(seqs, k_prev) / t_est_gk(n_gen, k_prev) >= r_keep * r_best) {
+        if (k_prev >= 0 && k_prev != k_best && allowed_pick(k_prev) && len(seqs, k_prev) / t_est_gk(n_gen, k_prev) >= r_keep * r_best) {
             k_best = k_prev;
         }
         if (k_best != k_prev) {
@@ -197,7 +199,7 @@ struct server_spec_n_auto {
         if (i % probe_every == probe_every - 1) {
             const int32_t dir = (i / probe_every) % 2 == 0 ? 1 : -1;
             for (int32_t k = k_best + dir; k >= 0 && k <= n_max; k += dir) {
-                if (allowed(k)) {
+                if (allowed_pick(k)) {
                     return k;
                 }
             }

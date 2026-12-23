@@ -427,6 +427,11 @@ struct common_spec_tree_env {
 
 const common_spec_tree_env & common_spec_tree_env_get();
 
+// LLAMA_SPEC_LOOKUP_N: the most tokens of the prompt-lookup chain the server adds to a tree draft (0: none, at most
+// COMMON_SPEC_LOOKUP_N_MAX): the tokens after the latest earlier occurrence of the last 3 or more tokens of the sequence
+#define COMMON_SPEC_LOOKUP_N_MAX 16
+int32_t common_spec_lookup_n();
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -1112,6 +1117,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 common_init_result_ptr common_init_from_model_and_params(llama_model * model, common_init_result_ptr res,
                                                          common_params & params);
 common_init_result_ptr common_init_from_model_and_params(llama_model * model, common_params & params);
+
+// true when one of the model's devices is a Metal GPU
+bool common_model_has_metal_device(const llama_model * model);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);

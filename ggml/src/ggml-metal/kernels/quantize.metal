@@ -3,19 +3,61 @@
 #include "quantize.h"
 
 #if defined(GGML_METAL_HAS_BF16)
-kernel void kernel_round_bf16_f32(
+// f32 -> bf16 bits as ggml_compute_fp32_to_bf16 computes them: round to nearest even, NaN kept
+// (sign and payload) and made quiet, no subnormal flush. bfloat(x) returns one canonical NaN and
+// flushes values that round to a bf16 subnormal.
+static inline ushort fp32_to_bf16_bits(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return ushort((u >> 16) | 64u);
+    }
+    return ushort((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+}
+
+static inline bfloat round_to_bf16(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
+}
+
+static inline bfloat round_to_bf16(bfloat x) {
+    return x;
+}
+
+template<typename T0, typename T1, bool gelu_erf>
+kernel void kernel_round_bf16(
         constant uint64_t & ne,
-        device const float * src,
-        device       float * dst,
+        device const T0 * src,
+        device       T1 * dst,
         uint tgid [[threadgroup_position_in_grid]],
         uint tid  [[thread_index_in_threadgroup]]) {
     const uint64_t base = uint64_t(tgid)*1024 + tid;
     for (uint j = 0; j < 4; ++j) {
         const uint64_t i = base + j*256;
         if (i < ne) {
-            dst[i] = float(bfloat(src[i]));
+            if (gelu_erf) {
+                const float x = float(src[i]);
+                dst[i] = T1(round_to_bf16(0.5f*x*(1.0f + erf_approx(SQRT_2_INV*x))));
+            } else {
+                dst[i] = T1(round_to_bf16(src[i]));
+            }
         }
     }
+}
+
+template [[host_name("kernel_round_bf16_f32")]]          kernel decltype(kernel_round_bf16<float,  float,  false>) kernel_round_bf16<float,  float,  false>;
+template [[host_name("kernel_round_bf16_gelu_erf_f32")]] kernel decltype(kernel_round_bf16<bfloat, float,  true>)  kernel_round_bf16<bfloat, float,  true>;
+template [[host_name("kernel_cast_f32_bf16")]]           kernel decltype(kernel_round_bf16<float,  bfloat, false>) kernel_round_bf16<float,  bfloat, false>;
+template [[host_name("kernel_cast_bf16_f32")]]           kernel decltype(kernel_round_bf16<bfloat, float,  false>) kernel_round_bf16<bfloat, float,  false>;
+#endif
+
+template<typename T1, typename T0>
+static inline T1 cpy_cast(T0 x) {
+    return (T1) x;
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+template<>
+inline bfloat cpy_cast<bfloat, float>(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
 }
 #endif
 
@@ -47,7 +89,7 @@ kernel void kernel_cpy_t_t(
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
-        *(device T1 *)(dst_data + i00*args.nb0) = (T1) src[0];
+        *(device T1 *)(dst_data + i00*args.nb0) = cpy_cast<T1>(src[0]);
         break;
     }
 }
@@ -381,6 +423,52 @@ kernel void kernel_get_rows_q(
 
         break;
     }
+}
+
+// rows of a Q8_0 LM head in r32 tiles (GGML_METAL_R32_TILE_Q8_0 bytes per 32 rows and block, see
+// ggml_metal_r32_tile_offs): row r's block ib is in tile r/32 of block column ib; its scale at 1024 + 2 (4 (r%8) + (r%32)/8),
+// its quant bytes 8 k .. 8 k + 7 at 32 lane + 8 ((r%32)/8), lane = 16 ((r%8)/4) + 8 (k/2) + 2 (r%4) + k%2. A thread writes
+// 16 values (half a block), as kernel_get_rows_q does
+kernel void kernel_get_rows_q8_0_r32(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg  [[threads_per_threadgroup]]) {
+    const int32_t iw0 = tgpig.x/args.ne10;
+    const int32_t i10 = tgpig.x%args.ne10;
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    const int32_t ind = iw0*ntg.x + tiitg;
+    if (ind >= args.ne00t) {
+        return;
+    }
+
+    const int32_t ib = ind/2;
+    const int32_t il = ind%2;
+    const int32_t m0 = r%8;
+    const int32_t h  = (r%32)/8;
+
+    device const char * tile = (device const char *) src0 + (uint64_t) (r/32)*32*args.nb01 + (uint64_t) ib*GGML_METAL_R32_TILE_Q8_0;
+    const float d = (float) *((device const half *) (tile + 1024 + 2*(4*m0 + h)));
+
+    device float4x4 * pdst = (device float4x4 *) ((device char *) dst + i12*args.nb3 + i11*args.nb2 + i10*args.nb1);
+
+    float4x4 temp;
+    for (short c = 0; c < 2; ++c) {
+        const short k    = 2*il + c;
+        const short lane = 16*(m0/4) + 8*(k/2) + 2*(m0%4) + k%2;
+        device const char * q = tile + 32*lane + 8*h;
+        for (short e = 0; e < 8; ++e) {
+            temp[2*c + e/4][e%4] = (float) q[e]*d;
+        }
+    }
+    pdst[ind] = temp;
 }
 
 template<typename T0, typename T>
