@@ -3863,6 +3863,11 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_bias_is_indexed(op)) {
         return false; // indexed bias: not on every backend
     }
+    if (op->op == GGML_OP_SPEC_ACCEPT || op->op == GGML_OP_SPEC_TREE || op->op == GGML_OP_TREE_WALK ||
+        op->op == GGML_OP_TREE_MASK   || op->op == GGML_OP_NGRAM_HASH) {
+        return false; // the device-side tree ops (ggml_spec_accept, ggml_spec_tree, ggml_tree_walk, ggml_tree_mask,
+                      // ggml_ngram_hash): CPU and Metal only
+    }
     // these ops are missing on some backends, so they always run on the client
     switch (op->op) {
         case GGML_OP_MUL_MAT_CONVROT:
