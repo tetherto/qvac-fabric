@@ -16,8 +16,10 @@ layout(push_constant) uniform parameter {
     int  n_tree;
     uint n_kv;        // MASK: columns and rows of one slice
     uint n_mask_rows;
-    uint lists;       // MASK: 1 when the columns are the cells listed in Lists, a slice a sequence
+    uint lists;       // MASK: 1 when the columns are the cells listed in Lists
     uint list_stride;
+    uint sliced;      // MASK: 1 for a slice a sequence, of its list or its KV stream
+    uint n_cells;     // MASK: cells of a KV stream, 0 for one stream
 } p;
 
 layout(binding = 0, std430) readonly buffer Argmax { int argmax[]; };
@@ -118,13 +120,18 @@ int find_cell(const uint s, const int cell) {
     return -1;
 }
 
+// the first cell of the sequence's KV stream
+uint first_cell(const uint s) {
+    return p.n_cells > 0 ? batch[s * p.nb].x / p.n_cells * p.n_cells : 0;
+}
+
 void write_mask_column(const uint s, const uint col, const int len) {
     // the rows of the sequence, of the last one also the rows past the batch
-    const uint slice = p.lists * s * p.n_mask_rows;
-    const uint first = p.lists != 0 ? 0 : s * p.nb;
-    const uint end   = p.lists != 0 || s + 1 < p.n_seq ? first + p.nb : p.n_mask_rows;
+    const uint slice = p.sliced * s * p.n_mask_rows;
+    const uint first = p.sliced != 0 ? 0 : s * p.nb;
+    const uint end   = p.sliced == 0 && s + 1 < p.n_seq ? first + p.nb : p.n_mask_rows;
 
-    const int cell  = p.lists != 0 ? lists[s * p.list_stride + col] : int(col);
+    const int cell  = p.lists != 0 ? lists[s * p.list_stride + col] : int(first_cell(s) + col);
     const int place = cell < 0 ? -1 : find_cell(s, cell);
 
     for (uint row = first; row < end; ++row) {

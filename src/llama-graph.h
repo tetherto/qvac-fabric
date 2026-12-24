@@ -56,6 +56,8 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_TOP_K_SEL,
+    LLM_FUSED_OP_MOE_X,
 };
 
 enum llm_ffn_op_type : int {
@@ -308,6 +310,7 @@ public:
 
 // tree verify (llama_ubatch::is_tree, a tree per sequence): the parent of each token and tables of the columns that the token
 // convolutions read along each token's path, see llm_graph_context::build_tree_cols
+
 class llm_graph_input_tree : public llm_graph_input_i {
 public:
     virtual ~llm_graph_input_tree() = default;
@@ -318,6 +321,9 @@ public:
 
     // I32 [n_tokens]: the ubatch index of each token's parent, -1 for the token after the last one before the ubatch
     ggml_tensor * parents = nullptr;
+
+    // the tree on the device (llama_ubatch::tree_dev): I32 [n_tokens] the root's position at every token
+    ggml_tensor * pos_root = nullptr;
 
     // I32 [steps.size(), n_seq_tokens, n_seqs]: entry [j, t, s] is the column of seq s's [n_hist history columns, its
     // n_seq_tokens new ones] that is steps[j] tokens before its token t along its path (0: its own column n_hist + t);
@@ -362,6 +368,7 @@ public:
     ggml_tensor * s_copy_base_main  = nullptr; // I32 [n_seqs]
     ggml_tensor * s_copy_base_extra = nullptr; // I32 [n_rs - n_seqs]
     ggml_tensor * rec_idx           = nullptr; // I32 [3, n_seqs] {pending, read_row, write_row}
+    ggml_tensor * rec_idx_host      = nullptr; // the input rec_idx derives from with the tree on the device, else rec_idx
     bool          s_base_inplace    = false;   // the base states are read and written in place (s_copy_moved)
 
     // ragged ubatches (llama_ubatch::seq_off), else null
@@ -440,10 +447,18 @@ struct llama_spec_accept_shape {
     int32_t k1         = 0; // inject rows a sequence: the longest path a tree allows
     int32_t nb         = 0; // draft rows a sequence
     int32_t mask_token = 0;
+    bool    tree_dev   = false; // the trees are ctx_other's device tree (llama_set_tree_dev), not the host's
 
     bool operator==(const llama_spec_accept_shape & o) const {
-        return n_seq == o.n_seq && n_rows == o.n_rows && k1 == o.k1 && nb == o.nb && mask_token == o.mask_token;
+        return n_seq == o.n_seq && n_rows == o.n_rows && k1 == o.k1 && nb == o.nb && mask_token == o.mask_token &&
+               tree_dev == o.tree_dev;
     }
+};
+
+// a draft context's tree for ctx_other's next verify, built on the device from its lattice (llama_set_spec_tree)
+struct llama_spec_tree_cfg {
+    int32_t            n_nodes = 0; // 0: none
+    std::vector<float> cal;         // see ggml_spec_tree
 };
 
 struct llama_spec_accept_state {
@@ -999,6 +1014,14 @@ struct llm_graph_params {
     ggml_tensor * argmax_dev    = nullptr; // own arg-max device buffer (write)
     ggml_tensor * argmax_src    = nullptr; // ctx_other's arg-max device buffer (read)
     ggml_tensor * tok_embd_src  = nullptr; // ctx_other's token embeddings on the device (read)
+    ggml_tensor * tok_embd_tree = nullptr; // own token embeddings on the device, for a tree verify from tree_dev
+    ggml_tensor * ple_embd_tree = nullptr; // own per-layer token embeddings on the device, likewise
+    ggml_tensor * tree_dev      = nullptr; // a tree verify's tree on the device (read), see llama_set_tree_dev
+    ggml_tensor * tree_last     = nullptr; // its copy (write)
+    ggml_tensor * spec_tree_dst = nullptr; // ctx_other's tree_dev (write): the tree of its next verify
+    ggml_tensor * spec_tree_src = nullptr; // ctx_other's tree_last (read): the trees of a deferred acceptance
+    const llama_spec_tree_cfg * spec_tree = nullptr;
+    int32_t                     spec_tree_n = 0; // a copy of spec_tree->n_nodes: llama_set_spec_tree sets it a batch
 
     // device-side acceptance of ctx_other's last batch for this draft context's batches (llama_spec_accept_set)
     const llama_spec_accept_state * spec_accept = nullptr;
@@ -1126,6 +1149,14 @@ struct llm_graph_params {
             argmax_dev    == other.argmax_dev    &&
             argmax_src    == other.argmax_src    &&
             tok_embd_src  == other.tok_embd_src  &&
+            tree_dev      == other.tree_dev      &&
+            tree_last     == other.tree_last     &&
+            spec_tree_dst == other.spec_tree_dst &&
+            spec_tree_src == other.spec_tree_src &&
+            spec_tree     == other.spec_tree     &&
+            spec_tree_n   == other.spec_tree_n   &&
+            tok_embd_tree == other.tok_embd_tree &&
+            ple_embd_tree == other.ple_embd_tree &&
             spec_accept_shape == other.spec_accept_shape &&
             sched_per_shape   == other.sched_per_shape   &&
             model == other.model &&
@@ -1323,6 +1354,17 @@ struct llm_graph_context {
     ggml_tensor * argmax_dev;
     ggml_tensor * argmax_src;
     ggml_tensor * tok_embd_src;
+    ggml_tensor * tree_dev;
+    ggml_tensor * tree_last;
+    ggml_tensor * spec_tree_dst;
+    ggml_tensor * spec_tree_src;
+    const llama_spec_tree_cfg * spec_tree;
+    ggml_tensor * tok_embd_tree;
+    ggml_tensor * ple_embd_tree;
+
+    // the tree on the device (llama_ubatch::tree_dev): the verify's copy of tree_dev, read by every input derived from it
+    mutable ggml_tensor * tree_planes = nullptr;
+    mutable std::vector<std::pair<std::vector<int32_t>, ggml_tensor *>> tree_dev_cols; // {n_hist, steps...} -> table
 
     const llama_spec_accept_state * spec_accept;
 
@@ -1712,6 +1754,13 @@ struct llm_graph_context {
     // tree verify (ubatch.is_tree()): the parents of the ubatch tokens, I32 [n_tokens], see llm_graph_input_tree
     ggml_tensor * build_tree_parents() const;
 
+    // tree verify from the device (ubatch.tree_dev): plane p of the tree (0 tokens, 1 parents, see ggml_spec_tree), I32
+    // [n_tokens], a view of the verify's copy of tree_dev
+    ggml_tensor * build_tree_plane(int plane) const;
+
+    // the tree on the device: rec_idx with the parents from the device (the host's input becomes rec_idx_host)
+    void build_tree_rec_idx(llm_graph_input_rs * inp) const;
+
     // tree verify: I32 [steps.size(), n_seq_tokens, n_seqs], the columns steps[j] tokens back along each token's path, of
     // its seq's convolution input with n_hist history columns (see llm_graph_input_tree::cols)
     ggml_tensor * build_tree_cols(int64_t n_hist, const std::vector<int32_t> & steps) const;
@@ -1728,6 +1777,13 @@ struct llm_graph_context {
     ggml_tensor * build_inp_slot_rev() const;
     mutable ggml_tensor * inp_slot_rev = nullptr;
     mutable std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tree_cols_rep; // (table, repeated) per n_rep
+
+    // set around a build_moe_ffn call: build_lora_mm_id of an expert weight in moe_x (weight, extra) runs
+    // ggml_mul_mat_id_x with the extra 2-D weight as expert moe_x_id (a shared expert of its own type in the padded
+    // expert slot, see qwen4exp), tagged LLM_FUSED_OP_MOE_X of layer moe_x_il
+    mutable std::pair<ggml_tensor *, ggml_tensor *> moe_x[3] = {};
+    mutable int32_t moe_x_id = -1;
+    mutable int32_t moe_x_il = -1;
 
     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
     // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch. a tree (one
@@ -1805,7 +1861,8 @@ struct llm_graph_context {
             ggml_tensor                * a = nullptr,
             ggml_tensor                * b = nullptr,
             ggml_tensor                * c = nullptr,
-            ggml_tensor                * d = nullptr) const;
+            ggml_tensor                * d = nullptr,
+            int32_t                      n_cells = 0) const;
 
     // the draft batch of a deferred acceptance: returns its positions, and sets the cells and masks of the attention
     // inputs it reads (either may be null)
