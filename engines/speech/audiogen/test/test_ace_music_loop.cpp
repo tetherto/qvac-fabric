@@ -1,4 +1,4 @@
-#include "llama.h"
+#include "../src/flash/language.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,17 +43,20 @@ bool check_positions(llama_model * model, llama_context * ctx) {
 
 bool run(const char * path) {
     auto mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
-    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(path, mp), llama_model_free);
-    char loop[32];
+    auto                              cp = llama_context_default_params();
+    std::array<ggml_backend_dev_t, 2> devices{};
+    flash::configure_language_device("CPU", devices, mp, cp);
+    if (!mp.devices || mp.devices[0] || mp.n_gpu_layers != 0 || cp.op_offload || cp.offload_kqv) {
+        return false;
+    }
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(path, mp),
+                                                                    llama_model_free);
+    char                                                      loop[32];
     if (!model || llama_model_n_layer(model.get()) != last_layer + 1 ||
         llama_model_meta_val_str(model.get(), "qwen35.loop.depth", loop, sizeof(loop)) < 1) {
         return false;
     }
-    auto cp = llama_context_default_params();
     cp.n_ctx = 512;
-    cp.offload_kqv = false;
-    cp.op_offload = false;
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), cp), llama_free);
     return ctx && check_positions(model.get(), ctx.get());
 }

@@ -14,6 +14,27 @@ constexpr int music_vocab      = 32768;
 constexpr int codes_per_second = 25;
 enum class Stage { plan, score, music };
 
+inline void configure_language_device(const std::string &                 name,
+                                      std::array<ggml_backend_dev_t, 2> & devices,
+                                      llama_model_params &                mp,
+                                      llama_context_params &              cp) {
+    if (name.empty()) {
+        return;
+    }
+    auto * device = ggml_backend_dev_by_name(name.c_str());
+    if (!device) {
+        throw std::runtime_error("Unknown device");
+    }
+    devices = { device, nullptr };
+    if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        devices[0]      = nullptr;
+        mp.n_gpu_layers = 0;
+        cp.op_offload   = false;
+        cp.offload_kqv  = false;
+    }
+    mp.devices = devices.data();
+}
+
 class Language {
     std::array<ggml_backend_dev_t, 2>                             devices{};
     std::unique_ptr<llama_model, decltype(&llama_model_free)>     model{ nullptr, llama_model_free };
@@ -106,17 +127,8 @@ class Language {
   public:
     explicit Language(const Request & r) {
         auto mp = llama_model_default_params();
-        if (!r.device.empty()) {
-            devices[0] = ggml_backend_dev_by_name(r.device.c_str());
-            if (!devices[0]) {
-                throw std::runtime_error("Unknown device");
-            }
-            if (ggml_backend_dev_type(devices[0]) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                mp.n_gpu_layers = 0;
-            } else {
-                mp.devices = devices.data();
-            }
-        }
+        auto cp = llama_context_default_params();
+        configure_language_device(r.device, devices, mp, cp);
         model.reset(llama_model_load_from_file((r.models / "lm.gguf").string().c_str(), mp));
         if (!model) {
             throw std::runtime_error("Cannot load Flash language model");
@@ -132,7 +144,6 @@ class Language {
         if (llama_model_meta_val_str(model.get(), "qwen35.loop.depth", loop, sizeof(loop)) < 1) {
             throw std::runtime_error("Expected loop-enabled Flash LM. Run convert_lm.py first.");
         }
-        auto cp      = llama_context_default_params();
         cp.n_ctx     = std::min(24576, llama_model_n_ctx_train(model.get()));
         cp.n_threads = cp.n_threads_batch = r.threads;
         cp.n_batch                        = 512;
