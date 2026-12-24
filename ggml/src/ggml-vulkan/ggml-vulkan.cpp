@@ -25601,12 +25601,13 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     }
 
     if (ctx->submit_pending) {
+        const bool transfer_pending = ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
+        // serialized submissions to the compute queue were waited for one by one
+        const bool already_done = ctx->device->serialize_submissions && !transfer_pending;
         const bool record_covers_all = ctx->record_covers_all && !ctx->device->serialize_submissions;
-        if (ctx->device->serialize_submissions) {
-            ctx->submit_pending = false;
-        } else if (record_covers_all) {
+        if (record_covers_all) {
             ggml_vk_wait_for_record(ctx);
-        } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+        } else if (transfer_pending) {
             vk::TimelineSemaphoreSubmitInfo tl_info{
                 1, &ctx->transfer_semaphore.value,
                 0, nullptr,
@@ -25620,10 +25621,10 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             si.setPNext(&tl_info);
             ctx->device->compute_queue->handle->submit({ si }, ctx->fence);
             ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
-        } else {
+        } else if (!already_done) {
             ctx->device->compute_queue->handle->submit({}, ctx->fence);
         }
-        if (!ctx->device->serialize_submissions && !record_covers_all) {
+        if (!already_done && !record_covers_all) {
             ctx->queue_wait_count.fetch_add(1, std::memory_order_relaxed);
             ggml_vk_wait_for_fence(ctx);
         }

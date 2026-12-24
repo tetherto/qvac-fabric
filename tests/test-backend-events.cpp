@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 // the producer's graph: N_ADDS adds of a one-element tensor broadcast over n floats, long enough to still run when the
@@ -219,6 +220,26 @@ static bool test_host_transfers(ggml_backend_dev_t dev) {
     return ok;
 }
 
+static bool test_vulkan_cpu_copy(ggml_backend_t cpu, ggml_backend_t gpu, ggml_tensor * src, ggml_tensor * dst) {
+    std::vector<float> out(N_ELEM);
+    bool ok = true;
+    for (int round = 0; round < N_ROUNDS && ok; ++round) {
+        const float value = float(round + 1);
+        std::fill_n(static_cast<float *>(src->data), N_ELEM, value);
+        if (round % 2 == 0) {
+            ggml_backend_tensor_copy_async(cpu, gpu, src, dst);
+        } else {
+            ggml_backend_tensor_set_async(gpu, dst, src->data, 0, ggml_nbytes(dst));
+            ggml_backend_synchronize(gpu);
+        }
+        std::fill_n(static_cast<float *>(src->data), N_ELEM, -value);
+        ggml_backend_tensor_get(dst, out.data(), 0, ggml_nbytes(dst));
+        ok = check(out, value, "pinned source reuse", round);
+    }
+    printf("  pinned source reuse: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 // Leave an upload pending when the compute queue records the copy that reads it.
 static bool test_vulkan_copy_order(ggml_backend_dev_t dev) {
     if (!ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_queue_wait_count")) {
@@ -266,7 +287,12 @@ static bool test_vulkan_copy_order(ggml_backend_dev_t dev) {
     }
     ggml_backend_synchronize(gpu.get());
     printf("  device copy after upload: %s\n", ok ? "OK" : "FAIL");
-    return ok;
+    return test_vulkan_cpu_copy(cpu.get(), gpu.get(), other, c) && ok;
+}
+
+// the queue waits of a synchronize that no event covers; a serialized submission was waited for when it was made
+static uint64_t uncovered_waits() {
+    return getenv("GGML_VK_SERIALIZE_SUBMISSIONS") ? 0 : 1;
 }
 
 static bool test_vulkan_transfer_after_record(ggml_backend_t backend, ggml_backend_event_t event, ggml_tensor * x,
@@ -309,7 +335,7 @@ static bool test_vulkan_transfer_after_record(ggml_backend_t backend, ggml_backe
     float value = 0.0f;
     ggml_backend_tensor_get(x, &value, 0, sizeof(value));
     printf("  transfer after record and view: record covers transfer %d, queue waits %d, value %g\n", stale, (int) waits, value);
-    const bool ok = recorded && submitted && async && !stale && waits == 1 && value == *src;
+    const bool ok = recorded && submitted && async && !stale && waits == uncovered_waits() && value == *src;
     ggml_backend_buffer_free(pinned);
     return ok;
 }
@@ -357,7 +383,7 @@ static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
 
     ok = run_scale(cons, g.gf) && ok;
     ggml_backend_synchronize(cons);
-    ok = queue_waits(cons) == transfer_waits + 1 && ok; // no event covers this graph
+    ok = queue_waits(cons) == transfer_waits + uncovered_waits() && ok;
 
     const size_t n_handles = event_handles(event);
     ok = n_handles <= n_handles_max && ok;
