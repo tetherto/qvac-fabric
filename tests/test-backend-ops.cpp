@@ -28697,6 +28697,43 @@ struct test_mul_mat_shared_b_select : public test_mul_mat_shared_b {
     }
 };
 
+struct test_mul_mat_bf16_rows : public test_case {
+    static constexpr int k = 256, n = 4096, padding = 16;
+    ggml_tensor * x, * dense, * padded, * a, * b;
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_BF16_ROWS"; }
+    std::string vars() override { return VARS_TO_STR3(k, n, padding); }
+    bool use_host_reference() override { return true; }
+    bool run_whole_graph() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        dense = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, k, 1);
+        padded = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, k + padding, 1);
+        a = ggml_mul_mat(ctx, ggml_view_2d(ctx, padded, k, 1, padded->nb[1], 0), x);
+        b = ggml_mul_mat(ctx, dense, x);
+        if (gf) { ggml_build_forward_expand(gf, a); }
+        return b;
+    }
+    void initialize_tensors(ggml_context *) override {
+        init_tensor_uniform(x, 1.f, 1.f);
+        init_tensor_uniform(padded, 2.f, 2.f);
+        init_tensor_uniform(dense, 1.f, 1.f);
+    }
+    std::string check_outputs(ggml_backend_t) override {
+        for (auto * out : {a, b}) {
+            const auto values = tensor_to_float(out);
+            const float expected = out == a ? 2*k : k;
+            if (!std::all_of(values.begin(), values.end(), [=](float v) { return v == expected; })) {
+                return out == a ? "incorrect padded row" : "incorrect dense row";
+            }
+        }
+        return {};
+    }
+};
+
 // The wide F32 B of an F32 weight, rounded to f16 before the GEMM, against the same GEMM reading F32 as batch 0 of two
 struct test_mul_mat_f32_weight_f16_b : public test_mul_mat_dense_n_chunk_bit_exact {
     static constexpr int64_t min_bytes = 16 * 1024 * 1024;
@@ -32109,6 +32146,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int branch : {0, 1}) {
         test_cases.emplace_back(new test_mul_mat_shared_b_select(branch));
     }
+    test_cases.emplace_back(new test_mul_mat_bf16_rows());
     // 2048 columns stay whole; a ragged last chunk; whole chunks
     for (int64_t n : {2048, 4500, 8192}) {
         for (bool with_row : {false, true}) {
