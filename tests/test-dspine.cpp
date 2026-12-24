@@ -42,6 +42,7 @@ static constexpr float    RMS_EPS      = 0.05f;
 static constexpr int64_t  MASK_ID      = N_VOCAB - 1;
 static constexpr float    WEIGHT_AMP   = 0.5f;
 static constexpr double   REL_TOL      = 1e-4;
+static constexpr double   MIXED_NMSE   = 1e-5;
 // CUDA runs F32 mat-muls as TF32 and Vulkan at reduced precision too: the draft on such a GPU is 1.5e-3 (Vulkan) to
 // 4.4e-3 (CUDA) off the host reference on GB10, with an F32 head as with a Q8_0 one. Wrongly gathered head rows are off
 // by O(1)
@@ -334,6 +335,7 @@ using vec = std::vector<double>;
 struct host_draft {
     vec tok_embd, head, codebook, gate, gate_b, pred_gate, prev, out_norm;
     std::vector<vec> read, write;
+    bool mixed_scores = false;
 };
 
 static vec tensor_values(const llama_model * model, const char * name) {
@@ -551,12 +553,21 @@ static std::vector<int64_t> row_candidates(const float * row) {
 static bool check_row_scores(const host_draft & d, const host_row_state & s, const float * row, const std::vector<int64_t> & preds) {
     const std::vector<int64_t> cand = row_candidates(row);
     for (int32_t j = 0; j < TOP_K; ++j) {
+        double error = 0.0, reference = 0.0;
         for (int32_t k = 0; k < TOP_K; ++k) {
             const double expected = refined_score(d, s, cand[k], preds[j]);
-            if (!close(row[TOP_K + j * TOP_K + k], expected)) {
-                fprintf(stderr, "  candidate %lld under predecessor %lld: %.7f, expected %.7f\n", (long long) cand[k], (long long) preds[j], row[TOP_K + j * TOP_K + k], expected);
+            const double actual = row[TOP_K + j * TOP_K + k];
+            if (!std::isfinite(actual) || !std::isfinite(expected) || (!d.mixed_scores && !close(actual, expected))) {
+                fprintf(stderr, "  candidate %lld under predecessor %lld: %.7f, expected %.7f\n", (long long) cand[k], (long long) preds[j], actual, expected);
                 return false;
             }
+            error += (actual - expected) * (actual - expected);
+            reference += expected * expected;
+        }
+        if (d.mixed_scores && error > MIXED_NMSE * reference) {
+            fprintf(stderr, "  predecessor %lld: squared score error %.9g exceeds %.9g\n",
+                    (long long) preds[j], error, MIXED_NMSE * reference);
+            return false;
         }
     }
     return true;
@@ -567,8 +578,14 @@ static bool row_is_zero(const float * row) {
 }
 
 static bool check_row(const host_draft & d, const host_block & b, const float * row, int32_t t, const std::vector<int64_t> & preds, bool check_candidates) {
+    const auto valid_id = [](float id) { return id >= 0 && id < N_VOCAB && id == std::floor(id); };
+    if (!std::all_of(row, row + TOP_K, valid_id)) {
+        fprintf(stderr, "  row %d: invalid candidate id\n", t);
+        return false;
+    }
     const std::vector<int64_t> cand = row_candidates(row);
-    if (check_candidates && std::set<int64_t>(cand.begin(), cand.end()) != top_k_ids(b.logits[t])) {
+    const std::set<int64_t> ids(cand.begin(), cand.end());
+    if (ids.size() != TOP_K || (check_candidates && ids != top_k_ids(b.logits[t]))) {
         fprintf(stderr, "  row %d: candidates are not the reference top-%d\n", t, TOP_K);
         return false;
     }
@@ -653,6 +670,7 @@ struct dspine_setup {
     llama_model   * draft   = nullptr;
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
+    std::vector<float> gathered;
 
     ~dspine_setup() {
         llama_free(ctx_dft);
@@ -662,12 +680,38 @@ struct dspine_setup {
     }
 };
 
+static bool capture_q8_rows(ggml_tensor * t, bool ask, void * data) {
+    if (ask) {
+        return t->op == GGML_OP_GET_ROWS && t->src[0]->type == GGML_TYPE_Q8_0;
+    }
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    auto & rows = *static_cast<std::vector<float> *>(data);
+    rows.resize(ggml_nelements(t));
+    ggml_backend_tensor_get(t, rows.data(), 0, ggml_nbytes(t));
+    return true;
+}
+
+static bool mixed_q8_head(const llama_model * target) {
+    if (!target || !target->output || target->output->type != GGML_TYPE_Q8_0 || !target->output->buffer) {
+        return false;
+    }
+    const std::string name = ggml_backend_buffer_name(target->output->buffer);
+    return name.find("CUDA") == 0 || name.find("Vulkan") == 0;
+}
+
 // loads the models last written by write_models
 static bool open_setup(dspine_setup & s, bool target_extra_bufts, bool draft_extra_bufts, int32_t n_ubatch_dft) {
     s.target  = load_model(TARGET_PATH, target_extra_bufts);
     s.draft   = load_model(DRAFT_PATH, draft_extra_bufts);
     s.ctx_tgt = s.target ? llama_init_from_model(s.target, block_context_params(MAX_BLOCKS * BLOCK_SIZE, nullptr)) : nullptr;
-    s.ctx_dft = s.draft && s.ctx_tgt ? llama_init_from_model(s.draft, block_context_params(n_ubatch_dft, s.ctx_tgt)) : nullptr;
+    auto params = block_context_params(n_ubatch_dft, s.ctx_tgt);
+    if (mixed_q8_head(s.target)) {
+        params.cb_eval = capture_q8_rows;
+        params.cb_eval_user_data = &s.gathered;
+    }
+    s.ctx_dft = s.draft && s.ctx_tgt ? llama_init_from_model(s.draft, params) : nullptr;
     return s.ctx_dft != nullptr;
 }
 
@@ -685,15 +729,40 @@ static bool decode_lattice(dspine_setup & s, int32_t n_blocks, int32_t n_rows, s
     return true;
 }
 
+static bool check_gathered_rows(const vec & head, const std::vector<float> & gathered, const float * lattice, int32_t n_blocks, int32_t n_rows) {
+    const int32_t count = n_blocks * (n_rows - 1) * TOP_K;
+    if (gathered.size() != (size_t) count * N_EMBD) {
+        fprintf(stderr, "  expected %d gathered head rows, got %zu\n", count, gathered.size() / (size_t) N_EMBD);
+        return false;
+    }
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t pos = i / TOP_K;
+        const int32_t row = pos + 1 + pos / (n_rows - 1);
+        const int64_t id = (int64_t) lattice[row * N_EMBD + i % TOP_K];
+        const float * values = gathered.data() + i * N_EMBD;
+        const auto matches = [](float actual, double expected) { return close(actual, expected); };
+        if (!std::equal(values, values + N_EMBD, head.begin() + id * N_EMBD, matches)) {
+            fprintf(stderr, "  wrong Q8_0 head row at gather %d for token %lld\n", i, (long long) id);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool decode_and_check(dspine_setup & s, int32_t n_blocks, int32_t n_rows, bool check_candidates) {
     std::vector<float> lattice;
     if (!decode_lattice(s, n_blocks, n_rows, lattice)) {
         return false;
     }
     llama_model * plain_target = load_model(TARGET_PATH, false);
-    const bool ok = plain_target && check_blocks(read_host_draft(s.draft, plain_target), lattice.data(), n_blocks, n_rows, check_candidates);
+    if (!plain_target) {
+        return false;
+    }
+    host_draft d = read_host_draft(s.draft, plain_target);
     llama_model_free(plain_target);
-    return ok;
+    d.mixed_scores = mixed_q8_head(s.target);
+    return check_blocks(d, lattice.data(), n_blocks, n_rows, check_candidates) &&
+           (!d.mixed_scores || check_gathered_rows(d.head, s.gathered, lattice.data(), n_blocks, n_rows));
 }
 
 static bool check_lattice(int32_t n_blocks, int32_t n_rows) {
@@ -759,6 +828,14 @@ static bool check_quantized_head(bool use_extra_bufts) {
 static bool check_gpu_q8_0_head() {
     if (!write_models(N_VOCAB, GGML_TYPE_Q8_0, GGML_TYPE_F32)) {
         return false;
+    }
+    {
+        dspine_setup plain;
+        if (!open_setup(plain, false, false, MAX_BLOCKS * BLOCK_SIZE) ||
+                !decode_and_check(plain, MAX_BLOCKS, BLOCK_SIZE, false)) {
+            fprintf(stderr, "  plain CPU Q8_0 reference failed\n");
+            return false;
+        }
     }
     g_n_gpu_layers = 99;
     bool ok = false;

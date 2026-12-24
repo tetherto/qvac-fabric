@@ -701,3 +701,11 @@ if (AUDIOGEN_INSTALL AND AUDIOGEN_BUILD_LIBRARY)
         DESTINATION ${CMAKE_INSTALL_DATADIR}/audiogen-cpp
     )
 endif()
+
+option(AUDIOGEN_BUILD_FLASH "Build the desktop ACE Music V1 Flash CLI with in-tree llama" OFF)
+if (AUDIOGEN_BUILD_FLASH)
+    if (AUDIOGEN_MOBILE OR NOT TARGET llama)
+        message(FATAL_ERROR "ACE Music V1 Flash requires a desktop build from the Fabric root")
+    endif()
+    add_subdirectory(src/flash)
+endif()

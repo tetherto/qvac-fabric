@@ -46,6 +46,15 @@ static bool llama_mobile_apple_target() {
 #endif
 }
 
+static bool valid_loop_positions(const llama_model & model, const llama_batch & batch) {
+    if (model.arch != LLM_ARCH_QWEN35 || !model.pos_embd) {
+        return true;
+    }
+    return std::all_of(batch.pos, batch.pos + batch.n_tokens, [&](llama_pos pos) {
+        return pos >= 0 && pos < model.pos_embd->ne[1];
+    });
+}
+
 //
 // llama_context
 //
@@ -3199,6 +3208,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
+    if (!valid_loop_positions(model, balloc->get_batch())) {
+        LLAMA_LOG_ERROR("%s: position outside Qwen3.5 loop state table\n", __func__);
+        return -1;
+    }
 
     const uint32_t n_tokens = balloc->get_n_tokens();
 
@@ -3509,6 +3522,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     if (!balloc->init(batch_inp, vocab, output_all, llama_tree_verify_supported(this))) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+        return -1;
+    }
+    if (!valid_loop_positions(model, balloc->get_batch())) {
+        LLAMA_LOG_ERROR("%s: position outside Qwen3.5 loop state table\n", __func__);
         return -1;
     }
     if (balloc->tree_dev && (tree_dev == nullptr || (int32_t) balloc->get_n_tokens() > tree_dev_n_out)) {
