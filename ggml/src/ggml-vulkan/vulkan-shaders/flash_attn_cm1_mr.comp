@@ -67,6 +67,13 @@ layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
 layout (binding = 8) readonly buffer BT4 {vec4 data_bias_table4[];};
 layout (binding = 9) readonly buffer BI4 {ivec4 data_bias_idx4[];};
 layout (binding = 11) readonly buffer BR4 {vec4 data_bias_r4[];};
+#ifdef MR_PREP
+const bool MR_GATE = (Flags & FA_SHARED_FLAG_MR_GATE) != 0;
+layout (binding = 4) readonly buffer GT {float data_gate[];};
+layout (binding = 5) writeonly buffer O16 {float16_t data_o16[];};
+#else
+const bool MR_GATE = false;
+#endif
 
 // one 16 x 16 f16 Q tile per subgroup at the start, then the P tile [ROWS][KT] (f16vec4 units)
 const uint32_t pstride = KT / 4 + 2;
@@ -379,6 +386,17 @@ void mr_v_hide(inout coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
         VB[i] = ((vis >> i) & 1u) != 0u ? VB[i] : float16_t(0.0);
     }
 }
+
+#ifdef MR_PREP
+// Element d of the head's output, which s_sh holds, times the sigmoid of its gate. The product rounds to f32 in s_sh before it
+// rounds to f16, as the output projection converts it.
+void store_gated(const uint32_t tok, const uint32_t head, const uint32_t d, const uint32_t slot) {
+    const float gate = data_gate[(2 * (tok * p.ne1 + head) + 1) * HSV + d];
+    s_sh[slot] = 1.0f / (1.0f + exp(-gate)) * s_sh[slot];
+    subgroupMemoryBarrierShared();
+    data_o16[tok * (p.ne1 * HSV + FA_SHARED_F16_ROW_PADDING) + head * HSV + d] = float16_t(s_sh[slot]);
+}
+#endif
 
 void main() {
     const uint32_t tid = gl_LocalInvocationIndex;
@@ -885,7 +903,7 @@ void main() {
         [[unroll]] for (uint32_t t = 0; t < OT; ++t) {
             OAcc[rb][t] = OAcc[rb][t] * SC;
             const uint32_t d0 = (t * NSG + sg) * 16;
-            if (!HEAD_MAJOR && tokb + 16 <= N) {
+            if (!HEAD_MAJOR && !MR_GATE && tokb + 16 <= N) {
                 // dst [HSV][ne1 heads][ne2 tokens]: row = token (stride ne1 * HSV), col = dim
                 coopMatStore(OAcc[rb][t], data_o, o_base + (tokb * p.ne1 + h) * HSV + d0, p.ne1 * HSV, gl_CooperativeMatrixLayoutRowMajor);
             } else if (tokb < N) {
@@ -898,6 +916,11 @@ void main() {
                     const uint32_t tok = HEAD_MAJOR ? ROW_TOK(rb * 16 + r) : tokb + r;
                     const uint32_t hr = HEAD_MAJOR ? ROW_HEAD(rb * 16 + r) : h;
                     if (tok < N) {
+#ifdef MR_PREP
+                        if (MR_GATE) {
+                            store_gated(tok, hr, d0 + c, sg * 256 + e);
+                        } else
+#endif
                         data_o[o_base + (tok * p.ne1 + hr) * HSV + d0 + c] = D_TYPE(s_sh[sg * 256 + e]);
                     }
                 }

@@ -24475,6 +24475,76 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
     }
 };
 
+// GGML_VK_ATTN_GATE_F16: the multi-row attention kernel multiplies its output by the sigmoid gate and stores the f16 rows of the
+// output projection. The projection computes the bytes that it computes after a separate gate.
+struct test_fa_gate_f16 : public test_vk_glue_fusion {
+    enum reader { projection_only, attention_twice, product_twice };
+    static constexpr int64_t heads = 16;
+    const int64_t kv, nb;
+    const reader readers;
+    test_fa_prep_fuse attention;
+    ggml_tensor * query_gate, * weight, * out, * other;
+
+    test_fa_gate_f16(int64_t kv, int64_t nb, reader readers, int hits) :
+        test_vk_glue_fusion("GGML_VK_ATTN_GATE_F16", "ggml_backend_vk_fa_gate_f16_count", hits), kv(kv), nb(nb), readers(readers),
+        attention(kv, nb, false) {}
+
+    std::string op_desc(ggml_tensor *) override { return "FA_GATE_F16"; }
+    std::string vars() override { return VARS_TO_STR2(kv, nb) + ",readers=" + std::to_string(int(readers)); }
+    double max_nmse_err() override { return attention.max_nmse_err(); }
+    bool skip_backend(ggml_backend_t backend) override { return test_vk_glue_fusion::skip_backend(backend) || attention.skip_backend(backend); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t head = test_flash_attn_ext_qsa_prefill::hs, width = head * heads;
+        const size_t head_bytes = head * sizeof(float);
+        attention.gf = gf;
+        ggml_tensor * attn = ggml_reshape_2d(ctx, attention.build_graph(ctx), width, nb);
+        query_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * width, nb);
+        weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, 2048);
+        ggml_tensor * gate = ggml_view_3d(ctx, query_gate, head, heads, nb, 2 * head_bytes, query_gate->nb[1], head_bytes);
+        ggml_tensor * gated = ggml_mul(ctx, ggml_reshape_3d(ctx, attn, head, heads, nb), ggml_sigmoid(ctx, gate));
+        out = ggml_mul_mat(ctx, weight, ggml_reshape_2d(ctx, gated, width, nb));
+        other = readers == attention_twice ? ggml_scale(ctx, attn, 0.5f) : readers == product_twice ? ggml_scale(ctx, gated, 0.5f) : nullptr;
+        if (other && gf) {
+            ggml_build_forward_expand(gf, out);
+        }
+        return other ? other : out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        attention.initialize_tensors(ctx);
+        std::vector<uint8_t> data(ggml_nbytes(weight));
+        init_quantized_rows(weight->type, weight->ne[0], weight->ne[1], weight->nb[1], data, 431);
+        ggml_backend_tensor_set(weight, data.data(), 0, data.size());
+        std::vector<float> values(ggml_nelements(query_gate));
+        std::minstd_rand rng(433);
+        std::generate(values.begin(), values.end(), [&]() { return std::normal_distribution<float>(0.0f, 1.5f)(rng); });
+        ggml_backend_tensor_set(query_gate, values.data(), 0, ggml_nbytes(query_gate));
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return other ? std::vector<ggml_tensor *>{ out, other } : std::vector<ggml_tensor *>{ out };
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto gate = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_attn_gate_f16_supported");
+        supported = gate && gate(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
+static void add_fa_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    using test = test_fa_gate_f16;
+    for (int64_t kv : {1280, 8192}) {
+        cases.emplace_back(new test(kv, 512, test::projection_only, 0)); // the projection does not run in chunks
+        cases.emplace_back(new test(kv, 1033, test::projection_only, 1));
+        cases.emplace_back(new test(kv, 2048, test::projection_only, 1));
+    }
+    cases.emplace_back(new test(8192, 1033, test::attention_twice, 0));
+    cases.emplace_back(new test(8192, 1033, test::product_twice, 0));
+}
+
 // 512 pools + a 3-cell tail; {kv, nb}: the d16384 ubatch, a short ubatch whose last 8-token block is partial, and the
 // smallest multi-row batch
 static constexpr int64_t qsa_prefill_n_kv_max = 2051;
@@ -36980,6 +37050,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
         // On a hooks build: test-backend-ops test -b Vulkan0 -o ATTN_GATE_F16
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "ATTN_GATE_F16")) {
             add_attn_gate_f16_cases(test_cases);
+        }
+        // On a hooks build: test-backend-ops test -b Vulkan0 -o FA_GATE_F16
+        if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "FA_GATE_F16")) {
+            add_fa_gate_f16_cases(test_cases);
         }
         // On a hooks build: test-backend-ops test -b Vulkan0 -o HC_PRE_F16
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "HC_PRE_F16")) {

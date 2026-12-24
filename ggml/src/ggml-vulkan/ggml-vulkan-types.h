@@ -430,7 +430,7 @@ static constexpr uint32_t dense_q8_0_few_cols_max_tiles = 3;
 static constexpr uint32_t hc_up_pre_vec_tokens = 1;
 // Strix Halo: rows a multiple of this many bytes apart share a memory channel and cache sets, see ggml_vk_f16_row_padding.
 static constexpr size_t camped_row_bytes = 4096;
-static constexpr uint32_t f16_row_padding = 32; // elements; 64 to 256 measured the same
+static constexpr uint32_t f16_row_padding = FA_SHARED_F16_ROW_PADDING; // elements; 64 to 256 measured the same
 static constexpr int64_t f16_row_padding_min_rows = 256;
 // Up to here the decode hc_up product reads the interleaved copy of its weight; at 6 to 8 columns the plain route is as fast.
 static constexpr uint32_t hc_up_gate_max_cols = 5;
@@ -526,6 +526,7 @@ static constexpr uint32_t FA_FLAG_MR_VSTAGE    = FA_SHARED_FLAG_MR_VSTAGE; // mu
 static constexpr uint32_t FA_FLAG_MR_LB        = 524288; // host only: the staged-V group-list route from its own module (MR_LB)
 static constexpr uint32_t FA_FLAG_MR_PREP      = 1u << 23; // host only: build the group list inside MR_LB
 static constexpr uint32_t FA_FLAG_MR_BITS      = FA_SHARED_FLAG_MR_BITS; // with MR_PREP: the mask is read as cell bits
+static constexpr uint32_t FA_FLAG_MR_GATE      = FA_SHARED_FLAG_MR_GATE; // with MR_PREP: store the gated output as f16 rows
 static constexpr uint32_t FA_FLAG_DIRECT       = 1u << 24; // host only: build the pipeline from flash_attn_cm1_direct
 
 struct vk_fa_pipeline_state {
@@ -2193,6 +2194,12 @@ struct ggml_backend_vk_context {
     const ggml_tensor * fused_gdn_gamma {};
     const ggml_tensor * fused_gdn_output {};
     const ggml_tensor * fused_gdn_f16b {};
+    // The sigmoid gate and its product after the attention being recorded, whose kernel may take them over.
+    struct fa_gate_plan {
+        int sigmoid = -1, mul = -1;
+        const ggml_tensor * gate = nullptr, * consumer = nullptr; // consumer: the output projection
+        bool taken = false;
+    } fa_gate;
     float fused_gdn_eps {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     // direct GDN conv: concats matched in this graph (decided at the concat, consumed at its SSM_CONV)
@@ -2298,6 +2305,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> float_wmma_count {};  // BF16 and F32 weight GEMMs on the tile of the dense Q8_0 GEMMs
     std::atomic<uint64_t> shared_b_count {};  // GEMMs that ran on the converted chunks of the GEMM before them
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
+    std::atomic<uint64_t> fa_gate_f16_count {};  // attentions that stored the gated f16 rows themselves
     std::atomic<uint64_t> attn_gate_f16_count {};  // attention gates stored as the f16 rows of the output projection
     std::atomic<uint64_t> hc_pre_f16_count {};  // GEMMs and GEMM groups that read the f16 rows of a DSV4_HC_PRE
     std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first
