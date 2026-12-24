@@ -321,8 +321,8 @@ static ggml_tensor * dit_convolution(ggml_context * ctx,
                                      bool           use_ssm) {
     constexpr int direct_taps = 4;
     const int64_t channels = qkv->ne[0], S = qkv->ne[1];
-    if (use_ssm && taps == direct_taps && kernel->type == GGML_TYPE_F32 && kernel->ne[0] == channels &&
-        kernel->ne[1] == taps && ggml_nelements(zeros) >= (taps - 1) * channels) {
+    if (use_ssm && taps == direct_taps && ggml_is_matrix(kernel) && kernel->type == GGML_TYPE_F32 &&
+        kernel->ne[0] == channels && kernel->ne[1] == taps && ggml_nelements(zeros) >= (taps - 1) * channels) {
         auto * state   = ggml_view_2d(ctx, zeros, taps - 1, channels, (taps - 1) * sizeof(float), 0);
         auto * input   = ggml_concat(ctx, state, ggml_transpose(ctx, qkv), 0);
         auto * weights = ggml_cont(ctx, ggml_transpose(ctx, kernel));

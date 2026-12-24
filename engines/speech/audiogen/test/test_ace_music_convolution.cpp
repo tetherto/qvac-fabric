@@ -7,13 +7,13 @@
 namespace {
 constexpr int channels = 64;
 
-bool check(ggml_backend_t backend, int frames, int taps, bool use_ssm) {
+bool check(ggml_backend_t backend, int frames, int taps, bool use_ssm, int planes = 1) {
     ggml_context_ptr ctx(ggml_init({ 2 * 1024 * 1024, nullptr, true }));
     auto *           x     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, channels, frames);
-    auto *           w     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, channels, taps);
+    auto *           w     = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, channels, taps, planes);
     auto *           zeros = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, channels * (taps - 1));
     auto *           y     = dit_convolution(ctx.get(), x, w, taps, zeros, use_ssm);
-    if ((y->src[0]->op == GGML_OP_SSM_CONV) != (use_ssm && taps == 4)) {
+    if ((y->src[0]->op == GGML_OP_SSM_CONV) != (use_ssm && taps == 4 && planes == 1)) {
         return false;
     }
     auto * graph = ggml_new_graph(ctx.get());
@@ -22,7 +22,7 @@ bool check(ggml_backend_t backend, int frames, int taps, bool use_ssm) {
     if (!buffer) {
         return false;
     }
-    std::vector<float> data(channels * frames), weights(channels * taps);
+    std::vector<float> data(channels * frames), weights(channels * taps * planes, 7.0f);
     for (int i = 0; i < channels * frames; ++i) {
         data[i] = float(i % 31 - 15) / 16;
     }
@@ -58,7 +58,8 @@ int main(int argc, char ** argv) {
     const char *     device = argc > 1 ? argv[1] : "CPU";
     ggml_backend_ptr backend(ggml_backend_init_by_name(device, nullptr));
     if (!backend || !(check(backend.get(), 1, 4, true) && check(backend.get(), 37, 4, true) &&
-                      check(backend.get(), 11, 3, true) && check(backend.get(), 37, 4, false))) {
+                      check(backend.get(), 11, 3, true) && check(backend.get(), 37, 4, false) &&
+                      check(backend.get(), 37, 4, true, 2))) {
         std::cerr << "Flash regression on " << device << '\n';
         return EXIT_FAILURE;
     }
