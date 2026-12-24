@@ -519,8 +519,9 @@ static void llm_graph_set_input_rs(llm_graph_input_rs * inp, const llama_memory_
     // the deferred gdn inputs read the pending rollback, which s_copy() below consumes
     if (inp->rec_idx) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy_base->buffer));
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp->rec_idx->buffer));
-        mctx->set_input_gdn_deferred((int32_t *) inp->s_copy_base->data, (int32_t *) inp->rec_idx->data, *ubatch);
+        ggml_tensor * ri = inp->rec_idx_host ? inp->rec_idx_host : inp->rec_idx;
+        GGML_ASSERT(ggml_backend_buffer_is_host(ri->buffer));
+        mctx->set_input_gdn_deferred((int32_t *) inp->s_copy_base->data, (int32_t *) ri->data, *ubatch);
     }
 
     if (inp->s_copy) {
@@ -587,6 +588,11 @@ void llm_graph_input_tree::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(parents->ne[0] == n_tokens);
         ggml_backend_tensor_set(parents, ubatch->tree_parent, 0, n_tokens*sizeof(int32_t));
     }
+    if (pos_root && pos_root->buffer) {
+        GGML_ASSERT(ubatch->tree_dev && pos_root->ne[0] == n_tokens);
+        std::vector<int32_t> pr(n_tokens, ubatch->pos[0]);
+        ggml_backend_tensor_set(pos_root, pr.data(), 0, n_tokens*sizeof(int32_t));
+    }
 
     std::vector<int32_t> data;
     for (const auto & c : tables) {
@@ -623,7 +629,8 @@ ggml_tensor * llm_graph_context::build_inp_slot_rev() const {
 }
 
 bool llm_graph_input_tree::can_reuse(const llm_graph_params & params) {
-    bool res = params.ubatch.is_tree() && parents->ne[0] == (int64_t) params.ubatch.n_tokens;
+    bool res = params.ubatch.is_tree() && parents->ne[0] == (int64_t) params.ubatch.n_tokens &&
+        (pos_root != nullptr) == params.ubatch.tree_dev;
     for (const auto & c : tables) {
         res = res && c.t->ne[1] == (int64_t) params.ubatch.n_seq_tokens && c.t->ne[2] == (int64_t) params.ubatch.n_seqs;
     }
@@ -1816,6 +1823,13 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     argmax_dev       (params.argmax_dev),
     argmax_src       (params.argmax_src),
     tok_embd_src     (params.tok_embd_src),
+    tree_dev         (params.tree_dev),
+    tree_last        (params.tree_last),
+    spec_tree_dst    (params.spec_tree_dst),
+    spec_tree_src    (params.spec_tree_src),
+    spec_tree        (params.spec_tree),
+    tok_embd_tree    (params.tok_embd_tree),
+    ple_embd_tree    (params.ple_embd_tree),
     spec_accept      (params.spec_accept_shape.n_seq > 0 ? params.spec_accept : nullptr),
     samplers         (params.samplers),
     samplers_paused  (params.samplers_paused),
@@ -1991,9 +2005,20 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
+    ggml_tensor * ax = nullptr;
+    if (moe_x_id >= 0 && !(slots != nullptr && cached)) {
+        for (const auto & x : moe_x) {
+            ax = x.first == w ? x.second : ax;
+        }
+    }
+    ggml_tensor * res = ax != nullptr ?
+        ggml_mul_mat_id_x(ctx0, w, cur_mm, slots ? slots : ids, ax, moe_x_id) :
+        slots == nullptr ?
         ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
         ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots);
+    if (ax != nullptr) {
+        this->res->add_fused_node({LLM_FUSED_OP_MOE_X, res, moe_x_il});
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -2933,6 +2958,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
+static llm_graph_input_tree * llm_graph_get_inp_tree(llm_graph_context & ctx);
+
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
@@ -3031,8 +3058,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // ref: https://github.com/ggml-org/llama.cpp/pull/18550
     std::array<ggml_tensor *, 3> inps = {};
 
-    // token embeddings path (ubatch.token != nullptr)
-    inps[0] = build_tok(embd0, inp->tokens);
+    // a tree on the device: its tokens, from the device's copy of the embeddings (the host's would be read before the
+    // drafter writes them)
+    if (ubatch.tree_dev) {
+        GGML_ASSERT(tok_embd_tree != nullptr);
+        embd0 = ggml_get_rows(ctx0, tok_embd_tree, build_tree_plane(0));
+    }
+
+    // token embeddings path (ubatch.token != nullptr); a LoRA of the table takes the device tree's tokens too
+    inps[0] = build_tok(embd0, ubatch.tree_dev ? build_tree_plane(0) : inp->tokens);
 
     // vector embeddings path (ubatch.embd != nullptr)
     inps[1] = embd1;
@@ -3131,6 +3165,21 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
     cb(cur, "inp_pos", -1);
 
     res->add_input(std::move(inp));
+
+    if (ubatch.tree_dev) {
+        // the root's position plus the depth, in the sections of a text token ([p, p, p, 0] with 4)
+        auto * it = llm_graph_get_inp_tree(const_cast<llm_graph_context &>(*this));
+        if (!it->pos_root) {
+            it->pos_root = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_input(it->pos_root);
+            ggml_set_name(it->pos_root, "tree_pos_root");
+        }
+        const int32_t n_sec = (int32_t) std::min<uint32_t>(hparams.n_pos_per_embd(), 3);
+        ggml_tensor * pos = ggml_tree_walk(ctx0, build_tree_plane(1), it->pos_root, nullptr, cur, nullptr,
+                0, 0, n_sec, 0, 0, -1, 1, 0, 0, 0, 0, 1, n_tokens);
+        cb(pos, "inp_pos_tree", -1);
+        return pos;
+    }
 
     return cur;
 }
@@ -4465,10 +4514,66 @@ static llm_graph_input_tree * llm_graph_get_inp_tree(llm_graph_context & ctx) {
 }
 
 ggml_tensor * llm_graph_context::build_tree_parents() const {
+    if (ubatch.tree_dev) {
+        return build_tree_plane(1);
+    }
     return llm_graph_get_inp_tree(const_cast<llm_graph_context &>(*this))->parents;
 }
 
+void llm_graph_context::build_tree_rec_idx(llm_graph_input_rs * inp) const {
+    if (!ubatch.tree_dev || inp->rec_idx == nullptr) {
+        return;
+    }
+    // the parents within the seq at 3 + K .. (see llama_memory_recurrent::set_input_gdn_deferred): a row's parent row,
+    // -1 at the root; the entries past the tree keep the host's
+    const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+    GGML_ASSERT(ubatch.n_seqs == 1 && !ubatch.is_ragged() && inp->rec_idx->ne[0] == 3 + 2*K && n_tokens <= K);
+    inp->rec_idx_host = inp->rec_idx;
+    inp->rec_idx = ggml_tree_walk(ctx0, build_tree_plane(1), nullptr, nullptr, inp->rec_idx_host, nullptr,
+            1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 3 + K, 1, 0);
+    cb(inp->rec_idx, "rec_idx_tree", -1);
+}
+
+ggml_tensor * llm_graph_context::build_tree_plane(int plane) const {
+    GGML_ASSERT(ubatch.tree_dev && tree_dev != nullptr && tree_last != nullptr);
+    // the tree of this verify is the first n_tokens columns of tree_dev (llama_set_tree_dev sizes it for the largest)
+    GGML_ASSERT(tree_dev->ne[0] >= n_tokens && "the tree on the device is smaller than the ubatch");
+    if (!tree_planes) {
+        // the verify's own copy, for the host and the next steps of a draft context: the drafter that queues behind this
+        // verify writes the next tree into tree_dev. The verify itself reads tree_dev, so that the copy is no barrier
+        // level in front of the inputs (the command buffers of a queue run in order, the drafter's after the verify's)
+        tree_planes = ggml_cpy(ctx0, tree_dev, tree_last);
+        cb(tree_planes, "tree_planes", -1);
+        ggml_build_forward_expand(gf, tree_planes);
+    }
+    return ggml_view_1d(ctx0, tree_dev, n_tokens, plane*tree_dev->nb[1]);
+}
+
 ggml_tensor * llm_graph_context::build_tree_cols(int64_t n_hist, const std::vector<int32_t> & steps) const {
+    if (ubatch.tree_dev) {
+        // the same table from the device's parents: the step lists are arithmetic (the taps of a dilated conv)
+        std::vector<int32_t> key = { (int32_t) n_hist };
+        key.insert(key.end(), steps.begin(), steps.end());
+        for (const auto & c : tree_dev_cols) {
+            if (c.first == key) {
+                return c.second;
+            }
+        }
+        const int32_t n_steps  = (int32_t) steps.size();
+        const int32_t step_inc = n_steps > 1 ? steps[1] - steps[0] : 0;
+        for (int32_t j = 0; j < n_steps; ++j) {
+            GGML_ASSERT(steps[j] == steps[0] + j*step_inc && "tree verify from the device: arithmetic steps only");
+        }
+        GGML_ASSERT(ubatch.n_seqs == 1 && ubatch.n_seq_tokens == n_tokens);
+        // a token's column is n_hist + its row, past the root the history columns n_hist - 1, n_hist - 2, ...
+        ggml_tensor * t = ggml_tree_walk(ctx0, build_tree_plane(1), nullptr, nullptr, nullptr, nullptr,
+                steps[0], step_inc, n_steps, 0, 0, -1, 0, 1, (int32_t) n_hist, (int32_t) n_hist, 0, 0, 0);
+        t = ggml_reshape_3d(ctx0, t, n_steps, n_tokens, 1);
+        cb(t, "tree_cols_dev", -1);
+        tree_dev_cols.emplace_back(std::move(key), t);
+        return t;
+    }
+
     auto * inp = llm_graph_get_inp_tree(const_cast<llm_graph_context &>(*this));
 
     for (const auto & c : inp->tables) {
@@ -4508,6 +4613,7 @@ llm_graph_input_rs * llm_graph_context::build_rs_inp() const {
     const auto * mctx_cur = static_cast<const llama_memory_recurrent_context *>(mctx);
 
     auto inp = build_rs_inp_impl(ctx0, ubatch, mctx_cur);
+    build_tree_rec_idx(inp.get());
 
     return (llm_graph_input_rs *) res->add_input(std::move(inp));
 }
@@ -4674,6 +4780,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    build_tree_rec_idx(inp_rs.get());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -5048,7 +5155,9 @@ void llm_graph_input_spec_accept::set_input(const llama_ubatch * /*ubatch*/) {
         ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
     };
 
-    set(tree,          st->tree);
+    if (!st->shape.tree_dev) {
+        set(tree, st->tree); // else a view of ctx_other's tree_last
+    }
     set(seqs,          st->seqs);
     set(inj_cells,     st->inj_cells);
     set(inj_cells_swa, st->inj_cells_swa);
@@ -5059,7 +5168,7 @@ bool llm_graph_input_spec_accept::can_reuse(const llm_graph_params & params) {
 
     bool res = params.spec_accept == st && sh.n_seq > 0;
 
-    res &= tree->ne[1] == sh.n_rows;
+    res &= tree->ne[1] == sh.n_rows && (tree->view_src != nullptr) == sh.tree_dev;
     res &= seqs->ne[1] == sh.n_seq;
     res &= (!inj_cells     || (inj_cells->ne[0]     == sh.k1 && inj_cells->ne[1]     == sh.n_seq));
     res &= (!inj_cells_swa || (inj_cells_swa->ne[0] == sh.k1 && inj_cells_swa->ne[1] == sh.n_seq));
@@ -5078,9 +5187,15 @@ llm_graph_input_spec_accept * llm_graph_context::build_inp_spec_accept() const {
 
     auto inp = std::make_unique<llm_graph_input_spec_accept>(spec_accept);
 
-    inp->tree = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_rows);
+    if (sh.tree_dev) {
+        // ctx_other's device tree (planes 4-5 of tree_last: the (token, parent) pairs), which its verify copied
+        GGML_ASSERT(spec_tree_src != nullptr && spec_tree_src->ne[0] >= sh.n_rows && sh.n_seq == 1);
+        inp->tree = ggml_view_2d(ctx0, spec_tree_src, 2, sh.n_rows, 2*sizeof(int32_t), 4*spec_tree_src->nb[1]);
+    } else {
+        inp->tree = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_rows);
+        ggml_set_input(inp->tree);
+    }
     inp->seqs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_seq);
-    ggml_set_input(inp->tree);
     ggml_set_input(inp->seqs);
     ggml_set_name(inp->tree, "spec_accept_tree");
     ggml_set_name(inp->seqs, "spec_accept_seqs");
@@ -5107,14 +5222,16 @@ ggml_tensor * llm_graph_context::build_spec_accept(
         ggml_tensor                * a,
         ggml_tensor                * b,
         ggml_tensor                * c,
-        ggml_tensor                * d) const {
+        ggml_tensor                * d,
+        int32_t                      n_cells) const {
     const auto & sh = spec_accept->shape;
 
     GGML_ASSERT(argmax_src->ne[0] >= sh.n_rows);
 
     ggml_tensor * argmax = ggml_view_1d(ctx0, argmax_src, sh.n_rows, 0);
 
-    ggml_tensor * cur = ggml_spec_accept(ctx0, argmax, inp->tree, inp->seqs, a, b, c, d, mode, sh.k1, sh.nb, sh.mask_token);
+    ggml_tensor * cur = ggml_spec_accept(ctx0, argmax, inp->tree, inp->seqs, a, b, c, d, mode, sh.k1, sh.nb, sh.mask_token,
+            n_cells);
     static const char * names[] = { "spec_accept_path", "spec_accept_tokens", "spec_accept_pos", "spec_accept_cells", "spec_accept_mask", "spec_accept_result" };
     cb(cur, names[mode], -1);
 
@@ -5152,9 +5269,9 @@ ggml_tensor * llm_graph_context::build_spec_accept_draft(
     ggml_tensor * pos = inp_pos ? build_spec_accept(inp, GGML_SPEC_ACCEPT_POS, inp_pos) : nullptr;
 
     // the cell lists: the k1 cells of the inject, then the nb cells of this batch; row i takes cell len + i, and sees the
-    // cells up to it
+    // cells up to it. Without a unified cache a sequence has a stream of n_cells cells, and a slice of the mask
     auto set_cache = [&](ggml_tensor * k_idxs, ggml_tensor * v_idxs, const llm_attn_mask & mask, ggml_tensor * inj,
-            ggml_tensor *& k_dev, ggml_tensor *& v_dev, ggml_tensor *& mask_dev) {
+            int32_t n_cells, ggml_tensor *& k_dev, ggml_tensor *& v_dev, ggml_tensor *& mask_dev) {
         if (k_idxs == nullptr) {
             return;
         }
@@ -5166,19 +5283,19 @@ ggml_tensor * llm_graph_context::build_spec_accept_draft(
             v_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_CELLS, v_idxs, inj);
         }
         if (mask.raw != nullptr) {
-            mask_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_MASK, mask.raw, inj, k_idxs, mask.rows);
+            mask_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_MASK, mask.raw, inj, k_idxs, mask.rows, n_cells);
         }
     };
 
     if (inp_attn) {
         set_cache(inp_attn->self_k_idxs, inp_attn->self_v_idxs, inp_attn->self_attn_mask, inp->inj_cells,
-                inp_attn->k_idxs_dev, inp_attn->v_idxs_dev, inp_attn->kq_mask_dev);
+                (int32_t) inp_attn->mctx->get_size(), inp_attn->k_idxs_dev, inp_attn->v_idxs_dev, inp_attn->kq_mask_dev);
     }
     if (inp_attn_iswa) {
         set_cache(inp_attn_iswa->self_k_idxs, inp_attn_iswa->self_v_idxs, inp_attn_iswa->self_attn_mask, inp->inj_cells,
-                inp_attn_iswa->k_idxs_dev, inp_attn_iswa->v_idxs_dev, inp_attn_iswa->kq_mask_dev);
+                (int32_t) inp_attn_iswa->mctx->get_base()->get_size(), inp_attn_iswa->k_idxs_dev, inp_attn_iswa->v_idxs_dev, inp_attn_iswa->kq_mask_dev);
         set_cache(inp_attn_iswa->self_k_idxs_swa, inp_attn_iswa->self_v_idxs_swa, inp_attn_iswa->self_attn_mask_swa, inp->inj_cells_swa,
-                inp_attn_iswa->k_idxs_swa_dev, inp_attn_iswa->v_idxs_swa_dev, inp_attn_iswa->kq_mask_swa_dev);
+                (int32_t) inp_attn_iswa->mctx->get_swa()->get_size(), inp_attn_iswa->k_idxs_swa_dev, inp_attn_iswa->v_idxs_swa_dev, inp_attn_iswa->kq_mask_swa_dev);
     }
 
     return pos;
