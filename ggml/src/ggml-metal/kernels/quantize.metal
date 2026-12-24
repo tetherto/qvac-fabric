@@ -573,6 +573,88 @@ template [[host_name("kernel_get_rows_iq4_nl")]]  kernel get_rows_q_t kernel_get
 template [[host_name("kernel_get_rows_iq4_xs")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_xs,  QK_NL, dequantize_iq4_xs>;
 template [[host_name("kernel_get_rows_tq2_0")]]   kernel get_rows_q_t kernel_get_rows_q<block_tq2_0,   QK_NL, dequantize_tq2_0>;
 
+template<typename T>
+kernel void kernel_get_rows_back_zero(
+        constant ggml_metal_kargs_get_rows_back & args,
+        device char * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    if (tpig < args.nz) {
+        ((device T *) dst)[tpig] = T(0.0f);
+    }
+}
+
+typedef decltype(kernel_get_rows_back_zero<float>) get_rows_back_zero_t;
+
+template [[host_name("kernel_get_rows_back_zero")]]   kernel get_rows_back_zero_t kernel_get_rows_back_zero<float>;
+template [[host_name("kernel_get_rows_back_zero_4")]] kernel get_rows_back_zero_t kernel_get_rows_back_zero<float4>;
+
+// one threadgroup per index and column block: the first occurrence of an index sums all its grad rows in order
+template<typename T>
+kernel void kernel_get_rows_back(
+        constant ggml_metal_kargs_get_rows_back & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  uint * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t iw0 = tgpig.x/args.ne10;
+    const int32_t i10 = tgpig.x%args.ne10;
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t i00 = iw0*ntg.x + tiitg;
+
+    device const char * rows = src1 + i12*args.nb12 + i11*args.nb11;
+
+    const int32_t r = *((device const int32_t *) (rows + i10*args.nb10));
+
+    device const char * grad = src0 + i12*args.nb03 + i11*args.nb02 + i00*sizeof(T);
+
+    const short nsg = ntg.x/N_SIMDWIDTH;
+
+    float sum = 0.0f;
+
+    for (int32_t j0 = 0; j0 < args.ne10; j0 += ntg.x) {
+        const int32_t j = j0 + tiitg;
+
+        const bool hit = j < args.ne10 && *((device const int32_t *) (rows + j*args.nb10)) == r;
+
+        // simdgroup s marks the hits among indices [j0 + 32*s, j0 + 32*s + 32)
+        shmem[sgitg] = uint(simd_vote::vote_t(simd_ballot(hit)));
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (short s = 0; s < nsg; ++s) {
+            for (uint m = shmem[s]; m != 0; m &= m - 1) {
+                const int32_t jh = j0 + s*N_SIMDWIDTH + ctz(m);
+
+                // an earlier occurrence owns the row
+                if (jh < i10) {
+                    return;
+                }
+
+                if (i00 < args.ne00) {
+                    sum += (float) *((device const T *) (grad + jh*args.nb01));
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (i00 < args.ne00) {
+        *((device float *) (dst + i12*args.nb3 + i11*args.nb2 + r*args.nb1) + i00) = sum;
+    }
+}
+
+typedef decltype(kernel_get_rows_back<float>) get_rows_back_t;
+
+template [[host_name("kernel_get_rows_back_f32")]] kernel get_rows_back_t kernel_get_rows_back<float>;
+template [[host_name("kernel_get_rows_back_f16")]] kernel get_rows_back_t kernel_get_rows_back<half>;
+
 template<typename TS, typename TI, short QK, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
 kernel void kernel_set_rows_q(
         constant ggml_metal_kargs_set_rows & args,

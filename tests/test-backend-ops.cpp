@@ -4279,9 +4279,14 @@ struct test_repeat_back : public test_case {
     const std::array<int64_t, 4> ne;
     const std::array<int, 4> nr;
     const bool v; // whether src is a noncontiguous view
+    const bool p; // whether src has dims 2 and 3 permuted, as in the backward pass of a broadcast MUL_MAT
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, nr, v);
+        std::string s = VARS_TO_STR4(type, ne, nr, v);
+        if (p) {
+            s += ",p=1";
+        }
+        return s;
     }
 
     size_t op_size(ggml_tensor * t) override {
@@ -4291,12 +4296,20 @@ struct test_repeat_back : public test_case {
     test_repeat_back(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {8, 6, 4, 2},
             std::array<int, 4> nr = {2, 2, 2, 2},
-            bool v = false)
-        : type(type), ne(ne), nr(nr), v(v) {}
+            bool v = false,
+            bool p = false)
+        : type(type), ne(ne), nr(nr), v(v), p(p) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * src = ggml_new_tensor_4d(ctx, type, ne[0]*nr[0], ne[1]*nr[1], ne[2]*nr[2], ne[3]*nr[3]);
+        ggml_tensor * src = p ?
+            ggml_new_tensor_4d(ctx, type, ne[0]*nr[0], ne[1]*nr[1], ne[3]*nr[3], ne[2]*nr[2]) :
+            ggml_new_tensor_4d(ctx, type, ne[0]*nr[0], ne[1]*nr[1], ne[2]*nr[2], ne[3]*nr[3]);
         ggml_set_name(src, "src");
+
+        if (p) {
+            src = ggml_permute(ctx, src, 0, 1, 3, 2);
+            ggml_set_name(src, "src_permuted");
+        }
 
         if (v) {
             GGML_ASSERT(ne[0] % 2 == 0);
@@ -16183,9 +16196,14 @@ struct test_mul_mat_id_back_b : public test_case {
     const int64_t m; // rows of each expert  (grad_out->ne[0] / as->ne[1])
     const int64_t n; // tokens
     const int64_t k; // cols of each expert
+    const bool skip; // set some ids to a negative value
 
     std::string vars() override {
-        return VARS_TO_STR7(type_as, n_mats, n_used, b, m, n, k);
+        std::string s = VARS_TO_STR7(type_as, n_mats, n_used, b, m, n, k);
+        if (skip) {
+            s += ",skip=1";
+        }
+        return s;
     }
 
     double max_nmse_err() override {
@@ -16199,9 +16217,9 @@ struct test_mul_mat_id_back_b : public test_case {
 
     test_mul_mat_id_back_b(ggml_type type_as = GGML_TYPE_F32,
             int n_mats = 8, int n_used = 2, bool b = false,
-            int64_t m = 32, int64_t n = 32, int64_t k = 32)
+            int64_t m = 32, int64_t n = 32, int64_t k = 32, bool skip = false)
         : type_as(type_as), n_mats(n_mats), n_used(n_used), b(b),
-            m(m), n(n), k(k) {
+            m(m), n(n), k(k), skip(skip) {
             GGML_ASSERT(n_used <= n_mats);
         }
 
@@ -16229,7 +16247,7 @@ struct test_mul_mat_id_back_b : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, n_mats);
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
     }
 };
 
@@ -19276,24 +19294,41 @@ struct test_out_prod : public test_case {
     const std::array<int64_t, 2> bs; // dims 3 and 4
     const std::array<int64_t, 2> nr; // repeat in dims 3 and 4
     const bool trans_b;
+    const bool perm_a; // swap dims 1 and 2 of a in memory
 
     std::string vars() override {
-        return VARS_TO_STR8(type_a, type_b, m, n, k, bs, nr, trans_b);
+        std::string s = VARS_TO_STR8(type_a, type_b, m, n, k, bs, nr, trans_b);
+        if (perm_a) {
+            s += ",perm_a=1";
+        }
+        return s;
     }
 
     double max_nmse_err() override {
         return type_a == GGML_TYPE_F32 && type_b == GGML_TYPE_F32 && k == 1 ? 1e-7 : 5e-4;
     }
 
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * n * k * bs[0] * nr[0] * bs[1] * nr[1];
+    }
+
     test_out_prod(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
             int64_t m = 32, int64_t n = 32, int64_t k = 32,
             std::array<int64_t, 2> bs = {10, 10},
             std::array<int64_t, 2> nr = {2, 2},
-            bool trans_b = false)
-        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), trans_b(trans_b) {}
+            bool trans_b = false,
+            bool perm_a = false)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), trans_b(trans_b), perm_a(perm_a) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, m, k, bs[0], bs[1]);
+        ggml_tensor * a;
+        if (perm_a) {
+            a = ggml_new_tensor_4d(ctx, type_a, m, bs[0], k, bs[1]);
+            a = ggml_permute(ctx, a, 0, 2, 1, 3);
+        } else {
+            a = ggml_new_tensor_4d(ctx, type_a, m, k, bs[0], bs[1]);
+        }
         ggml_set_name(a, "a");
 
         ggml_tensor * b;
@@ -29030,6 +29065,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // top_k view of the argsort output (row stride n_expert, not n_expert_used)
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 128, 16, 32, true));
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 256, 5, 4, 3, true));
+    // many repeated indices over several scan blocks, row length not a multiple of 4 or of the SIMD width
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 33, 7, 300, 1, false));
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F16, 33, 7, 300, 1, true));
+    // rows longer than one threadgroup
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 2100, 64, 48, 2, false));
+    // token embedding gradient
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1024, 4096, 256, 1, false));
     for (ggml_type type : all_types) {
         for (bool v : {false, true}) {
             test_cases.emplace_back(new test_get_rows_back(type, 256, 5, 4, 1, v));
@@ -29558,7 +29600,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 2, 1, 1}, view));
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 2, 1}, view));
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 2}, view));
+        test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {2, 4, 2, 2}, view));
+        test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {2, 2, 2, 2}, {4, 8, 2, 2}, view));
+        test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {64, 2, 2, 2}, {1, 64, 1, 1}, view));
     }
+
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {7, 5, 3, 3}, {3, 1, 5, 2}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {1, 1, 1, 1}, {1000, 1, 1, 1}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {1, 1, 1, 1}, {33, 7, 5, 3}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {1023, 1, 1, 1}, {1, 512, 1, 1}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {3, 1, 1, 1}, {2, 2, 2, 64}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {37, 3, 1, 1}, {2, 8, 1, 1}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {2000, 1, 1, 1}, {1, 4, 2, 2}));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {64, 1, 1, 1}, {1, 32, 3, 5}, false, true));
+    // GQA grads of K and V in a broadcast MUL_MAT backward: the repeated heads are a permuted view of the OUT_PROD result
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {128, 256, 8, 1}, {1, 1, 1, 2}, false, true));
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {64, 32, 2, 1}, {1, 1, 1, 4}, false, true));
 
     test_cases.emplace_back(new test_dup(GGML_TYPE_F32));
     test_cases.emplace_back(new test_dup(GGML_TYPE_F16));
@@ -31888,18 +31945,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_back_a(GGML_TYPE_F32, 4,  1,  b, 16, 17, 31));
     }
 
-    for (ggml_type type_as : {GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1}) {
+    for (ggml_type type_as : {GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1}) {
         for (bool b : {false, true}) {
             test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 8,  2,  b, 32, 32, 32));
             test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 16, 16, b, 50, 200, 64));
             test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 4,  1,  b, 16, 17, 32));
+            test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 32, 4,  b, 32, 4,  64));
+            test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 8,  2,  b, 32, 32, 64, true));
+            test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 4,  2,  b, 16, 64, 1056));
         }
     }
 
-    for (ggml_type type_as : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+    for (ggml_type type_as : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (bool b : {false, true}) {
             test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 8,  2,  b, 32, 32, 256));
             test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 16, 16, b, 50, 200, 512));
+            test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 32, 4,  b, 64, 4,   256));
+            test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 8,  2,  b, 32, 32,  256, true));
+            test_cases.emplace_back(new test_mul_mat_id_back_b(type_as, 4,  2,  b, 16, 64,  1280));
         }
     }
 
@@ -32323,6 +32386,49 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32,
                                                       256, 33, 65536, {1, 1}, {1, 1}, trans_b));
         }
+    }
+
+    // quantized types not in base_types
+    for (ggml_type type_a : {GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL}) {
+        for (int n : {1, 16}) {
+            for (int k : {1, 16}) {
+                for (int bs2 : {1, 3}) {
+                    for (int bs3 : {1, 3}) {
+                        test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 256, n, k, {bs2, bs3}, {1, 1}));
+                    }
+                }
+            }
+        }
+    }
+
+    // LoRA backward through quantized base weights (Qwen3-0.6B FFN shapes, 256 tokens)
+    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL}) {
+        test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 1024, 256, 3072, {1, 1}, {1, 1}, true));
+    }
+
+    // tiled kernel: partial dst tiles, K not a multiple of the K step, batches, both src1 layouts
+    for (ggml_type type_a : all_types) {
+        for (bool trans_b : {false, true}) {
+            test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 256,  80, 100, {1, 1}, {1, 1}, trans_b));
+        }
+    }
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (bool trans_b : {false, true}) {
+            test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 512, 128,  64, {2, 3}, {1, 1}, trans_b));
+        }
+    }
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
+        test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 96, 70, 33, {1, 1}, {1, 1}, true));
+    }
+    for (bool trans_b : {false, true}) {
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,   72,  24,  40, {2, 2}, {3, 2}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,    8, 200, 300, {1, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1024,   8, 256, {1, 1}, {1, 1}, trans_b));
+    }
+
+    // attention backward: a is a head-permuted view of Q, K or V, and GQA broadcasts the KV heads
+    for (bool trans_b : {false, true}) {
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 128, 100, 70, {8, 1}, {2, 1}, trans_b, true));
     }
 
     // add_id
@@ -33700,8 +33806,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {     3, 2048, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {151936,    4, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {  4097,    3, 1, 1}));
     test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {30000, 1, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {     3, 2048, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {151936,    4, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {  4097,    3, 1, 1}));
     test_cases.emplace_back(new test_cross_entropy_loss_masked     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss_masked     (GGML_TYPE_F32, {30000, 1, 1, 1}));
     test_cases.emplace_back(new test_cross_entropy_loss_masked_back(GGML_TYPE_F32, {   10, 5, 4, 3}));
@@ -34718,6 +34830,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
     }
 
+    // OUT_PROD in a LoRA training step (Qwen3-0.6B, 256 tokens): the input gradient through the frozen ffn_down/ffn_up weights and the adapter gradient
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 3072, 256, 1024, {1, 1}, {1, 1}, true));
+        test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 1024, 256, 3072, {1, 1}, {1, 1}, true));
+    }
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32,  GGML_TYPE_F32, 1024,   8,    256, {1, 1}, {1, 1}, true));
+
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
@@ -34959,6 +35078,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 512, 1, 1}));
 
+    test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {151936, 256, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {151936, 256, 1, 1}));
+
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {512, 34, 2, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 1, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 4, 1}));
@@ -35118,6 +35240,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id_back_a(GGML_TYPE_F32, 128, 8, false, 768, bs, 2048));
         test_cases.emplace_back(new test_mul_mat_id_back_b(GGML_TYPE_F32, 128, 8, false, 768, bs, 2048));
         test_cases.emplace_back(new test_mul_mat_id_back_b(GGML_TYPE_Q8_0, 128, 8, false, 768, bs, 2048));
+        test_cases.emplace_back(new test_mul_mat_id_back_b(GGML_TYPE_Q4_K, 128, 8, false, 768, bs, 2048));
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,      4, 2048, 10240, {1, 1}, {1, 1}));
@@ -35361,6 +35484,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, it));
         test_cases.emplace_back(new test_sum(GGML_TYPE_F32, it));
     }
+
+    // Qwen3 0.6B GQA grads of K and V at ctx 256
+    test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {128, 256, 8, 1}, {1, 1, 1, 2}, false, true));
 
     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {65000,  16, 1, 1}));
     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 1,  1, 1}));
@@ -35609,6 +35735,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 256, n, 2048, {1, 1}, {1, 1}));
     }
+
+    // token embedding gradient of a 32000-token vocabulary
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1024, 32000, 256, 1, false));
+
     return test_cases;
 }
 

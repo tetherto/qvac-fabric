@@ -178,6 +178,73 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20) && r32_ok;
 }
 
+// scalar OUT_PROD kernels: f32/f16 src0 by f32/f16 src1, quantized src0 with contiguous blocks
+static bool ggml_metal_out_prod_scalar(const struct ggml_tensor * op) {
+    const enum ggml_type t1 = op->src[1]->type;
+    if (t1 != GGML_TYPE_F32 && t1 != GGML_TYPE_F16) {
+        return false;
+    }
+    switch (op->src[0]->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+            return true;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+            return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL:
+            return t1 == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
+        default:
+            return false;
+    }
+}
+
+// must stay in sync with the kernel_out_prod_mm instantiations in out_prod.metal
+static bool ggml_metal_out_prod_mm_types(enum ggml_type t0, enum ggml_type t1) {
+    switch (t0) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_TQ2_0:
+            return t1 == GGML_TYPE_F32;
+        default:
+            return false;
+    }
+}
+
+// the tiled kernel reads whole src0 rows
+static bool ggml_metal_out_prod_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    return has_simdgroup_mm && ggml_metal_out_prod_mm_types(op->src[0]->type, op->src[1]->type) &&
+           op->src[0]->nb[0] == ggml_type_size(op->src[0]->type);
+}
+
+bool ggml_metal_op_out_prod_supported(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    return op->type == GGML_TYPE_F32 &&
+           (ggml_metal_out_prod_scalar(op) || ggml_metal_out_prod_mm(op, has_simdgroup_mm));
+}
+
+bool ggml_metal_op_out_prod_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    if (!ggml_metal_out_prod_mm(op, has_simdgroup_mm)) {
+        return false;
+    }
+
+    // with only a few dst rows or columns most of each tile is padding, and the scalar kernel is faster
+    return !ggml_metal_out_prod_scalar(op) || (op->ne[0] >= 8 && op->ne[1] >= 8);
+}
+
 // fewest tokens of q8_0 experts on the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_ID_Q8_0_MIN = 16;
 

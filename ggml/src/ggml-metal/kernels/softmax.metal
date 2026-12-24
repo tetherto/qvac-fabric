@@ -323,6 +323,220 @@ kernel void kernel_soft_max_back_4(
     }
 }
 
+static inline float cross_entropy_hmax(float x) {
+    return x;
+}
+
+static inline float cross_entropy_hmax(float4 x) {
+    return max(max(x[0], x[1]), max(x[2], x[3]));
+}
+
+// one threadgroup per row: tmp[row] = sum(labels*log(softmax(logits)))
+// one pass over the row finds the max and the sum of exponentials with online rescaling, per vector lane
+template<typename T>
+kernel void kernel_cross_entropy_loss(
+        constant ggml_metal_kargs_cross_entropy_loss & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * tmp,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+
+    device const T * x = (device const T *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device const T * y = (device const T *) (src1 + i03*args.nb13 + i02*args.nb12 + i01*args.nb11);
+
+    const int nc = args.ne00/(sizeof(T)/sizeof(float));
+
+    T mv   = -FLT_MAX; // max of the logits
+    T sv   = 0.0f;     // sum of exp(logits - mv)
+    T sxyv = 0.0f;     // sum of logits*labels
+    T syv  = 0.0f;     // sum of labels
+
+    for (int i = tpitg.x; i < nc; i += ntg.x) {
+        const T xi = x[i];
+        const T yi = y[i];
+
+        const T mi = max(mv, xi);
+
+        sv    = sv*exp(mv - mi) + exp(xi - mi);
+        mv    = mi;
+        sxyv += xi*yi;
+        syv  += yi;
+    }
+
+    float m   = cross_entropy_hmax(mv);
+    float s   = sum(sv*exp(mv - m));
+    float sxy = sum(sxyv);
+    float sy  = sum(syv);
+
+    float mr = simd_max(m);
+    float sr = simd_sum(s*exp(m - mr));
+
+    sxy = simd_sum(sxy);
+    sy  = simd_sum(sy);
+
+    const short nsg = ntg.x/N_SIMDWIDTH;
+
+    if (nsg > 1) {
+        if (tiisg == 0) {
+            shmem_f32[0*N_SIMDWIDTH + sgitg] = mr;
+            shmem_f32[1*N_SIMDWIDTH + sgitg] = sr;
+            shmem_f32[2*N_SIMDWIDTH + sgitg] = sxy;
+            shmem_f32[3*N_SIMDWIDTH + sgitg] = sy;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg != 0) {
+            return;
+        }
+
+        const bool valid = tiisg < nsg;
+
+        m   = valid ? shmem_f32[0*N_SIMDWIDTH + tiisg] : -FLT_MAX;
+        s   = valid ? shmem_f32[1*N_SIMDWIDTH + tiisg] : 0.0f;
+        sxy = valid ? shmem_f32[2*N_SIMDWIDTH + tiisg] : 0.0f;
+        sy  = valid ? shmem_f32[3*N_SIMDWIDTH + tiisg] : 0.0f;
+
+        mr  = simd_max(m);
+        sr  = simd_sum(s*exp(m - mr));
+        sxy = simd_sum(sxy);
+        sy  = simd_sum(sy);
+    }
+
+    if (tpitg.x == 0) {
+        const int64_t i1 = ((int64_t) i03*args.ne02 + i02)*args.ne01 + i01;
+
+        // sum(labels*(logits - max - log(sum(exp(logits - max)))))
+        ((device float *) tmp)[i1] = sxy - (mr + log(sr))*sy;
+    }
+}
+
+typedef decltype(kernel_cross_entropy_loss<float>) kernel_cross_entropy_loss_t;
+
+template [[host_name("kernel_cross_entropy_loss_f32")]]   kernel kernel_cross_entropy_loss_t kernel_cross_entropy_loss<float>;
+template [[host_name("kernel_cross_entropy_loss_f32_4")]] kernel kernel_cross_entropy_loss_t kernel_cross_entropy_loss<float4>;
+
+// dst = -sum(tmp)/nrows, summed in a fixed order by a single threadgroup
+kernel void kernel_cross_entropy_loss_sum_f32(
+        constant ggml_metal_kargs_cross_entropy_loss & args,
+        device const char * tmp,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    device const float * t = (device const float *) tmp;
+
+    float s = 0.0f;
+    for (int64_t i = tpitg; i < args.nrows; i += ntg) {
+        s += t[i];
+    }
+
+    s = simd_sum(s);
+
+    const short nsg = ntg/N_SIMDWIDTH;
+
+    if (nsg > 1) {
+        if (tiisg == 0) {
+            shmem_f32[sgitg] = s;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg != 0) {
+            return;
+        }
+
+        s = simd_sum(tiisg < nsg ? shmem_f32[tiisg] : 0.0f);
+    }
+
+    if (tpitg == 0) {
+        ((device float *) dst)[0] = s*(-1.0f/(float) args.nrows);
+    }
+}
+
+// one threadgroup per row: dst = (softmax(logits) - labels)*grad/nrows
+template<typename T>
+kernel void kernel_cross_entropy_loss_back(
+        constant ggml_metal_kargs_cross_entropy_loss_back & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+
+    device const T * x  = (device const T *) (src1 + i03*args.nb13 + i02*args.nb12 + i01*args.nb11);
+    device const T * y  = (device const T *) (src2 + i03*args.nb23 + i02*args.nb22 + i01*args.nb21);
+    device       T * dx = (device       T *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+
+    const int nc = args.ne10/(sizeof(T)/sizeof(float));
+
+    T mv = -FLT_MAX;
+    T sv = 0.0f;
+
+    for (int i = tpitg.x; i < nc; i += ntg.x) {
+        const T xi = x[i];
+        const T mi = max(mv, xi);
+
+        sv = sv*exp(mv - mi) + exp(xi - mi);
+        mv = mi;
+    }
+
+    float m = cross_entropy_hmax(mv);
+    float s = sum(sv*exp(mv - m));
+
+    float mr = simd_max(m);
+    float sr = simd_sum(s*exp(m - mr));
+
+    const short nsg = ntg.x/N_SIMDWIDTH;
+
+    if (nsg > 1) {
+        if (tiisg == 0) {
+            shmem_f32[0*N_SIMDWIDTH + sgitg] = mr;
+            shmem_f32[1*N_SIMDWIDTH + sgitg] = sr;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool valid = tiisg < nsg;
+
+        m = valid ? shmem_f32[0*N_SIMDWIDTH + tiisg] : -FLT_MAX;
+        s = valid ? shmem_f32[1*N_SIMDWIDTH + tiisg] : 0.0f;
+
+        mr = simd_max(m);
+        sr = simd_sum(s*exp(m - mr));
+    }
+
+    const float scale = 1.0f/sr;
+    const float d     = *((device const float *) src0)/(float) args.nrows;
+
+    for (int i = tpitg.x; i < nc; i += ntg.x) {
+        dx[i] = (exp(x[i] - mr)*scale - y[i])*d;
+    }
+}
+
+typedef decltype(kernel_cross_entropy_loss_back<float>) kernel_cross_entropy_loss_back_t;
+
+template [[host_name("kernel_cross_entropy_loss_back_f32")]]   kernel kernel_cross_entropy_loss_back_t kernel_cross_entropy_loss_back<float>;
+template [[host_name("kernel_cross_entropy_loss_back_f32_4")]] kernel kernel_cross_entropy_loss_back_t kernel_cross_entropy_loss_back<float4>;
+
 constant int DM_MAX_STATES  = GGML_METAL_DEPTH_MIX_MAX_STATES;
 constant int DM_MAX_QUERIES = GGML_METAL_DEPTH_MIX_MAX_QUERIES;
 constant int DM_MAX_SG      = GGML_METAL_DEPTH_MIX_MAX_SIMDGROUPS;

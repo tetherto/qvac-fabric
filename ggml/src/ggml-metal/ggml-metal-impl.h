@@ -204,6 +204,10 @@
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
+// kernel_mul_mat_id_back_b_q_grp: grad_b rows accumulated per dequantized chunk, (token, slot) pairs scanned per pass
+#define N_MMID_BACK_B_NB  4
+#define N_MMID_BACK_B_WIN 2048
+
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
 #define FC_FLASH_ATTN_EXT_BLK          200
@@ -261,6 +265,12 @@
 #define OP_FLASH_ATTN_EXT_BACK_MMA_NSG 4
 #define OP_FLASH_ATTN_EXT_BACK_MMA_BR  (8 * OP_FLASH_ATTN_EXT_BACK_MMA_NSG)  // outer rows per block
 #define OP_FLASH_ATTN_EXT_BACK_MMA_BC  16                                    // inner columns per tile
+
+// OUT_PROD tile: NR0 values of dst along i0, NR1 along i1, NK of the shared dim per step, NSG simdgroups
+#define OP_OUT_PROD_MM_NR0 64
+#define OP_OUT_PROD_MM_NR1 64
+#define OP_OUT_PROD_MM_NK  32
+#define OP_OUT_PROD_MM_NSG 8
 
 #define OP_LIGHTNING_INDEXER_DK    128
 #define OP_LIGHTNING_INDEXER_NHPTG   8
@@ -1676,6 +1686,33 @@ typedef struct {
 } ggml_metal_kargs_soft_max_back;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int64_t  nrows;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+} ggml_metal_kargs_cross_entropy_loss;
+
+typedef struct {
+    int32_t  ne10;
+    int64_t  nrows;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_cross_entropy_loss_back;
+
+typedef struct {
     int64_t  ne00;
     int64_t  ne01;
     int64_t  ne02;
@@ -1978,6 +2015,21 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
 } ggml_metal_kargs_get_rows;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne10;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int64_t  nz;
+} ggml_metal_kargs_get_rows_back;
 
 typedef struct {
     int32_t  nk0;

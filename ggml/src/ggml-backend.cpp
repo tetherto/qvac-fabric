@@ -3204,6 +3204,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_TOP_K:
         case GGML_OP_ARGMAX:
         case GGML_OP_GLU: // Metal: the sorted pair lists of a fused MUL_MAT_ID gate/up pair
+        case GGML_OP_CROSS_ENTROPY_LOSS: // Metal: the per-row partial losses
             return true;
         default:
             return false;
