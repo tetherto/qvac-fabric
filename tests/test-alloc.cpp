@@ -718,6 +718,8 @@ static void test_buffer_size_zero() {
 static void test_reallocation() {
     dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
     ggml_gallocr_ptr galloc;
+    ggml_gallocr_ptr measured(ggml_gallocr_new(&backend.buffer_type));
+    size_t estimate = 0;
     {
         auto [ctx, graph, ctx_ptr] = make_context();
         ggml_tensor * x[4];
@@ -727,7 +729,12 @@ static void test_reallocation() {
         x[3] = ggml_add(ctx, x[2], x[1]);
         assign_names(ctx);
 
-        galloc = allocate_graph(graph, x[3], &backend.buffer_type);
+        ggml_set_output(x[3]);
+        ggml_build_forward_expand(graph, x[3]);
+        ggml_gallocr_reserve_n_size(measured.get(), graph, nullptr, nullptr, &estimate);
+        GGML_ASSERT(estimate == 40 && backend.context->allocated_total() == 0);
+        galloc.reset(ggml_gallocr_new(&backend.buffer_type));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
         check_all_allocated(graph);
         GGML_ASSERT(backend.context->allocated_total() == 40);
     }
@@ -741,10 +748,19 @@ static void test_reallocation() {
         ggml_set_output(x[2]);
         ggml_build_forward_expand(graph, x[2]);
 
+        ggml_gallocr_reserve_n_size(measured.get(), graph, nullptr, nullptr, &estimate);
         bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
         GGML_ASSERT(result);
         check_all_allocated(graph);
         GGML_ASSERT(backend.context->allocated_total() == 44); // the chunks of 24 and 20 bytes
+        GGML_ASSERT(estimate == backend.context->allocated_total());
+    }
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_build_forward_expand(graph, ggml_scale(ctx, make_input_with_size(ctx, 16), 2.0f));
+        ggml_gallocr_reserve_n_size(measured.get(), graph, nullptr, nullptr, &estimate);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), graph));
+        GGML_ASSERT(estimate == backend.context->allocated_total());
     }
 }
 
