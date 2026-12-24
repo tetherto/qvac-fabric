@@ -14438,7 +14438,7 @@ static void ggml_vk_mul_mat_columns(ggml_backend_vk_context * ctx, vk_context & 
     dst_chunk.view_src = dst->view_src ? dst->view_src : dst;
     dst_chunk.view_offs += n0 * dst->nb[1];
     dst_chunk.ne[1] = src1_chunk->ne[1];
-    if (dst->ne[0] > 1) {
+    if (dst->ne[0] != 1 || dst->src[0]->type != GGML_TYPE_F32) {
         ggml_vk_mul_mat_row_blocks(ctx, subctx, dst->src[0], src1_chunk, &dst_chunk, ggml_vk_dense_row_block(dst->src[0]), dst->ne[1]);
         return;
     }
