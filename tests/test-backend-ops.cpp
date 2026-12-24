@@ -25429,6 +25429,28 @@ struct test_flash_attn_ext_hidden_blocks : public test_flash_attn_ext {
     }
 };
 
+// One visible key per query whose score is below the lowest finite f16: the padding of its key list must not win over it
+struct test_flash_attn_ext_low_score : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+    static constexpr float q_value = 16.0f, k_value = -16.0f, v_value = 1.0f; // with 256 values and scale 1 the score is -65536
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",low_score=1"; }
+    bool skip_backend(ggml_backend_t backend) override { return !backend_is_radv_gfx1151(backend); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), q_value, q_value);
+        init_tensor_uniform(ggml_get_tensor(ctx, "k"), k_value, k_value);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), v_value, v_value);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t row = 0; row < ggml_nrows(m); ++row) {
+            data[row*kv + kv/2] = ggml_fp32_to_fp16(0.0f);
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, ggml_nbytes(m));
+    }
+};
+
 // Grouped-query attention cases that Vulkan runs from flash_attn_cm1_direct.comp (GGML_VK_FA_DIRECT). A replay from
 // flash_attn_cm1.comp over the same inputs must give the same output bytes.
 template <typename Base>
@@ -29077,6 +29099,11 @@ struct test_mul_mat_dense_q8_0_pw_wide : public test_mul_mat_dense_q8_0_wmma {
     bool expect_no_fusion() override { return has_counter && supported && !takes_pw_wide(); }
 };
 
+// These switches move products between the dense routes, so the counts below hold only without them. The results always must.
+static bool vk_dense_routes_moved() {
+    return getenv("GGML_VK_DENSE_N_CHUNK_WIDE") != nullptr || getenv("GGML_VK_BF16_B_F16") != nullptr;
+}
+
 // A dense Q8_0 GEMM that Vulkan on RADV RDNA3 runs as column chunks when it is wide and its weight large enough.
 struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     static constexpr int64_t chunk_cols = 512;
@@ -29110,9 +29137,11 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
         return !hc_down && (wide ? n > wide_chunk_cols && small : n > chunk_cols && large);
     }
 
-    bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
+    bool counts() const { return has_counter && supported && !vk_dense_routes_moved(); }
 
-    bool expect_no_fusion() override { return has_counter && supported && !takes_chunks(); }
+    bool expect_fusion() override { return counts() && takes_chunks(); }
+
+    bool expect_no_fusion() override { return counts() && !takes_chunks(); }
 };
 
 // Column chunks against the same GEMM run whole as batch 0 of a two-batch GEMM, which never chunks: bit for bit on the
@@ -29163,9 +29192,11 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     // a wide GEMM of exactly the chunk width stays whole: the control of the gate
     bool takes_chunks() const { return !wide || n > 2048; }
 
-    bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
+    bool counts() const { return has_counter && supported && !vk_dense_routes_moved(); }
 
-    int expected_fusion_delta() override { return has_counter && supported ? (takes_chunks() ? 1 : 0) : -1; }
+    bool expect_fusion() override { return counts() && takes_chunks(); }
+
+    int expected_fusion_delta() override { return counts() ? (takes_chunks() ? 1 : 0) : -1; }
 
     test_mul_mat_dense_n_chunk_bit_exact(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
         m(m), n(n), k(k), type_a(type_a), wide(wide) {}
@@ -29232,7 +29263,7 @@ struct test_mul_mat_float_wmma : public test_mul_mat_dense_n_chunk_bit_exact {
         return backend_fusion_count(backend, "ggml_backend_vk_float_wmma_count", "ggml_backend_vk_float_wmma_supported", has_counter, supported);
     }
 
-    bool expect_fusion() override { return has_counter && supported; }
+    bool expect_fusion() override { return counts(); }
 
     int expected_fusion_delta() override { return -1; }
 };
@@ -29277,9 +29308,11 @@ struct test_mul_mat_shared_b : public test_case {
 
     int products() const { return with_row ? 3 : 2; }
 
-    bool expect_fusion() override { return has_counter && supported && n > chunk_cols; }
+    bool counts() const { return has_counter && supported && !vk_dense_routes_moved(); }
 
-    int expected_fusion_delta() override { return has_counter && supported ? (n > chunk_cols ? products() - 1 : 0) : -1; }
+    bool expect_fusion() override { return counts() && n > chunk_cols; }
+
+    int expected_fusion_delta() override { return counts() ? (n > chunk_cols ? products() - 1 : 0) : -1; }
 
     ggml_tensor * multiply(ggml_context * ctx, const std::vector<ggml_tensor *> & weights, ggml_tensor * x, bool share) {
         ggml_tensor * res = nullptr;
@@ -29439,7 +29472,7 @@ struct test_mul_mat_shared_b_rotate : public test_mul_mat_shared_b {
         return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
     }
     bool expect_fusion() override { return false; }
-    int expected_fusion_delta() override { return getenv("GGML_VK_DENSE_N_CHUNK_WIDE") ? -1 : 0; }
+    int expected_fusion_delta() override { return vk_dense_routes_moved() ? -1 : 0; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
@@ -29485,9 +29518,9 @@ struct test_mul_mat_f32_weight_f16_b : public test_mul_mat_dense_n_chunk_bit_exa
     // at most one chunk of these cases reaches the size
     bool takes_f16_b() const { return m > tile_m && std::min<int64_t>(n, 2048) * k * (int64_t) sizeof(float) >= min_bytes; }
 
-    bool expect_fusion() override { return has_counter && supported && takes_f16_b(); }
+    bool expect_fusion() override { return counts() && takes_f16_b(); }
 
-    int expected_fusion_delta() override { return has_counter && supported ? (takes_f16_b() ? 1 : 0) : -1; }
+    int expected_fusion_delta() override { return counts() ? (takes_f16_b() ? 1 : 0) : -1; }
 };
 
 // BF16 values for test_mul_mat_bf16_f16: uniform, one value past the f16 range, all of them below f16's smallest subnormal,
@@ -35321,6 +35354,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 4));
         test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 2, GGML_TYPE_F16, 0, 0.0f, false, GGML_TYPE_COUNT, 0, false, 96));
     }
+    // the plain case also reaches the scalar kernel with GGML_VK_DISABLE_COOPMAT=1
+    test_cases.emplace_back(new test_flash_attn_ext_low_score(256, 256, 2, {8, 1}, 2048, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                                                    {0, 1, 2, 3}, false, false, 2, 0, 1, -1, 1.0f));
+    test_cases.emplace_back(new test_fa_direct<test_flash_attn_ext_low_score>(256, 256, 2, std::array<int64_t, 2>{8, 1}, 2048, 1, true, false, 0, 0,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, std::array<int32_t, 4>{0, 1, 2, 3},
+                                                    false, false, 2, 0, 1, -1, 1.0f));
     for (int64_t nb : {1, 4, 8}) {
         for (int64_t kv : {1024, 2048}) {
             test_cases.emplace_back(new test_fa_direct<test_flash_attn_ext_hidden_blocks>(

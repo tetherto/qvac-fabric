@@ -577,7 +577,7 @@ void main() {
                                 }
                             }
                         } else if (USE_SPARSE) {
-                            mask_cache[idx / WorkGroupSize] = f16vec4(NEG_FLT16_MAX);
+                            mask_cache[idx / WorkGroupSize] = f16vec4(FA_MASK_PADDING);
                         }
                     }
                 }
