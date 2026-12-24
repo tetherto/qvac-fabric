@@ -47,6 +47,8 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
     bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
+    bool tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+            const std::vector<int32_t> & par) override;
     // a tree rolls back to the snapshot of its accepted path's last token, or the deferred commit replays the accepted
     // path where its ops take the tree layout (gdn_tree)
     bool can_tree_accept() const override { return n_rs_seq > 0 && (!gdn_deferred || gdn_tree); }

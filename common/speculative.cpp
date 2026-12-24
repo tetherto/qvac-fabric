@@ -1145,21 +1145,7 @@ static float lattice_tree_score(float x) {
     return std::min(std::max(x, -score_max), score_max);
 }
 
-void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
-        llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est) {
-    result.clear();
-    parents.clear();
-    if (est) {
-        est->clear();
-    }
-
-    // a candidate of draft probability q at depth d is accepted, once its parent is, with probability
-    // p = sigmoid(slope * logit(q) + b_d) (the last b for deeper rows), capped by what the siblings before it leave of 1.
-    // The nodes are the largest products of p along their paths. The default is a fit for one pair only, the target's
-    // greedy choices on Qwen4-35B-A3B with the RadixArk DFlash2 draft (3,532 steps of 16 essays): there the draft's top
-    // candidate at q 0.70 is accepted at 0.63 at depth 1, at q 0.58 only at 0.35 at depth 7, so trusting q builds chains
-    // too deep. Other targets and drafts need their own fit: LLAMA_SPEC_TREE_CAL="slope,b_1,..,b_n" ('/' also
-    // separates) overrides it, a single value ranks by q. A list that does not parse keeps the default
+const std::vector<float> & common_speculative_lattice_tree_cal() {
     static const std::vector<float> cal = [] {
         const std::vector<float> cal_qwen4_35b_a3b_dflash2 = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
         const char * e = getenv("LLAMA_SPEC_TREE_CAL");
@@ -1182,6 +1168,25 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
         }
         return v;
     }();
+    return cal;
+}
+
+void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
+        llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est) {
+    result.clear();
+    parents.clear();
+    if (est) {
+        est->clear();
+    }
+
+    // a candidate of draft probability q at depth d is accepted, once its parent is, with probability
+    // p = sigmoid(slope * logit(q) + b_d) (the last b for deeper rows), capped by what the siblings before it leave of 1.
+    // The nodes are the largest products of p along their paths. The default is a fit for one pair only, the target's
+    // greedy choices on Qwen4-35B-A3B with the RadixArk DFlash2 draft (3,532 steps of 16 essays): there the draft's top
+    // candidate at q 0.70 is accepted at 0.63 at depth 1, at q 0.58 only at 0.35 at depth 7, so trusting q builds chains
+    // too deep. Other targets and drafts need their own fit: LLAMA_SPEC_TREE_CAL="slope,b_1,..,b_n" ('/' also
+    // separates) overrides it, a single value ranks by q. A list that does not parse keeps the default
+    const std::vector<float> & cal = common_speculative_lattice_tree_cal();
 
     // q is kept this far inside (0, 1), so that logit(q) stays finite at q = 0 or 1
     static constexpr float q_eps = 1e-7f;
@@ -2112,6 +2117,11 @@ static constexpr int32_t QWEN_DRAFT_VOCAB[4]        = { 0, 148288, 248000, 24832
 static constexpr int32_t QWEN_DRAFT_VOCAB_NARROW[4] = { 0,  95744, 248000, 248320 };
 static constexpr size_t  QWEN_DRAFT_VOCAB_WINDOW    = 64;
 
+// select_vocab (--spec-draft-vocab auto) looks at the same window: the sampled token and the 63 before it
+size_t common_speculative_draft_vocab_window() {
+    return QWEN_DRAFT_VOCAB_WINDOW;
+}
+
 // the ranges above are token ids of the Qwen3.5 tokenizer (pre-tokenizer qwen35, qwen4 for Qwen4), not of any
 // 248320-token vocabulary: its pre-tokenizer and the first chat tokens where that tokenizer has them
 static bool common_qwen_draft_vocab_layout(const llama_model * model) {
@@ -2252,9 +2262,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return false;
         }
 
+        // a verify from the device tree: one sequence, the tree is the device's (the passed one has placeholders), so the
+        // inject takes the longest path any tree of its rows allows
+        const bool tree_dev = seqs[0].tree_dev;
+        if (tree_dev && seqs.size() != 1) {
+            return false;
+        }
+
         // the inject rows a sequence: the longest path a tree allows
         int32_t k1 = 1;
-        {
+        if (tree_dev) {
+            k1 = seqs[0].n_rows;
+        } else {
             const int32_t n_rows = (int32_t) tree.size()/2;
             std::vector<int32_t> depth(n_rows, 0);
             for (const auto & sq : seqs) {
@@ -2273,6 +2292,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return false;
         }
 
+        // --spec-draft-vocab auto: a device tree's step never calls draft(), so its sequence's recent tokens decide here,
+        // as select_vocab would at the step's draft (one step behind). A switch between the prefix and the full
+        // vocabulary re-reserves the scheduler, whose reserve graphs cannot take a pending accept
+        // (build_spec_accept_draft): the host step's draft() switches, with no accept pending
+        if (params.vocab_auto && tree_dev) {
+            const auto & sq = seqs[0];
+            if (!needs_full_vocab[sq.seq_id] && sq.recent != nullptr && !sq.recent->empty()) {
+                needs_full_vocab[sq.seq_id] = vocab_needs_full(sq.recent->back(), *sq.recent, 1);
+            }
+            if (needs_full_vocab[sq.seq_id] != full_vocab) {
+                return false;
+            }
+        }
+
         std::vector<llama_spec_accept_seq> sa(seqs.size());
         for (size_t i = 0; i < seqs.size(); ++i) {
             sa[i] = { seqs[i].seq_id, seqs[i].root, seqs[i].n_rows };
@@ -2280,7 +2313,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 return false; // the batches hold the sequences in ascending order
             }
         }
-        if (!llama_spec_accept_set(ctx_dft, sa.data(), (int32_t) sa.size(), tree.data(), (int32_t) tree.size()/2, k1, nb, mask_token_id)) {
+        if (!llama_spec_accept_set(ctx_dft, sa.data(), (int32_t) sa.size(), tree_dev ? nullptr : tree.data(), (int32_t) tree.size()/2, k1, nb, mask_token_id)) {
             return false;
         }
 
@@ -2311,6 +2344,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (vocab_tiers) {
             bool narrow = true;
             for (const auto & sq : seqs) {
+                if (sq.tree_dev) {
+                    // the tree's tokens are on the device: the sequence's recent tokens decide, one step behind
+                    narrow = narrow && sq.recent != nullptr && !sq.recent->empty();
+                    if (narrow) {
+                        const auto & p = *sq.recent;
+                        const size_t n = std::min(p.size(), QWEN_DRAFT_VOCAB_WINDOW);
+                        narrow = std::all_of(p.end() - n, p.end(), in_narrow_vocab);
+                    }
+                    continue;
+                }
                 narrow = narrow && vocab_narrow_ok[sq.seq_id];
                 for (int32_t r = sq.root; narrow && r < sq.root + sq.n_rows; ++r) {
                     narrow = in_narrow_vocab(tree[2*r]);
@@ -2351,13 +2394,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     // A prefix can miss much of a language's vocabulary. After three misses
     // in the last 64 tokens, keep the full head for this request to avoid
     // oscillating between graph shapes. Exclude chat template control tokens.
-    void select_vocab(const common_speculative_draft_params_vec & dparams) {
+    // The misses among id_last and the last 63 tokens of history before its last n_skip ones
+    bool vocab_needs_full(llama_token id_last, const llama_tokens & history, size_t n_skip) const {
         const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
         const int32_t limit = params.vocab_ranges[1];
         const auto missed = [&](llama_token id) {
             return id >= limit && id < llama_vocab_n_tokens(vocab) &&
                     (llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE || !llama_vocab_is_control(vocab, id));
         };
+        const size_t n_hist = history.size() - std::min(n_skip, history.size());
+        const size_t n = std::min<size_t>(QWEN_DRAFT_VOCAB_WINDOW - 1, n_hist);
+        int misses = missed(id_last);
+        for (size_t i = 0; i < n && misses < 3; ++i) {
+            misses += missed(history[n_hist - 1 - i]);
+        }
+        return misses >= 3;
+    }
+
+    void select_vocab(const common_speculative_draft_params_vec & dparams) {
         // The draft head is shared by all sequences in a batch.
         bool want_full = false;
         for (uint32_t seq = 0; seq < n_seq; ++seq) {
@@ -2366,16 +2420,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
             if (!needs_full_vocab[seq] && dp.prompt) {
-                const auto & history = *dp.prompt;
-                const size_t n = std::min<size_t>(63, history.size());
-                int misses = missed(dp.id_last);
-                for (size_t i = 0; i < n && misses < 3; ++i) {
-                    misses += missed(history[history.size() - 1 - i]);
-                }
-                needs_full_vocab[seq] = misses >= 3;
+                needs_full_vocab[seq] = vocab_needs_full(dp.id_last, *dp.prompt, 0);
             }
             want_full |= needs_full_vocab[seq];
         }
+        set_full_vocab(want_full);
+    }
+
+    void set_full_vocab(bool want_full) {
         if (want_full != full_vocab) {
             GGML_ASSERT(llama_set_draft_vocab(params.ctx_dft, params.vocab_ranges.data(), want_full ? 0 : 1));
             full_vocab = want_full;

@@ -92,7 +92,7 @@ static bool check_first_pick() {
     return sa.t_meas(1) == 0.025;
 }
 
-// the estimate is the minimum of the last t_window samples, also when fewer are kept
+// the row-count estimate is the minimum of the last t_window samples, also when fewer are kept
 static bool check_window_min() {
     server_spec_n_auto sa;
     sa.init(1, 3, 0);
@@ -110,6 +110,27 @@ static bool check_window_min() {
     }
     sa.observe_step(4, 0.090); // the 0.040 sample leaves the window
     return sa.t_meas(4) == 0.060;
+}
+
+// the estimate per (generating slots, k) is the mean of its last t_window samples, also when fewer are kept, while the
+// row-count estimate of the same steps stays their minimum
+static bool check_window_mean_gk() {
+    server_spec_n_auto sa;
+    sa.init(1, 3, 0);
+    const auto near = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+    sa.observe_step(4, 0.010, 1); // dropped
+    sa.observe_step(4, 0.050, 1);
+    sa.observe_step(4, 0.030, 1);
+    if (!near(sa.t_meas_gk(1, 3), 0.040) || !near(sa.t_meas(4), 0.030) || sa.n_meas_gk(1, 3) != 2) {
+        return false;
+    }
+    sa.observe_step(4, 0.060, 1);
+    sa.observe_step(4, 0.020, 1);
+    if (!near(sa.t_meas_gk(1, 3), 0.040) || !near(sa.t_meas(4), 0.020)) {
+        return false;
+    }
+    sa.observe_step(4, 0.090, 1); // the 0.050 sample leaves the window
+    return near(sa.t_meas_gk(1, 3), 0.050) && near(sa.t_meas(4), 0.020) && sa.t_meas_gk(1, 2) == 0.0;
 }
 
 // an unmeasured row count takes the time of the nearest measured smaller one
@@ -466,6 +487,7 @@ int main(int argc, char ** argv) {
         { check_request_width_modes,  "fixed, rate and history request routing" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },
+        { check_window_mean_gk, "a (slots, k) estimate is the mean of the last samples" },
         { check_estimate,     "unmeasured rows take the nearest smaller measured time" },
         { check_probe_bounds, "probes stay in range at k = 0 and k = n_max" },
         { check_n_min,        "drafts shorter than n_min are never picked" },
