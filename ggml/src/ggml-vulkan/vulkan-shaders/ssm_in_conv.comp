@@ -136,7 +136,7 @@ void project(bool full, uint m0, uint n0) {
     const uint tid = gl_SubgroupID * 32 + gl_SubgroupInvocationID;
     const uint stages = p.K / BK;
     const uint t = tid / 2, kb = tid % 2;
-    const uint x_base = (n0 + t) * (p.K / 8) + kb * 4;
+    const uint x_base = (n0 + t) * (p.x_stride / 8) + kb * 4;
     const bool live = full || n0 + t < p.N;
     WeightTile next_w = load_tile(m0 + tid, 0, stages);
     uvec4 next_x[4];
