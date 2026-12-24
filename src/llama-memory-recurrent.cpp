@@ -148,19 +148,22 @@ llama_memory_recurrent::llama_memory_recurrent(
         const bool arch_ok  = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
         // the states are offloaded and every layer kept by the filter runs on Metal
         bool all_mtl = offload;
+        bool has_layers = false;
         for (int32_t il = 0; all_mtl && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
+            has_layers = true;
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
             all_mtl = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
         }
+        all_mtl = all_mtl && has_layers;
         const int  mode     = env ? atoi(env) : (model.arch == LLM_ARCH_QWEN4EXP && all_mtl ? 1 : 0);
         // without offload the records live in host memory, so the deferred ops would run on the CPU
         if (!offload && env && mode != 0) {
             LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored when the recurrent states are not offloaded\n", __func__);
         }
-        gdn_deferred = offload && arch_ok && mode != 0;
+        gdn_deferred = offload && has_layers && arch_ok && mode != 0;
         gdn_append_rows = gdn_deferred ? gdn_append_rows_wanted() : 0;
         for (int32_t il = 0; gdn_append_rows > 0 && il < n_layer; ++il) {
             if ((!filter || filter(il)) &&
