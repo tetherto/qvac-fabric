@@ -331,6 +331,22 @@ Keep `--coreml-diffusion klein4b_mf` for all operations. Pass `--init-img` for S
 
 Each reference must encode to the output latent size. To resize different aspect ratios to the target, use `--ref-image-args resize_vae_to_target=true`. Keep image CFG at 1. Unsupported shapes, decreasing reference positions, image guidance that needs an unconditioned pass, and changes in hires resolution during editing select GGML. Existing `--reference` exports accept one reference. Use `--unified` without `--reference` or `--sizes`.
 
+On iOS 18 or later, a chunked multifunction denoiser using CPU + Neural Engine loads and releases one chunk at a time on each prediction. This leaves memory for VAE decoding and adds some load time per step. With automatic compute selection, a chunk that fails to load retries on CPU + GPU. The runtime remembers successful retries for that function and chunk for the lifetime of the model. Setting `SD_COREML_COMPUTE_UNITS` explicitly disables this retry.
+
+On an iPhone 16, replaying one captured denoiser input per edit three times gave the following timings. The first call includes device compilation and loading. The warm time averages the next two calls. The app peaked at 1,675 MiB across all eight functions in one session. This measures denoiser replay only. CPU + Neural Engine permits CPU execution and does not establish hardware utilization.
+
+| Output | References | First call (s) | Warm call (s) | Normalized RMSE vs FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| 512x512 | 1 | 142.1 | 10.55 | 4.02% |
+| 512x512 | 2 | 184.8 | 11.98 | 4.06% |
+| 512x512 | 3 | 129.4 | 16.76 | 3.71% |
+| 512x512 | 4 | 141.2 | 18.91 | 4.14% |
+| 768x768 | 1 | 158.2 | 18.29 | 4.28% |
+
+Four-step Euler renders with seed 42, GGML Q4 text encoding on CPU and a GGML VAE completed for all five edit shapes. The app peaked at 2,130 to 2,145 MiB. Mean absolute differences from the corresponding M4 Core ML images ranged from 0.30 to 1.41 per RGB channel on a 0 to 255 scale. The three- and four-reference cases reused two source images in alternating order.
+
+The denoiser errors above exceed the fixture comparison's default 3% normalized RMSE threshold. Check full rendered images and the FP32 reference before publishing.
+
 On macOS 15 or later, FLUX.2 denoisers select Core ML CPU + GPU by default at 64×64 output latent tokens (1024×1024 pixels) or larger. Reference exports also select CPU + GPU at 2304 or more total reference tokens (one 768x768 or at least three 512x512 references). If a multifunction denoiser fails to load with automatic CPU + Neural Engine selection, the runtime releases any loaded chunks and retries the entire function on CPU + GPU. Setting `SD_COREML_COMPUTE_UNITS` explicitly disables this retry. The text encoder and decoder use the existing Core ML defaults.
 
 `--sizes 512x512,1024x1024` (multiples of 16) exports every chunk with one function per size (`flux_<W>x<H>`), as for the UNet [below](#several-sizes-in-one-file): the sizes share one copy of the weights, so the folder stays about the same size. Only the first chunk reads the fixture, for its example values at the fixture's size; the text length (512 tokens) is the same at every size. sd-cli picks the function that matches `-W`/`-H`, loads it when a generation at that size starts and releases the one used before, so one size's ANE programs are resident at a time; each size costs its own ANE compile on first use. Give the TAEF2 decoder the same sizes (`convert_tae_decoder.py --size 512x512,1024x1024`). coremltools' `save_multifunction` cannot merge iOS 17 palettized models as it is, so the script merges them with a patched copy of its loader and writer (see `save_multifunction` in the script).
