@@ -764,6 +764,10 @@ if (GGML_VULKAN)
         ARGS -b Vulkan0 -o MUL_MAT_WMMA_WIDE,MUL_MAT_WMMA_WIDE_F16)
     set_tests_properties(test-vk-relaxed-numerics-no-mmvq PROPERTIES ENVIRONMENT "GGML_VK_RELAXED_NUMERICS=1;GGML_VK_DISABLE_MMVQ=1"
         SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
+    # activations and layer states kept as 16-bit rows: routes of RADV GFX11.5, which the unfiltered run leaves out
+    llama_test(test-backend-ops NAME test-vk-f16-rows LABEL vulkan-strix
+        ARGS -b Vulkan0 -o ROW_PADDING,ATTN_GATE_F16,FA_GATE_F16,HC_RESIDUAL,HC_PRE_F16)
+    set_tests_properties(test-vk-f16-rows PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # producer waves on the 40-CU Radeon 8060S its canary counts are written for; other devices skip. The route
     # bounds run in main, the 120-shape sweep (about 11 minutes) under its own label.
     set(vk_cases_skip_marker VK_CASES_SKIPPED)
