@@ -59,8 +59,8 @@ static ggml_backend_vk_context::fa_gate_plan ggml_vk_plan_fa_gate(ggml_backend_v
     }
     const int consumer = ggml_vk_attn_gate_f16_consumer(ctx, g, sigmoid, mul);
     const ggml_tensor * gate = g->nodes[sigmoid]->src[0];
-    // the attention runs before the gate did: the gate's values must exist by then
-    if (consumer < 0 || ggml_vk_find_node(g, gate->view_src, i + 1, mul) >= 0) {
+    // The view can point past an in-place producer to the original allocation.
+    if (consumer < 0 || !gate->buffer || ggml_vk_written_between(g, i + 1, sigmoid - 1, gate)) {
         return plan;
     }
     plan.sigmoid  = sigmoid;

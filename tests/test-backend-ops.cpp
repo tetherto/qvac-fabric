@@ -25003,7 +25003,7 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
 // GGML_VK_ATTN_GATE_F16: the multi-row attention kernel multiplies its output by the sigmoid gate and stores the f16 rows of the
 // output projection. The projection computes the bytes that it computes after a separate gate.
 struct test_fa_gate_f16 : public test_vk_glue_fusion {
-    enum reader { projection_only, attention_twice, product_twice, projection_last };
+    enum reader { projection_only, attention_twice, product_twice, projection_last, gate_write };
     static constexpr int64_t heads = 16;
     const int64_t kv, nb;
     const reader readers;
@@ -25018,6 +25018,7 @@ struct test_fa_gate_f16 : public test_vk_glue_fusion {
     std::string vars() override { return VARS_TO_STR2(kv, nb) + ",readers=" + std::to_string(int(readers)) + ",kv_type=" + ggml_type_name(attention.type_KV); }
     double max_nmse_err() override { return attention.max_nmse_err(); }
     bool skip_backend(ggml_backend_t backend) override { return test_vk_glue_fusion::skip_backend(backend) || attention.skip_backend(backend); }
+    bool needs_graph_optimizer(ggml_backend_t) override { return readers != gate_write; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t head = test_flash_attn_ext_qsa_prefill::hs, width = head * heads;
@@ -25026,7 +25027,12 @@ struct test_fa_gate_f16 : public test_vk_glue_fusion {
         ggml_tensor * attn = ggml_reshape_2d(ctx, attention.build_graph(ctx), width, nb);
         query_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * width, nb);
         weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, 2048);
-        ggml_tensor * gate = ggml_view_3d(ctx, query_gate, head, heads, nb, 2 * head_bytes, query_gate->nb[1], head_bytes);
+        auto * base = query_gate;
+        if (readers == gate_write) {
+            if (gf) { ggml_build_forward_expand(gf, attn); }
+            base = ggml_scale_inplace(ctx, query_gate, 2.0f);
+        }
+        ggml_tensor * gate = ggml_view_3d(ctx, base, head, heads, nb, 2 * head_bytes, base->nb[1], head_bytes);
         ggml_tensor * gated = ggml_mul(ctx, ggml_reshape_3d(ctx, attn, head, heads, nb), ggml_sigmoid(ctx, gate));
         out = ggml_mul_mat(ctx, weight, ggml_reshape_2d(ctx, gated, width, nb));
         other = readers == attention_twice ? ggml_scale(ctx, attn, 0.5f) : readers == product_twice ? ggml_scale(ctx, gated, 0.5f) : nullptr;
@@ -25041,6 +25047,15 @@ struct test_fa_gate_f16 : public test_vk_glue_fusion {
         std::vector<uint8_t> data(ggml_nbytes(weight));
         init_quantized_rows(weight->type, weight->ne[0], weight->ne[1], weight->nb[1], data, 431);
         ggml_backend_tensor_set(weight, data.data(), 0, data.size());
+        initialize_query_gate();
+    }
+
+    void reset_for_replay(const std::vector<ggml_tensor *> & outputs) override {
+        test_vk_glue_fusion::reset_for_replay(outputs);
+        if (readers == gate_write) { initialize_query_gate(); }
+    }
+
+    void initialize_query_gate() {
         std::vector<float> values(ggml_nelements(query_gate));
         std::minstd_rand rng(433);
         std::generate(values.begin(), values.end(), [&]() { return std::normal_distribution<float>(0.0f, 1.5f)(rng); });
@@ -25070,6 +25085,7 @@ static void add_fa_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & case
     cases.emplace_back(new test(8192, 1033, test::attention_twice, 0));
     cases.emplace_back(new test(8192, 1033, test::product_twice, 0));
     cases.emplace_back(new test(8192, 1033, test::projection_last, 0));
+    cases.emplace_back(new test(8192, 1033, test::gate_write, 0));
     // The K/V conversion barrier precedes the private gate store. Run with synchronization validation.
     cases.emplace_back(new test(8192, 1033, test::projection_only, 1, GGML_TYPE_Q8_0));
 }

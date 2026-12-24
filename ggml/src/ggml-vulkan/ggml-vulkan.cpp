@@ -27181,6 +27181,7 @@ static bool ggml_vk_glue_crossing_disjoint(const ggml_tensor * moved, const ggml
 #include "ggml-vulkan-attn-gate-pack.hpp"
 #include "ggml-vulkan-gdn-gated-norm.hpp"
 static int ggml_vk_only_reader(const ggml_cgraph * cgraph, int i);
+static bool ggml_vk_written_between(const ggml_cgraph * cgraph, int from, int to, const ggml_tensor * a, const ggml_tensor * b = nullptr);
 #include "ggml-vulkan-attn-gate-f16.hpp"
 
 // Both branches depend only on the SCALE. Keep the indices in dispatch order even when graph
@@ -29052,7 +29053,7 @@ static bool ggml_vk_written_between(const ggml_cgraph * cgraph, int from, int to
         if (t->buffer == nullptr || t->op == GGML_OP_NONE || ggml_op_is_empty(t->op) || ggml_is_empty(t)) {
             continue;
         }
-        if (ggml_vk_tensors_overlap(t, a, false) || ggml_vk_tensors_overlap(t, b, false)) {
+        if (ggml_vk_tensors_overlap(t, a, false) || (b && ggml_vk_tensors_overlap(t, b, false))) {
             return true;
         }
     }
@@ -29221,7 +29222,7 @@ static int ggml_vk_get_rows_bcast_check(const ggml_cgraph * cgraph, int i, bool 
         !ggml_vk_reads_only_as(gr, rep, 0) || (gr->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return -1;
     }
-    if (runtime && (!x->buffer || ggml_vk_written_between(cgraph, i + 1, g, x, x))) {
+    if (runtime && (!x->buffer || ggml_vk_written_between(cgraph, i + 1, g, x))) {
         return -1;
     }
     return g;
