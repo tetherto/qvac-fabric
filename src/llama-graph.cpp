@@ -2130,11 +2130,22 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
+    ggml_tensor * ax = nullptr;
+    if (moe_x_id >= 0 && !(slots != nullptr && cached)) {
+        for (const auto & x : moe_x) {
+            ax = x.first == w ? x.second : ax;
+        }
+    }
+    ggml_tensor * res = ax != nullptr ?
+        ggml_mul_mat_id_x(ctx0, w, cur_mm, slots ? slots : ids, ax, moe_x_id) :
+        slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
+    if (ax != nullptr) {
+        this->res->add_fused_node({LLM_FUSED_OP_MOE_X, res, moe_x_il});
+    }
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
