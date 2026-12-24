@@ -3349,6 +3349,9 @@ void llama_model::print_info() const {
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
+    if (pimpl->dev_layer.empty()) {
+        return nullptr; // no tensors loaded
+    }
     return pimpl->dev_layer.at(il).dev;
 }
 

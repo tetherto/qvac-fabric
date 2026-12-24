@@ -8,6 +8,8 @@
 
 const uint FLAG_GATES = 1u;
 const uint FLAG_PACKED = 2u;
+const uint FLAG_APPEND = 4u;   // sequences with write_row == read_row keep their base
+const uint FLAG_IN_PLACE = 8u; // the new base is written over the state it was read from
 
 // 1: rec_idx has the tree layout, {pending, read_row, write_row, path[K], parents[K]}
 layout(constant_id = 4) const uint TREE = 0;
@@ -27,7 +29,7 @@ layout(push_constant) uniform Parameters {
     uint ss1, ss2, ss3;
     uint s_rec, rec_v, rec_g, rec_b;
     uint base_off;
-    uint flags; // bit 0: raw gates, bit 1: per-sequence offsets and lengths in rec_idx
+    uint flags;
     float scale;
     uint q_off, k_off, v_off, g_off, b_off, s_off;
 };
@@ -150,11 +152,11 @@ uint tree_depth(uint parents, int t) {
     return depth;
 }
 
-// The state token t of a tree continues: the new base, then the tokens from the root to its parent.
-void restore_parent_state(uint base, uint parents, uint seq, uint xoff, uint head, uint col, uint lane, int t,
+// The state token t of a tree continues: the state the block starts from, then the tokens from the root to its parent.
+void restore_parent_state(const FLOAT_TYPE s_root[ROWS_PER_LANE], uint parents, uint seq, uint xoff, uint head, uint col, uint lane, int t,
                           FLOAT_TYPE dt, FLOAT_TYPE a) {
     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-        s_shard[r] = data_base_out[base + r * LANES_PER_COLUMN + lane];
+        s_shard[r] = s_root[r];
     }
     for (uint steps = tree_depth(parents, t); steps > 0; steps--) {
         FLOAT_TYPE k_reg[ROWS_PER_LANE], g_exp[ROWS_PER_LANE];
@@ -178,6 +180,12 @@ void main() {
         return;
     }
 
+    // without tokens the pending rows are only committed
+    const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
+    if (count == 0 && pending == 0) {
+        return;
+    }
+
     const uint lane    = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col     = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
 
@@ -190,9 +198,19 @@ void main() {
     }
 
     const uint xseq = packed_rows ? 0u : seq_id;
-    const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
     const uint rin     = uint(data_idx[idx + 1]) * s_rec;
     const uint rout    = uint(data_idx[idx + 2]) * s_rec;
+    const uint base_base = base_off + (seq_id * H + head_id) * S_V * S_V + col * S_V;
+
+    // the rows go behind the pending ones and the base stays, see ggml_gdn_deferred_set_append
+    const bool append = (flags & FLAG_APPEND) != 0 && rin == rout;
+    if (append && (flags & FLAG_IN_PLACE) == 0) {
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
+        }
+    }
+    // the new rows go behind the last replayed one
+    const uint r0 = append && pending > 0 ? (TREE != 0 ? uint(data_idx[idx + N_IDX + pending - 1]) + 1 : pending) : 0;
 
     FLOAT_TYPE k_reg[ROWS_PER_LANE];
     FLOAT_TYPE q_reg[ROWS_PER_LANE];
@@ -217,10 +235,21 @@ void main() {
         gdn_step(k_reg, g_exp, data_rec[rin + rec_v + (p * H + head_id) * S_V + col], data_rec[rin + rec_b + p * H + head_id]);
     }
 
+    FLOAT_TYPE s_root[ROWS_PER_LANE];
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+        s_root[r] = s_shard[r];
+    }
+
+    if (count == 0) {
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
+        }
+        return;
+    }
+
     const uint R      = min(count, K);
     const uint t_base = count - R;
 
-    const uint base_base = base_off + (seq_id * H + head_id) * S_V * S_V + col * S_V;
     uint attn_off = ((xseq * n_tokens + xoff) * H + head_id) * S_V;
 
     const FLOAT_TYPE dt_h = (flags & FLAG_GATES) != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
@@ -244,7 +273,7 @@ void main() {
     }
 #endif
     for (uint t = first; t < count; t++) {
-        if (t == t_base) {
+        if (t == t_base && !append) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
             }
@@ -253,7 +282,7 @@ void main() {
         // A block of more than K tokens is a chain.
         const uint parents = idx + N_IDX + K;
         if (TREE != 0 && t > 0 && count <= K && tree_parent(parents, int(t)) != int(t) - 1) {
-            restore_parent_state(base_base, parents, xseq, xoff, head_id, col, lane, int(t), dt_h, a_h);
+            restore_parent_state(s_root, parents, xseq, xoff, head_id, col, lane, int(t), dt_h, a_h);
         }
 
         const uint qo = q_off + xseq * sq3 + (t + xoff) * sq2 + hk * sq1;
@@ -266,7 +295,7 @@ void main() {
         read_token(xseq, head_id, col, lane, t + xoff, dt_h, a_h, k_reg, g_exp, v_val, g_val, beta_val);
 
         if (t >= t_base) {
-            const uint rr = t - t_base;
+            const uint rr = r0 + t - t_base;
             if (head_id < H_k && col == 0) {
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                     data_rec[rout + (rr * H_k + head_id) * S_V + r * LANES_PER_COLUMN + lane] = k_reg[r];

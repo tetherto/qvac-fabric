@@ -1,0 +1,244 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+#include "types.glsl"
+
+// Few-column Q8_0 x Q8_1 GEMM on int8 16x16x16 WMMA in wave32, 16 weight rows per workgroup. A = activations, B = weights, built in
+// registers in RADV's GFX11 layout: lane l holds row / column l % 16, element i = K i. Up to 48 columns run as 16-column tiles that
+// share each weight fragment. One wave per split_k part of K; blocks and parts are added in the order of mul_mmq_cm1.comp and its
+// reduce pass, which gives the same bits.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(constant_id = 1) const uint TILES = 1;
+
+layout(binding = 0) readonly buffer A { uint data_a_u32[]; };
+layout(binding = 1) readonly buffer B { block_q8_1_x4_packed128 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(push_constant) uniform parameter { uint M, N, K, stride_b, stride_d; } p;
+
+const uint WAVE = 32;
+const uint TILE = 16;
+const uint MAX_TILES = 3;
+const uint BLOCK = 32;                       // K values under one weight scale and one activation scale
+const uint UNIT_BLOCKS = 2;                  // blocks per step, one per half-wave
+const uint UNIT = UNIT_BLOCKS * BLOCK;
+const uint UNIT_WORDS = 17;                  // their 68 bytes, dword aligned for a K that is a multiple of 64
+const uint BLOCK_WORDS = BLOCK / 4;
+const uint FRAG_WORDS = TILE / 4;
+const uint BLOCK_FRAGS = BLOCK / TILE;
+const uint NWAVES = BLOCK_SIZE / WAVE;
+const uint SPLIT_K_ALIGN = 256;
+const uint CM_ELEMS = 8;
+const uint Q8_1_PER_X4 = 4;
+
+// per wave two slots of the activation scales of a unit: [tile][block][column parity][8 columns], a lane reads 8 in a row
+const uint SCALE_TILE = UNIT_BLOCKS * TILE;
+const uint SCALE_SLOT = TILES * SCALE_TILE;
+shared float scale_sh[NWAVES * 2 * SCALE_SLOT];
+shared float red_sh[NWAVES * TILES * CM_ELEMS * WAVE];
+
+struct Raw { uint words[BLOCK_WORDS + 1]; };
+struct Values { uint own[BLOCK_WORDS]; uint other[BLOCK_WORDS]; }; // of the block this half-wave loaded and of the other one
+
+uint lane_id;
+uint lane_row;  // weight row of the lane and activation column it loads
+uint lane_half; // block of a unit the lane loads; its accumulator columns are lane_half + 2e
+uint row_word;  // first dword of the weight row of the lane
+uint col_block[MAX_TILES]; // first q8_1 block of the activation column of the lane in each tile
+float sums[MAX_TILES][CM_ELEMS];
+
+// orders only shared memory, so the global loads of the next unit can be issued early
+void shared_barrier() {
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void fetch_weights(const uint u, out Raw raw) {
+    const uint first = row_word + u * UNIT_WORDS + lane_half * BLOCK_WORDS;
+    [[unroll]] for (uint i = 0; i <= BLOCK_WORDS; ++i) {
+        raw.words[i] = data_a_u32[first + i];
+    }
+}
+
+// the first block starts with its scale, the second one has it in the high half of the shared dword
+uint payload_word(const Raw raw, const uint i) {
+    return lane_half == 0 ? (raw.words[i] >> 16) | (raw.words[i + 1] << 16) : raw.words[i + 1];
+}
+
+float weight_scale(const Raw raw) {
+    return float(uint16BitsToFloat16(uint16_t(lane_half == 0 ? raw.words[0] : raw.words[0] >> 16)));
+}
+
+void swap_halves(inout Values v) {
+    [[unroll]] for (uint i = 0; i < BLOCK_WORDS; ++i) {
+        v.other[i] = subgroupShuffleXor(v.own[i], TILE);
+    }
+}
+
+uint block_word(const Values v, const uint block, const uint i) {
+    return lane_half == block ? v.own[i] : v.other[i];
+}
+
+uint scale_slot(const uint u) {
+    return (gl_SubgroupID * 2 + u % 2) * SCALE_SLOT;
+}
+
+void load_tile_activations(const uint u, const uint t, out Values act) {
+    const uint block = col_block[t] + u * UNIT_BLOCKS + lane_half;
+    const uint x4 = block / Q8_1_PER_X4, sub = block % Q8_1_PER_X4;
+    scale_sh[scale_slot(u) + t * SCALE_TILE + lane_half * TILE + (lane_row % 2) * (TILE / 2) + lane_row / 2] = float(data_b[x4].ds[sub].x);
+    [[unroll]] for (uint i = 0; i < BLOCK_WORDS; ++i) {
+        act.own[i] = uint(data_b[x4].qs[2 * sub + i / 4][i % 4]);
+    }
+    swap_halves(act);
+}
+
+#define ACT_FRAG coopmat<int8_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA>
+#define WGT_FRAG coopmat<int8_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB>
+#define ACC_FRAG coopmat<int32_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+
+// the 16 K values of fragment f of a block
+#define BUILD_FRAG(frag, v, block, f) \
+    [[unroll]] for (uint i = 0; i < FRAG_WORDS; ++i) { \
+        const i8vec4 b = unpack8(int32_t(block_word(v, block, (f) * FRAG_WORDS + i))); \
+        frag[4 * i] = b.x; \
+        frag[4 * i + 1] = b.y; \
+        frag[4 * i + 2] = b.z; \
+        frag[4 * i + 3] = b.w; \
+    }
+
+void accumulate_block(const uint u, const uint block, const uint t, const float d, const WGT_FRAG wgt[BLOCK_FRAGS], const Values act) {
+    ACC_FRAG acc = ACC_FRAG(0);
+    [[unroll]] for (uint f = 0; f < BLOCK_FRAGS; ++f) {
+        ACT_FRAG a;
+        BUILD_FRAG(a, act, block, f)
+        acc = coopMatMulAdd(a, wgt[f], acc);
+    }
+    const uint scales = scale_slot(u) + t * SCALE_TILE + block * TILE + lane_half * (TILE / 2);
+    [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+        // rounded as cm1_accumulate of mul_mmq_cm1.comp
+        sums[t][e] = sums[t][e] + fma(float(acc[e]) * d, scale_sh[scales + e], 0.0);
+    }
+}
+
+void accumulate_unit(const uint u, const Raw raw, const Values act[MAX_TILES]) {
+    Values w;
+    [[unroll]] for (uint i = 0; i < BLOCK_WORDS; ++i) {
+        w.own[i] = payload_word(raw, i);
+    }
+    swap_halves(w);
+    const float d_own = weight_scale(raw);
+    const float d_other = subgroupShuffleXor(d_own, TILE);
+    [[unroll]] for (uint block = 0; block < UNIT_BLOCKS; ++block) {
+        WGT_FRAG wgt[BLOCK_FRAGS];
+        [[unroll]] for (uint f = 0; f < BLOCK_FRAGS; ++f) {
+            BUILD_FRAG(wgt[f], w, block, f)
+        }
+        [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+            if (t < TILES) {
+                accumulate_block(u, block, t, lane_half == block ? d_own : d_other, wgt, act[t]);
+            }
+        }
+    }
+}
+
+// first and end unit of the part of K of this wave, cut as split_k cuts it
+uvec2 wave_units(const uint units) {
+    const uint part = (p.K + NWAVES - 1) / NWAVES;
+    const uint part_units = (part + SPLIT_K_ALIGN - 1) / SPLIT_K_ALIGN * (SPLIT_K_ALIGN / UNIT);
+    const uint first = gl_SubgroupID * part_units;
+    return uvec2(first, min(first + part_units, units));
+}
+
+void accumulate_units() {
+    const uint units = p.K / UNIT;
+    const uvec2 range = wave_units(units);
+    Raw next;
+    fetch_weights(min(range.x, units - 1), next);
+    for (uint u = range.x; u < range.y; ++u) {
+        const Raw raw = next;
+        Values act[MAX_TILES];
+        [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+            if (t < TILES) {
+                load_tile_activations(u, t, act[t]);
+            }
+        }
+        // the next unit's weights are on their way during this unit's products
+        fetch_weights(min(u + 1, units - 1), next);
+        shared_barrier();
+        accumulate_unit(u, raw, act);
+    }
+}
+
+uint red_index(const uint wave, const uint t, const uint e) {
+    return ((wave * TILES + t) * CM_ELEMS + e) * WAVE + lane_id;
+}
+
+// waves 1.. hand their sums to wave 0 through shared memory
+void share_sums() {
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            if (t < TILES) {
+                red_sh[red_index(gl_SubgroupID, t, e)] = sums[t][e];
+            }
+        }
+    }
+}
+
+// in wave order, as the reduce pass of split_k adds the parts of K
+void add_shared_sums() {
+    for (uint w = 1; w < NWAVES; ++w) {
+        [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+            [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+                if (t < TILES) {
+                    sums[t][e] += red_sh[red_index(w, t, e)];
+                }
+            }
+        }
+    }
+}
+
+void store_sums(const uint row) {
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            const uint col = t * TILE + lane_half + 2 * e;
+            if (t < TILES && col < p.N && row < p.M) {
+                data_d[col * p.stride_d + row] = sums[t][e];
+            }
+        }
+    }
+}
+
+void main() {
+    lane_id = gl_SubgroupInvocationID;
+    lane_row = lane_id % TILE;
+    lane_half = lane_id / TILE;
+    // columns past the last one load it again; their sums are never stored
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        col_block[t] = min(t * TILE + lane_row, p.N - 1) * (p.stride_b / BLOCK);
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            sums[t][e] = 0.0;
+        }
+    }
+    const uint row = TILE * gl_WorkGroupID.x + lane_row;
+    row_word = min(row, p.M - 1) * (p.K / UNIT) * UNIT_WORDS;
+
+    accumulate_units();
+    if (gl_SubgroupID > 0) {
+        share_sums();
+    }
+    barrier();
+    if (gl_SubgroupID == 0) {
+        add_shared_sums();
+        store_sums(row);
+    }
+}

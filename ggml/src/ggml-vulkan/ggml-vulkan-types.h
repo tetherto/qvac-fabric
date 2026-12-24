@@ -102,6 +102,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #if defined(_MSC_VER)
 # define NOMINMAX 1
 # include <windows.h>
+# undef MemoryBarrier // the macro collides with vk::MemoryBarrier
 # define YIELD() YieldProcessor()
 #elif defined(__clang__) || defined(__GNUC__)
 # if defined(__x86_64__) ||defined(__i386__)
@@ -460,17 +461,32 @@ static constexpr uint32_t mul_mat_vec_float_max_cols = 16;
 static constexpr uint32_t mul_mat_vecq_max_cols = 16;
 // The WMMA mat-vecs of RADV RDNA3 run up to three 16-column activation tiles.
 static constexpr uint32_t mul_mat_vecq_wmma_wide_max_cols = 48;
+static constexpr uint32_t dense_q8_0_few_cols_max_split_k = 8;
+static constexpr uint32_t dense_q8_0_few_cols_max_tiles = 3;
 // The decode hc_up mat-vec fused with DSV4_HC_PRE covers the single column where the unfused Q8_0 k=256 node is the f32 mat-vec.
 static constexpr uint32_t hc_up_pre_vec_tokens = 1;
+// Up to here the decode hc_up product reads the interleaved copy of its weight; at 6 to 8 columns the plain route is as fast.
+static constexpr uint32_t hc_up_gate_max_cols = 5;
+// spec_accept.comp: storage buffers, workgroup size and the longest path (K1_MAX)
+static constexpr uint32_t vk_spec_accept_buffers = 8;
+static constexpr uint32_t vk_spec_accept_wg_size = 64;
+static constexpr int32_t vk_spec_accept_max_path = 64;
 static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
 static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
-// RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Smaller weights than
-// dense_n_chunk_min_weights change their split_k per chunk and lose more to the extra dispatches than they gain.
+// RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Up to
+// dense_n_chunk_small_weights a chunk has too few workgroups for all compute units and loses more than it gains.
 static constexpr int64_t dense_n_chunk_cols_radv_rdna3 = 512;
-static constexpr int64_t dense_n_chunk_min_weights = 2097152;
-// ... while a Q8_0, F32 or BF16 GEMM with a smaller weight and more than one row tile (Qwen4's shared-expert and k/v
-// projections, its MoE router) runs as chunks of this width, since past 4096 columns it slows down per column
+static constexpr int64_t dense_n_chunk_small_weights = 2097152;
+// columns of a row that an invocation of the split argmax scans, see argmax.comp
+static constexpr uint32_t argmax_split_cols_per_invocation = 8;
+// ... while a Q8_0 or F32 GEMM with a small weight and more than one row tile (Qwen4's shared-expert and k/v
+// projections, its MoE router), and on gfx1151 any BF16 GEMM, runs as chunks of this width, since past 4096 columns it
+// slows down per column
 static constexpr int64_t dense_n_chunk_wide_cols_radv_rdna3 = 2048;
+// each chunk of a larger BF16 weight runs in blocks of this many rows: every column tile then finds its rows in the
+// 32 MiB cache of gfx1151, which a walk over the whole weight would have evicted
+static constexpr size_t  dense_row_block_min_bytes = 16 * 1024 * 1024;
+static constexpr int64_t dense_row_block_rows = 1024;
 // an F32 B from this size is rounded to f16 before the GEMM of an F32 weight: half of the 32 MiB cache of gfx1151
 static constexpr size_t f32_weight_f16_b_min_bytes = 16 * 1024 * 1024;
 
@@ -1094,6 +1110,7 @@ struct vk_device_struct {
 
     // GGML_VK_IRQ_KEEPER: keeps the CPU that takes the completion interrupts awake while the host waits
     vk_irq_keeper * irq_keeper {};
+    int64_t wait_spin_us = 0;
 
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;
@@ -1164,6 +1181,8 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_mmvq_wmma_wide_f16[mul_mat_vecq_wmma_wide_max_cols];  // Q8_0 with f16 activations
+    vk_pipeline pipeline_q8_0_wmma_few_cols[dense_q8_0_few_cols_max_split_k][dense_q8_0_few_cols_max_tiles];  // by split_k and 16-column tiles
+    vk_pipeline pipeline_q8_0_q8_1_few_cols[dense_q8_0_few_cols_max_split_k][dense_q8_0_few_cols_max_tiles];  // the same for Q8_1 activations
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_fa_kv_rows_copy;
     vk_pipeline pipeline_dequant_f16_transpose_vt; // f16 V -> per-head V^T for the coopmat1 FA (V_TRANSPOSED)
@@ -1183,9 +1202,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_hc_up_pack;
     vk_pipeline pipeline_hc_down_act;
     vk_pipeline pipeline_ffn_router;
+    // [q8_1 input], [columns - 1], [q8_1 input][best guess]
+    vk_pipeline pipeline_head_screen_pack, pipeline_head_screen_input[2], pipeline_head_screen[mul_mat_vecq_max_cols];
+    vk_pipeline pipeline_head_screen_exact[2][2], pipeline_head_screen_list, pipeline_head_screen_pick;
     vk_pipeline pipeline_ssm_gates;
     vk_pipeline pipeline_ssm_qkvz;
-    vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_hc_up_gate[hc_up_gate_max_cols];
     vk_pipeline pipeline_mmvq_q8_0_8[3][4]; // K = 2048, 4096, 8192, tile = 5..8 columns
     vk_pipeline pipeline_mmvq_id_q45_k[2];
     vk_pipeline pipeline_mmvq_id_swiglu[2];
@@ -1371,6 +1393,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mat_id_back_b_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_argmax_f32;
     vk_pipeline pipeline_argmax_wide_f32;
+    vk_pipeline pipeline_argmax_split_f32[2]; // chunk scan, chunk merge
+    uint32_t argmax_split_chunk {};           // columns of a chunk
     vk_pipeline pipeline_farthest_point_sample_f32;
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
@@ -1422,6 +1446,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_gdn_gated_norm_token_ahead;
     vk_pipeline pipeline_gdn_gated_norm_ref;
     vk_pipeline pipeline_gdn_gated_norm_ref_f16out;
+    vk_pipeline pipeline_gdn_gated_norm_ref_deferred[2]; // GATED_DELTA_NET_DEFERRED, F32 and packed F16 outputs
+    vk_pipeline pipeline_gdn_record;
     // [size_idx][kda] as pipeline_gated_delta_net, the last index of all three: the tree layout of rec_idx
     vk_pipeline pipeline_gated_delta_net_deferred[4][2][2];
     vk_pipeline pipeline_gdn_deferred_prefix[2];
@@ -1455,6 +1481,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lstm_cell_f32;
     vk_pipeline pipeline_lstm_cell_masked_f32;
     vk_pipeline pipeline_tdt_step_i32;
+    vk_pipeline pipeline_spec_accept;
     // CONCAT(state, x^T) + SSM_CONV + SILU without the transposed concat: the conv reads x and the state
     // directly, and the concat node only writes the tail columns its other readers (state copies) use
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
@@ -1594,12 +1621,14 @@ struct vk_semaphore {
 struct vk_event {
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
+    std::vector<vk::Event> events_retired; // Events that a command buffer may still wait for: never reused
     vk::Event event;
     bool has_event;
 
     vk_semaphore tl_semaphore;
     vk_command_buffer* cmd_buffer = nullptr;
     uint64_t cmd_buffer_use_counter = 0;
+    std::vector<std::weak_ptr<struct vk_context_struct>> waiters; // contexts that recorded a wait for `event`
 };
 
 struct vk_submission {
@@ -2082,6 +2111,13 @@ struct ggml_backend_vk_context {
     bool fa_prep_fuse_enabled = true;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // signalled by the last submission of ggml_backend_vk_event_record; while record_covers_all is set, the context has
+    // submitted nothing after it, and its value tells when the work of this context alone is done
+    vk_semaphore record_semaphore {};
+    bool record_covers_all {};
+    std::atomic<uint64_t> queue_wait_count { 0 }; // synchronizes that waited for all work on the queue
+    // the open compute context holds event waits and no work
+    bool compute_ctx_waits_only {};
     // host copies of submitted asynchronous reads, done after the next fence wait
     std::vector<vk_staging_memcpy> pending_host_reads;
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
@@ -2118,6 +2154,14 @@ struct ggml_backend_vk_context {
         uint64_t epoch = 0;
         uint32_t rows = 0;
     } draft_head[2];
+
+    // the 2-bit copy of a Q6_K head and the state of its arg-max
+    struct {
+        vk_buffer buffer;
+        size_t offset = 0;
+        uint64_t epoch = 0;
+        uint32_t rows = 0;
+    } head_screen;
 
     struct buffer_range {
         vk_buffer buffer;
@@ -2167,6 +2211,7 @@ struct ggml_backend_vk_context {
     bool fused_attn_gate_pack {};
     bool fused_hc_act {};
     bool fused_ffn_router {};
+    bool fused_head_screen {};
     bool fused_ssm_gates {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
@@ -2283,6 +2328,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
     std::atomic<uint64_t> ssm_in_conv_count {};
     std::atomic<uint64_t> gdn_l2_count {};
+    std::atomic<uint64_t> dense_q8_0_few_cols_count {};  // Q8_0 GEMMs of 9 to 48 columns on the few-column tiles
     std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first
@@ -2343,6 +2389,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> hc_down_act_fusion_count {};
     std::atomic<uint64_t> ffn_router_count {};
+    std::atomic<uint64_t> head_screen_count {};
     std::atomic<uint64_t> mmvq_id_swiglu_count {};
     std::atomic<uint64_t> ssm_gates_count {};
     std::atomic<uint64_t> ssm_qkvz_count {};

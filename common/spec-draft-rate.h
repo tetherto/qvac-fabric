@@ -66,7 +66,6 @@ struct common_spec_draft_rate {
         const std::size_t n = policies.size();
         std::vector<candidate> candidates;
         std::vector<std::size_t> widths(n, 0);
-        double mass = double(n);
         for (std::size_t seq = 0; seq < n; ++seq) {
             const auto & policy = *policies[seq];
             double survival = 1.0;
@@ -80,25 +79,50 @@ struct common_spec_draft_rate {
             return a.probability > b.probability;
         });
 
-        const auto step = [n](double rows) { return packed_step_ms(n, rows); };
-        double best_rate = mass / step(n);
+        std::vector<double> values(candidates.size());
+        std::transform(candidates.begin(), candidates.end(), values.begin(), [](const candidate & c) { return c.probability; });
+        const std::size_t best = packed_rows(n, values);
+        for (std::size_t k = 0; k < best; ++k) {
+            ++widths[candidates[k].seq];
+        }
+        return widths;
+    }
+
+    // The draft rows of a packed step of n sequences with the most expected tokens per millisecond: a prefix of values,
+    // the acceptance probabilities of the rows, largest first.
+    static std::size_t packed_rows(std::size_t n, const std::vector<double> & values) {
+        double mass = double(n);
+        double best_rate = mass / packed_step_ms(n, double(n));
         std::size_t best = 0;
-        for (std::size_t k = 1; k <= candidates.size(); ++k) {
-            mass += candidates[k - 1].probability;
+        for (std::size_t k = 1; k <= values.size(); ++k) {
+            mass += values[k - 1];
             // Prefer a small set of reusable graph sizes. Always consider the full batch.
-            if ((n + k) % 2 && k != candidates.size()) {
+            if ((n + k) % 2 && k != values.size()) {
                 continue;
             }
-            const double rate = mass / step(n + k);
+            const double rate = mass / packed_step_ms(n, double(n + k));
             if (rate > best_rate) {
                 best = k;
                 best_rate = rate;
             }
         }
-        for (std::size_t k = 0; k < best; ++k) {
-            ++widths[candidates[k].seq];
+        return best;
+    }
+
+    // The nodes of one sequence's draft tree that pay for their rows at the learned rate: a prefix of values, the
+    // acceptance probabilities of the nodes, largest first.
+    std::size_t choose_nodes(const std::vector<double> & values) const {
+        double gain = 0.0;
+        double best_gain = 0.0;
+        std::size_t best = 0;
+        for (std::size_t k = 1; k <= values.size(); ++k) {
+            gain += values[k - 1] - rate * (verify_ms(double(k + 1)) - verify_ms(double(k)));
+            if (gain > best_gain) {
+                best_gain = gain;
+                best = k;
+            }
         }
-        return widths;
+        return best;
     }
 
     void observe(std::size_t kept) {
@@ -113,8 +137,12 @@ struct common_spec_draft_rate {
                 hits[b] *= 0.5;
             }
         }
-        rate += 0.05 * ((1.0 + kept) / step_ms(probs.size()) - rate);
+        observe_rate(probs.size(), kept);
         probs.clear();
+    }
+
+    void observe_rate(std::size_t drafted, std::size_t kept) {
+        rate += 0.05 * ((1.0 + kept) / step_ms(drafted) - rate);
     }
 
 private:
@@ -136,12 +164,11 @@ public:
         double ms;
     };
 
-    // DFlash2 step time (ms) of a packed verification, measured with Qwen4-35B-A3B on Strix Halo for 2, 4 and 8
-    // sequences: it jumps above 8 and 16 rows, where the verifier changes kernels, and is nearly flat between and above.
-    static constexpr double packed_fixed_ms   = 3.4;
-    static constexpr double packed_per_seq_ms = 1.65;
+    // DFlash2 step time (ms) of a packed verification, measured with Qwen4-35B-A3B on Strix Halo for 2, 4 and 8 sequences.
+    static constexpr double packed_fixed_ms   = 3.7;
+    static constexpr double packed_per_seq_ms = 1.75;
     static constexpr std::array<packed_point, 12> packed_verify_ms = {{
-        {4, 21.8}, {8, 28.8}, {10, 37.4}, {12, 39.9}, {16, 44.7}, {18, 51.9}, {20, 53.0}, {24, 55.6}, {32, 60.4}, {40, 65.1}, {48, 68.2}, {64, 73.0},
+        {4, 20.1}, {6, 23.1}, {8, 26.7}, {10, 28.8}, {12, 31.0}, {16, 35.8}, {20, 40.5}, {24, 43.9}, {32, 49.3}, {40, 55.6}, {48, 60.1}, {64, 70.7},
     }};
 
     // Joint packed pricing needs the fixed Strix Halo costs, a packed batch and unrestricted widths;
