@@ -6,6 +6,12 @@ if(WIN32)
 endif()
 
 if(AUDIOGEN_BUILD_TESTS)
+    add_executable(test-ace-music-convolution ../../test/test_ace_music_convolution.cpp)
+    target_compile_features(test-ace-music-convolution PRIVATE cxx_std_17)
+    target_link_libraries(test-ace-music-convolution PRIVATE ggml)
+    target_include_directories(test-ace-music-convolution PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    audiogen_register_test(test-ace-music-convolution)
+
     add_executable(test-ace-music-flash ../../test/test_ace_music_flash.cpp)
     target_compile_features(test-ace-music-flash PRIVATE cxx_std_17)
     target_link_libraries(test-ace-music-flash PRIVATE ggml)
