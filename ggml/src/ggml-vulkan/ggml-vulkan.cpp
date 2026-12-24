@@ -10015,10 +10015,18 @@ static void ggml_vk_hc_pre_sync(ggml_backend_vk_context * ctx, vk_context & subc
     }
 }
 
-static void ggml_vk_hc_pre_written(ggml_backend_vk_context * ctx, int node, const vk_subbuffer & x, const vk_subbuffer & out) {
+static void ggml_vk_track_write(ggml_backend_vk_context * ctx, const ggml_tensor * dst, ggml_backend_vk_context::buffer_range range) {
+    // HC_PRE writes both copies. A later write through any alias changes only the F32 rows.
+    if (ctx->hc_pre_f16 && dst != ctx->hc_pre_f16 && ggml_vk_tensors_overlap(dst, ctx->hc_pre_f16, false)) {
+        ctx->hc_pre_f16 = nullptr;
+    }
+    ctx->unsynced_nodes_written.push_back(std::move(range));
+}
+
+static void ggml_vk_hc_pre_written(ggml_backend_vk_context * ctx, const vk_hc_pre_epilogue & hc, const vk_subbuffer & x, const vk_subbuffer & out) {
     ctx->unsynced_nodes_read.push_back({ x.buffer, size_t(x.offset), size_t(x.size) });
-    ctx->unsynced_nodes_written.push_back({ out.buffer, size_t(out.offset), size_t(out.size) });
-    ctx->skip_node[node] = 1;
+    ggml_vk_track_write(ctx, hc.out, { out.buffer, size_t(out.offset), size_t(out.size) });
+    ctx->skip_node[hc.node] = 1;
     ctx->hc_pre_epilogue_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -10046,7 +10054,7 @@ static void ggml_vk_dispatch_hc_pre(ggml_backend_vk_context * ctx, vk_context & 
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, out, x }, pc, { m, n, 1 });
     }
 
-    ggml_vk_hc_pre_written(ctx, hc.node, x, out);
+    ggml_vk_hc_pre_written(ctx, hc, x, out);
     static std::atomic<bool> logged {false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         GGML_LOG_INFO("ggml_vulkan: DSV4_HC_PRE epilogue engaged (m=%u n=%u k=%u)\n", m, n, k);
@@ -12137,7 +12145,7 @@ static bool ggml_vk_dispatch_hc_up_pre_vec(ggml_backend_vk_context * ctx, vk_con
     ggml_vk_hc_pre_sync(ctx, subctx, x, out);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { d_X, d_Y, out, x, out }, pc, { uint32_t(hc.out->ne[0]), 1, 1 });
-    ggml_vk_hc_pre_written(ctx, hc.node, x, out);
+    ggml_vk_hc_pre_written(ctx, hc, x, out);
     static std::atomic<bool> logged = false;
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         GGML_LOG_INFO("ggml_vulkan: DSV4_HC_PRE decode fusion engaged (n=%u)\n", hc_up_pre_vec_tokens);
@@ -12575,7 +12583,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
                 ggml_pipeline_request_descriptor_sets(ctx, gate, 1);
                 ggml_vk_dispatch_pipeline(ctx, subctx, gate, { vk_subbuffer { packed, 0, ggml_nbytes(src0) }, d_Y, x, out },
                                           pc, { hc_width / 4, 1, 1 });
-                ggml_vk_hc_pre_written(ctx, hc.node, x, out);
+                ggml_vk_hc_pre_written(ctx, hc, x, out);
                 if (hc_q8) {
                     ctx->prealloc_y_need_sync = true;
                 }
@@ -14581,7 +14589,7 @@ static bool ggml_vk_hc_gemm(ggml_backend_vk_context * ctx, vk_context & subctx, 
             ggml_vk_hc_up_slice(ctx, subctx, gemm, w, half, out, x, out_f16, pc, slice);
         }
         ctx->prealloc_y_need_sync = true;
-        ggml_vk_hc_pre_written(ctx, hc.node, x, out);
+        ggml_vk_hc_pre_written(ctx, hc, x, out);
         if (packed) {
             GGML_ASSERT(!ctx->hc_producer_consumer);
             ctx->hc_norm = {};
@@ -23992,7 +24000,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
             if (ctx->fused_ops_write_mask & (1 << i)) {
-                ctx->unsynced_nodes_written.push_back(get_buffer_range(cur_node));
+                ggml_vk_track_write(ctx, cur_node, get_buffer_range(cur_node));
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j]) {
@@ -24007,7 +24015,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
         }
         if (ctx->fused_extra_dst) {
-            ctx->unsynced_nodes_written.push_back(get_buffer_range(ctx->fused_extra_dst));
+            ggml_vk_track_write(ctx, ctx->fused_extra_dst, get_buffer_range(ctx->fused_extra_dst));
         }
     }
     if (vk_enable_sync_logger) {

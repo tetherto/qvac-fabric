@@ -18774,6 +18774,27 @@ struct test_hc_pre_f16_dense : public test_hc_pre_f16 {
     std::vector<ggml_tensor *> reader_outputs() override { return products; }
 };
 
+struct test_hc_pre_f16_write : test_hc_pre_f16_dense {
+    const bool partial;
+
+    test_hc_pre_f16_write(bool partial) : test_hc_pre_f16_dense(1033, true, 0), partial(partial) {}
+    const char * reader() override { return partial ? "write_alias" : "write_inplace"; }
+    bool needs_graph_optimizer(ggml_backend_t) override { return false; }
+
+    ggml_tensor * build_reader(ggml_context * ctx, ggml_tensor * mixed) override {
+        if (partial) {
+            auto * row = ggml_view_1d(ctx, mixed, mixed->ne[0], mixed->nb[1]);
+            auto * write = ggml_scale_inplace(ctx, row, 2.0f);
+            if (gf) { ggml_build_forward_expand(gf, write); }
+        } else {
+            mixed = ggml_scale_inplace(ctx, mixed, 2.0f);
+        }
+        auto * w = ggml_new_tensor_2d(weight_ctx ? weight_ctx : ctx, GGML_TYPE_Q8_0, mixed->ne[0], 8192);
+        products = {ggml_mul_mat(ctx, w, mixed)};
+        return products.front();
+    }
+};
+
 // Matrices get a gap from 256 rows on; without one a product converts its own input. Products take turns on 2048-column chunks, the
 // 8192-row weight on 512-column chunks, so 1033 rows leave only that one to read the stored rows.
 static void add_hc_pre_f16_cases(std::vector<std::unique_ptr<test_case>> & cases) {
@@ -18786,6 +18807,8 @@ static void add_hc_pre_f16_cases(std::vector<std::unique_ptr<test_case>> & cases
     cases.emplace_back(new test_hc_pre_f16_dense(1033, true, 1));
     cases.emplace_back(new test_hc_pre_f16_dense(4396, true, 4));
     cases.emplace_back(new test_hc_pre_f16_dense(4396, false, 3));
+    cases.emplace_back(new test_hc_pre_f16_write(false));
+    cases.emplace_back(new test_hc_pre_f16_write(true));
 }
 
 // GGML_VK_ATTN_GATE_F16: the output projection of an attention layer computes the same bytes when the sigmoid gate stores its
