@@ -24897,6 +24897,28 @@ struct test_flash_attn_ext_hidden_blocks : public test_flash_attn_ext {
     }
 };
 
+// One visible key per query whose score is below the lowest finite f16: the padding of its key list must not win over it
+struct test_flash_attn_ext_low_score : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+    static constexpr float q_value = 16.0f, k_value = -16.0f, v_value = 1.0f; // with 256 values and scale 1 the score is -65536
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",low_score=1"; }
+    bool skip_backend(ggml_backend_t backend) override { return !backend_is_radv_gfx1151(backend); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), q_value, q_value);
+        init_tensor_uniform(ggml_get_tensor(ctx, "k"), k_value, k_value);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), v_value, v_value);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t row = 0; row < ggml_nrows(m); ++row) {
+            data[row*kv + kv/2] = ggml_fp32_to_fp16(0.0f);
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, ggml_nbytes(m));
+    }
+};
+
 // Grouped-query attention cases that Vulkan runs from flash_attn_cm1_direct.comp (GGML_VK_FA_DIRECT). A replay from
 // flash_attn_cm1.comp over the same inputs must give the same output bytes.
 template <typename Base>
@@ -34669,6 +34691,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 4));
         test_cases.emplace_back(new fa_direct_rows(256, 2, 8, 4096, 1024, nb, 2, GGML_TYPE_F16, 0, 0.0f, false, GGML_TYPE_COUNT, 0, false, 96));
     }
+    // the plain case also reaches the scalar kernel with GGML_VK_DISABLE_COOPMAT=1
+    test_cases.emplace_back(new test_flash_attn_ext_low_score(256, 256, 2, {8, 1}, 2048, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                                                    {0, 1, 2, 3}, false, false, 2, 0, 1, -1, 1.0f));
+    test_cases.emplace_back(new test_fa_direct<test_flash_attn_ext_low_score>(256, 256, 2, std::array<int64_t, 2>{8, 1}, 2048, 1, true, false, 0, 0,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, std::array<int32_t, 4>{0, 1, 2, 3},
+                                                    false, false, 2, 0, 1, -1, 1.0f));
     for (int64_t nb : {1, 4, 8}) {
         for (int64_t kv : {1024, 2048}) {
             test_cases.emplace_back(new test_fa_direct<test_flash_attn_ext_hidden_blocks>(
