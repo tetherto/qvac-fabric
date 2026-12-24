@@ -3205,7 +3205,60 @@ static void mtp_synchronize(ggml_backend_t backend) {
     probe.pending = false;
 }
 
+static void test_qwen4_mtp_cpu() {
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 3);
+    gguf_set_val_u32(metadata.get(), "qwen4exp.nextn_predict_layers", 1);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.load_mtp = true;
+    tensor_data_params data = { 1234, 0.1f };
+    init_normal_pool(data.seed, data.stdev);
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &data, mp));
+    GGML_ASSERT(model);
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = cp.n_ubatch = 32;
+    cp.n_threads = cp.n_threads_batch = 2;
+    llama_context_ptr target(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(target);
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    cp.ctx_other = target.get();
+    llama_context_ptr draft(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.n_max = 1;
+    params.draft.p_min = 0.0f;
+    common_speculative_ptr spec(common_speculative_init(params, 1));
+    GGML_ASSERT(spec);
+    common_speculative_begin(spec.get(), 0, {});
+    common_batch batch(target.get());
+    llama_tokens prompt = { 1, 2, 3 };
+    for (llama_token token : prompt) {
+        batch.add(token, batch.size(), 0, true);
+    }
+    GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(common_speculative_process(spec.get(), batch));
+    llama_tokens result;
+    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+    dp.drafting = true;
+    dp.pos0 = batch.size();
+    dp.id_last = 4;
+    dp.prompt = &prompt;
+    dp.result = &result;
+    common_speculative_draft(spec.get());
+    GGML_ASSERT(result.size() == 1 && result[0] >= 0 && result[0] < llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
+}
+
 static int test_mtp_shared(bool cpu) {
+    if (cpu) {
+        test_qwen4_mtp_cpu();
+    }
     // A CPU helper with ACCEL classification exercises the same device gate as BLAS/Accelerate.
     static ggml_backend_device helper = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     helper.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; };
