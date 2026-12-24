@@ -199,6 +199,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_top_k_sel_probe = {
+    /*.op               =*/ LLM_FUSED_OP_TOP_K_SEL,
+    /*.name             =*/ "top-k cell lists from the scores",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -410,6 +416,15 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = !getenv("LLAMA_TOP_K_MASK_DISABLE");
     cparams.auto_ftkm        = cparams.fused_top_k_mask && hparams.indexer_top_k > 0;
     cparams.qsa_output_rows  = !getenv("LLAMA_QSA_OUTPUT_ROWS_DISABLE");
+
+    // per-token lists of the indexer's picks straight from the scores (Qwen4-35B-A3B tree verify on an M5 Ultra, 8 rows:
+    // top_k + the list 19.6 -> 13.1 us a QSA layer at 16k, 30.9 -> 21.8 at 64k). LLAMA_TOP_K_SEL=0 keeps top_k + the list
+    cparams.fused_top_k_sel = true;
+    cparams.auto_ftks       = hparams.indexer_top_k > 0;
+    if (const char * e = getenv("LLAMA_TOP_K_SEL")) {
+        cparams.fused_top_k_sel = atoi(e) != 0;
+        cparams.auto_ftks       = cparams.auto_ftks && cparams.fused_top_k_sel;
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -995,6 +1010,45 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    // after the lists themselves (fused_kv_rows, fused_top_k_mask): the probe looks for them in a decode-size graph
+    if (cparams.auto_ftks) {
+        cparams.fused_top_k_sel = cparams.fused_kv_rows && cparams.fused_top_k_mask;
+        resolve(llm_fused_op_top_k_sel_probe, cparams.fused_top_k_sel);
+        // the reserve graph sizes the pools for the whole cache, often past what a backend's select takes, and then
+        // holds no select for the probe to place: ask each layer's device about the op of a decode step instead (at
+        // least 1024 pools, 8 tokens), so a backend without it keeps top_k rather than running the select on the CPU.
+        // the graph bounds the pools it gives the select (qwen4exp, LLAMA_TOP_K_SEL_MAXP). the probe asks for the
+        // model's largest n_top (the top pools of a query once the cache holds that many pools), so a backend that caps
+        // n_top below it (Metal: 2048) turns the select off instead of rejecting it on long contexts
+        if (cparams.fused_top_k_sel && model.hparams.indexer_kpool > 0 && model.hparams.indexer_top_k > 0) {
+            const int64_t kpool  = model.hparams.indexer_kpool;
+            const int64_t n_top  = std::max<int64_t>(1, model.hparams.indexer_top_k / kpool);
+            const int64_t n_pool = std::max<int64_t>(1024, n_top);
+            const int64_t n_tok  = 8;
+            const int64_t n_res  = GGML_PAD(kpool*n_top + kpool - 1, 256);
+
+            ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * score  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, n_tok);
+            ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+            ggml_tensor * extra  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, n_tok);
+            const ggml_type types[2] = { GGML_TYPE_I32, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32 };
+            for (const ggml_type type : types) {
+                ggml_tensor * sel = ggml_top_k_rows_sel(ctx, score, blocks, extra, n_top, kpool*n_pool, n_res, type);
+                for (int32_t il = 0; il < (int32_t) model.hparams.n_layer() && cparams.fused_top_k_sel; ++il) {
+                    ggml_backend_dev_t dev = model.dev_layer(il);
+                    if (dev != nullptr && !ggml_backend_dev_supports_op(dev, sel)) {
+                        cparams.fused_top_k_sel = false;
+                        LLAMA_LOG_WARN("%s: top-k cell lists from the scores not supported by %s, set to disabled\n",
+                                func, ggml_backend_dev_name(dev));
+                    }
+                }
+            }
+            ggml_free(ctx);
+        }
+        cparams.auto_ftks = false;
     }
 }
 

@@ -26404,6 +26404,106 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// GGML_OP_TOP_K_ROWS without top_k (ggml_top_k_rows_sel): the op selects the n_top largest scores of each row itself,
+// ties to the lower pick. ties: scores in steps of 1/8, so many rows have ties at the n_top-th score
+struct test_top_k_rows_sel : public test_top_k_rows {
+    const bool ties;
+
+    std::string vars() override {
+        return VARS_TO_STR11(type_res, n_kv, n_blk, n_pick, n_top, n_extra, nb, ns, n_pad, ties, real);
+    }
+
+    test_top_k_rows_sel(ggml_type type_res = GGML_TYPE_I32, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
+            int64_t n_top = 16, int64_t n_extra = 3, int64_t nb = 8, int64_t ns = 1, int64_t n_pad = 5, bool ties = false,
+            bool real = false)
+        : test_top_k_rows(type_res, n_kv, n_blk, n_pick, n_top, n_extra, true, nb, ns, n_pad, real), ties(ties) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, ns);
+        ggml_set_name(s, "score");
+
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, ns);
+            ggml_set_name(extra, "extra");
+        }
+
+        const int64_t n_res = n_top*std::max<int64_t>(n_blk, 1) + n_extra + n_pad;
+
+        ggml_tensor * out = ggml_top_k_rows_sel(ctx, s, blocks, extra, n_top, n_kv, n_res, type_res);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_top_k_rows::initialize_tensors(ctx);
+        if (!ties) {
+            return;
+        }
+        ggml_tensor * t = ggml_get_tensor(ctx, "score");
+        std::vector<float> data(ggml_nelements(t));
+        ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+        for (auto & v : data) {
+            v = std::isfinite(v) ? roundf(v*8.0f)/8.0f : v;
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    }
+};
+
+// ggml_top_k_rows_sel twice on the same inputs, an I32 list then a mask (qwen4exp's QSA layers): Metal selects once
+// and writes both (GGML_METAL_FUSION_TOP_K_SEL_PAIR), both outputs are checked
+struct test_top_k_rows_sel_pair : public test_top_k_rows_sel {
+    const ggml_type type_mask;
+    ggml_tensor * rows = nullptr;
+    ggml_tensor * mask = nullptr;
+    mutable bool has_fusion_label = false;
+
+    std::string vars() override {
+        return test_top_k_rows_sel::vars() + ",type_mask=" + ggml_type_name(type_mask);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, "TOP_K_ROWS+TOP_K_ROWS");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override {
+        return has_fusion_label;
+    }
+
+    test_top_k_rows_sel_pair(ggml_type type_mask = GGML_TYPE_F16, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
+            int64_t n_top = 16, int64_t n_extra = 3, int64_t nb = 8, int64_t ns = 1, int64_t n_pad = 5, bool ties = false,
+            bool real = false)
+        : test_top_k_rows_sel(GGML_TYPE_I32, n_kv, n_blk, n_pick, n_top, n_extra, nb, ns, n_pad, ties, real), type_mask(type_mask) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        rows = test_top_k_rows_sel::build_graph(ctx);
+
+        mask = ggml_top_k_rows_sel(ctx, rows->src[0], rows->src[2], rows->src[3], n_top, n_kv, rows->ne[0], type_mask);
+        ggml_set_name(mask, "mask");
+
+        return rows;
+    }
+
+    void prepare_graph(ggml_cgraph * g) override {
+        ggml_build_forward_expand(g, mask);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { rows, mask };
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -28893,6 +28993,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    // ggml_top_k_rows_sel: dead picks (-inf) are taken only where fewer than n_top are live (n_top 60 of 64), ties
+    for (ggml_type type_res : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (bool ties : {false, true}) {
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 256, 4, 64, 16, 3, 8, 1, 5, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 256, 4, 64, 60, 3, 8, 1, 5, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 256, 0, 64, 7, 0, 3, 2, 0, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4096, 4, 1000, 512, 3, 9, 1, 253, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 20000, 4, 5000, 512, 3, 1, 2, 253, ties, true));
+        }
+    }
+    // the list and the mask from one select (Metal: GGML_METAL_FUSION_TOP_K_SEL_PAIR)
+    for (ggml_type type_mask : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(type_mask, 256, 4, 64, 60, 3, 8, 1, 5, true));
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(type_mask, 4096, 4, 1000, 512, 3, 9, 1, 253, false));
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(type_mask, 4*65536 + 256, 4, 65536, 2048, 3, 2, 1, 253, true, true));
+    }
+    test_cases.emplace_back(new test_top_k_rows_sel_pair(GGML_TYPE_F16, 256, 0, 64, 7, 0, 3, 2, 0, false));
+
+    // more than 16 chunks of 1024 picks (the picks a thread reads from memory instead of registers), up to the 64
+    // chunks of the Metal kernel, and its largest n_top
+    for (ggml_type type_res : {GGML_TYPE_I32, GGML_TYPE_F16}) {
+        for (bool ties : {false, true}) {
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*16385 + 256, 4, 16385, 512, 3, 3, 1, 253, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*65536 + 256, 4, 65536, 512, 3, 2, 1, 253, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*65536 + 256, 4, 65536, 2048, 3, 2, 1, 253, ties, true));
+        }
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -34764,6 +34892,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
     // the QSA indexer of a 2048-token prompt ubatch at 32k: 8704 pooled keys read in place
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 8704, 34819, 2048, 1, GGML_TYPE_F16));
+    // the QSA selection of an 8-row verify step (Qwen4-35B-A3B: 4 heads, top 2048 cells = 512 pools of 4) at 16k and 64k
+    for (int64_t n_pool : {4096, 16384}) {
+        test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, n_pool, 4*n_pool + 3, 8, 1, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, 8, 1, 1}, 512));
+        for (ggml_type type_res : {GGML_TYPE_I32, GGML_TYPE_F16}) {
+            test_cases.emplace_back(new test_top_k_rows(type_res, 4*n_pool + 256, 4, n_pool, 512, 3, true, 8, 1, 253));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*n_pool + 256, 4, n_pool, 512, 3, 8, 1, 253, false, true));
+        }
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(GGML_TYPE_F16, 4*n_pool + 256, 4, n_pool, 512, 3, 8, 1, 253, false, true));
+    }
 
     add_dense_q8_projection_cases(test_cases, {32, 64, 128, 256, 512, 1024, 2048});
 

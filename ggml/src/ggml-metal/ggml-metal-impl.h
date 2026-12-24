@@ -2258,6 +2258,8 @@ typedef struct {
 
 // GGML_OP_TOP_K_ROWS (ggml_top_k_rows): one threadgroup per group of n_group rows, the picks sorted in threadgroup memory
 #define OP_TOP_K_ROWS_N_SORT_MAX 4096
+// kernel_top_k_rows_sel: chunks of 1024 picks of a row (65536 picks)
+#define OP_TOP_K_ROWS_SEL_CHUNKS 64
 
 typedef struct {
     int32_t  n_kv;
@@ -2283,6 +2285,10 @@ typedef struct {
     uint64_t nb1;      // dst
     uint64_t nb2;
     uint64_t nb3;
+    int32_t  out_type2; // kernel_top_k_rows_sel: the type of a second output (GGML_METAL_FUSION_TOP_K_SEL_PAIR), -1 none
+    uint64_t nbo1;      // the second output
+    uint64_t nbo2;
+    uint64_t nbo3;
 } ggml_metal_kargs_top_k_rows;
 
 typedef struct {

@@ -2756,6 +2756,75 @@ int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
 
     const int32_t n_kv    = ggml_get_op_params_i32(op, 0);
     const int32_t n_group = ggml_get_op_params_i32(op, 1);
+
+    // ggml_top_k_rows_sel: the kernel selects the picks from the score (src[0] == src[1])
+    if (top_k->type == GGML_TYPE_F32) {
+        ggml_metal_kargs_top_k_rows args = {};
+        args.n_kv     = n_kv;
+        args.n_group  = 1;
+        args.n_res    = (int32_t) op->ne[0];
+        args.n_top    = ggml_get_op_params_i32(op, 2);
+        args.n_pick   = (int32_t) score->ne[0];
+        args.n_blk    = (int32_t) (blocks ? blocks->ne[0] : 1);
+        args.n_extra  = (int32_t) (extra ? extra->ne[0] : 0);
+        args.ne1      = (int32_t) score->ne[1];
+        args.out_type = op->type == GGML_TYPE_I32 ? 0 : op->type == GGML_TYPE_F16 ? 1 : 2;
+        args.nbs1     = score->nb[1];
+        args.nbs2     = score->nb[2];
+        args.nbs3     = score->nb[3];
+        args.nbb1     = blocks ? blocks->nb[1] : 0;
+        args.nbe1     = extra  ? extra->nb[1]  : 0;
+        args.nbe2     = extra  ? extra->nb[2]  : 0;
+        args.nbe3     = extra  ? extra->nb[3]  : 0;
+        args.nb1      = op->nb[1];
+        args.nb2      = op->nb[2];
+        args.nb3      = op->nb[3];
+        args.out_type2 = -1;
+
+        // the same select with another output type (qwen4exp's I32 list and its mask): one dispatch writes both
+        int n_fuse = 1;
+        const ggml_tensor * op2 = nullptr;
+        if (ctx->use_fusion()) {
+            int n = 1;
+            const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+            if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOP_K_SEL_PAIR) {
+                n_fuse = n;
+                op2    = ctx->node(idx + 1);
+
+                args.out_type2 = op2->type == GGML_TYPE_I32 ? 0 : op2->type == GGML_TYPE_F16 ? 1 : 2;
+                args.nbo1      = op2->nb[1];
+                args.nbo2      = op2->nb[2];
+                args.nbo3      = op2->nb[3];
+
+                ctx->count_fusions(fusion);
+            }
+        }
+
+        auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op);
+
+        const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(score), 1);
+        ggml_metal_encoder_set_buffer  (enc, blocks ? ggml_metal_get_buffer_id(blocks) : bid_dst, 2);
+        ggml_metal_encoder_set_buffer  (enc, extra  ? ggml_metal_get_buffer_id(extra)  : bid_dst, 3);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst, 4);
+        ggml_metal_encoder_set_buffer  (enc, op2 ? ggml_metal_get_buffer_id(op2) : bid_dst, 5);
+
+        // the histogram of a pass (2048 bins), 32 simdgroup totals, the bin, its remainder and whether it is taken whole,
+        // two counts per (chunk, simdgroup)
+        ggml_metal_encoder_set_threadgroup_memory_size(enc,
+                GGML_PAD((2048 + 32 + 3 + 2*OP_TOP_K_ROWS_SEL_CHUNKS*32)*sizeof(uint32_t), 16), 0);
+
+        GGML_ASSERT(args.n_pick <= 1024*OP_TOP_K_ROWS_SEL_CHUNKS);
+        GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 1024);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, score->ne[1], score->ne[2], score->ne[3], 1024, 1, 1);
+
+        return n_fuse;
+    }
+
     const int32_t n_top   = (int32_t) top_k->ne[0];
 
     int32_t n_sort = 1;
@@ -2788,6 +2857,10 @@ int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
         /*.nb1      =*/ op->nb[1],
         /*.nb2      =*/ op->nb[2],
         /*.nb3      =*/ op->nb[3],
+        /*.out_type2 =*/ -1,
+        /*.nbo1     =*/ 0,
+        /*.nbo2     =*/ 0,
+        /*.nbo3     =*/ 0,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op);
