@@ -14469,8 +14469,11 @@ static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml
 // The number of products from node_idx on that read the same activations and can take turns on each converted chunk of them
 static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
     constexpr int max_products = 8;
+    const auto active_product = [](const ggml_tensor * node) {
+        return node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node);
+    };
     const ggml_tensor * first = cgraph->nodes[node_idx];
-    if (first->op != GGML_OP_MUL_MAT || !ggml_vk_shared_b_enabled() || !ggml_vk_is_gfx1151(ctx->device)) {
+    if (!active_product(first) || !ggml_vk_shared_b_enabled() || !ggml_vk_is_gfx1151(ctx->device)) {
         return 0;
     }
     const int64_t chunk = ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx, true);
@@ -14486,7 +14489,7 @@ static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml
     int span = 1;
     while (span < max_products && node_idx + span < cgraph->n_nodes) {
         const ggml_tensor * next = cgraph->nodes[node_idx + span];
-        if (next->op != GGML_OP_MUL_MAT || next->src[1] != first->src[1] || ctx->skip_node[node_idx + span] || !writes_apart(next, span) ||
+        if (!active_product(next) || next->src[1] != first->src[1] || ctx->skip_node[node_idx + span] || !writes_apart(next, span) ||
             (!ggml_vk_shared_b_row(ctx, next) && ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx + span, true) != chunk)) {
             break;
         }
