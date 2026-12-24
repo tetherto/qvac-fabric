@@ -80,6 +80,7 @@ dbrx                ,0   ,decode  ,MUL_MAT_ID+MUL_MAT_ID+GLU   ,      2
 dbrx                ,0   ,any     ,NORM+MUL                    ,      5
 dbrx                ,0   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 deci                ,0   ,any     ,RMS_NORM+MUL                ,      5
+deci                ,0   ,prefill ,ADD+ADD+GLU                 ,      2
 deepseek            ,0   ,decode  ,ADD+ADD                     ,      1
 deepseek            ,0   ,any     ,MUL+ADD                     ,      2
 deepseek            ,0   ,prefill ,MUL_MAT+ADD                 ,      2
@@ -154,6 +155,7 @@ falcon              ,0   ,any     ,ADD+ADD                     ,      2
 falcon              ,0   ,any     ,NORM+MUL+ADD                ,      5
 falcon-h1           ,0   ,any     ,ADD+ADD                     ,      2
 falcon-h1           ,0   ,any     ,RMS_NORM+MUL                ,      9
+falcon-h1           ,0   ,prefill ,ADD+ADD+GLU                 ,      2
 flint               ,0   ,any     ,ADD+ADD                     ,      1
 flint               ,0   ,any     ,MUL+ADD                     ,      2
 flint               ,0   ,decode  ,MUL_MAT_ID+MUL              ,      1
@@ -267,6 +269,7 @@ internlm2           ,0   ,prefill ,MUL_MAT+ADD                 ,      2
 internlm2           ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 internlm2           ,0   ,any     ,RMS_NORM+MUL                ,      5
 jais                ,0   ,any     ,NORM+MUL+ADD                ,      5
+jais                ,0   ,prefill ,ADD+ADD+GLU                 ,      2
 jais2               ,0   ,any     ,NORM+MUL+ADD                ,      5
 jamba               ,0   ,prefill ,MUL_MAT+ADD                 ,      2
 jamba               ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
