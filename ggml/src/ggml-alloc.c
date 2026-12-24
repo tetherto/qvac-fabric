@@ -123,6 +123,7 @@ struct ggml_dyn_tallocr {
     size_t max_chunk_size;
     struct tallocr_chunk * chunks[GGML_VBUFFER_MAX_CHUNKS];
     int n_chunks;
+    size_t measured[GGML_VBUFFER_MAX_CHUNKS]; // retained chunk sizes across dry runs, independent of the current plan
 
 #ifdef GGML_ALLOCATOR_DEBUG
     struct {
@@ -371,6 +372,7 @@ static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t m
         /*.max_chunk_size = */ MIN(max_buffer_size, SIZE_MAX/2), // clamp to avoid overflows
         /*.chunks         = */ {NULL},
         /*.n_chunks       = */ 0,
+        /*.measured       = */ {0},
 #ifdef GGML_ALLOCATOR_DEBUG
         /*.allocated_tensors = */ {{0}},
 #endif
@@ -1377,6 +1379,10 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
 
+        if (no_alloc && galloc->buffers[i]) {
+            ggml_vbuffer_get_chunk_sizes(galloc->buffers[i], galloc->buf_tallocs[i]->measured);
+        }
+
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
         bool realloc = galloc->buffers[i] == NULL;
         size_t new_size = 0;
@@ -1428,8 +1434,11 @@ void ggml_gallocr_reserve_n_size(
         if (!ggml_gallocr_first_allocator(galloc, i)) {
             continue;
         }
-        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
+        struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[i];
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+            const size_t planned = ggml_dyn_tallocr_max_size(alloc, c);
+            alloc->measured[c] = MAX(alloc->measured[c], planned);
+            sizes[i] += alloc->measured[c];
         }
     }
 }
