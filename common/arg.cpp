@@ -802,7 +802,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // apply config files (if present), a later file overrides an earlier one:
 // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
 // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
-static void common_params_apply_system_config(common_params & params, llama_example ex) {
+static void common_params_apply_system_config(common_params & params, llama_example ex, std::set<std::string> & supplied) {
     std::vector<std::filesystem::path> paths;
 
 #if defined(_WIN32)
@@ -833,14 +833,20 @@ static void common_params_apply_system_config(common_params & params, llama_exam
 
     common_preset_context ctx(ex);
     ctx.ignore_unknown_keys = true; // the same config file is shared by all programs
+    auto apply = [&](const common_preset & preset) {
+        preset.apply_to_params(params);
+        for (const auto & entry : preset.options) {
+            supplied.insert(entry.first.args.begin(), entry.first.args.end());
+        }
+    };
     for (const auto & path : found) {
         LOG_INF("using config file: %s\n", path.string().c_str());
         common_preset global;
         common_presets presets = ctx.load_from_ini(path, global);
-        global.apply_to_params(params);
+        apply(global);
         auto it = presets.find(COMMON_PRESET_DEFAULT_NAME);
         if (it != presets.end()) {
-            it->second.apply_to_params(params);
+            apply(it->second);
         }
     }
 }
@@ -852,7 +858,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     common_log_set_verbosity_thold(params.verbosity);
 
     // config file applies first, so env variables and CLI arguments override it
-    common_params_apply_system_config(params, ctx_arg.ex);
+    std::set<std::string> supplied;
+    common_params_apply_system_config(params, ctx_arg.ex, supplied);
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
     for (auto & opt : ctx_arg.options) {
@@ -878,6 +885,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     for (auto & opt : ctx_arg.options) {
         std::string value;
         if (opt.get_value_from_env(value)) {
+            supplied.insert(opt.args.begin(), opt.args.end());
             try {
                 if (opt.handler_void && is_truthy(value)) {
                     opt.handler_void(params);
@@ -928,6 +936,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             auto & tmp = arg_to_options[arg];
             auto opt = *tmp.first;
+            supplied.insert(opt.args.begin(), opt.args.end());
             bool is_positive = tmp.second;
             if (opt.has_value_from_env()) {
                 fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", opt.env, arg.c_str());
@@ -972,6 +981,45 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+
+#if defined(__ANDROID__) && defined(GGML_USE_HEXAGON)
+    // Preserve explicit options, even when their value matches the generic default.
+    const int32_t batch = supplied.count("-b") ? params.n_batch : 1024;
+    const uint16_t lookup_tokens = supplied.count("--spec-ngram-simple-size-n") ? params.speculative.ngram_simple.size_n : 2;
+    const uint16_t draft_tokens = supplied.count("--spec-ngram-simple-size-m") ? params.speculative.ngram_simple.size_m : 3;
+    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.embedding &&
+            !params.usage && !params.completion && !params.model.path.empty() &&
+            params.model.hf_repo.empty() && params.model.url.empty() &&
+            (params.n_parallel == 1 || (params.n_parallel < 0 && !supplied.count("-np"))) &&
+            (params.n_gpu_layers < 0 || params.n_gpu_layers >= 33) &&
+            !params.speculative.has_dft() && spec_types_is_default(params) && !supplied.count("--spec-type") &&
+            // The ordinary ngram-simple path rejects copies shorter than the lookup.
+            draft_tokens >= lookup_tokens &&
+            // Verification needs one sampled token and the entire draft in the same batch.
+            batch > draft_tokens && (params.n_ctx == 0 || params.n_ctx > draft_tokens) &&
+            common_hexagon_qwen35_defaults(params.model.path, params.devices)) {
+        params.n_parallel = 1;
+        params.n_batch = batch;
+        if (!supplied.count("-ub"))                     params.n_ubatch = 128;
+        if (!supplied.count("-t"))                      params.cpuparams.n_threads = 6;
+        if (!supplied.count("-fa"))                     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        if (!supplied.count("--repack"))                params.no_extra_bufts = true;
+        if (!supplied.count("--no-host"))               params.no_host = true;
+        if (!supplied.count("--backend-sampling-auto")) params.sampling.backend_sampling_auto = false;
+        // Only pin full offload when the fitter is disabled. An explicit "auto" also requests fitting.
+        const bool fit_requested = supplied.count("-fit") || supplied.count("-fitt") || supplied.count("-fitc") ||
+                                   (supplied.count("-ngl") && params.n_gpu_layers == -1);
+        if (params.n_ctx > 0 && params.n_ctx <= 4608 && !fit_requested) {
+            params.fit_params = false;
+        }
+        if (!params.fit_params && !supplied.count("-ngl")) params.n_gpu_layers = 99;
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
+        params.speculative.ngram_simple.size_n = lookup_tokens;
+        params.speculative.ngram_simple.size_m = draft_tokens;
+        LOG_INF("Hexagon v79 Qwen3.5-4B defaults: batch %d, ubatch %d, ngram-simple %d/%d\n",
+                params.n_batch, params.n_ubatch, params.speculative.ngram_simple.size_n, params.speculative.ngram_simple.size_m);
+    }
+#endif
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);

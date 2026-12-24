@@ -9178,6 +9178,18 @@ struct test_merged_gates : public test_gdn_two_outputs {
     }
 };
 
+// A non-output concat near the end of a graph must bypass the six-node SSM matcher.
+struct test_concat_silu : public test_case {
+    std::string op_desc(ggml_tensor *) override { return "CONCAT_SILU"; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 32);
+        auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 32);
+        return ggml_silu(ctx, ggml_concat(ctx, a, b, 0));
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET
 // CONCAT(state, transpose(x)) -> SSM_CONV -> SILU, plus the recurrent conv-state copies of the last 3 columns
 // (one per rollback slot, slot s ending s tokens earlier), as the GDN layers build it. Vulkan runs the conv
@@ -9189,6 +9201,7 @@ struct test_ssm_conv_direct : public test_case {
     const int64_t channels, n_t, n_s, n_slots;
     const bool extra_reader; // a whole-concat reader besides the conv: must fall back to the full concat
     const int64_t row_pad;
+    const bool compact;
 
     std::vector<ggml_tensor *> verify;
     bool has_fusion_label = false;
@@ -9202,7 +9215,8 @@ struct test_ssm_conv_direct : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(channels, n_t, n_s, n_slots, extra_reader) + (row_pad > 0 ? ",row_pad=" + std::to_string(row_pad) : "");
+        return VARS_TO_STR5(channels, n_t, n_s, n_slots, extra_reader) + (compact ? ",compact=1" : "") +
+               (row_pad > 0 ? ",row_pad=" + std::to_string(row_pad) : "");
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -9218,8 +9232,8 @@ struct test_ssm_conv_direct : public test_case {
     int  expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
 
     test_ssm_conv_direct(int64_t channels = 64, int64_t n_t = 7, int64_t n_s = 1, int64_t n_slots = 1, bool extra_reader = false,
-                         int64_t row_pad = 0)
-        : channels(channels), n_t(n_t), n_s(n_s), n_slots(n_slots), extra_reader(extra_reader), row_pad(row_pad) {}
+                         int64_t row_pad = 0, bool compact = false)
+        : channels(channels), n_t(n_t), n_s(n_s), n_slots(n_slots), extra_reader(extra_reader), row_pad(row_pad), compact(compact) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -9257,9 +9271,8 @@ struct test_ssm_conv_direct : public test_case {
             verify.push_back(whole);
         }
         // an independent full-size allocation between the concat and the conv
-        ggml_tensor * scratch = ggml_scale(ctx, x_src, 0.25f);
-        if (gf) {
-            ggml_build_forward_expand(gf, scratch);
+        if (gf && !compact) {
+            ggml_build_forward_expand(gf, ggml_scale(ctx, x_src, 0.25f));
         }
 
         ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, cc, kern));
@@ -13772,6 +13785,28 @@ struct test_mul_mat_fp8_bf16_shared : public test_case {
 };
 
 // Several quantized matmuls on one src1, as the projections of a transformer layer: MMQ can quantize src1 once for all.
+// Q4_K gate/up projections with shared activations and an optional second gate consumer.
+struct test_mul_mat_swiglu : public test_case {
+    const int64_t m, n, k;
+    const bool extra_reader;
+
+    test_mul_mat_swiglu(int64_t m, int64_t n, int64_t k, bool extra_reader = false)
+        : m(m), n(n), k(k), extra_reader(extra_reader) {}
+
+    std::string vars() override { return VARS_TO_STR4(m, n, k, extra_reader); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SWIGLU"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, m), x);
+        ggml_tensor * up   = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, m), x);
+        ggml_tensor * out  = ggml_swiglu_split(ctx, gate, up);
+        return extra_reader ? ggml_concat(ctx, out, gate, 0) : out;
+    }
+};
+
 struct test_mul_mat_shared_src1 : public test_case {
     const std::array<ggml_type, 3> type_a;
     const std::array<int64_t, 3>   m;
@@ -30661,7 +30696,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    for (std::array<int64_t, 4> ne : std::vector<std::array<int64_t, 4>>{ { 128, 16, 1, 1 }, { 128, 16, 7, 1 }, { 1025, 5, 4, 3 } }) {
+    for (std::array<int64_t, 4> ne : std::vector<std::array<int64_t, 4>>{ { 128, 3, 1, 1 }, { 128, 16, 1, 1 }, { 128, 16, 7, 1 }, { 1025, 5, 4, 3 } }) {
         test_cases.emplace_back(new test_rms_norm_scale(ne, 1e-6f/ne[0], 1.0f/sqrtf((float) ne[0])));
         test_cases.emplace_back(new test_rms_norm_scale(ne, 1e-6f, 0.5f, 0.25f));
     }
@@ -31471,6 +31506,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Three- and four-row verification, including a partial 32-channel
+    // tile and the one-, two- and three-row tails after a full group.
+    for (ggml_type type : { GGML_TYPE_Q4_1, GGML_TYPE_Q4_K }) {
+        for (int n : { 3, 4, 5, 6, 7 }) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, n, 2560, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
+    // Q8_0 pairs adjacent K tiles on Hexagon. Cover the unpaired fallback
+    // as well as one pair and a full projection with a partial output tile.
+    for (int k : { 64, 96, 2560 }) {
+        for (int n : { 1, 2, 3, 4 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1000, n, k, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
     // Narrow matmuls with a long k, which the Vulkan backend splits along k on RDNA3 and RDNA4.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 2,   4,  2304, { 1, 1 }, { 4, 1 }));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 16, 4096, { 1, 1 }, { 1, 1 }));
@@ -32126,6 +32177,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  512, 384, 1024, {2, 3}, {1, 1}));
     }
     // MMQ quantizes a shared src1 once per Q8_1 layout (Q8_0, Q6_K: D4; Q4_K: DS4); 96 rows take the bounds-checked kernel
+    for (int n : { 3, 4, 7 }) {
+        test_cases.emplace_back(new test_mul_mat_shared_src1(
+                { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { 512, 256, 128 }, n, 2560));
+    }
+    for (int n : { 1, 3, 4 }) {
+        test_cases.emplace_back(new test_mul_mat_shared_src1(
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { 512, 256, 128 }, n, 2560));
+    }
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {256, 96, 512}));
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}, {256, 128, 512}, 200));
 
@@ -34466,6 +34525,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 9,   false, false, false, true, 2048));
     test_cases.emplace_back(new test_moe_reduce(64,   3, 5,   false, false, false, true, 256));
 
+    for (int64_t n : { 32, 64, 79, 128, 512 }) {
+        test_cases.emplace_back(new test_mul_mat_swiglu(1056, n, 2560));
+    }
+    test_cases.emplace_back(new test_mul_mat_swiglu(1056, 64, 2560, true));
+
+    test_cases.emplace_back(new test_concat_silu());
+
+    // Adjacent state update and convolution, as in single-sequence Qwen3.5 prefill.
+    // Verify both outputs, including tails, an extra reader and a padded input.
+    for (int64_t nt : { 31, 32, 33, 128 }) {
+        test_cases.emplace_back(new test_ssm_conv_direct(288, nt, 1, 1, false, 0, true));
+    }
+    test_cases.emplace_back(new test_ssm_conv_direct(8192, 512, 1, 1, false, 0, true));
+    test_cases.emplace_back(new test_ssm_conv_direct(256, 64, 1, 1, true, 0, true));
+    test_cases.emplace_back(new test_ssm_conv_direct(256, 64, 1, 1, false, 32, true));
+
     // CONCAT + SSM_CONV + SILU with the conv-state copies (Vulkan direct conv). n_t below 8 stays on the concat
     // path; ragged channels (130) and token tiles (32 per workgroup); two sequences; 1 and 4 rollback slots.
     for (int64_t nt : {1, 3, 8, 9, 31, 33, 300}) {
@@ -34751,6 +34826,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_tree(32, 128, par, 16));
     }
     test_cases.emplace_back(new test_gated_delta_net_tree(4, 64, {-1, 0, 0, 1}, 4));
+
+    // Scalar gates with grouped value heads. Exercise the 128-wide
+    // recurrent update and both sides of a 64-token HMX chunk boundary.
+    for (int n : { 4, 63, 64, 65, 66, 67, 68, 69, 129 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n, 1, 2));
+    }
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     // one token per seq: the CUDA decode kernel (S_v 64 / 128), with k-head broadcast, snapshots, a q shared by the seqs

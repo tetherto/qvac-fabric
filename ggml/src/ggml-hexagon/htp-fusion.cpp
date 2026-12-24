@@ -361,10 +361,45 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
     return true;
 }
 
+// A pair of independent Q4_K projections with the same activation can share
+// a single HMX output tile. Keep ordinary NX when either result escapes.
+static bool fuse_hmx_swiglu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_MUL_MAT_NX || prev.inputs.size() != 3 || prev.outputs.size() != 2 ||
+        prev.fused.size() != 1 || cur.node->op != GGML_OP_GLU || opt_arch != 79 || htp_session_mdev_count(sess) != 1) {
+        return false;
+    }
+    auto * kp = prev.kparams<htp_mm_kernel_params>();
+    if (kp->kernel_type != HTP_MM_KERNEL_HMX_2D || !kp->n_hmx || !kp->pipeline || !kp->tile_size ||
+        kp->n_weights != 2 || kp->n_chunk < 64 || prev.inputs[0]->type != GGML_TYPE_Q4_K ||
+        !ggml_are_same_layout(prev.inputs[0], prev.inputs[1])) {
+        return false;
+    }
+    const ggml_tensor * gate = prev.node;
+    const ggml_tensor * up   = prev.fused[0];
+    const ggml_tensor * dst  = cur.node;
+    if (dst->src[0] != gate || dst->src[1] != up || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_matrix(dst) || dst->ne[0] % 32 != 0 || dst->ne[1] % 32 != 0 ||
+        !ggml_is_contiguous(dst) || !ggml_are_same_layout(gate, dst) || !ggml_are_same_layout(up, dst) ||
+        !ggml_hexagon_tensor_is_fuseable(gate) || !ggml_hexagon_tensor_is_fuseable(up) ||
+        ((gate->flags | up->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    // All input rows must be resident before output may overwrite them.
+    if (htp_tensors_overlap(dst, prev.inputs[0]) || htp_tensors_overlap(dst, prev.inputs[1]) ||
+        (htp_tensors_overlap(dst, prev.inputs[2]) && kp->m_chunk < dst->ne[1])) {
+        return false;
+    }
+    kp->swiglu = 1;
+    prev.outputs = { dst };
+    prev.fused.push_back(dst);
+    return true;
+}
+
 static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_MUL_MAT && prev.opcode != HTP_OP_MUL_MAT_NX) return false;
 
     const uint32_t curr_n = (uint32_t) prev.outputs.size();
+    if (prev.opcode == HTP_OP_MUL_MAT_NX && prev.kparams<htp_mm_kernel_params>()->swiglu) return false;
     if (curr_n >= HTP_OP_MAX_OUTPUTS || curr_n + 1 >= HTP_OP_MAX_INPUTS || prev.linked_src1) return false;
 
     const ggml_tensor * w0     = prev.inputs[0];
@@ -851,6 +886,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
     if (!opt_opfusion) return false;
 
     switch (cur.opcode) {
+        case HTP_OP_GLU_SWIGLU:
+            return htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX) && fuse_hmx_swiglu(sess, prev, cur);
         case HTP_OP_ADD:
             return (htp_fusion_enabled(HTP_FUSE_ALLREDUCE_ADD) && fuse_allreduce_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ADD)   && fuse_mul_mat_add(sess, prev, cur))   ||

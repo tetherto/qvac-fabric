@@ -137,8 +137,8 @@ enum htp_op_code {
     HTP_OP_INVALID
 };
 
-// ABI 2 includes row_scale and DMA fields in htp_sum_rows_kernel_params.
-#define HTP_OPS_ABI_VERSION    2
+// ABI 4 adds the paired HMX SwiGLU output to the direct SSM prefill ABI.
+#define HTP_OPS_ABI_VERSION    4
 
 #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
 #define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS

@@ -72,6 +72,11 @@ static bool server_prompt_copy_is_sole_unsupported(const common_params & params)
            !(params.n_parallel == 1 && common_speculative_supports_prompt_copy(params.speculative));
 }
 
+// The verifier has logits for each row, but no post-sampling candidates for each token.
+static bool server_can_draft(const task_params & params) {
+    return params.sampling.n_probs <= 0 || !params.post_sampling_probs;
+}
+
 static bool server_prompt_copy_is_greedy(const common_params_sampling & sampling) {
     const auto has = [&](common_sampler_type type) {
         return std::find(sampling.samplers.begin(), sampling.samplers.end(), type) != sampling.samplers.end();
@@ -688,7 +693,7 @@ struct server_slot {
     int get_n_draft_max(bool cap_remaining = true) const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        if (!can_speculate() || !server_can_draft(task->params)) {
             return 0;
         }
 
@@ -2900,9 +2905,8 @@ private:
                 sampler_attached = slot.reset_backend_sampler();
                 task.params.sampling.backend_sampling = false;
             }
-            // the verify path fills pre-sampling probabilities only, so such a request copies nothing
-            const bool post_probs_requested = task.params.sampling.n_probs > 0 && task.params.post_sampling_probs;
-            if (prompt_copy_cap > 0 && !sampler_attached && !post_probs_requested && server_prompt_copy_is_greedy(task.params.sampling)) {
+            if (prompt_copy_cap > 0 && !sampler_attached && server_can_draft(task.params) &&
+                    server_prompt_copy_is_greedy(task.params.sampling)) {
                 slot.n_max_prompt_copy = prompt_copy_cap;
             }
 
@@ -4745,6 +4749,7 @@ private:
                     continue;
                 }
                 if (slot.state == SLOT_STATE_GENERATING && !slot.use_spec_rejection() && slot.can_speculate() &&
+                        server_can_draft(slot.task->params) &&
                         slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
                     tree_slots.push_back(&slot);
                 } else {

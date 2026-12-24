@@ -61,6 +61,7 @@
 #include "htp-opnode.h"
 #include "htp-runtime-info.h"
 #include "htp/conv-taps-ops.h"
+#include "htp/ssm-conv.h"
 #include "htp/htp-ops.h"
 #include "htp_iface.h"
 #include "htp-drv.h"
@@ -415,6 +416,7 @@ struct ggml_backend_hexagon_device_context {
     int                        dev_id;
     ggml_hexagon_device_config config;
     ggml_backend_dev_t         dev = nullptr;
+    std::atomic<bool>          poll_completions{opt_oppoll != 0};
 
     ggml_backend_buffer_type buffer_type       = {};
     ggml_backend_buffer_type host_buffer_type  = {};
@@ -2024,6 +2026,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
         }
     }
 
+    const uint32_t timeo = dev_ctx->poll_completions.load(std::memory_order_relaxed) ? 0 : DSPQUEUE_TIMEOUT;
     while (this->batch_rsp_seq < this->batch_req_seq) {
         struct htp_opbatch_rsp rsp;
         uint32_t               rsp_size;
@@ -2033,8 +2036,6 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         // Read response packet from queue
-        const uint32_t timeo = opt_oppoll ? 0 : DSPQUEUE_TIMEOUT;
-
         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
         if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
             continue;
@@ -2791,6 +2792,72 @@ static void ggml_backend_hexagon_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// Bypass the materialized [history | transposed QKV] only when the last three
+// samples and the activated convolution are the only observable results.
+static bool ggml_hexagon_direct_ssm_prefill(ggml_hexagon_session * sess, ggml_cgraph * graph, int i,
+                                            std::vector<htp_opnode> & nodes) {
+    // The non-contiguous matcher inspects later nodes while counting uses.
+    if (graph->n_nodes - i < 6 || opt_arch != 79 || sess->mdev.count != 1 || !htp_fusion_enabled(HTP_FUSE_SSM_CONV_SILU)) {
+        return false;
+    }
+
+    // The other view (i+2) is the cache destination, not an intermediate.
+    const int     idx[] = { i, i+1, i+3, i+4, i+5 };
+    const ggml_op ops[] = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+    const int     out[] = { i+3, i+5 };
+    if (!ggml_can_fuse_subgraph_ext(graph, idx, 5, ops, out, 2)) {
+        return false;
+    }
+
+    const ggml_tensor * cat  = graph->nodes[i];
+    const ggml_tensor * tail = graph->nodes[i+1];
+    const ggml_tensor * dst  = graph->nodes[i+2];
+    const ggml_tensor * copy = graph->nodes[i+3];
+    const ggml_tensor * conv = graph->nodes[i+4];
+    const ggml_tensor * silu = graph->nodes[i+5];
+    if (ggml_get_op_params_i32(cat, 0) != 0 || tail->view_src != cat || tail->src[0] != cat ||
+        dst->op != GGML_OP_VIEW ||
+        copy->src[0] != tail || copy->src[1] != dst || conv->src[0] != cat || conv->src[2] ||
+        silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+
+    const ggml_tensor * hist = cat->src[0];
+    const ggml_tensor * x    = cat->src[1];
+    const ggml_tensor * w    = conv->src[1];
+    const int64_t nt = x->ne[0];
+    const int64_t nc = x->ne[1];
+    if (nt < 32 || nt > 1024 || nc % 32 != 0 || nc > int64_t(UINT16_MAX / sizeof(float)) ||
+        !ggml_is_matrix(x) || x->nb[1] != sizeof(float) || x->nb[0] != silu->nb[1] ||
+        hist->ne[0] != 3 || w->ne[0] != 4 || !ggml_are_same_shape(hist, tail) || ggml_nelements(copy) != 3 * nc ||
+        tail->view_offs != nt * sizeof(float) || tail->nb[0] != sizeof(float) || tail->nb[1] != cat->nb[1] ||
+        silu->ne[0] != nc || silu->ne[1] != nt || !ggml_is_matrix(silu) ||
+        x->type != GGML_TYPE_F32 || hist->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        copy->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(hist) || !ggml_is_contiguous(w) || !ggml_is_contiguous(copy) || !ggml_is_contiguous(silu)) {
+        return false;
+    }
+
+    // The allocator can reuse both inputs for SiLU. History is staged in full.
+    // Each worker reads all tokens of its own channels before overwriting them.
+    if ((htp_tensors_overlap(x, silu) && uintptr_t(x->data) % x->nb[0] != uintptr_t(silu->data) % x->nb[0]) ||
+        htp_tensors_overlap(w, silu) || htp_tensors_overlap(copy, silu) || htp_tensors_overlap(copy, w) ||
+        htp_tensors_overlap(copy, x) || htp_tensors_overlap(copy, hist)) {
+        return false;
+    }
+
+    htp_opnode node(HTP_OP_SSM_CONV, conv);
+    if (!htp_kparams_solve(sess, node)) {
+        return false;
+    }
+    node.kparams<htp_ssm_conv_kernel_params>()->silu = 1;
+    node.inputs  = { hist, w, x };
+    node.outputs = { silu, copy };
+    node.fused   = { cat, copy, silu };
+    nodes.push_back(std::move(node));
+    return true;
+}
+
 static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
     return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE);
 }
@@ -2845,6 +2912,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
             if (!ggml_hexagon_op_is_compute(n)) {
+                continue;
+            }
+
+            if (n->op == GGML_OP_CONCAT && ggml_hexagon_direct_ssm_prefill(sess, graph, i, computed_nodes)) {
+                i += 5;
                 continue;
             }
 
@@ -3968,6 +4040,17 @@ bool ggml_backend_hexagon_get_runtime_info_v1(ggml_backend_t backend, uint64_t m
 }
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
+        return (void *) +[]() { return opt_arch; };
+    }
+    if (strcmp(name, "ggml_backend_hexagon_set_default_oppoll") == 0) {
+        return (void *) +[](ggml_backend_dev_t dev, bool enable) {
+            if (getenv("GGML_HEXAGON_OPPOLL") == nullptr) {
+                auto * ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
+                ctx->poll_completions.store(enable, std::memory_order_relaxed);
+            }
+        };
+    }
 #if defined(_OPENMP)
     if (strcmp(name, "ggml_backend_hexagon_upload_experts_v1") == 0) {
         const char * enabled = getenv("GGML_HEXAGON_BATCH_EXPERT_UPLOAD");
