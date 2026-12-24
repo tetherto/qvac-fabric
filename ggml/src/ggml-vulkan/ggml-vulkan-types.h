@@ -521,6 +521,7 @@ static constexpr uint32_t FA_FLAG_MR_GROUPS    = FA_SHARED_FLAG_MR_GROUPS; // mu
 static constexpr uint32_t FA_FLAG_MR_VSTAGE    = FA_SHARED_FLAG_MR_VSTAGE; // multi-row groups: V rows staged per tile in LDS
 static constexpr uint32_t FA_FLAG_MR_LB        = 524288; // host only: the staged-V group-list route from its own module (MR_LB)
 static constexpr uint32_t FA_FLAG_MR_PREP      = 1u << 23; // host only: build the group list inside MR_LB
+static constexpr uint32_t FA_FLAG_DIRECT       = 1u << 24; // host only: build the pipeline from flash_attn_cm1_direct
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -625,6 +626,7 @@ static constexpr uint32_t num_topk_moe_pipelines = 10;
 static constexpr uint32_t num_topk_pipelines = 11;
 
 static constexpr std::array<uint32_t, 3> select_mask_capacities = { 5120, 9216, 12288 };
+static constexpr std::array<uint32_t, 3> select_list_capacities = { 4096, 8192, 16384 };
 
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
@@ -1097,6 +1099,7 @@ struct vk_device_struct {
                 pipeline_hc_producer_moe_norm_f16;
     vk_pipeline pipeline_hc_producer_post_defer[2]; // F32/F16 normalized side output
     vk_pipeline pipeline_bf16_wmma_hc_pre;
+    vk_pipeline pipeline_bf16_wmma, pipeline_f32_wmma; // the dense Q8_0 tile for float weights
     vk_pipeline pipeline_bf16_exp_scan;  // the largest exponent of a BF16 weight, for the f16 route's scale
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
@@ -1356,6 +1359,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
+    std::array<vk_pipeline, select_list_capacities.size()> pipeline_select_list;
     vk_pipeline pipeline_hc_act_f32;
     vk_pipeline pipeline_hc_act_q8_f32;
     vk_pipeline pipeline_situ_f32;
@@ -2006,6 +2010,12 @@ struct ggml_backend_vk_context {
     // HC tiles survive unrelated GEMMs between the grouped norm and the down projection.
     vk_buffer hc_producer_tiles;
     size_t hc_producer_bytes = 0;
+    // The key list SELECT_LIST wrote last, for the attention that reads key_list_mask.
+    vk_buffer key_list;
+    size_t key_list_bytes = 0;
+    const ggml_tensor * key_list_mask = nullptr;
+    int64_t key_list_width = 0;
+    bool key_list_need_sync = false;
     // Optional, private inter-layer activation buffer for wide HC prefill.
     vk_buffer hc_residual_buffer;
     size_t hc_residual_bytes = 0;
@@ -2036,8 +2046,10 @@ struct ggml_backend_vk_context {
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     bool select_mask_enabled = true;
+    bool select_list_enabled = true;
     bool fa_mr_vstage_enabled = true; // test switch: off makes the group-list kernel read the V^T scratch
     bool fa_mr_list4_enabled = true;  // test switch: off keeps 8-token lists at every KV length
+    bool fa_direct_enabled = true;    // test switch: off keeps grouped-query attention on flash_attn_cm1
     bool fa_prep_fuse_enabled = true;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
@@ -2138,10 +2150,12 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     vk_pipeline fused_select_mask;
+    vk_pipeline fused_select_list;
     bool fused_attn_gate_pack {};
     bool fused_hc_act {};
     bool fused_ffn_router {};
     bool fused_head_screen {};
+    bool fused_shared_b {};
     bool fused_ssm_gates {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
@@ -2262,6 +2276,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> gdn_l2_count {};
     std::atomic<uint64_t> dense_q8_0_few_cols_count {};  // Q8_0 GEMMs of 9 to 48 columns on the few-column tiles
     std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
+    std::atomic<uint64_t> float_wmma_count {};  // BF16 and F32 weight GEMMs on the tile of the dense Q8_0 GEMMs
+    std::atomic<uint64_t> shared_b_count {};  // GEMMs that ran on the converted chunks of the GEMM before them
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
@@ -2316,12 +2332,15 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> fa_mr_vstage_count {}; // group-list FA dispatches that stage V rows in LDS
     std::atomic<uint64_t> fa_mr_list4_count {};  // group-list FA dispatches over 4-token lists
+    std::atomic<uint64_t> fa_direct_count {};    // grouped-query FA dispatches from flash_attn_cm1_direct
     std::atomic<uint64_t> fa_mr_lb_count {};     // staged-V group-list FA dispatches from the MR_LB module
     std::atomic<uint64_t> fa_prep_fuse_count {};
     std::atomic<uint64_t> indexer_fast_count {};
     std::atomic<uint64_t> indexer_rows_plain_count {};
     std::atomic<uint64_t> indexer_rows_fast_count {};
     std::atomic<uint64_t> select_mask_count {};
+    std::atomic<uint64_t> select_list_count {};
+    std::atomic<uint64_t> key_list_count {}; // attentions that read the list of a SELECT_LIST
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> hc_down_act_fusion_count {};

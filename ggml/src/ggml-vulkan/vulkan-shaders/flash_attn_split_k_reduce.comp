@@ -19,6 +19,8 @@ layout (push_constant) uniform parameter {
     uint sinks;
 } p;
 
+const uint LOAD_BATCH = 8;
+
 shared float tmpsh[BLOCK_SIZE];
 
 void main() {
@@ -99,10 +101,22 @@ void main() {
     // Scale and sum the O contributions based on m_max and store the result to memory
     if (d < D) {
         float O = 0.0;
-        [[unroll]] for (uint k = 0; k < k_num; ++k) {
-            uint o_offset = D * p.ne1 * (k + p.k_num * (i2 + p.ne2 * i3)) + D * n + d;
-            float m = data_a[m_offset + k * lm_stride];
-            O += exp(m - m_max) * data_a[o_offset];
+        const uint o_offset = D * p.ne1 * p.k_num * (i2 + p.ne2 * i3) + D * n + d;
+        const uint o_stride = D * p.ne1;
+        uint k = 0;
+        // the loads of LOAD_BATCH splits go out together, the sum keeps the order of the splits
+        for (; k + LOAD_BATCH <= k_num; k += LOAD_BATCH) {
+            float m[LOAD_BATCH], o[LOAD_BATCH];
+            [[unroll]] for (uint j = 0; j < LOAD_BATCH; ++j) {
+                m[j] = data_a[m_offset + (k + j) * lm_stride];
+                o[j] = data_a[o_offset + (k + j) * o_stride];
+            }
+            [[unroll]] for (uint j = 0; j < LOAD_BATCH; ++j) {
+                O += exp(m[j] - m_max) * o[j];
+            }
+        }
+        for (; k < k_num; ++k) {
+            O += exp(data_a[m_offset + k * lm_stride] - m_max) * data_a[o_offset + k * o_stride];
         }
         if (p.sinks != 0) {
             if (sink > m_max) {
