@@ -415,6 +415,11 @@ static size_t ggml_vbuffer_chunk_size(struct vbuffer * buf, int chunk) {
     return buf->chunks[chunk] ? ggml_backend_buffer_get_size(buf->chunks[chunk]) : 0;
 }
 
+// Even an empty tensor needs a backing buffer for its planned chunk.
+static bool ggml_vbuffer_needs_chunk(const struct vbuffer * buf, int chunk, size_t size) {
+    return buf == NULL || buf->chunks[chunk] == NULL || size > ggml_backend_buffer_get_size(buf->chunks[chunk]);
+}
+
 static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     size_t size = 0;
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
@@ -1222,8 +1227,7 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
     for (int i = 0; i < galloc->n_buffers; ++i) {
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; ++c) {
-            const size_t current = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
-            if (ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > current) {
+            if (ggml_vbuffer_needs_chunk(galloc->buffers[i], c, ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c))) {
                 return true;
             }
         }
@@ -1396,7 +1400,7 @@ static bool ggml_gallocr_reserve_n_impl(
             }
             bool grows = galloc->shared_buffers != NULL;
             for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks && !seen && !grows; c++) {
-                grows = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                grows = ggml_vbuffer_needs_chunk(galloc->buffers[i], c, ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c));
             }
             if (!seen && grows) {
                 galloc->sync_cb(galloc->bufts[i], galloc->sync_cb_user_data);
@@ -1434,10 +1438,9 @@ static bool ggml_gallocr_reserve_n_impl(
         bool realloc = galloc->buffers[i] == NULL;
         size_t new_size = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
             size_t new_chunk_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
             new_size += new_chunk_size;
-            if (new_chunk_size > cur_chunk_size) {
+            if (ggml_vbuffer_needs_chunk(galloc->buffers[i], c, new_chunk_size)) {
                 realloc = true;
             }
         }
