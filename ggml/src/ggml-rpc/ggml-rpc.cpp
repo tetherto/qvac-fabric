@@ -4076,6 +4076,9 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (op->op == GGML_OP_SPEC_ACCEPT) {
         return false; // the device-side tree accept (ggml_spec_accept): CPU and Metal only
     }
+    if (op->op == GGML_OP_MUL_MAT_ID_X) {
+        return false; // a shared expert in the routed pass (ggml_mul_mat_id_x): CPU and Metal (fused only)
+    }
     return op->op != GGML_OP_MUL_MAT_CONVROT && op->op != GGML_OP_CONVROT &&
            op->op != GGML_OP_SSM_CONV_RAGGED && op->op != GGML_OP_GATED_DELTA_NET_RAGGED &&
            op->op != GGML_OP_GATED_DELTA_NET_DEFERRED && op->op != GGML_OP_GDN_CONV_DEFERRED &&

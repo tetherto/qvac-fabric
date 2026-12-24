@@ -199,6 +199,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_moe_x_probe = {
+    /*.op               =*/ LLM_FUSED_OP_MOE_X,
+    /*.name             =*/ "shared expert in the routed experts' pass",
+    /*.n_tokens_per_seq =*/ 8,
+};
+
 static const llm_fused_op_probe llm_fused_op_top_k_sel_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_SEL,
     /*.name             =*/ "top-k cell lists from the scores",
@@ -421,6 +427,17 @@ llama_context::llama_context(
     // top_k + the list 19.6 -> 13.1 us a QSA layer at 16k, 30.9 -> 21.8 at 64k). LLAMA_TOP_K_SEL=0 keeps top_k + the list
     cparams.fused_top_k_sel = true;
     cparams.auto_ftks       = hparams.indexer_top_k > 0;
+    // a shared expert whose type differs from the routed experts' (UD-Q4_K_M: q8_0 vs q4_K/q5_K/iq4_xs) as one more
+    // expert of the routed pass, read in its own type (ggml_mul_mat_id_x; Qwen4-35B-A3B, M5 Ultra, DFlash2 8-row verify
+    // at 16k: see qwen4exp). LLAMA_MOE_X=0 keeps the separate mat-muls
+    cparams.fused_moe_x = model.arch == LLM_ARCH_QWEN4EXP;
+    if (const char * e = getenv("LLAMA_MOE_X")) {
+        cparams.fused_moe_x = cparams.fused_moe_x && atoi(e) != 0;
+    }
+    cparams.auto_fmx = cparams.fused_moe_x;
+    // no ubatch builds the op before resolve_fused_ops has asked the devices for their range
+    cparams.moe_x_min = 1;
+    cparams.moe_x_max = 0;
     if (const char * e = getenv("LLAMA_TOP_K_SEL")) {
         cparams.fused_top_k_sel = atoi(e) != 0;
         cparams.auto_ftks       = cparams.auto_ftks && cparams.fused_top_k_sel;
@@ -1049,6 +1066,52 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_free(ctx);
         }
         cparams.auto_ftks = false;
+    }
+
+    if (cparams.auto_fmx) {
+        // Metal only (the expert-tile kernels): a CPU with repacked experts runs no other op on them. the graph builds the
+        // op only for the ubatch sizes every layer's device takes (ggml_backend_metal_moe_x_range: GGML_METAL_MOE_SP_MIN
+        // and _MAX, off with GGML_METAL_FUSION_DISABLE or GGML_METAL_MOE_SP=0)
+        using moe_x_range_t = bool (*)(ggml_backend_dev_t, int64_t *, int64_t *);
+        int64_t n_min = 1;
+        int64_t n_max = INT32_MAX;
+        for (int32_t il = 0; il < (int32_t) model.hparams.n_layer() && cparams.fused_moe_x; ++il) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto * range = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0 ?
+                (moe_x_range_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_moe_x_range") : nullptr;
+            int64_t mn = 0;
+            int64_t mx = -1;
+            cparams.fused_moe_x = range != nullptr && range(dev, &mn, &mx);
+            n_min = std::max(n_min, mn);
+            n_max = std::min(n_max, mx);
+        }
+        cparams.fused_moe_x = cparams.fused_moe_x && n_min <= n_max;
+        // the probe graph must hold the op, else it passes unchecked (8 tokens a sequence leave the range from 33
+        // sequences): tokens a sequence that put the ubatch inside the range, 8 where they can. the reserve takes all
+        // n_seq_max sequences (one stream each without a unified cache); with no such count the op stays off
+        const int64_t n_seq   = std::max<uint32_t>(n_seqs, 1);
+        const int64_t t_lo    = (n_min + n_seq - 1)/n_seq;
+        const int64_t t_hi    = n_max/n_seq;
+        const bool    probe_ok = std::max<int64_t>(t_lo, 1) <= t_hi;
+        if (cparams.fused_moe_x && probe_ok) {
+            cparams.moe_x_min = (int32_t) n_min;
+            cparams.moe_x_max = (int32_t) n_max;
+            const uint32_t t = (uint32_t) std::clamp<int64_t>(llm_fused_op_moe_x_probe.n_tokens_per_seq, std::max<int64_t>(t_lo, 1), t_hi);
+            const llm_fused_op_probe probe = { llm_fused_op_moe_x_probe.op, llm_fused_op_moe_x_probe.name, t };
+            resolve(probe, cparams.fused_moe_x);
+        } else if (cparams.fused_moe_x) {
+            cparams.fused_moe_x = false;
+            LLAMA_LOG_INFO("%s: %s: no probe of %u sequences fits %" PRId64 "-%" PRId64 " tokens, set to disabled\n",
+                    func, llm_fused_op_moe_x_probe.name, n_seqs, n_min, n_max);
+        } else {
+            LLAMA_LOG_INFO("%s: %s not supported by the layers' devices, set to disabled\n", func, llm_fused_op_moe_x_probe.name);
+        }
+        if (!cparams.fused_moe_x) {
+            cparams.moe_x_min = 1;
+            cparams.moe_x_max = 0;
+        }
+        cparams.auto_fmx = false;
     }
 }
 
