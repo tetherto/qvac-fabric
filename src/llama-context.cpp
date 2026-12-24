@@ -2845,17 +2845,18 @@ void llama_context::reset_cohere_kv() {
 }
 
 void llama_context::prepare_cohere_kv(uint32_t frames) {
-    const bool enabled = loras->empty() && !cparams.cb_eval;
+    const auto type = loras->empty() && !cparams.cb_eval ? llama_cross::cohere_kv_type(model, cparams.flash_attn) : GGML_TYPE_COUNT;
     const bool had_cache = cross.kv != nullptr;
     if (had_cache) {
-        if (enabled && cross.kv->keys.front()->ne[2] == frames) {
+        const auto * key = cross.kv->keys.front();
+        if (key->type == type && key->ne[2] == frames) {
             synchronize();
             return;
         }
         reset_cohere_kv();
     }
-    if (enabled) {
-        cross.allocate_cohere_kv(model, frames);
+    if (type != GGML_TYPE_COUNT) {
+        cross.allocate_cohere_kv(model, frames, type);
         if (!had_cache && cross.kv) {
             synchronize();
             graph_res_prev_reset();

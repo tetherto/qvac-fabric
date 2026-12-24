@@ -21764,6 +21764,71 @@ struct test_rms_norm_rope : public test_case {
     }
 };
 
+struct test_bias_half_resid : public test_case {
+    const float scale;
+    const float offset;
+    const bool reuse;
+    const bool alias_bias;
+    mutable bool has_counter = false;
+
+    test_bias_half_resid(float scale, float offset, bool reuse, bool alias_bias = false)
+        : scale(scale), offset(offset), reuse(reuse), alias_bias(alias_bias) {}
+
+    std::string vars() override { return VARS_TO_STR4(scale, offset, reuse, alias_bias); }
+    std::string op_desc(ggml_tensor *) override { return "BIAS_HALF_RESID"; }
+    bool run_whole_graph() override { return true; }
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto count = backend_fusion_label_count(backend, "ADD+SCALE+ADD");
+        has_counter = count >= 0;
+        return has_counter ? count : 0;
+    }
+    bool expect_fusion() override { return has_counter && !reuse && !alias_bias && scale == 0.5f && offset == 0.0f; }
+    bool expect_no_fusion() override { return has_counter && !expect_fusion(); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1280, 17);
+        auto * res = ggml_dup_tensor(ctx, x);
+        auto * bias = alias_bias ? ggml_view_1d(ctx, res, x->ne[0], 0) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, x->ne[0]);
+        auto * add = ggml_add(ctx, x, bias);
+        auto * scaled = ggml_scale_bias(ctx, add, scale, offset);
+        auto * out = alias_bias ? ggml_add_inplace(ctx, res, scaled) : ggml_add(ctx, res, scaled);
+        return reuse ? ggml_add(ctx, out, add) : out;
+    }
+};
+
+struct test_bias_swiglu : public test_case {
+    const int64_t width;
+    const bool reverse;
+    const bool reuse;
+    mutable bool has_counter = false;
+
+    test_bias_swiglu(int64_t width, bool reverse, bool reuse) : width(width), reverse(reverse), reuse(reuse) {}
+
+    std::string vars() override { return VARS_TO_STR3(width, reverse, reuse); }
+    std::string op_desc(ggml_tensor *) override { return "BIAS_SWIGLU"; }
+    bool run_whole_graph() override { return true; }
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto count = backend_fusion_label_count(backend, "ADD+ADD+GLU");
+        has_counter = count >= 0;
+        return has_counter ? count : 0;
+    }
+    bool expect_fusion() override { return has_counter && !reuse && width % 4 == 0; }
+    bool expect_no_fusion() override { return has_counter && !expect_fusion(); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto biased = [&]() {
+            return ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 17), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width));
+        };
+        auto * gate = biased();
+        auto * up = biased();
+        if (reverse && gf) {
+            ggml_build_forward_expand(gf, up);
+        }
+        auto * out = ggml_swiglu_split(ctx, gate, up);
+        return reuse ? ggml_add(ctx, out, gate) : out;
+    }
+};
+
 // qwen4exp's pooled indexer keys: the f16 key halves of the indexer cache rows (key | pooled) gathered kpool to a pool,
 // summed, RMS_NORM + MUL + multi-section ROPE, and set into the pooled halves of the pools' rows.
 // Metal fuses the chain (GGML_METAL_FUSION_KPOOL_ROPE); other_use keeps it unfused (the sum or the gathered rows read again)
@@ -29168,6 +29233,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {600, 8, n, 1}, {3, 8, 8, 1}, 1, 0, 1, 0, 1, 0, false));
     }
     // 2D with a kernel one row tall: with p1 > 0 some output rows fall outside the input height
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, type, {17, 7, 33, 2}, {1, 1, 33, 8}, 1, 1, 0, 0, 1, 1, true));
+    }
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {40, 6, 8, 1}, {3, 1, 8, 4}, 1, 1, 1, 1, 1, 1, true));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {40, 6, 8, 1}, {3, 1, 8, 4}, 1, 1, 1, 0, 1, 1, true));
     for (int s0 : {1, 3}) {
@@ -29723,6 +29791,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8, 9, 70, 2}, false, {1, 2, 0, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {16, 16, 320, 2}, false, {1, 2, 0, 3}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {1280, 375, 1, 1}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {70, 96, 3, 2}, false, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {320, 256, 2, 1}, false, {1, 0, 2, 3}));
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32 }) {
@@ -30891,6 +30960,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         test_cases.emplace_back(new test_swiglu_mul_mat(type_a, 1000, 64, 1024, true, true, false));
     }
+
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, false));
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, false, true));
+    test_cases.emplace_back(new test_bias_half_resid(0.25f, 0.0f, false));
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 1.0f, false));
+    test_cases.emplace_back(new test_bias_half_resid(0.5f, 0.0f, true));
+
+    test_cases.emplace_back(new test_bias_swiglu(3840, false, false));
+    test_cases.emplace_back(new test_bias_swiglu(3840, true, false));
+    test_cases.emplace_back(new test_bias_swiglu(3840, false, true));
+    test_cases.emplace_back(new test_bias_swiglu(127, false, false));
 
     for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int tokens : {1, 2, 3, 4, 8}) {
@@ -33034,6 +33114,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {247, 256}) {
             test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {1, 1}, n, n, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
             test_cases.emplace_back(new test_flash_attn_ext(80, 80, 8, {1, 1}, n, n, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+        for (int64_t n : {7, 375}) {
+            test_cases.emplace_back(new test_flash_attn_ext(160, 160, 8, {1, 1}, n, n, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
         }
         for (int64_t n_query : { 192, 1024, 4096 }) {
             test_cases.emplace_back(new test_flash_attn_ext(40, 40, 8, {1, 1}, 77, n_query, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

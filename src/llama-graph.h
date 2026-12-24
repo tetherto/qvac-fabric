@@ -94,7 +94,8 @@ struct llama_cross {
     };
 
     std::unique_ptr<projections> kv;
-    void allocate_cohere_kv(const llama_model & model, uint32_t frames);
+    static ggml_type cohere_kv_type(const llama_model & model, bool flash_attn);
+    void allocate_cohere_kv(const llama_model & model, uint32_t frames, ggml_type type);
 
     // the output embeddings from the encoder as a ggml tensor
     // TODO: this needs more work to be correct, for now copy the embeddings data to host memory
