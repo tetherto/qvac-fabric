@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -215,6 +216,56 @@ static bool test_host_transfers(ggml_backend_dev_t dev) {
     ggml_backend_buffer_free(buf);
     ggml_backend_free(backend);
 
+    return ok;
+}
+
+// Leave an upload pending when the compute queue records the copy that reads it.
+static bool test_vulkan_copy_order(ggml_backend_dev_t dev) {
+    if (!ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_queue_wait_count")) {
+        return true;
+    }
+
+    ggml_backend_ptr gpu(ggml_backend_dev_init(dev, nullptr));
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_backend_event_ptr event(ggml_backend_event_new(dev));
+    ggml_context_ptr host(new_ctx(2)), device(new_ctx(3));
+    ggml_tensor * upload = ggml_new_tensor_1d(host.get(), GGML_TYPE_F32, N_ELEM);
+    ggml_tensor * other  = ggml_dup_tensor(host.get(), upload);
+    ggml_tensor * a = ggml_dup_tensor(device.get(), upload);
+    ggml_tensor * b = ggml_dup_tensor(device.get(), upload);
+    ggml_tensor * c = ggml_dup_tensor(device.get(), upload);
+    ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_ptr src(ggml_backend_alloc_ctx_tensors_from_buft(host.get(), pinned));
+    ggml_backend_buffer_ptr dst(ggml_backend_alloc_ctx_tensors(device.get(), gpu.get()));
+    if (!src || !dst || !cpu || !event || ggml_backend_buffer_get_type(src.get()) != pinned) {
+        return false;
+    }
+
+    constexpr float other_value = -7.0f;
+    std::fill_n(static_cast<float *>(other->data), N_ELEM, other_value);
+    std::vector<float> out(N_ELEM, -1.0f);
+    ggml_backend_tensor_set(a, out.data(), 0, ggml_nbytes(a));
+    bool ok = true;
+    for (int round = 0; round < N_ROUNDS && ok; ++round) {
+        const float value = float(round + 1);
+        std::fill_n(static_cast<float *>(upload->data), N_ELEM, value);
+        ggml_backend_tensor_set_async(gpu.get(), c, upload->data, 0, ggml_nbytes(c));
+        ggml_backend_tensor_set_async(gpu.get(), a, upload->data, 0, ggml_nbytes(a));
+        ggml_backend_tensor_copy_async(gpu.get(), gpu.get(), a, b);
+        if (round % 2 == 0) {
+            ggml_backend_tensor_copy_async(cpu.get(), gpu.get(), other, c);
+            ggml_backend_event_record(event.get(), gpu.get());
+            ggml_backend_event_synchronize(event.get());
+            ggml_backend_tensor_get(c, out.data(), 0, ggml_nbytes(c));
+            ok = check(out, other_value, "CPU copy", round);
+        } else {
+            ggml_backend_synchronize(gpu.get());
+        }
+        ggml_backend_tensor_get(b, out.data(), 0, ggml_nbytes(b));
+        ok = check(out, value, "device copy after upload", round) && ok;
+    }
+    ggml_backend_synchronize(gpu.get());
+    printf("  device copy after upload: %s\n", ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -501,10 +552,11 @@ int main() {
 
         const bool ok_order     = test_device(dev);
         const bool ok_transfers = test_host_transfers(dev);
+        const bool ok_copies    = test_vulkan_copy_order(dev);
         const bool ok_own_work  = test_vulkan_own_work(dev);
         const bool ok_growth    = test_vulkan_scratch_growth(dev);
         const bool ok_overwrite = test_host_split_overwrite(dev);
-        const bool ok           = ok_order && ok_transfers && ok_own_work && ok_growth && ok_overwrite;
+        const bool ok           = ok_order && ok_transfers && ok_copies && ok_own_work && ok_growth && ok_overwrite;
         printf("%s: %s\n", ggml_backend_dev_name(dev), ok ? "OK" : "FAIL");
         n_tested++;
         n_failed += ok ? 0 : 1;
