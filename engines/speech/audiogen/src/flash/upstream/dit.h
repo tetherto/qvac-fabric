@@ -270,6 +270,17 @@ static ggml_tensor * dit_sdpa(ggml_context * ctx, ggml_tensor * q, ggml_tensor *
     return out;
 }
 
+static ggml_tensor * dit_normalize_heads(ggml_context * ctx, ggml_tensor * heads, bool use_rms) {
+    constexpr float epsilon = 1e-6f;
+    if (use_rms) {
+        const float width = static_cast<float>(heads->ne[0]);
+        auto *      rms   = ggml_rms_norm(ctx, heads, epsilon / width);
+        return ggml_scale(ctx, rms, 1.0f / std::sqrt(width));
+    }
+    auto * squares = ggml_sum_rows(ctx, ggml_sqr(ctx, heads));
+    return ggml_div(ctx, heads, ggml_sqrt(ctx, ggml_scale_bias(ctx, squares, 1.0f, epsilon)));
+}
+
 // Gated attention with grouped key/value heads: x [hidden, S] -> [hidden, S].
 static struct ggml_tensor * dit_attention(struct ggml_context * ctx,
                                           const Dit *           m,
@@ -342,9 +353,9 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
     // the tensor in one piece.
     const int64_t        heads = channels / D;
     struct ggml_tensor * split = ggml_reshape_3d(ctx, mixed, D, heads, S);
-    struct ggml_tensor * length =
-        ggml_sqrt(ctx, ggml_scale_bias(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, split)), 1.0f, 1e-6f));
-    struct ggml_tensor * unit = ggml_div(ctx, split, length);
+    auto *               norm_backend = ggml_backend_dev_backend_reg(ggml_backend_get_device(m->backends.backend));
+    const bool           use_rms = &t == &m->backbone && std::strcmp(ggml_backend_reg_name(norm_backend), "CUDA") == 0;
+    auto *               unit    = dit_normalize_heads(ctx, split, use_rms);
     const size_t         nb = mixed->nb[0], row = mixed->nb[1];
     struct ggml_tensor * q = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, 0);
     struct ggml_tensor * k = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, key * nb);
