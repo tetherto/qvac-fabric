@@ -5,8 +5,10 @@ constant int  FC_topk_moe_n_expert  [[function_constant(FC_TOPK_MOE + 1)]];
 constant int  FC_topk_moe_top_k     [[function_constant(FC_TOPK_MOE + 2)]];
 constant int  FC_topk_moe_gating    [[function_constant(FC_TOPK_MOE + 3)]];
 constant bool FC_topk_moe_pbias     [[function_constant(FC_TOPK_MOE + 4)]];
+constant bool FC_topk_moe_cat       [[function_constant(FC_TOPK_MOE + 5)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
+constant bool FC_moe_reduce_shexp         [[function_constant(FC_MOE_REDUCE + 1)]];
 
 // bitonic sort implementation following the CUDA kernels as reference
 typedef void (argsort_t)(
@@ -249,30 +251,35 @@ static inline uint ggml_top_k_f2ui(float x) {
     return y;
 }
 
-kernel void kernel_top_k_f32_i32(
-        constant   ggml_metal_kargs_top_k & args,
-        device   const char * src0,
-        device      int32_t * dst,
-        threadgroup atomic_uint * histo     [[threadgroup(0)]],
-        threadgroup        uint * sh_bucket [[threadgroup(1)]],
-        threadgroup        uint * sh_above  [[threadgroup(2)]],
-        uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
+// the columns of a row segment starting at base
+struct ggml_top_k_row {
+    device const float * row;
+    uint base;
 
-    const uint ncols = args.ne00;
-    const uint top_k = args.top_k;
-    const uint i01   = tgpig[0];
-    const uint i02   = tgpig[1];
-    const uint i03   = tgpig[2];
+    uint    key   (uint i) const { return ggml_top_k_f2ui(row[base + i]); }
+    int32_t column(uint i) const { return (int32_t) (base + i); }
+};
 
-    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+// candidate columns of a row, picked by the chunk pass of the chunked top-k
+struct ggml_top_k_candidates {
+    device const float   * row;
+    device const int32_t * cand;
 
-    device int32_t * dst_row = dst + top_k*(i01 + args.ne01*i02 + args.ne01*args.ne02*i03);
+    uint    key   (uint i) const { return ggml_top_k_f2ui(row[cand[i]]); }
+    int32_t column(uint i) const { return cand[i]; }
+};
 
-    const uint tid = tpitg.x;
-    const uint ntg_x = ntg.x;
-
+template<typename Src, bool col_order>
+inline void ggml_top_k_radix_select(
+        Src src,
+        uint ncols,
+        uint top_k,
+        device int32_t * dst_row,
+        threadgroup atomic_uint * histo,
+        threadgroup        uint * sh_bucket,
+        threadgroup        uint * sh_above,
+        uint tid,
+        uint ntg_x) {
     uint prefix  = 0;     // fixed high bits of the threshold key
     uint desired = top_k; // count still needed from the candidate range
 
@@ -286,7 +293,7 @@ kernel void kernel_top_k_f32_i32(
         const uint prefix_hi = prefix & hi_mask;
 
         for (uint i = tid; i < ncols; i += ntg_x) {
-            const uint key = ggml_top_k_f2ui(src0_row[i]);
+            const uint key = src.key(i);
             if ((key & hi_mask) == prefix_hi) {
                 atomic_fetch_add_explicit(&histo[(key >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
             }
@@ -346,7 +353,7 @@ kernel void kernel_top_k_f32_i32(
     uint ca = 0; // elements above the threshold in this lane's substream
     uint ct = 0; // elements tied with the threshold in this lane's substream
     for (uint i = wlo + lane; i < whi; i += 32u) {
-        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        const uint key = src.key(i);
         ca += (key >  threshold) ? 1u : 0u;
         ct += (key == threshold) ? 1u : 0u;
     }
@@ -392,24 +399,46 @@ kernel void kernel_top_k_f32_i32(
     const uint excl_a = simd_prefix_exclusive_sum(ca);
     const uint excl_t = simd_prefix_exclusive_sum(ct);
 
-    if (tie_total <= top_k - above_total) {
+    if (col_order) {
+        const uint n_free  = top_k - above_total;
+        const uint prior_t = base_wt - above_total;
+        const uint base_wk = base_wa + MIN(prior_t, n_free);
+
+        uint tt = 0;
+        uint nk = 0;
+        for (uint s = 0; s < nstep; ++s) {
+            const uint i    = wlo + 32u*s + lane;
+            const bool ok   = i < whi;
+            const uint key  = ok ? src.key(i) : 0u;
+            const bool a    = ok && key >  threshold;
+            const bool t    = ok && key == threshold;
+            const uint post = prior_t + tt + simd_prefix_exclusive_sum((uint) t);
+            const bool keep = a || (t && post < n_free);
+            const uint pos  = base_wk + nk + simd_prefix_exclusive_sum((uint) keep);
+            if (keep) {
+                dst_row[pos] = src.column(i);
+            }
+            tt += simd_sum((uint) t);
+            nk += simd_sum((uint) keep);
+        }
+    } else if (tie_total <= top_k - above_total) {
         uint na = 0;
         uint nt = 0;
         for (uint i = wlo + lane; i < whi; i += 32u) {
-            const uint key = ggml_top_k_f2ui(src0_row[i]);
+            const uint key = src.key(i);
             if (key > threshold) {
-                dst_row[base_wa + excl_a + na] = (int32_t) i;
+                dst_row[base_wa + excl_a + na] = src.column(i);
                 ++na;
             } else if (key == threshold) {
-                dst_row[base_wt + excl_t + nt] = (int32_t) i;
+                dst_row[base_wt + excl_t + nt] = src.column(i);
                 ++nt;
             }
         }
     } else {
         uint na = 0;
         for (uint i = wlo + lane; i < whi; i += 32u) {
-            if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
-                dst_row[base_wa + excl_a + na] = (int32_t) i;
+            if (src.key(i) > threshold) {
+                dst_row[base_wa + excl_a + na] = src.column(i);
                 ++na;
             }
         }
@@ -418,24 +447,96 @@ kernel void kernel_top_k_f32_i32(
         for (uint s = 0; s < nstep; ++s) {
             const uint i   = wlo + 32u*s + lane;
             const bool ok  = i < whi;
-            const bool t   = ok && ggml_top_k_f2ui(src0_row[i]) == threshold;
+            const bool t   = ok && src.key(i) == threshold;
             const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
             if (t && pos < top_k) {
-                dst_row[pos] = (int32_t) i;
+                dst_row[pos] = src.column(i);
             }
             tt += simd_sum((uint) t);
         }
     }
 }
 
+inline device const float * ggml_top_k_src_row(constant ggml_metal_kargs_top_k & args, device const char * src0, uint i01, uint i02, uint i03) {
+    return (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+}
+
+inline uint ggml_top_k_row_index(constant ggml_metal_kargs_top_k & args, uint i01, uint i02, uint i03) {
+    return i01 + args.ne01*i02 + args.ne01*args.ne02*i03;
+}
+
+kernel void kernel_top_k_f32_i32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device      int32_t * dst,
+        threadgroup atomic_uint * histo     [[threadgroup(0)]],
+        threadgroup        uint * sh_bucket [[threadgroup(1)]],
+        threadgroup        uint * sh_above  [[threadgroup(2)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const ggml_top_k_row src = { ggml_top_k_src_row(args, src0, tgpig[0], tgpig[1], tgpig[2]), 0 };
+
+    device int32_t * dst_row = dst + args.top_k*ggml_top_k_row_index(args, tgpig[0], tgpig[1], tgpig[2]);
+
+    ggml_top_k_radix_select<ggml_top_k_row, false>(src, args.ne00, args.top_k, dst_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
+}
+
+// chunked top-k, pass 1: the top_k columns of each chunk of a row (the last chunk also takes the remainder)
+kernel void kernel_top_k_chunk_f32_i32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device      int32_t * cand,
+        threadgroup atomic_uint * histo     [[threadgroup(0)]],
+        threadgroup        uint * sh_bucket [[threadgroup(1)]],
+        threadgroup        uint * sh_above  [[threadgroup(2)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint chunk = tgpig[0] % args.n_chunks;
+    const uint i01   = tgpig[0] / args.n_chunks;
+
+    const uint c0 = chunk*args.chunk;
+    const uint n  = chunk == uint(args.n_chunks - 1) ? args.ne00 - c0 : args.chunk;
+
+    const ggml_top_k_row src = { ggml_top_k_src_row(args, src0, i01, tgpig[1], tgpig[2]), c0 };
+
+    device int32_t * cand_row = cand + args.top_k*(chunk + args.n_chunks*ggml_top_k_row_index(args, i01, tgpig[1], tgpig[2]));
+
+    ggml_top_k_radix_select<ggml_top_k_row, true>(src, n, args.top_k, cand_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
+}
+
+// chunked top-k, pass 2: the top_k columns of a row among the n_chunks*top_k candidates of pass 1
+kernel void kernel_top_k_merge_chunks_f32_i32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device      int32_t * dst,
+        device const int32_t * cand,
+        threadgroup atomic_uint * histo     [[threadgroup(0)]],
+        threadgroup        uint * sh_bucket [[threadgroup(1)]],
+        threadgroup        uint * sh_above  [[threadgroup(2)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint row = ggml_top_k_row_index(args, tgpig[0], tgpig[1], tgpig[2]);
+    const uint n   = args.n_chunks*args.top_k;
+
+    const ggml_top_k_candidates src = { ggml_top_k_src_row(args, src0, tgpig[0], tgpig[1], tgpig[2]), cand + n*row };
+
+    ggml_top_k_radix_select<ggml_top_k_candidates, false>(src, n, args.top_k, dst + args.top_k*row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
+}
+
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
+// FC_topk_moe_cat: the ids are written into CONCAT(ids, extra) along the slots, extra holding one more id per row
+// (the shared expert slot of build_moe_ffn's extra ids)
 kernel void kernel_topk_moe_f32(
         constant   ggml_metal_kargs_topk_moe & args,
         device const char * src0,
         device       float * weights,
         device      int32_t * ids,
         device const float * probs_bias,
+        device const int32_t * extra,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]]) {
     const int row = (int) tgpig.x;
@@ -451,6 +552,118 @@ kernel void kernel_topk_moe_f32(
     device const float * logits_row = (device const float *) (src0 + row * args.nb01);
     device       float * weights_row = weights + row * top_k;
     device      int32_t * ids_row   = ids + row * (args.nb1_ids / sizeof(int32_t));
+
+    if (FC_topk_moe_cat && lane == 0) {
+        ids_row[top_k] = extra[row];
+    }
+
+    // up to 256 experts and a top 32 in registers: the arrays of the general path below are indexed by the selected expert
+    // and by k, values only known at run time, which puts them in thread memory. here every index is a compile-time one,
+    // and the k-th output weight stays on lane k. same operations in the same order as the general path. normalized
+    // weights only: without the norm the softmax cases of test-backend-ops TOPK_MOE failed on this path (not understood),
+    // so those keep the general path
+    if (n_expert <= 256 && top_k <= 32 && FC_topk_moe_with_norm) {
+        constexpr int NPL = 8;
+
+        float w8[NPL];
+        FOR_UNROLL (int i = 0; i < NPL; ++i) {
+            const int e = lane + 32*i;
+            const float v = e < n_expert ? logits_row[e] : -INFINITY;
+            w8[i] = e < n_expert && isnan(v) ? -FLT_MAX : v;
+        }
+
+        if (FC_topk_moe_gating == 1) {
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                const float v = w8[i];
+                w8[i] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
+            }
+        } else if (FC_topk_moe_gating == 2) {
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                w8[i] = 1.0f / (1.0f + exp(-w8[i]));
+            }
+        } else {
+            float max_val = -INFINITY;
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                max_val = max(max_val, w8[i]);
+            }
+            max_val = simd_max(max_val);
+
+            float sum_val = 0.0f;
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                w8[i] = exp(w8[i] - max_val);
+                sum_val += w8[i];
+            }
+            sum_val = simd_sum(sum_val);
+
+            const float inv_sum = 1.0f / sum_val;
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                w8[i] *= inv_sum;
+            }
+        }
+
+        // the ranking keys add the selection bias, the output weights stay unbiased
+        float s8[NPL];
+        FOR_UNROLL (int i = 0; i < NPL; ++i) {
+            const int e = lane + 32*i;
+            s8[i] = e >= n_expert ? -INFINITY : FC_topk_moe_pbias ? w8[i] + probs_bias[e] : w8[i];
+        }
+
+        float my_w   = 0.0f;
+        float wt_sum = 0.0f;
+
+        for (int k = 0; k < top_k; ++k) {
+            float best_val    = -INFINITY;
+            float best_key    = -INFINITY;
+            int   best_expert = -1;
+
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                const int e = lane + 32*i;
+                if (e < n_expert && (s8[i] > best_key || (s8[i] == best_key && e < best_expert))) {
+                    best_val    = w8[i];
+                    best_key    = s8[i];
+                    best_expert = e;
+                }
+            }
+
+            FOR_UNROLL (int mask = 16; mask > 0; mask >>= 1) {
+                const float val    = simd_shuffle_xor(best_val, mask);
+                const float key    = simd_shuffle_xor(best_key, mask);
+                const int   expert = simd_shuffle_xor(best_expert, mask);
+                if (key > best_key || (key == best_key && expert < best_expert)) {
+                    best_val    = val;
+                    best_key    = key;
+                    best_expert = expert;
+                }
+            }
+
+            // every lane holds the winner now; its owner drops it and adds it to the norm, as the general path
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                if (lane + 32*i == best_expert) {
+                    s8[i] = -INFINITY;
+                    if (FC_topk_moe_with_norm) {
+                        wt_sum += best_val;
+                    }
+                }
+            }
+
+            if (k == lane) {
+                my_w       = best_val;
+                ids_row[k] = best_expert;
+            }
+        }
+
+        if (FC_topk_moe_with_norm) {
+            wt_sum = simd_sum(wt_sum);
+            wt_sum = max(wt_sum, args.clamp) + args.bias;
+            my_w *= 1.0f / wt_sum;
+        }
+
+        if (lane < top_k) {
+            weights_row[lane] = my_w * args.scale;
+        }
+
+        return;
+    }
 
     float wt[32];
     float output_weights[32];
@@ -569,26 +782,272 @@ kernel void kernel_topk_moe_f32(
 
 // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
 // The host guarantees all tensors are contiguous F32.
+// FC_moe_reduce_shexp: + sh*sigmoid(dot(w_sh, x_sh)), a gated shared expert added to the sum as GGML_METAL_FUSION_SHEXP_GATE
+// does it (the same operations in the same order), so the two fusions run as one kernel
 kernel void kernel_moe_reduce_f32(
         constant   ggml_metal_kargs_moe_reduce & args,
         device const float * experts,
         device const float * weights,
         device       float * dst,
+        device const char  * w_sh,
+        device const char  * x_sh,
+        device const char  * sh,
+        threadgroup  float * shmem [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int64_t token = tgpig.x;
     const int64_t col   = (int64_t) tgpig.y * ntg.x + tpitg.x;
+
+    // the token's shared expert gate: every threadgroup of the token makes it, before any thread leaves
+    float g = 0.0f;
+    if (FC_moe_reduce_shexp) {
+        device const float4 * w4 = (device const float4 *) w_sh;
+        device const float4 * x4 = (device const float4 *) (x_sh + token*args.nbx1);
+
+        float s = 0.0f;
+        for (int i = tpitg.x; i < args.K/4; i += ntg.x) {
+            s += dot(w4[i], x4[i]);
+        }
+        s = simd_sum(s);
+        if (tiisg == 0) {
+            shmem[sgitg] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            s = tiisg < ntg.x/N_SIMDWIDTH ? shmem[tiisg] : 0.0f;
+            s = simd_sum(s);
+            if (tiisg == 0) {
+                shmem[0] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        g = 1 / (1 + exp(-shmem[0]));
+    }
+
     if (token >= args.ne02 || col >= args.ne00) {
         return;
     }
 
     const int n_expert_used = FC_moe_reduce_n_expert_used;
 
-    const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
+    const int64_t base = token * (int64_t) (args.nb02/sizeof(float)) + col;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
         sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
     }
+    if (FC_moe_reduce_shexp) {
+        sum = sum + ((device const float *) (sh + token*args.nbs1))[col]*g;
+    }
     dst[token * args.ne00 + col] = sum;
+}
+
+// ggml_top_k_rows: the cells that ggml_top_k_mask keeps, as one list per group of n_group rows (and with a mask
+// type, each row's mask over its group's list). one threadgroup per group: the picks of its rows are sorted in
+// threadgroup memory (bitonic), as the CPU sorts them
+//   n_group == 1: the row's picks in index order, n_blk cells each (-1 for a dead pick), then its extra cells
+//   n_group  > 1: the picks live in any row of the group in index order (each once, with the bits of the rows it is
+//                 live in), then the extra cells of each row of the group
+// then padding; cells out of [0, n_kv) are -1. a mask entry is 0 where the row sees the cell, else -inf
+// the key that pads the sort of kernel_top_k_rows
+constant int TKR_PAD = 0x7fffffff;
+
+kernel void kernel_top_k_rows(
+        constant ggml_metal_kargs_top_k_rows & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup  int  * keys [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const int g   = tgpig.x;
+    const int i2  = tgpig.y;
+    const int i3  = tgpig.z;
+    const int ntg = ntg3.x;
+
+    const int G      = args.n_group;
+    const int N      = args.n_sort;
+    const int n_top  = args.n_top;
+    const int n_blk  = args.n_blk;
+    const int n_pick = args.n_pick;
+
+    const bool has_score  = args.nbs1 != 0;
+    const bool has_blocks = args.nbb1 != 0;
+    const bool has_extra  = args.n_extra > 0;
+
+    auto live_of = [&](int p, int i1) -> bool {
+        if (p < 0 || p >= n_pick) {
+            return false;
+        }
+        if (has_score) {
+            const float s = *((device const float *) (score + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) + p);
+            return s > -INFINITY;
+        }
+        return true;
+    };
+
+    auto cell_of = [&](int p, int b) -> int {
+        const int c = has_blocks ? *((device const int *) (blocks + (uint64_t) p*args.nbb1) + b) : p;
+        return c >= 0 && c < args.n_kv ? c : -1;
+    };
+
+    // a list entry of group row r (I32: the group's list, masks: row g*G + r)
+    auto store = [&](int r, int e, int c, bool keep) {
+        const int i1 = args.out_type == 0 ? g : g*G + r;
+        device char * row = dst + (uint64_t) i1*args.nb1 + (uint64_t) i2*args.nb2 + (uint64_t) i3*args.nb3;
+        if (args.out_type == 0) {
+            ((device int *) row)[e] = c;
+        } else if (args.out_type == 1) {
+            ((device half *) row)[e] = keep ? half(0.0f) : half(-INFINITY);
+        } else {
+            ((device float *) row)[e] = keep ? 0.0f : -INFINITY;
+        }
+    };
+
+    // the keys: the raw picks of the row (G == 1, dead picks included, as the CPU sorts them), or pick*8 + row for
+    // the live picks of each row of the group; TKR_PAD pads to N
+    for (int idx = tiitg; idx < N; idx += ntg) {
+        int key = TKR_PAD;
+        const int j  = idx / n_top;
+        const int k  = idx % n_top;
+        const int i1 = g*G + j;
+        if (j < G && i1 < args.ne1) {
+            const int p = *((device const int *) (top_k + i1*args.nbt1 + i2*args.nbt2 + i3*args.nbt3) + k);
+            if (G == 1) {
+                key = p;
+            } else if (live_of(p, i1)) {
+                key = p*8 + j;
+            }
+        }
+        keys[idx] = key;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // bitonic sort, ascending
+    for (int k2 = 2; k2 <= N; k2 <<= 1) {
+        for (int jj = k2 >> 1; jj > 0; jj >>= 1) {
+            for (int i = tiitg; i < N; i += ntg) {
+                const int ixj = i ^ jj;
+                if (ixj > i) {
+                    const int a = keys[i];
+                    const int b = keys[ixj];
+                    if ((a > b) == ((i & k2) == 0)) {
+                        keys[i]   = b;
+                        keys[ixj] = a;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (G == 1) {
+        for (int e = tiitg; e < args.n_res; e += ntg) {
+            int c = -1;
+            if (e < n_top*n_blk) {
+                const int p = keys[e / n_blk];
+                if (live_of(p, g)) {
+                    c = cell_of(p, e % n_blk);
+                }
+            } else if (e < n_top*n_blk + args.n_extra) {
+                c = *((device const int *) (extra + g*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) + (e - n_top*n_blk));
+                c = c >= 0 && c < args.n_kv ? c : -1;
+            }
+            store(0, e, c, c >= 0);
+        }
+        return;
+    }
+
+    // the first key of each pick is its head: the list index of a head is the number of heads before it. each thread
+    // counts the heads of a run of consecutive keys, then the counts are scanned across the threadgroup
+    threadgroup int * tot = keys + N; // [32] simdgroup totals, then their exclusive prefix
+
+    const int per = (N + ntg - 1)/ntg;
+    const int s0  = tiitg*per;
+
+    auto is_head = [&](int s) -> bool {
+        const int key = keys[s];
+        return key != TKR_PAD && (s == 0 || keys[s - 1]/8 != key/8);
+    };
+
+    int cnt = 0;
+    for (int s = s0; s < min(s0 + per, N); ++s) {
+        cnt += is_head(s) ? 1 : 0;
+    }
+
+    const int pre_sg = simd_prefix_exclusive_sum(cnt);
+    if (tiisg == 31) {
+        tot[sgitg] = pre_sg + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int nsg = (ntg + 31)/32;
+    if (sgitg == 0) {
+        // each lane reads and then writes its own slot
+        const int t  = tiisg < nsg ? tot[tiisg] : 0;
+        const int pt = simd_prefix_exclusive_sum(t);
+        const int st = simd_sum(t);
+        if (tiisg < nsg) {
+            tot[tiisg] = pt;
+        }
+        if (tiisg == 0) {
+            tot[32] = st; // the live picks of the group
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the picks: n_blk cells each, seen by the rows whose bits are set
+    int o = tot[sgitg] + pre_sg;
+    for (int s = s0; s < min(s0 + per, N); ++s) {
+        if (!is_head(s)) {
+            continue;
+        }
+        const int p = keys[s]/8;
+        uint bits = 0;
+        // the run of the pick: a row that lists a pick twice adds a key of its own, so the run can pass G
+        for (int t = s; t < N && keys[t] != TKR_PAD && keys[t]/8 == p; ++t) {
+            bits |= 1u << (keys[t] % 8);
+        }
+        for (int b = 0; b < n_blk; ++b) {
+            const int c = cell_of(p, b);
+            if (args.out_type == 0) {
+                store(0, o*n_blk + b, c, false);
+            } else {
+                for (int r = 0; r < G; ++r) {
+                    store(r, o*n_blk + b, c, c >= 0 && ((bits >> r) & 1));
+                }
+            }
+        }
+        ++o;
+    }
+
+    // the extra cells of each row, seen by that row only, then the padding
+    const int e0 = tot[32]*n_blk;
+    for (int e = e0 + tiitg; e < args.n_res; e += ntg) {
+        int c = -1;
+        int j = -1;
+        if (has_extra && e < e0 + G*args.n_extra) {
+            j = (e - e0) / args.n_extra;
+            const int i1 = g*G + j;
+            if (i1 < args.ne1) {
+                c = *((device const int *) (extra + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) + (e - e0) % args.n_extra);
+                c = c >= 0 && c < args.n_kv ? c : -1;
+            }
+        }
+        if (args.out_type == 0) {
+            store(0, e, c, false);
+        } else {
+            for (int r = 0; r < G; ++r) {
+                store(r, e, c, c >= 0 && r == j);
+            }
+        }
+    }
 }

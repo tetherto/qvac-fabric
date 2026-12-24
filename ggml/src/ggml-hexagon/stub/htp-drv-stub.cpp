@@ -647,6 +647,15 @@ AEEResult htp_iface_etm(remote_handle64 h, uint32_t enable) {
     return AEE_SUCCESS;
 }
 
+AEEResult htp_iface_abi_version(remote_handle64 h, uint32_t * version) {
+    GGML_UNUSED(h);
+    if (!version) {
+        return AEE_EFAILED;
+    }
+    *version = HTP_OPS_ABI_VERSION;
+    return AEE_SUCCESS;
+}
+
 AEEResult htp_iface_hwinfo(remote_handle64 h, unsigned int * n_threads, unsigned int * n_hvx, unsigned int * n_hmx, unsigned long long * vtcm_size) {
     GGML_UNUSED(h);
     if (!n_threads || !n_hvx || !n_hmx || !vtcm_size) {

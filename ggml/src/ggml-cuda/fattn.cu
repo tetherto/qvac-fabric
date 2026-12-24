@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-mma-f8.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -798,7 +799,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_choose_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -922,9 +923,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
-    if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+    // kv_rows needs a mask; on AMD every kernel reads K/V through kv_rows, on NVIDIA only the MMA and vec kernels are used for it
+    if (kv_rows && !mask) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+    if (kv_rows && !GGML_CUDA_CC_IS_AMD(cc)) {
+        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
@@ -948,7 +952,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
-    const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && n_kv % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
@@ -1048,6 +1052,52 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// Buffers and their tensors start aligned to more than a vector load, so only a view's offset and the strides can
+// misalign a row. Data pointers are not read: a size-only measurement may hold placeholders there.
+static bool ggml_cuda_fattn_rows_aligned(const ggml_tensor * t, size_t alignment) {
+    size_t bits = t->view_offs;
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] > 1) {
+            bits |= t->nb[i];
+        }
+    }
+    return (bits & (alignment - 1)) == 0;
+}
+
+// true if the kernel's in-place loads of K and V rows are aligned; f16 rows are read with kv_bytes loads
+static bool ggml_cuda_fattn_kv_loads_aligned(const ggml_tensor * dst, best_fattn_kernel kernel, int copy_bytes, int kv_bytes) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    for (const ggml_tensor * t : {K, V}) {
+        if (t->type == GGML_TYPE_F16) {
+            if (!ggml_cuda_fattn_rows_aligned(t, kv_bytes)) {
+                return false;
+            }
+        } else if (kernel == BEST_FATTN_KERNEL_VEC && (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F8_E4M3)) {
+            // An uncompiled type pair is converted to aligned f16 scratch, not read in place.
+            if (!ggml_cuda_fattn_rows_aligned(t, t->type == GGML_TYPE_BF16 ? copy_bytes : 4) &&
+                    ggml_cuda_get_fattn_vec_case(dst->src[0]->ne[0], K->type, V->type) != nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_choose_fattn_kernel(device, dst);
+    if (kernel == BEST_FATTN_KERNEL_NONE) {
+        return kernel;
+    }
+
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const int copy_bytes = ggml_cuda_get_max_cpy_bytes(ggml_cuda_highest_compiled_arch(cc));
+    // The tile kernel with float shared memory widens half-sized global loads to float.
+    const bool widened = kernel == BEST_FATTN_KERNEL_TILE && !fast_fp16_available(cc);
+    const int kv_bytes = widened ? copy_bytes * (int) sizeof(half) / (int) sizeof(float) : copy_bytes;
+    return ggml_cuda_fattn_kv_loads_aligned(dst, kernel, copy_bytes, kv_bytes) ? kernel : BEST_FATTN_KERNEL_NONE;
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -1089,6 +1139,15 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+#ifdef GGML_CUDA_H3_FLASH_ATTN
+    if (ggml_cuda_try_h3_flash_attn(ctx, dst)) {
+        return;
+    }
+#endif
+    if (ggml_cuda_flash_attn_ext_f8_supported(ggml_cuda_get_device(), dst)) {
+        ggml_cuda_flash_attn_ext_f8(ctx, dst);
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

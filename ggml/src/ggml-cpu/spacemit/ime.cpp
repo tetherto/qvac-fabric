@@ -953,6 +953,10 @@ class tensor_traits_common : public tensor_traits_base {
         switch (op->op) {
             case GGML_OP_FLASH_ATTN_EXT:
                 {
+                    // K/V row lists and the indexed bias are handled by the generic CPU path, which sizes its own scratch
+                    if (op->src[5] != nullptr || ggml_flash_attn_ext_bias_is_indexed(op)) {
+                        return false;
+                    }
                     const int     n_tasks = n_threads;
                     const int64_t neq2    = op->src[0]->ne[2];  // number of query heads
                     const int64_t DK      = op->src[1]->ne[0];
@@ -1670,7 +1674,12 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             case GGML_OP_SUM_ROWS:
             case GGML_OP_GET_ROWS:
             case GGML_OP_CONCAT:
+                return (ggml::cpu::tensor_traits *) (&ggml::cpu::riscv64_spacemit::rvv_impl);
             case GGML_OP_GATED_DELTA_NET:
+                // the tree form (src[6]: tree parents) runs on the CPU's own kernel, this one scans the tokens as a chain
+                if (op->src[6] != nullptr) {
+                    break;
+                }
                 return (ggml::cpu::tensor_traits *) (&ggml::cpu::riscv64_spacemit::rvv_impl);
             default:
                 // GGML_ABORT("fatal error");

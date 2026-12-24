@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "mtmd-audio.h"
@@ -8,7 +9,10 @@
 #include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
+#include "mtmd-cohere.h"
 #include "models/models.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
 
 #include "chat-tts-norm.h"
 #include "jinja/lexer.h"
@@ -17,9 +21,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -58,6 +64,121 @@ struct test_registry {
     static void name(testing & t);                                    \
     static const test_registry test_registry_ ## name(#name, &name);  \
     static void name(testing & t)
+
+MAKE_TEST(test_audio_alignment_across_chunks) {
+    const float first_ctc[] = { 10, 0, 0, 0, 0, 10 };
+    const float second_ctc[] = { 0, 10, 0 };
+    float first_boundaries[9 * 2] = {};
+    float second_boundaries[8 * 2] = {};
+    const mtmd_audio_alignment_view chunks[] = {
+        { first_ctc, first_boundaries, 2, 3, 9 },
+        { second_ctc, second_boundaries, 1, 3, 8 },
+    };
+    const int32_t labels[] = { 0, 1 };
+    const size_t word_sizes[] = { 1, 1 };
+    mtmd_audio_word_span ctc[2] = {}, refined[2] = {};
+    t.assert_equal("refined path", 1, mtmd_audio_alignment_decode_chunks(chunks, 2, labels, 2, word_sizes, 2, ctc, refined));
+    t.assert_equal("first word start", int64_t(0), ctc[0].start_frame);
+    t.assert_equal("first word end", int64_t(8), ctc[0].end_frame);
+    t.assert_equal("second word uses the true chunk offset", int64_t(9), ctc[1].start_frame);
+    t.assert_equal("second word end", int64_t(17), ctc[1].end_frame);
+    t.assert_equal("second refined start", ctc[1].start_frame, refined[1].start_frame);
+    t.assert_equal("second refined end", ctc[1].end_frame, refined[1].end_frame);
+
+    const int32_t blank_as_label[] = { 0, 2 };
+    t.assert_equal("reject explicit blank", -1,
+                   mtmd_audio_alignment_decode_chunks(chunks, 2, blank_as_label, 2, word_sizes, 2, ctc, refined));
+}
+
+MAKE_TEST(test_audio_alignment_trace_budget) {
+    constexpr size_t frames = 4096;
+    const std::vector<float> logits(frames * 3, 0.0f);
+    const std::vector<float> boundaries(frames * 8 * 2, 0.0f);
+    const mtmd_audio_alignment_view chunk = { logits.data(), boundaries.data(), frames, 3, frames * 8 };
+    const mtmd_audio_alignment_view chunks[] = { chunk, chunk };
+    std::vector<int32_t> labels(frames);
+    for (size_t i = 0; i < labels.size(); ++i) {
+        labels[i] = i % 2;
+    }
+    const size_t count = labels.size();
+    mtmd_audio_word_span ctc{}, refined{};
+    t.assert_equal("combined traceback exceeds 64 MiB", -1,
+                   mtmd_audio_alignment_decode_chunks(chunks, 2, labels.data(), count, &count, 1, &ctc, &refined));
+    std::fill(labels.begin(), labels.end(), 0);
+    t.assert_equal("repeated labels require double steps", -1,
+                   mtmd_audio_alignment_decode(chunk, labels.data(), count, &count, 1, &ctc, &refined));
+}
+
+MAKE_TEST(test_audio_alignment_refinement_fallback) {
+    const float logits[] = { 10, 0, 0, 0, 10, 0 };
+    const float boundaries[8 * 2] = {};
+    const mtmd_audio_alignment_view chunk = { logits, boundaries, 1, 3, 8 };
+    const int32_t labels[] = { 0, 1 };
+    const size_t word_sizes[] = { 1, 1 };
+    mtmd_audio_word_span ctc[2] = {}, refined[2] = {};
+    t.assert_equal("two 40 ms spans fit but two 60 ms spans do not", 0,
+                   mtmd_audio_alignment_decode(chunk, labels, 2, word_sizes, 2, ctc, refined));
+    t.assert_equal("second label starts at the half frame", int64_t(4), ctc[1].start_frame);
+    t.assert_equal("fallback keeps the CTC start", ctc[1].start_frame, refined[1].start_frame);
+    t.assert_equal("fallback keeps the CTC end", ctc[1].end_frame, refined[1].end_frame);
+}
+
+MAKE_TEST(test_cohere_file_api_errors) {
+    char * output = nullptr;
+    t.assert_equal("null output rejected", 1, mtmd_cohere_run_file(nullptr, nullptr));
+    t.assert_equal("null options rejected", 1, mtmd_cohere_run_file(nullptr, &output));
+    t.assert_equal("error returned to caller", std::string("Cohere options are required"),
+                   std::string(output ? output : ""));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params missing_paths{};
+    t.assert_equal("missing file paths rejected", 1, mtmd_cohere_run_file(&missing_paths, &output));
+    t.assert_equal("path validation message", std::string("decoder, encoder, tokenizer and audio paths are required"),
+                   std::string(output ? output : ""));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params malformed_language{"d", "e", "t", "a", "<|en|>", nullptr, false, false, nullptr};
+    t.assert_equal("invalid language rejected", 1, mtmd_cohere_run_file(&malformed_language, &output));
+    t.assert_equal("language validation message", std::string("expected a two-letter language code or auto"),
+                   std::string(output ? output : ""));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params unknown_device{"d", "e", "t", "a", "en", nullptr, false, true, "NoSuchDevice"};
+    t.assert_equal("unknown device rejected", 1, mtmd_cohere_run_file(&unknown_device, &output));
+    t.assert_equal("device validation message", size_t(0),
+                   std::string(output ? output : "").find("unknown device NoSuchDevice, available: "));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params cpu_ignores_device{"d", "e", "t", "a", "en", nullptr, false, false, "NoSuchDevice"};
+    t.assert_equal("missing tokenizer rejected on CPU", 1, mtmd_cohere_run_file(&cpu_ignores_device, &output));
+    t.assert_equal("a CPU run does not resolve the device", std::string::npos,
+                   std::string(output ? output : "").find("unknown device"));
+    mtmd_cohere_free_string(output);
+}
+
+MAKE_TEST(test_cohere_named_device_is_kept) {
+    const auto loaded = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const ggml_backend_dev_t elsewhere = nullptr;
+    const mtmd_cohere_file_params named{"d", "e", "t", "a", "en", nullptr, false, true, "GPUOpenCL"};
+    const mtmd_cohere_file_params unnamed{"d", "e", "t", "a", "en", nullptr, false, true, nullptr};
+    const mtmd_cohere_file_params cpu{"d", "e", "t", "a", "en", nullptr, false, false, "GPUOpenCL"};
+    t.assert_equal("an encoder moved off the named device is reported", true,
+                   mtmd_cohere_left_named_device(named, elsewhere, loaded));
+    t.assert_equal("an encoder on the named device is accepted", false,
+                   mtmd_cohere_left_named_device(named, loaded, loaded));
+    t.assert_equal("the default device keeps the CPU retry", false,
+                   mtmd_cohere_left_named_device(unnamed, elsewhere, loaded));
+    t.assert_equal("a CPU run ignores the device name", false,
+                   mtmd_cohere_left_named_device(cpu, elsewhere, loaded));
+}
+
+MAKE_TEST(test_cohere_direct_subsampling_backends) {
+    t.assert_equal("OpenCL uses the direct convolution", true,
+                   mtmd_graph_cohere_asr_v2::uses_direct_subsampling("OpenCL"));
+    t.assert_equal("the Hexagon NPU keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling("HTP"));
+    t.assert_equal("the CPU keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling("CPU"));
+    t.assert_equal("a missing registry keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling(""));
+}
 
 
 //
@@ -1364,6 +1485,80 @@ MAKE_TEST(test_helper_resampler) {
     t.assert_true("invalid rate", mtmd_helper_resampler_init(0, rate_out) == nullptr);
 }
 
+MAKE_TEST(test_sam_relpos_quantization) {
+    struct temp_files {
+        std::string input;
+        std::string output;
+        ~temp_files() {
+            std::remove(input.c_str());
+            std::remove(output.c_str());
+        }
+    };
+    const std::string prefix = "test-mtmd-sam-relpos-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    temp_files files{prefix + "-input.gguf", prefix + "-output.gguf"};
+    ggml_context_ptr ctx(ggml_init({4*1024*1024, nullptr, false}));
+    gguf_context_ptr source(gguf_init_empty());
+    gguf_set_val_str(source.get(), "general.architecture", "clip");
+    gguf_set_val_u32(source.get(), "general.file_type", LLAMA_FTYPE_ALL_F32);
+
+    const char * names[] = {
+        "v.sam.blk.0.attn.pos_h.weight", "v.sam.blk.0.attn.pos_w.weight",
+        "v.sam.blk.2.attn.pos_h.weight", "v.sam.blk.2.attn.pos_w.weight",
+        "v.blk.0.attn_q.weight",
+    };
+    std::vector<ggml_tensor *> tensors;
+    for (int i = 0; i < 5; ++i) {
+        ggml_tensor * tensor = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, i == 4 ? 256 : 64, i == 4 ? 256 : (i < 2 ? 27 : 127));
+        ggml_set_name(tensor, names[i]);
+        auto * data = static_cast<float *>(tensor->data);
+        for (int64_t j = 0; j < ggml_nelements(tensor); ++j) {
+            data[j] = std::sin(0.13f*j) + 0.1f*std::cos(0.07f*j);
+        }
+        gguf_add_tensor(source.get(), tensor);
+        tensors.push_back(tensor);
+    }
+    if (!t.assert_true("write SAM fixture", gguf_write_to_file(source.get(), files.input.c_str(), false))) {
+        return;
+    }
+    const llama_ftype types[] = {
+        LLAMA_FTYPE_MOSTLY_F16, LLAMA_FTYPE_MOSTLY_BF16, LLAMA_FTYPE_MOSTLY_Q8_0,
+        LLAMA_FTYPE_MOSTLY_Q3_K_S, LLAMA_FTYPE_MOSTLY_Q3_K_M,
+        LLAMA_FTYPE_MOSTLY_Q4_0, LLAMA_FTYPE_MOSTLY_Q4_K_M,
+    };
+    for (llama_ftype type : types) {
+        llama_model_quantize_params params = llama_model_quantize_default_params();
+        params.ftype = type;
+        params.nthread = 1;
+        if (!t.assert_equal("quantize SAM fixture", 0u, llama_model_quantize(files.input.c_str(), files.output.c_str(), &params))) {
+            continue;
+        }
+        ggml_context * output_ctx = nullptr;
+        gguf_context_ptr output(gguf_init_from_file(files.output.c_str(), {false, &output_ctx}));
+        ggml_context_ptr data_ctx(output_ctx);
+        if (!t.assert_true("read quantized SAM fixture", output != nullptr && data_ctx != nullptr)) {
+            continue;
+        }
+        ggml_tensor * matrix = ggml_get_tensor(data_ctx.get(), names[4]);
+        if (t.assert_true("ordinary matrix exists", matrix != nullptr)) {
+            t.assert_true("ordinary matrix changes type", matrix->type != GGML_TYPE_F32);
+        }
+        for (int i = 0; i < 4; ++i) {
+            ggml_tensor * tensor = ggml_get_tensor(data_ctx.get(), names[i]);
+            if (!t.assert_true("SAM relative position exists", tensor != nullptr) ||
+                !t.assert_equal("SAM relative position remains F32", GGML_TYPE_F32, tensor->type)) {
+                continue;
+            }
+            t.assert_true("SAM relative position values unchanged", ggml_nbytes(tensor) == ggml_nbytes(tensors[i]) &&
+                std::memcmp(tensor->data, tensors[i]->data, ggml_nbytes(tensor)) == 0);
+            // DeepSeek OCR resizes these tables before gathering attention positions.
+            ggml_tensor * cur = ggml_cont(ctx.get(), ggml_permute(ctx.get(), tensor, 1, 0, 2, 3));
+            cur = ggml_reshape_3d(ctx.get(), cur, tensor->ne[1], 1, tensor->ne[0]);
+            cur = ggml_interpolate(ctx.get(), cur, tensor->ne[1] + 3, 1, tensor->ne[0], 1, GGML_SCALE_MODE_BILINEAR);
+            t.assert_equal("SAM interpolation graph type", GGML_TYPE_F32, cur->type);
+        }
+    }
+}
+
 //
 // kokoro
 //
@@ -1610,6 +1805,262 @@ MAKE_TEST(test_qwen3a_tokens_for_frames) {
         const std::string name = std::to_string(frames) + " frames";
         t.assert_equal(name, expected, mtmd_graph_qwen3a::qwen3a_tokens_for_frames(frames));
     }
+}
+
+//
+// mtmd_helper decode limits
+//
+
+static void put_le16(std::vector<unsigned char> & out, uint32_t v) {
+    out.push_back(v & 0xff);
+    out.push_back((v >> 8) & 0xff);
+}
+
+static void put_le32(std::vector<unsigned char> & out, uint32_t v) {
+    put_le16(out, v & 0xffff);
+    put_le16(out, v >> 16);
+}
+
+static void put_tag(std::vector<unsigned char> & out, const char * tag) {
+    out.insert(out.end(), tag, tag + 4);
+}
+
+struct decoded_media {
+    mtmd_helper_bitmap_status status;
+    uint32_t nx = 0; // samples for audio
+    uint32_t ny = 0;
+};
+
+static decoded_media decode_media(const std::vector<unsigned char> & buf, int audio_sample_rate,
+                                  uint64_t max_audio_frames, uint64_t max_image_pixels) {
+    mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    opt.max_audio_frames = max_audio_frames;
+    opt.max_image_pixels = max_image_pixels;
+    // no model: the image and audio paths only need the sample rate from the context
+    auto res = mtmd_helper_bitmap_init_from_buf_impl(nullptr, audio_sample_rate, buf.data(), buf.size(), false, opt);
+    mtmd::bitmap_ptr bitmap(res.bitmap);
+    decoded_media out = { res.status, 0, 0 };
+    if (bitmap) {
+        out.nx = mtmd_bitmap_get_nx(bitmap.get());
+        out.ny = mtmd_bitmap_get_ny(bitmap.get());
+    }
+    return out;
+}
+
+static const char * status_name(mtmd_helper_bitmap_status status) {
+    switch (status) {
+        case MTMD_HELPER_BITMAP_OK:              return "ok";
+        case MTMD_HELPER_BITMAP_FAILED:          return "failed";
+        case MTMD_HELPER_BITMAP_AUDIO_TOO_LONG:  return "audio too long";
+        case MTMD_HELPER_BITMAP_IMAGE_TOO_LARGE: return "image too large";
+    }
+    return "unknown";
+}
+
+// mono 16-bit PCM; claimed_data_bytes is what the data chunk header says it holds
+static std::vector<unsigned char> make_wav(uint32_t sample_rate, uint32_t n_samples, uint32_t claimed_data_bytes) {
+    std::vector<unsigned char> wav;
+    put_tag(wav, "RIFF");
+    put_le32(wav, 36 + claimed_data_bytes);
+    put_tag(wav, "WAVE");
+    put_tag(wav, "fmt ");
+    put_le32(wav, 16);
+    put_le16(wav, 1); // PCM
+    put_le16(wav, 1); // mono
+    put_le32(wav, sample_rate);
+    put_le32(wav, sample_rate * 2);
+    put_le16(wav, 2);  // block align
+    put_le16(wav, 16); // bits per sample
+    put_tag(wav, "data");
+    put_le32(wav, claimed_data_bytes);
+    for (uint32_t i = 0; i < n_samples; i++) {
+        put_le16(wav, (i * 1000) & 0xffff);
+    }
+    return wav;
+}
+
+// MPEG-1 Layer III, 44.1 kHz mono, bitrate index 0 (free format): the frame size is not in the header
+static std::vector<unsigned char> make_mp3_free_format(int n_frames) {
+    const size_t frame_bytes = 418; // ~128 kbps: 144 * 128000 / 44100 = 417.96 bytes per frame
+    std::vector<unsigned char> mp3;
+    for (int i = 0; i < n_frames; i++) {
+        const size_t start = mp3.size();
+        mp3.push_back(0xff);
+        mp3.push_back(0xfb); // MPEG-1, Layer III, no CRC
+        mp3.push_back(0x00); // bitrate index 0, 44.1 kHz, no padding
+        mp3.push_back(0xc0); // mono
+        mp3.resize(start + frame_bytes, 0); // empty side info and main data: silence
+    }
+    return mp3;
+}
+
+// 24-bit BMP; only the header is written when with_pixels is false
+static std::vector<unsigned char> make_bmp(int32_t width, int32_t height, bool with_pixels) {
+    const uint32_t ppm_72_dpi  = 2835; // 72 DPI in pixels per metre
+    const uint32_t row_bytes   = ((uint32_t) width * 3 + 3) & ~3u;
+    const uint32_t pixel_bytes = row_bytes * (uint32_t) std::abs(height);
+    std::vector<unsigned char> bmp;
+    bmp.push_back('B');
+    bmp.push_back('M');
+    put_le32(bmp, 54 + pixel_bytes);
+    put_le32(bmp, 0);
+    put_le32(bmp, 54); // pixel data offset
+    put_le32(bmp, 40); // BITMAPINFOHEADER
+    put_le32(bmp, (uint32_t) width);
+    put_le32(bmp, (uint32_t) height);
+    put_le16(bmp, 1);  // planes
+    put_le16(bmp, 24); // bits per pixel
+    put_le32(bmp, 0);  // BI_RGB
+    put_le32(bmp, pixel_bytes);
+    put_le32(bmp, ppm_72_dpi); // horizontal resolution
+    put_le32(bmp, ppm_72_dpi); // vertical resolution
+    put_le32(bmp, 0);
+    put_le32(bmp, 0);
+    if (with_pixels) {
+        bmp.resize(bmp.size() + pixel_bytes, 0x80);
+    }
+    return bmp;
+}
+
+MAKE_TEST(test_helper_audio_limit_wav_data_chunk) {
+    // the header claims just under 2 GB (~1 billion 16-bit samples), the file holds 1600: the decoder measures what it holds
+    const uint32_t sample_rate   = 16000;
+    const uint32_t n_samples     = 1600;
+    const uint32_t claimed_bytes = 0x7ffffff0;
+    const auto wav = make_wav(sample_rate, n_samples, claimed_bytes);
+
+    auto res = decode_media(wav, sample_rate, n_samples, 0);
+    t.assert_equal("status at the limit", std::string("ok"), std::string(status_name(res.status)));
+    t.assert_equal("samples", n_samples, res.nx);
+
+    res = decode_media(wav, sample_rate, n_samples - 1, 0);
+    t.assert_equal("status over the limit", std::string("audio too long"), std::string(status_name(res.status)));
+}
+
+MAKE_TEST(test_helper_audio_limit_wav_sample_rate) {
+    const uint32_t model_rate   = 16000;
+    const uint64_t ten_minutes  = 600 * model_rate;
+
+    // 1000 samples declared at 1 Hz (a 2 KB file) resample to 1000 s at the model's rate (64 MB of floats); the same at 64 KB would be 4 GB
+    auto res = decode_media(make_wav(1, 1000, 2000), model_rate, ten_minutes, 0);
+    t.assert_equal("status", std::string("audio too long"), std::string(status_name(res.status)));
+
+    // 10 samples at 1 Hz are 10 s, ~160000 samples at the model's rate
+    const auto wav = make_wav(1, 10, 20);
+    res = decode_media(wav, model_rate, 0, 0);
+    if (!t.assert_equal("status without a limit", std::string("ok"), std::string(status_name(res.status)))) {
+        return;
+    }
+    const uint32_t n_samples = res.nx;
+    t.assert_true("resampled to ~160000 samples, got " + std::to_string(n_samples), n_samples > 150000);
+
+    res = decode_media(wav, model_rate, n_samples, 0);
+    t.assert_equal("status at the limit", std::string("ok"), std::string(status_name(res.status)));
+
+    res = decode_media(wav, model_rate, n_samples - 1, 0);
+    t.assert_equal("status over the limit", std::string("audio too long"), std::string(status_name(res.status)));
+}
+
+MAKE_TEST(test_helper_audio_limit_mp3_free_format) {
+    const auto mp3 = make_mp3_free_format(200);
+
+    // no limit: the decoder counts the frames by decoding them
+    auto res = decode_media(mp3, 16000, 0, 0);
+    if (!t.assert_equal("status without a limit", std::string("ok"), std::string(status_name(res.status)))) {
+        return;
+    }
+    const uint32_t n_samples = res.nx;
+    t.assert_true("decodes several seconds, got " + std::to_string(n_samples), n_samples > 5 * 16000);
+
+    res = decode_media(mp3, 16000, n_samples, 0);
+    t.assert_equal("status at the limit", std::string("ok"), std::string(status_name(res.status)));
+    t.assert_equal("samples at the limit", n_samples, res.nx);
+
+    res = decode_media(mp3, 16000, n_samples - 1, 0);
+    t.assert_equal("status over the limit", std::string("audio too long"), std::string(status_name(res.status)));
+}
+
+MAKE_TEST(test_helper_audio_limit_counts_at_model_rate) {
+    // the limit is in the model's samples: 1600 samples at 16 kHz are 2400 at 24 kHz
+    const uint32_t file_rate     = 16000;
+    const uint32_t model_rate    = 24000;
+    const uint32_t file_samples  = 1600;
+    const uint32_t model_samples = file_samples * model_rate / file_rate;
+    const auto wav = make_wav(file_rate, file_samples, file_samples * 2);
+
+    auto res = decode_media(wav, model_rate, model_samples, 0);
+    t.assert_equal("status at the limit", std::string("ok"), std::string(status_name(res.status)));
+    t.assert_equal("samples", model_samples, res.nx);
+
+    res = decode_media(wav, model_rate, model_samples - 1, 0);
+    t.assert_equal("status over the limit", std::string("audio too long"), std::string(status_name(res.status)));
+}
+
+MAKE_TEST(test_helper_image_limit) {
+    const int32_t  width    = 4;
+    const int32_t  height   = 2;
+    const uint64_t n_pixels = width * height;
+    const auto small_bmp = make_bmp(width, height, true);
+
+    auto res = decode_media(small_bmp, -1, 0, 0);
+    t.assert_equal("status without a limit", std::string("ok"), std::string(status_name(res.status)));
+
+    res = decode_media(small_bmp, -1, 0, n_pixels);
+    t.assert_equal("status at the limit", std::string("ok"), std::string(status_name(res.status)));
+    t.assert_equal("width", (uint32_t) width, res.nx);
+    t.assert_equal("height", (uint32_t) height, res.ny);
+
+    res = decode_media(small_bmp, -1, 0, n_pixels - 1);
+    t.assert_equal("status over the limit", std::string("image too large"), std::string(status_name(res.status)));
+
+    // a top-down BMP stores a negative height, which must not turn the size negative and let it through
+    const auto top_down_bmp = make_bmp(width, -height, true);
+    res = decode_media(top_down_bmp, -1, 0, n_pixels);
+    t.assert_equal("top-down status at the limit", std::string("ok"), std::string(status_name(res.status)));
+
+    res = decode_media(top_down_bmp, -1, 0, n_pixels - 1);
+    t.assert_equal("top-down status over the limit", std::string("image too large"), std::string(status_name(res.status)));
+
+    // only a header, which claims 20000x20000 (1.2 GB of RGB): rejected from the header, so nothing is allocated
+    const int32_t claimed_side = 20000;
+    res = decode_media(make_bmp(claimed_side, claimed_side, false), -1, 0, (uint64_t) claimed_side * claimed_side - 1);
+    t.assert_equal("oversized header", std::string("image too large"), std::string(status_name(res.status)));
+}
+
+MAKE_TEST(qwen3tts_packed_qkv_storage) {
+    constexpr int64_t width = 32;
+    constexpr int64_t q_rows = 3;
+    constexpr int64_t kv_rows = 2;
+    ggml_context_ptr meta(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    ggml_context_ptr weights(ggml_init({4 * ggml_tensor_overhead(), nullptr, true}));
+    std::array<ggml_tensor *, 3> projections{
+        ggml_new_tensor_2d(meta.get(), GGML_TYPE_Q8_0, width, q_rows),
+        ggml_new_tensor_2d(meta.get(), GGML_TYPE_Q8_0, width, kv_rows),
+        ggml_new_tensor_2d(meta.get(), GGML_TYPE_Q8_0, width, kv_rows),
+    };
+    auto * packed = mtmd_qwen3tts_pack_qkv(weights.get(), projections, false);
+    if (!t.assert_true("packed weight exists", packed != nullptr)) {
+        return;
+    }
+    auto * buft = ggml_backend_cpu_buffer_type();
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), buft));
+    if (!t.assert_true("packed weight buffer allocated", buffer != nullptr)) {
+        return;
+    }
+    const size_t packed_bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, packed), ggml_backend_buft_get_alignment(buft));
+    t.assert_equal("buffer holds only the packed weight", packed_bytes, ggml_backend_buffer_get_size(buffer.get()));
+
+    std::vector<uint8_t> expected;
+    for (auto * projection : projections) {
+        t.assert_true("projection aliases packed weight", projection->view_src == packed && projection->buffer == packed->buffer);
+        t.assert_equal("projection byte offset", expected.size(), projection->view_offs);
+        std::vector<uint8_t> data(ggml_nbytes(projection), static_cast<uint8_t>(expected.size() + 1));
+        ggml_backend_tensor_set(projection, data.data(), 0, data.size());
+        expected.insert(expected.end(), data.begin(), data.end());
+    }
+    std::vector<uint8_t> actual(ggml_nbytes(packed));
+    ggml_backend_tensor_get(packed, actual.data(), 0, actual.size());
+    t.assert_true("projection writes fill packed rows in order", actual == expected);
 }
 
 //

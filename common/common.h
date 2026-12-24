@@ -10,10 +10,12 @@
 
 #include <array>
 #include <list>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 #include <map>
 #include <algorithm>
@@ -192,6 +194,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_COPY,     // greedy prompt lookup with adaptive copy width
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -307,6 +310,7 @@ struct common_params_sampling {
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
 
     bool backend_sampling = false;
+    bool backend_sampling_auto = false; // sample greedy requests on the backend when the result is the same
 
     // print the parameters into a string
     std::string print() const;
@@ -346,17 +350,39 @@ struct common_params_model {
     }
 };
 
-// draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
+    // n_max default for --spec-type draft-dflash, draft-dflash2 and draft-lilicorr: the fastest on Vulkan coopmat2, faster
+    // than 3 on CUDA and Metal (both fastest at 7), and 2-7% slower than 3 on Vulkan coopmat1
+    static constexpr int32_t n_max_dflash = 5;
+
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
-    int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding; greedy drafts only, a draft
+                       // sampled with probabilistic is kept at any length
+
+    bool n_max_explicit = false; // n_max was set by --spec-draft-n-max or its environment variable
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    // lattice drafters (DFlash2, DSpine, LiliCorr): keep only n_short drafts unless the longer draft's expected tokens
+    // pay for long_cost, the cost of a step with more than n_short drafts relative to one with n_short (0 = keep all);
+    // greedy drafts only, a DFlash2 draft sampled with probabilistic is never shortened
+    int32_t n_short   = 0;
+    float   long_cost = 1.0f;
+
+    bool n_auto = false; // server: pick the draft length (up to n_max) per step
+    bool n_auto_confidence = false; // server: choose the greedy DFlash2 prefix after drafting
+    std::vector<int32_t> widths;    // allowed confidence widths, increasing; empty means 1..n_max
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+    std::vector<int32_t> vocab_ranges; // [begin, end) token id pairs a DFlash2 drafter may propose (empty = the default:
+                                       // the Qwen subset for a 248320-token vocabulary, else all)
+    bool vocab_full = false;           // --spec-draft-vocab all: the whole vocabulary, no default subset
+    bool vocab_tiers = false;          // set by common_speculative_init with the default Qwen subset: a step drafts from
+                                       // its narrower Latin and code tier while it can (LLAMA_SPEC_DRAFT_NARROW=0 never)
+    bool vocab_auto = false;           // --spec-draft-vocab auto:N: a draft prefix may expand to the full vocabulary on low coverage
 
     common_params_model mparams;
 
@@ -396,8 +422,27 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+// LLAMA_SPEC_TREE and LLAMA_SPEC_TREE_N, read once by common_spec_tree_env_get(). Experimental (the tree verify of DFlash2
+// drafts), with no CLI options yet; a value that is not an integer is ignored with a warning
+struct common_spec_tree_env {
+    int32_t mode = -1; // LLAMA_SPEC_TREE: > 0 tree drafts where the target verifies trees (llama_tree_verify_supported),
+                       // 0 never, -1 (unset or negative) the server's default: also only where the drafter grows trees
+                       // (DFlash2) and the deferred gdn commit verifies them (llama_memory_gdn_tree)
+    int32_t n    = 0;  // LLAMA_SPEC_TREE_N: the nodes of a tree, 0 (unset or negative): as many as the chain's draft
+};
+
+const common_spec_tree_env & common_spec_tree_env_get();
+
+// LLAMA_SPEC_LOOKUP_N: the most tokens of the prompt-lookup chain the server adds to a tree draft (0: none, at most
+// COMMON_SPEC_LOOKUP_N_MAX): the tokens after the latest earlier occurrence of the last 3 or more tokens of the sequence
+#define COMMON_SPEC_LOOKUP_N_MAX 16
+int32_t common_spec_lookup_n();
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+
+    // the target runs on RADV gfx1151 only: speculative behaviors fitted there apply; unset = detect from draft.ctx_tgt
+    std::optional<bool> radv_gfx1151;
 
     double synth_len = -1.0;
     std::vector<double> synth_rates;
@@ -407,8 +452,10 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
+    bool ngram_simple_series = false;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
+    int32_t ngram_rs_max = 15; // maximum recurrent history requested by copy drafters, per sequence
 
     common_params_speculative_ngram_cache ngram_cache;
 
@@ -420,18 +467,7 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
-    uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
-
-        return needs_rs_seq ? draft.n_max : 0u;
-    }
+    uint32_t need_n_rs_seq() const;
 };
 
 struct common_params_diffusion {
@@ -446,6 +482,13 @@ struct common_params_diffusion {
 
     float   cfg_scale     = 0;        // classifier-free guidance scale
     bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
+};
+
+// tile encoding mode for multi-tile vision models (e.g. Qwen3VL)
+enum common_image_tile_mode {
+    COMMON_IMAGE_TILE_MODE_BATCHED    = 0, // all tiles in one forward pass
+    COMMON_IMAGE_TILE_MODE_SEQUENTIAL = 1, // encode tiles one-by-one (default)
+    COMMON_IMAGE_TILE_MODE_DISABLED   = 2, // tiling disabled - single tile only
 };
 
 // reasoning API response format (not to be confused as chat template's reasoning format)
@@ -613,6 +656,15 @@ struct common_params {
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
+    bool coreml_ffn        = false; // run part of each supported Qwen prefill FFN through Core ML
+    bool coreml_ffn_vision = false; // run part of each supported vision encoder FFN through Core ML
+    std::string coreml_ffn_cache;   // compiled Core ML FFN programs, empty = <cache dir>/coreml-ffn
+    int32_t coreml_ffn_metal    = 0; // Metal channels per FFN, 0 = automatic selection
+    int32_t coreml_ffn_packages = 0; // Core ML programs per FFN, 0 = automatic selection
+    int32_t coreml_ffn_min_tokens = 0; // smallest batch for the Core ML FFN, 0 = automatic selection
+    bool training          = false; // build the context for training (see llama_opt_init)
+    bool prefetch_weights      = false; // prefetch weight transfers to overlap CPU->GPU copies with compute
+    bool prefetch_weights_auto = true;  // enable weight prefetch when fitting a dense model
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
@@ -622,8 +674,10 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_cache_auto      = true; // size the MoE cache when fitting a MoE model
+    bool   moe_cache_auto_explicit = false; // user requested auto sizing on any supported backend
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -631,11 +685,16 @@ struct common_params {
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    std::string mmproj_backend = "";            // GPU backend for multimodal model (e.g. "CUDA", "Metal", "Vulkan")
     bool no_mmproj = false;                     // explicitly disable multimodal model
+    bool mmproj_no_audio = false;               // load the projector but skip its audio encoder
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
     int image_max_tokens = -1;
+    common_image_tile_mode image_tile_mode = COMMON_IMAGE_TILE_MODE_SEQUENTIAL;
     int mtmd_batch_max_tokens = 1024;
+    int image_max_tiles = -1;  // override preproc_max_tiles from GGUF; -1 = use model default
+    int image_no_upscale = -1; // override preproc_no_upscale from GGUF; -1 = use model default, 0 = off, 1 = on
 
     // for video input
     float       video_fps                   = 4.0f;
@@ -648,6 +707,8 @@ struct common_params {
     float val_split = 0.05f; // fraction of the data used for the validation set
 
     // embedding
+    int32_t coreml_max_inflight = 1; // LLAMA_COREML_DEFAULT_INFLIGHT; llama-coreml.h is not installed by default
+    std::string coreml_model;       // optional Core ML embedding sidecar directory
     bool embedding         = false; // get only sentence embedding
     int32_t embd_normalize = 2;     // normalisation for embeddings (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm)
     std::string embd_out   = "";    // empty = default, "array" = [[],[]...], "json" = openai style, "json+" = same "json" + cosine similarity matrix
@@ -691,6 +752,8 @@ struct common_params {
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
+    int reasoning_budget = -1;
+    std::string reasoning_budget_message; // message injected before end tag when budget exhausted
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
@@ -804,6 +867,8 @@ struct common_params {
     // TTS params
     std::string tts_lang = "";
     std::string tts_voice = "";
+    std::string tts_instruct = "";
+    bool tts_interleave_text = false;
     std::string tts_speaker_file = "";
     std::string tts_speaker_text = "";
 
@@ -968,6 +1033,10 @@ inline bool common_create_directories(const std::filesystem::path & path, std::e
 
 std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
+// --coreml-ffn-cache, or <cache dir>/coreml-ffn
+std::string common_coreml_ffn_cache(const common_params & params);
+// applies --coreml-ffn and its options to a context; for tools that create the context without common_init_from_params
+void common_set_coreml_ffn(const common_params & params, const llama_model * model, llama_context * lctx);
 std::filesystem::path fs_get_config_directory();
 
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
@@ -1039,16 +1108,33 @@ struct common_init_result {
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
 
+    // the paused argmax chain of automatic backend sampling, nullptr when it is off
+    llama_sampler * sampler_argmax(llama_seq_id seq_id);
+
     std::vector<llama_adapter_lora_ptr> & lora();
 
 private:
+    // Empty result: no model is loaded from params.model.path. Used by the
+    // externally-loaded-model overload of common_init_from_model_and_params so
+    // it can adopt a caller-provided model without first building (and then
+    // freeing) a throwaway file-loaded model and its dependent context.
+    common_init_result();
+
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+    friend std::unique_ptr<common_init_result> common_init_from_model_and_params(llama_model * model, common_params & params);
 };
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+common_init_result_ptr common_init_from_model_and_params(llama_model * model, common_init_result_ptr res,
+                                                         common_params & params);
+common_init_result_ptr common_init_from_model_and_params(llama_model * model, common_params & params);
+
+// true when one of the model's devices is a Metal GPU
+bool common_model_has_metal_device(const llama_model * model);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
@@ -1063,6 +1149,12 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 
 // model endpoint from env
 std::string common_get_model_endpoint();
+
+// true when the backend device is a RADV gfx1151 (Strix Halo) Vulkan device
+bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev);
+
+// true when the model has devices, all of them RADV gfx1151 Vulkan devices, and every layer is offloaded to them
+bool common_model_is_radv_gfx1151(const struct llama_model * model);
 
 // for testing purposes
 char * common_get_model_or_exit(int, char*[]);
@@ -1136,6 +1228,7 @@ struct common_batch {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      tree_parent = -2;   // see llama_batch_ext_set_tree_parent(), -2: not a tree entry
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i

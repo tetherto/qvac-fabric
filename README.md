@@ -1,103 +1,253 @@
-# llama.cpp
-
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
-
 <div align="center">
 
-<b>LLM inference in C/C++</b>
+<h1 align="center" id="qvac-fabric"><img src="docs/assets/qvac-fabric.svg" alt="QVAC Fabric"></h1>
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/qvac-fabric-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/qvac-fabric-light.gif">
+  <img src="docs/assets/qvac-fabric-dark.gif" alt="QVAC Fabric running speech-to-text, image generation and translation on device">
+</picture>
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+<p><strong>On-device AI engines for language, speech and audio, and image and video generation.</strong></p>
+
+<p>
+<a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+<a href="https://github.com/ggml-org/llama.cpp"><img src="https://img.shields.io/badge/based%20on-llama.cpp%20b13326-orange.svg" alt="Based on llama.cpp"></a>
+</p>
 
 </div>
 
-## Description
+`qvac-fabric` is a family of C/C++ inference engines for desktop, mobile and any edge device. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion, vision and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+---
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+## Engines
 
-## Quick start
+| Engine | Folder | What it does | Enable with |
+| :-- | :-- | :-- | :-- |
+| [LLM](#llm-engine) | repository root (`src/`, `tools/`, `common/`) | Text and multimodal chat, an OpenAI-compatible server, embeddings, LoRA fine-tuning, inference spread across machines | on by default (`BUILD_LLAMA=ON`) |
+| [Speech and audio](#speech-and-audio-engine) | [`engines/speech/`](engines/speech/README.md) | Speech-to-text, speaker diarization, end-of-turn detection, text-to-speech, voice cloning, sound effects, speech-to-speech, speech enhancement, music generation, and a voice conversation pipeline | `-DFABRIC_BUILD_SPEECH=ON` |
+| [Diffusion](#diffusion-engine) | [`engines/diffusion/`](engines/diffusion/README.md) | Text-to-image, image editing, text- and image-to-video, upscaling | `-DFABRIC_BUILD_DIFFUSION=ON` |
+| [Vision](#vision-engine) | [`engines/vision/`](engines/vision/README.md) | Image classification, place recognition, stereo depth, object pose estimation and instance segmentation | `-DFABRIC_BUILD_VISION=ON` |
+| [Translation](#translation-engine) | [`engines/translation/`](engines/translation/) | Neural machine translation libraries (Bergamot and IndicTrans) | `-DFABRIC_BUILD_TRANSLATION=ON` |
 
-A few options to get `llama.cpp` installed on your machine:
+Each engine has a short section below with a first run and a link to its guide. What runs on which hardware is in [Backends and accelerators](#backends-and-accelerators).
+
+---
+
+## Build
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+git clone https://github.com/tetherto/qvac-fabric.git
+cd qvac-fabric
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+# LLM engine only (CPU, plus Metal on Apple silicon)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release -j
+
+# LLM, speech and audio, and diffusion in one build
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+      -DFABRIC_BUILD_SPEECH=ON -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_EXAMPLES=ON
+cmake --build build --config Release -j
+
+# One engine without the LLM engine, here speech and audio, in its own build directory
+cmake -B build-speech -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_SPEECH=ON -DBUILD_LLAMA=OFF
+cmake --build build-speech --config Release -j
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+The engine flags from the table combine in one configure. These options go with them:
 
-Once installed:
+| Option | Effect |
+| :-- | :-- |
+| `-DBUILD_LLAMA=OFF` | Build only `ggml` and the engines you selected |
+| `-DSD_BUILD_EXAMPLES=ON` | Build the diffusion command-line tools (`sd-cli`) |
+| `-DSPEECH_BUILD_CONVERSATION=ON` | Build the voice conversation pipeline; it needs the LLM engine |
+| `-DTRANSLATION_BUILD_INDICTRANS=ON` | Build IndicTrans; it needs SentencePiece installed |
+| `-DSPEECH_BUILD_TESTS=ON`, `-DSD_BUILD_TESTS=ON` | Build the speech and the diffusion tests |
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+Pick the GPU or NPU backend with the usual ggml options. They apply to every engine in the build:
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+cmake -B build -DGGML_VULKAN=ON    # Android, Windows, Linux
+cmake -B build -DGGML_METAL=ON     # macOS, iOS
+cmake -B build -DGGML_CUDA=ON      # NVIDIA
+cmake -B build -DGGML_METAL=ON -DLLAMA_COREML=ON    # LLM Core ML / Neural Engine sidecars (macOS 15+)
+cmake -B build -DGGML_XDNA=ON -DGGML_OPENMP=ON \
+      -DGGML_XDNA_GEMM_PYTHON=$HOME/aie-env/bin/python   # AMD XDNA NPU (Linux, Strix-class APUs)
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+Executables land in `build/bin/`. See [docs/build.md](docs/build.md) for detailed build instructions and [engines/speech/docs/BUILD.md](engines/speech/docs/BUILD.md) for the per-component speech options (`SPEECH_BUILD_WHISPER`, `SPEECH_BUILD_PARAKEET`, `SPEECH_BUILD_TTS`, `SPEECH_BUILD_AUDIOGEN`).
 
-## Documentation
+---
 
-#### Tools
+## LLM Engine
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+The LLM engine is llama.cpp plus qvac-fabric's own additions. Any GGUF model that llama.cpp supports runs here, and the llama.cpp tools work as usual: `llama-cli`, `llama-server`, `llama-bench`, `llama-mtmd-cli` and the rest.
 
-#### Development
+```bash
+# Chat with a model, offloading all layers to the GPU
+./build/bin/llama-cli -m model.gguf -ngl 99 -c 4096 -p "Explain quantum computing in simple terms"
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+# Serve an OpenAI-compatible API on http://localhost:8080
+./build/bin/llama-server -m model.gguf -ngl 99
+```
+
+### Prompt-copy speculative decoding
+
+For greedy rewrites, use `llama-server -m TARGET.gguf -md DRAFT.gguf -np 1 --temp 0 --spec-type ngram-copy,draft-dflash`.
+The target verifies continuations copied from the original prompt. When no copy qualifies, DFlash drafts as usual.
+Copy is opt-in and disabled with a target backend sampler. See [speculative decoding](docs/speculative.md#prompt-copy-ngram-copy) for eligibility and limits.
+
+---
+
+## Speech and Audio Engine
+
+[`engines/speech/`](engines/speech/README.md) holds the speech and audio components. They run without Python, PyTorch, NeMo or ONNX Runtime at inference time, on Linux, macOS, Windows, Android and iOS.
+
+| Component | Models | What it does |
+| :-- | :-- | :-- |
+| [Whisper](engines/speech/docs/WHISPER.md) | Whisper tiny to large-v3-turbo, Silero VAD | Speech-to-text in many languages, translation into English, voice activity detection |
+| [Parakeet](engines/speech/parakeet/README.md) | Parakeet CTC, RNN-T and TDT, TranscribePsy and TranscribePsy2, IndicConformer, Nemotron, Sortformer, MOSS-Transcribe-Diarize | Offline, streaming and long-form speech-to-text, end-of-turn detection, speaker diarization, one-pass transcription with speakers and timestamps |
+| [TTS](engines/speech/tts/README.md) | Chatterbox, Supertonic, Parler, CosyVoice3, Audio8, Pocket TTS, MOSS-TTS, MOSS-SoundEffect, MOSS-Speech, LavaSR | Text-to-speech with preset, described or cloned voices, streaming output and multi-speaker dialogue; also sound effects, speech-to-speech and speech enhancement |
+| [AudioGen](engines/speech/audiogen/README.md) | ACE-Step, MiniMax-Music3 | Music from a caption and lyrics, covers of a source track, editing and stem generation |
+| [Conversation](engines/speech/conversation/README.md) | A speech-to-text model, a local GGUF language model and a text-to-speech model | A local voice assistant that you can interrupt by speaking; it combines this engine with the LLM engine |
+
+The [engine README](engines/speech/README.md#supported-models) lists every checkpoint and what was validated for each model and backend. Every component also offers a metadata-only memory-fit preflight, which checks whether a model fits on a device without loading its weights.
+
+```bash
+# Transcribe the bundled sample with Parakeet, using TranscribePsy-250M-EU-sub
+# (speech-to-text in eight European languages, ready-made GGUF, ~305 MB)
+mkdir -p models
+curl -L -o models/transcribepsy-250m-eu-sub.gguf \
+    https://huggingface.co/qvac/TranscribePsy-250M-EU-sub-gguf/resolve/main/transcribepsy-250m-eu-sub.gguf
+./build/bin/parakeet --model models/transcribepsy-250m-eu-sub.gguf \
+    --wav engines/speech/parakeet/test/samples/jfk.wav --n-gpu-layers 1
+```
+
+`--n-gpu-layers 1` runs the model on the GPU backend in the build; leave it out to stay on the CPU. The [Parakeet guide](engines/speech/parakeet/README.md) lists the other checkpoints and how to convert them.
+
+The other components have their own command-line tools: `whisper-cli`, `moss-transcribe`, `tts-cli`, `supertonic-cli`, `cosyvoice-cli`, `pocket-cli`, `moss-cli` and `music-cli`. [engines/speech/docs/CLI.md](engines/speech/docs/CLI.md) lists every tool with examples and where to get each model's weights. The conversation pipeline (`-DSPEECH_BUILD_CONVERSATION=ON`) includes the native `qvac-conversation-cli` and a Node.js terminal view with no external npm dependencies; other frontends can consume its JSON event interface.
+
+---
+
+## Diffusion Engine
+
+[`engines/diffusion/`](engines/diffusion/README.md) is a port of [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) built against qvac-fabric's ggml.
+
+- **Text-to-image**: SD 1.x / 2.x / SD-Turbo, SDXL / SDXL-Turbo, SD3 / SD3.5, FLUX.1, FLUX.2 and FLUX.3 Klein, Qwen-Image and Qwen-Image 2.1, Z-Image, Chroma, Lens, PiD, Krea2, Ideogram4, MOSS-Image, PixArt and more. The [engine README](engines/diffusion/README.md#features) has the full list.
+- **Image editing**: FLUX.1-Kontext, the Qwen-Image-Edit series, LongCat, Boogu, Mage-Flow, LLaDA-Image and Fibo 2.0 edit models.
+- **Video**: Wan2.1 / Wan2.2, LTX-2.3 / LTX-2.5, HunyuanVideo 1.5, MiniMax-H3 and LingBot-Video.
+- **Control and adapters**: LoRA, LCM / LCM-LoRA, ControlNet (SD 1.5), PhotoMaker, IP-Adapter and ADetailer.
+- **Speed and memory**: flash attention, VAE tiling, TAESD fast latent decoding, ESRGAN upscaling and step caching.
+- **Weights**: PyTorch checkpoints, safetensors and GGUF, with a built-in convert mode to GGUF or safetensors.
+
+```bash
+# Generate an image with FLUX.2 [klein] 4B in four steps
+# (diffusion model, Qwen3-4B text encoder and the FLUX.2 VAE, ~7 GB in total)
+mkdir -p models
+curl -L -o models/flux-2-klein-4b-Q8_0.gguf \
+    https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf
+curl -L -o models/Qwen3-4B-Q4_K_M.gguf \
+    https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+curl -L -o models/flux2-vae.safetensors \
+    https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/resolve/main/full_encoder_small_decoder.safetensors
+./build/bin/sd-cli --diffusion-model models/flux-2-klein-4b-Q8_0.gguf \
+    --llm models/Qwen3-4B-Q4_K_M.gguf --vae models/flux2-vae.safetensors \
+    -p "a lovely cat" --cfg-scale 1.0 --steps 4 -o cat.png
+```
+
+Add `--offload-to-cpu` when GPU memory is short. The [FLUX.2 guide](engines/diffusion/docs/flux2.md) covers the larger klein 9B and FLUX.2-dev models and image editing with `-r`. `sd-server` serves the same pipeline over HTTP. See the [CLI reference](engines/diffusion/examples/cli/README.md) for every option and the [model guides](engines/diffusion/docs/) for each model's files and settings.
+
+To build the engine on its own against an installed ggml, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`; that ggml must use the same `GGML_MAX_NAME` (160, the default in this repository). With `-DSD_BUILD_TESTS=ON`, `ctest --test-dir build/engines/diffusion -C Release` runs the model-free tests.
+
+---
+
+## Vision Engine
+
+[`fabric-vision`](engines/vision/README.md) runs MobileNetV3-Small, MegaLoc, BridgeDepth, CleanPose and RTMDet-Ins-m from GGUF files. It can also estimate the memory needed for a model and input size before loading the weights.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_VISION=ON -DBUILD_LLAMA=OFF
+cmake --build build --config Release --target fabric-vision -j
+```
+
+---
+
+## Translation Engine
+
+[`engines/translation/`](engines/translation/) provides neural machine translation libraries on ggml:
+
+- **Bergamot** (`fabric-translation`): CPU inference for Bergamot's tied-embedding intgemm8 Transformer models with an SSRU decoder, the models behind Firefox's offline translations.
+- **IndicTrans** (`fabric-indictrans`): an encoder-decoder translation model for Indic languages, with beam search and SentencePiece tokenization.
+
+They ship as libraries with tests, not as command-line tools:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_TRANSLATION=ON -DBUILD_LLAMA=OFF -DLLAMA_BUILD_TESTS=ON
+cmake --build build --config Release -j
+ctest --test-dir build/engines/translation -C Release --output-on-failure
+```
+
+---
+
+## Backends and Accelerators
+
+All engines use the backends of the one in-tree ggml, so a backend chosen at build time serves every engine in that build.
+
+| Platform | Backends |
+| :-- | :-- |
+| Linux (x86_64, ARM64) | CPU, Vulkan, CUDA, OpenCL; AMD XDNA NPU on Ryzen AI |
+| macOS (Intel, Apple silicon) | CPU, Metal; Core ML on Apple silicon |
+| Windows (x86_64) | CPU, Vulkan, CUDA |
+| Android (ARM64) | CPU, Vulkan, OpenCL; Hexagon NPU |
+| iOS | CPU, Metal, Core ML |
+
+| Engine | CPU and GPU | Neural Engine and NPUs |
+| :-- | :-- | :-- |
+| LLM | CPU, Metal, Vulkan, CUDA, OpenCL and the other llama.cpp backends | Core ML sidecars, AMD XDNA |
+| Speech and audio | CPU, Metal, Vulkan, OpenCL, CUDA; opt-in [WebGPU (Dawn)](engines/speech/README.md#webgpu-dawn) | Core ML sidecars, Hexagon and AMD XDNA, each for selected models |
+| Diffusion | CPU, Metal, Vulkan, CUDA, OpenCL | Core ML sidecars |
+| Vision | CPU for MobileNet; any ggml backend in the build for the other models | - |
+| Translation | CPU; IndicTrans can also select a GPU device | - |
+
+Model and backend coverage differ between engines; each engine's guide lists what has been validated.
+
+**Apple Neural Engine (Core ML sidecars).** An opt-in sidecar runs part of a model on the Neural Engine while Metal runs the rest.
+
+- LLM (`-DLLAMA_COREML=ON`, macOS 15 / iOS 18 or later): `--coreml-ffn` runs part of the Qwen3.5 (0.8B to 9B) prefill and batched decode and of the Qwen3.8-27B prefill there. On an M3 Ultra, Qwen3.8-27B prefill of a 4372-token prompt went from 341.7 to 470.5 tok/s. `--coreml-model DIR` accelerates EmbeddingGemma 2 embeddings. If a model, build or context is unsupported, the model runs on Metal as usual. See [docs/coreml-ffn.md](docs/coreml-ffn.md) and [examples/embedding-coreml](examples/embedding-coreml/README.md).
+- Speech and audio: encoders, vocoders and other stages of selected models. See [Apple Core ML sidecars](engines/speech/README.md#apple-core-ml-sidecars).
+- Diffusion: the diffusion model and the tiny decoder of selected models. See the [Core ML guide](engines/diffusion/docs/coreml.md).
+
+**AMD XDNA NPU.** A ggml backend (`-DGGML_XDNA=ON`, Linux) that runs part of a graph on the XDNA2 NPU of Ryzen AI processors (Strix Point, Strix Halo, Krackan) through XRT. It is built around Qwen3.5-style models from 0.8B to 9B, where single-token decode runs almost entirely on the NPU, and it also runs the EmbeddingGemma 2 embedding model. In the speech engine, [Parakeet](engines/speech/parakeet/docs/backends.md#amd-xdna-npu) and [ACE-Step](engines/speech/audiogen/docs/backends.md#amd-xdna-npu) can use it. See [ggml/src/ggml-xdna/README.md](ggml/src/ggml-xdna/README.md) for requirements, supported quantizations, `llama-server` behaviour, environment variables and troubleshooting.
+
+**Qualcomm Hexagon NPU.** Selected speech models run on the Hexagon accelerator of Snapdragon devices with `--backend hexagon`. See [Hexagon NPU (Snapdragon)](engines/speech/README.md#hexagon-npu-snapdragon).
+
+---
 
 ## Contributing
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+We welcome contributions! Please see our development workflow:
 
-## Acknowledgements
+1. Fork the repository
+2. Create a feature branch from `master`
+3. Submit a pull request
+
+---
+
+## License
+
+MIT License - see [LICENSE](LICENSE) for details.
+
+qvac-fabric is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and contributors. The diffusion engine derives from [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (MIT) and the speech engines include [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT); see [engines/diffusion/LICENSE](engines/diffusion/LICENSE) and [engines/speech/LICENSE](engines/speech/LICENSE). Model weights are not shipped and have their own terms, listed in each engine's guide.
+
+---
+
+## Dependencies
 
 - [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
+- [stb-image](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+- [minja](https://github.com/google/minja) - Minimal Jinja parser in C++, used by various tools/examples - MIT License
+- [linenoise.cpp](./tools/run/linenoise.cpp/linenoise.cpp) - C++ library that provides readline-like line editing capabilities, used by `llama-run` - BSD 2-Clause License
+- [curl](https://curl.se/) - Client-side URL transfer library, used by various tools/examples - [CURL License](https://curl.se/docs/copyright.html)
+- [miniaudio.h](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain

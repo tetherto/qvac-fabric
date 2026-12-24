@@ -15,6 +15,15 @@ struct llama_sampler_chain {
     // has .backend_init() been called?
     bool is_init = false;
 
+    // the arguments and the result of .backend_init(), a later call with the same arguments on the same samplers
+    // returns the result; n_edits counts the samplers added and removed
+    ggml_backend_buffer_type_t init_buft = nullptr;
+    uint32_t init_n_outputs_max_per_seq  = 0;
+    uint32_t init_n_edits                = 0;
+    bool     init_res                    = false;
+
+    uint32_t n_edits = 0;
+
     uint32_t n_nodes = 0;
 
     struct info {
@@ -37,6 +46,8 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+// true if the backend part of the sampler sets inputs (backend_set_input): those of the graph built last with it
+bool llama_sampler_backend_has_inputs(const llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,

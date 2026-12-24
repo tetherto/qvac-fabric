@@ -145,16 +145,44 @@ struct llama_memory_i {
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
+    // tree verify (see llama_batch_ext_set_tree_parent): after the last ubatch, a tree of seq_id, keep[i] tells whether its
+    // token i was accepted, pos_last is the position of the last accepted token. The memory drops the other tokens of the
+    // tree and moves its recurrent state to the last accepted one; seq_rm(seq_id, pos_last + 1, -1) then ends the rollback
+    // Fails without changing the memory (see tree_accept_check)
+    virtual bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+        GGML_UNUSED(seq_id); GGML_UNUSED(keep); GGML_UNUSED(pos_last);
+        return false;
+    }
+
+    // whether tree_accept() with these arguments succeeds; changes nothing. Memories made of parts check every part
+    // before tree_accept() changes any
+    virtual bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
+        GGML_UNUSED(seq_id); GGML_UNUSED(keep); GGML_UNUSED(pos_last);
+        return false;
+    }
+
+    // whether tree_accept() works for every part of the memory, see llama_tree_verify_supported()
+    virtual bool can_tree_accept() const {
+        return false;
+    }
+
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
+    virtual uint32_t  seq_token_count(llama_seq_id seq_id) const = 0;
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
+
+    // the batches are split into ragged ubatches (llama_ubatch::seq_off) when their sequences have different lengths.
+    // the graphs of ragged ubatches differ from the equal-split ones, so the compute buffers are planned for each kind
+    virtual bool get_ragged() const { return false; }
 
     //
     // state write/read
     //
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
+
+    // when one part of a composite memory fails to restore, seq_id is dropped from every part, the parts not read yet included
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
 };
 

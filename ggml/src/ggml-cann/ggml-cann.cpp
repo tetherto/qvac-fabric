@@ -2730,7 +2730,7 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
 #endif
             }
         case GGML_OP_SSM_CONV:
-            return true;
+            return op->src[2] == nullptr; // no trees (ggml_ssm_conv_tree) yet
         case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_TRI:
@@ -2863,6 +2863,7 @@ static void ggml_backend_cann_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .events                = */ true,
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
+        /* .copy_stream           = */ false,
     };
 }
 

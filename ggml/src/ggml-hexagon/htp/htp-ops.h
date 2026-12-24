@@ -100,6 +100,7 @@ enum htp_op_code {
     HTP_OP_TRI,
     HTP_OP_PAD,
     HTP_OP_NORM,
+    HTP_OP_NORM_AFFINE,
     HTP_OP_CONCAT,
     HTP_OP_CLAMP,
     HTP_OP_LEAKY_RELU,
@@ -135,8 +136,15 @@ enum htp_op_code {
     HTP_OP_TIMESTEP_EMBEDDING,
     HTP_OP_MUL_MAT_NX_GLU,
     HTP_OP_MUL_ID,
+    HTP_OP_SNAKE,
+    HTP_OP_CONV_TAPS_F32,
+    HTP_OP_ROPE_FLUX,
+    HTP_OP_MEAN,
     HTP_OP_INVALID
 };
+
+// ABI 2 includes row_scale and DMA fields in htp_sum_rows_kernel_params.
+#define HTP_OPS_ABI_VERSION    2
 
 #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
 #define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS

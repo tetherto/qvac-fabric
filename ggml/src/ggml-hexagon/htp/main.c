@@ -796,6 +796,15 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     return AEE_SUCCESS;
 }
 
+AEEResult htp_iface_abi_version(remote_handle64 handle, uint32_t * version) {
+    (void)handle;
+    if (!version) {
+        return AEE_EBADPARM;
+    }
+    *version = HTP_OPS_ABI_VERSION;
+    return AEE_SUCCESS;
+}
+
 AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_t * n_hvx, uint32_t * n_hmx, uint64_t * vtcm_size) {
     (void)handle;
     if (!n_threads || !n_hvx || !n_hmx || !vtcm_size) {
@@ -970,6 +979,7 @@ static int execute_op(struct htp_ops_context * octx) {
             return op_binary(octx);
 
         case HTP_OP_NORM:
+        case HTP_OP_NORM_AFFINE:
         case HTP_OP_RMS_NORM:
         case HTP_OP_RMS_NORM_MUL:
         case HTP_OP_RMS_NORM_MUL_ADD:
@@ -1027,6 +1037,7 @@ static int execute_op(struct htp_ops_context * octx) {
             return op_sum(octx);
 
         case HTP_OP_SUM_ROWS:
+        case HTP_OP_MEAN:
             return op_sum_rows(octx);
 
         case HTP_OP_CPY:
@@ -1088,6 +1099,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_TIMESTEP_EMBEDDING:
             return op_timestep_embedding(octx);
 
+        case HTP_OP_ROPE_FLUX:
+            return op_rope_flux(octx);
+
         case HTP_OP_POOL_2D:
             return op_pool_2d(octx);
 
@@ -1102,6 +1116,12 @@ static int execute_op(struct htp_ops_context * octx) {
 
         case HTP_OP_DSV4_HC_COMB:
             return op_dsv4_hc_comb(octx);
+
+        case HTP_OP_CONV_TAPS_F32:
+            return op_conv_taps_f32(octx);
+
+        case HTP_OP_SNAKE:
+            return op_snake(octx);
 
         case HTP_OP_CONCAT:
             return op_concat(octx);

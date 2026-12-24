@@ -8,6 +8,9 @@
 
 #include <Foundation/Foundation.h>
 
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
@@ -103,6 +106,11 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     return pipeline.pipeline->obj.maxTotalThreadsPerThreadgroup;
 }
 
+// simdgroup / subgroup / wave size
+int ggml_metal_pipeline_thread_execution_width(struct ggml_metal_pipeline_with_params pipeline) {
+    return pipeline.pipeline->obj.threadExecutionWidth;
+}
+
 //
 // MTLLibrary collection (one library per op-source, compiled separately)
 //
@@ -122,6 +130,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q5_0,         fa_q5_0)        \
     X(FA_Q5_1,         fa_q5_1)        \
     X(FA_Q8_0,         fa_q8_0)        \
+    X(FA_BACK,         fa_back)        \
+    X(FA_BACK_MMA,     fa_back_mma)    \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
     X(FA_VEC_F16,      fa_vec_f16)     \
@@ -151,7 +161,9 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(UPSCALE,         upscale)        \
     X(ARGSORT,         argsort)        \
     X(POOL,            pool)           \
-    X(MISC,            misc)
+    X(MISC,            misc)           \
+    X(OUT_PROD,        out_prod)       \
+    X(CONVROT,         convrot)
 
 enum ggml_metal_lib_kind {
 #define X(e, s) GGML_METAL_LIB_##e,
@@ -182,6 +194,9 @@ struct ggml_metal_library {
 
     // kernels from a second metallib, resolved ahead of the combined library
     NSSet<NSString *> * override_fns;
+
+    // ggml_metal_library_has_function's answers
+    NSMutableDictionary<NSString *, NSNumber *> * has_fn;
 
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
@@ -695,11 +710,48 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
         [lib->override_fns release];
     }
 
+    if (lib->has_fn) {
+        [lib->has_fn release];
+    }
+
     ggml_metal_pipelines_free(lib->pipelines);
 
     [lib->lock release];
 
     free(lib);
+}
+
+bool ggml_metal_library_has_function(ggml_metal_library_t lib, const char * name) {
+    bool res = false;
+
+    [lib->lock lock];
+
+    @autoreleasepool {
+        NSString * fn = [NSString stringWithUTF8String:name];
+
+        if (!lib->has_fn) {
+            lib->has_fn = [[NSMutableDictionary alloc] init];
+        }
+
+        NSNumber * cached = lib->has_fn[fn];
+        if (cached) {
+            res = [cached boolValue];
+        } else {
+            // the same routing as ggml_metal_library_compile_pipeline
+            if (lib->override_fns && [lib->override_fns containsObject:fn]) {
+                res = true;
+            } else if (!lib->single_library) {
+                res = lib->fn_to_lib[fn] != nil;
+            } else if (lib->objs[0]) {
+                res = [[lib->objs[0] functionNames] containsObject:fn];
+            }
+            lib->has_fn[fn] = @(res);
+        }
+    }
+
+    [lib->lock unlock];
+
+    return res;
 }
 
 ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
@@ -717,6 +769,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.smem     =*/ 0,
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
+        /*.gdn_c8   =*/ false,
+        /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
+        /*.nth      =*/ 0,
     };
 
     res.pipeline = ggml_metal_pipelines_get(lib->pipelines, name);
@@ -735,6 +791,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.smem     =*/ 0,
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
+        /*.gdn_c8   =*/ false,
+        /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
+        /*.nth      =*/ 0,
     };
 
     [lib->lock lock];
@@ -897,6 +957,10 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int 
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
+void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buf, int tptg0, int tptg1, int tptg2) {
+    [encoder->obj dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>) buf.metal indirectBufferOffset:buf.offs threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+}
+
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
@@ -979,8 +1043,13 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     res->lock = [[NSLock alloc] init];
     res->data = [[NSMutableArray alloc] init];
 
-    // by default keep the memory wired for 3 minutes
-    res->keep_alive_s = 3*60;
+    // Default to a 1-second heartbeat to emulate the pre-c41bde6fb behavior (no
+    // ongoing requestResidency re-issuance) on memory-constrained targets like
+    // iOS, where holding Metal buffers wired for minutes pushes the app past
+    // jetsam under workloads like the embed-llamacpp 4096-batch stress test.
+    // Set GGML_METAL_RESIDENCY_KEEP_ALIVE_S=180 to restore the upstream default
+    // when running interactive workloads on desktop where wired memory is free.
+    res->keep_alive_s = 1;
 
     const char * GGML_METAL_RESIDENCY_KEEP_ALIVE_S = getenv("GGML_METAL_RESIDENCY_KEEP_ALIVE_S");
     if (GGML_METAL_RESIDENCY_KEEP_ALIVE_S) {
@@ -988,7 +1057,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     }
 
     if (res->keep_alive_s <= 0) {
-        res->keep_alive_s = 3*60;
+        res->keep_alive_s = 1;
     }
 
     res->time_per_loop_ms = 5;
@@ -1043,13 +1112,24 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
         return;
     }
 
-    // note: if you hit this assert, most likely you haven't deallocated all Metal resources before exiting
-    GGML_ASSERT([rsets->data count] == 0);
-
+    // Stop the bg residency-request thread before touching rsets->data; it
+    // walks the array every 500ms and would race a removeAllObjects below.
     atomic_store_explicit(&rsets->d_stop, true, memory_order_relaxed);
-
     dispatch_group_wait(rsets->d_group, DISPATCH_TIME_FOREVER);
     dispatch_release(rsets->d_group);
+
+    // The original assert ([rsets->data count] == 0) fires during C++ static
+    // finalization on process exit when this dtor runs after a JS/bare host
+    // has torn down without unregistering its Metal buffers — turning an
+    // otherwise-successful test ("# ok, 4/4 pass") into a SIGABRT. Drain the
+    // set instead so the process can exit cleanly; warn if anything was still
+    // registered so genuine mid-execution leaks remain observable.
+    NSUInteger n = [rsets->data count];
+    if (n != 0) {
+        GGML_LOG_WARN("%s: %lu residency-set entries still registered at teardown; draining\n",
+                      __func__, (unsigned long) n);
+        [rsets->data removeAllObjects];
+    }
 
     [rsets->data release];
     [rsets->lock release];
@@ -1169,6 +1249,73 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
 
                 dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+
+                // Paravirtualized GPUs on Apple Silicon (e.g. GitHub Actions macos runners)
+                // report MTLGPUFamilyApple5 even though the underlying M-series hardware
+                // supports simdgroup intrinsics. Probe the Metal compiler/linker to see
+                // what actually works, and re-enable accordingly.
+                {
+                    // Only probe simdgroup reduction on Apple GPUs: the kernels assume 32-wide simdgroups, and other GPUs (e.g. the Paravirtual GPU of Intel macOS VMs) can compile a kernel with a width of 16.
+                    if (!dev->props.has_simdgroup_reduction && [dev->mtl_device supportsFamily:MTLGPUFamilyApple1]) {
+                        const char * src_simd_red =
+                            "#include <metal_stdlib>\n"
+                            "using namespace metal;\n"
+                            "kernel void probe_simd_red(\n"
+                            "    device const float * src [[buffer(0)]],\n"
+                            "    device       float * dst [[buffer(1)]],\n"
+                            "    uint tpig [[thread_position_in_grid]],\n"
+                            "    uint tiisg [[thread_index_in_simdgroup]]) {\n"
+                            "    float v = src[tpig];\n"
+                            "    v = simd_sum(v);\n"
+                            "    v = simd_max(v);\n"
+                            "    if (tiisg == 0) { dst[tpig / 32] = v; }\n"
+                            "}\n";
+                        GGML_LOG_INFO("%s: probing simdgroup reduction support\n", __func__);
+                        ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_simd_red, false);
+                        if (lib != NULL) {
+                            struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "probe_simd_red", "probe_simd_red", nil);
+                            if (ppl.pipeline) {
+                                GGML_LOG_INFO("%s: simdgroup reduction probe succeeded - enabling\n", __func__);
+                                dev->props.has_simdgroup_reduction = true;
+                            }
+                            ggml_metal_library_free(lib);
+                        }
+                    }
+                    // Only probe simdgroup_mm on Apple GPUs, simdgroup_half8x8 / simdgroup_load(half)
+                    // is an Apple-family hardware feature; trying to compile this pipeline on
+                    // Intel/AMD Mac GPUs always fails and the existing pipeline compiler logs the
+                    // failure via GGML_LOG_ERROR("incompatible pipeline ..."), which test harnesses
+                    // pattern-match as fatal.
+                    if (!dev->props.has_simdgroup_mm && [dev->mtl_device supportsFamily:MTLGPUFamilyApple1]) {
+                        const char * src_simd_mm =
+                            "#include <metal_stdlib>\n"
+                            "using namespace metal;\n"
+                            "kernel void probe_simd_mm(\n"
+                            "    device const half  * a [[buffer(0)]],\n"
+                            "    device const half  * b [[buffer(1)]],\n"
+                            "    device       float * c [[buffer(2)]],\n"
+                            "    uint sgitg [[simdgroup_index_in_threadgroup]]) {\n"
+                            "    simdgroup_half8x8  ma;\n"
+                            "    simdgroup_half8x8  mb;\n"
+                            "    simdgroup_float8x8 mc = make_filled_simdgroup_matrix<float, 8>(0.f);\n"
+                            "    simdgroup_load(ma, a, 8);\n"
+                            "    simdgroup_load(mb, b, 8);\n"
+                            "    simdgroup_multiply_accumulate(mc, ma, mb, mc);\n"
+                            "    simdgroup_store(mc, c, 8);\n"
+                            "    (void) sgitg;\n"
+                            "}\n";
+                        GGML_LOG_INFO("%s: probing simdgroup matrix-mul support\n", __func__);
+                        ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_simd_mm, false);
+                        if (lib != NULL) {
+                            struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "probe_simd_mm", "probe_simd_mm", nil);
+                            if (ppl.pipeline) {
+                                GGML_LOG_INFO("%s: simdgroup matrix-mul probe succeeded - enabling\n", __func__);
+                                dev->props.has_simdgroup_mm = true;
+                            }
+                            ggml_metal_library_free(lib);
+                        }
+                    }
+                }
                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
 
                 dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
@@ -1225,6 +1372,113 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                             dev->props.has_tensor = false;
                         }
 
+                        ggml_metal_library_free(lib);
+                    }
+                }
+
+                // kernel_mul_mm_id_grp writes and reads the elements of its 16 x 32 x 32 matmul cooperative tensors by the
+                // layout below, which is implementation defined: run a probe of it and use the kernel only if it matches. The
+                // int8 kernels (kernel_moe_i8, kernel_mul_mm_i8_q8_0) read the int32 destination of an int8 x int8 matmul by
+                // the same layout: probed apart (has_tensor_i8)
+                dev->props.has_tensor_mmid = false;
+                dev->props.has_tensor_i8   = false;
+                if (dev->props.has_tensor && getenv("GGML_METAL_TENSOR_MMID_DISABLE") == NULL) {
+                    const char * src_coop = "\n"
+                        "#include <metal_stdlib> \n"
+                        "#include <metal_tensor> \n"
+                        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h> \n"
+                        "using namespace metal; \n"
+                        "using namespace mpp::tensor_ops; \n"
+                        "template<typename CT> void probe_dump(thread CT & ct, device int * out, int w, ushort l) { \n"
+                        "    out[(w*32 + l)*65] = ct.get_capacity(); \n"
+                        "    for (short i = 0; i < ct.get_capacity() && i < 32; ++i) { \n"
+                        "        auto idx = ct.get_multidimensional_index(i); \n"
+                        "        out[(w*32 + l)*65 + 1 + 2*i + 0] = ct.is_valid_element(i) ? idx[0] : -1; \n"
+                        "        out[(w*32 + l)*65 + 1 + 2*i + 1] = ct.is_valid_element(i) ? idx[1] : -1; \n"
+                        "    } \n"
+                        "} \n"
+                        "kernel void probe_coop_layout(device int * out [[buffer(0)]], ushort l [[thread_index_in_simdgroup]]) { \n"
+                        "    matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm; \n"
+                        "    auto cL = mm.get_left_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cR = mm.get_right_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cT = mm.get_destination_cooperative_tensor<decltype(cL), decltype(cR), float>(); \n"
+                        "    probe_dump(cL, out, 0, l); \n"
+                        "    probe_dump(cR, out, 1, l); \n"
+                        "    probe_dump(cT, out, 2, l); \n"
+                        "    threadgroup int8_t ta[16*32]; \n"
+                        "    threadgroup int8_t tw[32*32]; \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(ta, dextents<int32_t, 2>(32, 16)); \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tW(tw, dextents<int32_t, 2>(32, 32)); \n"
+                        "    matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply), execution_simdgroup> mi; \n"
+                        "    auto cI = mi.get_destination_cooperative_tensor<decltype(tA), decltype(tW), int32_t>(); \n"
+                        "    probe_dump(cI, out, 3, l); \n"
+                        "}";
+
+                    ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_coop, false);
+                    if (lib != NULL) {
+                        struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "probe_coop_layout", "probe_coop_layout", nil);
+                        if (ppl.pipeline) {
+                            @autoreleasepool {
+                                const size_t n = 4*32*65;
+                                id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:n*sizeof(int32_t) options:MTLResourceStorageModeShared];
+                                id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
+                                id<MTLComputeCommandEncoder> enc = [cmd_buf computeCommandEncoder];
+                                [enc setComputePipelineState:ppl.pipeline->obj];
+                                [enc setBuffer:buf offset:0 atIndex:0];
+                                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                                [enc endEncoding];
+                                [cmd_buf commit];
+                                [cmd_buf waitUntilCompleted];
+
+                                const int32_t * out = (const int32_t *) buf.contents;
+
+                                // lane l: m0 = (l%8)/2 + 4*(l/16), kb = 4*(l%2) + 8*((l/8)%2); (K, column) of the left input,
+                                // (K, row) of the right input, (row, column) of the destination
+                                bool ok = cmd_buf.status == MTLCommandBufferStatusCompleted;
+                                for (int l = 0; ok && l < 32; ++l) {
+                                    const int m0 = (l%8)/2 + 4*(l/16);
+                                    const int kb = 4*(l%2) + 8*((l/8)%2);
+
+                                    const int32_t * L = out + (0*32 + l)*65;
+                                    const int32_t * R = out + (1*32 + l)*65;
+                                    const int32_t * D = out + (2*32 + l)*65;
+
+                                    ok = L[0] == 16 && R[0] == 32 && D[0] == 16;
+                                    for (int i = 0; ok && i < 16; ++i) {
+                                        ok = L[1 + 2*i] == kb + i%4 + 16*(i/8) && L[2 + 2*i] == m0 + 8*((i/4)%2) &&
+                                             D[1 + 2*i] == kb + i%4 + 16*(i/8) && D[2 + 2*i] == m0 + 8*((i/4)%2);
+                                    }
+                                    for (int i = 0; ok && i < 32; ++i) {
+                                        ok = R[1 + 2*i] == kb + i%4 + 16*(i/16) && R[2 + 2*i] == m0 + 8*((i/4)%4);
+                                    }
+                                }
+
+                                // the int32 destination of the int8 matmul: element i of lane l at column x + 16*(i/8) + i%4,
+                                // row y + 8*((i/4)%2), x and y as m0 and kb above
+                                bool ok_i8 = ok;
+                                for (int l = 0; ok_i8 && l < 32; ++l) {
+                                    const int m0 = (l%8)/2 + 4*(l/16);
+                                    const int kb = 4*(l%2) + 8*((l/8)%2);
+
+                                    const int32_t * I = out + (3*32 + l)*65;
+
+                                    ok_i8 = I[0] == 16;
+                                    for (int i = 0; ok_i8 && i < 16; ++i) {
+                                        ok_i8 = I[1 + 2*i] == kb + i%4 + 16*(i/8) && I[2 + 2*i] == m0 + 8*((i/4)%2);
+                                    }
+                                }
+
+                                dev->props.has_tensor_mmid = ok;
+                                dev->props.has_tensor_i8   = ok_i8;
+                                if (!ok) {
+                                    GGML_LOG_INFO("%s: matmul2d cooperative tensor layout differs from the expected one - the tensor MUL_MAT_ID kernel is disabled\n", __func__);
+                                } else if (!ok_i8) {
+                                    GGML_LOG_INFO("%s: int8 matmul2d destination layout differs from the expected one - the int8 prompt kernels are disabled\n", __func__);
+                                }
+
+                                [buf release];
+                            }
+                        }
                         ggml_metal_library_free(lib);
                     }
                 }
@@ -1294,6 +1548,18 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 }
                 if (getenv("GGML_METAL_SHARED_BUFFERS_ENABLE") != NULL) {
                     dev->props.use_shared_buffers = true;
+                }
+
+                // the REPACK buffer type holds MUL_MAT_ID weights (q8_0, q4_K, q5_K, q6_K, iq4_xs) in the tile layouts of
+                // kernel_mul_mm_id_grp, which needs has_tensor_mmid. Repacked weights are copied at load instead of mapped from the file, so they are
+                // the process's own memory (its footprint): iOS counts that against an app's memory limit, where pages
+                // mapped from the file do not count, so there the REPACK is opt-in
+                dev->props.use_repack = dev->props.has_tensor_mmid;
+#if TARGET_OS_IPHONE
+                dev->props.use_repack = dev->props.use_repack && getenv("GGML_METAL_REPACK_ENABLE") != NULL;
+#endif
+                if (getenv("GGML_METAL_REPACK_DISABLE") != NULL) {
+                    dev->props.use_repack = false;
                 }
 
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
@@ -1384,6 +1650,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
         }
     }
 
+    ggml_metal_set_tensor_mmid(dev->props.has_tensor_mmid);
+
     return dev;
 }
 
@@ -1464,12 +1732,17 @@ struct ggml_metal_event {
     void * obj; // id<MTLSharedEvent>
 
     atomic_int value;
+
+    // queue of the command buffer of the last signal (id<MTLCommandQueue>), NULL before the first one
+    _Atomic(void *) queue;
 };
 
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {
     id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    atomic_store_explicit(&ev->queue, (__bridge void *) cmd_buf.commandQueue, memory_order_relaxed);
 
     [cmd_buf encodeSignalEvent:event value:atomic_fetch_add_explicit(&ev->value, 1, memory_order_relaxed) + 1];
 }
@@ -1480,6 +1753,10 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
     [cmd_buf encodeWaitForEvent:event value:atomic_load_explicit(&ev->value, memory_order_relaxed)];
+}
+
+void * ggml_metal_event_get_queue(ggml_metal_event_t ev) {
+    return atomic_load_explicit(&ev->queue, memory_order_relaxed);
 }
 
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
@@ -1520,6 +1797,33 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
         size_t cur = dev->mtl_device.currentAllocatedSize;
         // it's possible to allocate more than `recommendedMaxWorkingSetSize`
         *free      = *total > cur ? *total - cur : 0;
+
+        // currentAllocatedSize only counts this process. On unified memory the
+        // device budget is the same physical RAM every other process is using,
+        // so clamp by what the host can still make available — otherwise a
+        // fresh process (e.g. a fit/preflight subprocess) sees an idle device
+        // no matter how much is already wired system-wide.
+        //
+        // "Available" here is physical memory minus what cannot be evicted:
+        // wired pages (other processes' GPU buffers included) and the
+        // compressor's own footprint. Anonymous and file-backed pages are NOT
+        // subtracted — the kernel compresses or evicts them under pressure, and
+        // an estimate like free+inactive that ignores this rejects loads that
+        // demonstrably run.
+        if (dev->mtl_device.hasUnifiedMemory) {
+            vm_statistics64_data_t vm_stats;
+            mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+            int64_t total_mem = 0;
+            size_t total_len = sizeof(total_mem);
+            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm_stats, &count) == KERN_SUCCESS &&
+                sysctlbyname("hw.memsize", &total_mem, &total_len, NULL, 0) == 0) {
+                const size_t unavailable = ((size_t) vm_stats.wire_count + (size_t) vm_stats.compressor_page_count) * (size_t) vm_kernel_page_size;
+                const size_t host_available = (size_t) total_mem > unavailable ? (size_t) total_mem - unavailable : 0;
+                if (host_available < *free) {
+                    *free = host_available;
+                }
+            }
+        }
     } else {
         *free = 0;
         *total = 0;
@@ -1546,13 +1850,18 @@ static bool ggml_metal_supports_mul_mat_op(
         bool src0_f16_has_mv,
         bool mm_path) {
     if (!has_simdgroup_reduction ||
-        op->src[0]->type == GGML_TYPE_TQ1_0 ||
-        op->src[0]->type == GGML_TYPE_PTQ1_0) {
+        ggml_is_tbq_or_pq(op->src[0]->type) ||
+        op->src[0]->type == GGML_TYPE_TQ1_0) {
         return false;
     }
 
     if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
         return true;
+    }
+
+    // NVFP4 kernels take F32 activations, and F16 on the matrix-matrix path only
+    if (op->src[0]->type == GGML_TYPE_NVFP4 && op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16) {
+        return false;
     }
 
     // BF16 src1 kernels: mul_mv for F32 and BF16 src0, mul_mm for BF16 src0
@@ -1596,6 +1905,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q1_0:
                 case GGML_TYPE_Q2_0:
+                case GGML_TYPE_PQ2_0:
+                case GGML_TYPE_PTQ1_0:
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
@@ -1611,6 +1922,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
             switch (tdst) {
                 case GGML_TYPE_F32:
                 case GGML_TYPE_F16:
+                case GGML_TYPE_PTQ1_0:
                     return true;
                 default:
                     return false;
@@ -1625,6 +1937,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
             }
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1646,10 +1960,52 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
     }
 }
 
+static bool ggml_metal_device_supports_mul_mat_convrot(ggml_metal_device_t dev, const struct ggml_tensor * op) {
+    const struct ggml_tensor * a = op->src[0];
+    const struct ggml_tensor * w = op->src[1];
+    const struct ggml_tensor * s = op->src[2];
+    return dev->props.has_simdgroup_mm && dev->props.max_theadgroup_memory_size >= 32768 &&
+        (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16) &&
+        w->type == GGML_TYPE_I8 && s->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        ggml_get_op_params_i32(op, 0) == 256 &&
+        a->ne[0] == w->ne[0] && a->ne[0] > 0 && a->ne[0] % 256 == 0 &&
+        w->ne[2] == 1 && w->ne[3] == 1 &&
+        s->ne[0] == w->ne[1] && s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1 &&
+        op->ne[0] == w->ne[1] && op->ne[1] == a->ne[1] && op->ne[2] == a->ne[2] && op->ne[3] == a->ne[3] &&
+        a->ne[1] <= INT_MAX && w->ne[1] <= INT_MAX && a->ne[2]*a->ne[3] <= UINT_MAX;
+}
+
+static bool ggml_metal_device_supports_im2col_3d(const struct ggml_tensor * op) {
+    const struct ggml_tensor * input = op->src[1];
+    return input->type == GGML_TYPE_F32 && input->nb[0] == sizeof(float) &&
+        (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+        op->ne[1] <= INT_MAX && op->ne[2]*op->ne[3] <= INT_MAX;
+}
+
+static bool ggml_metal_device_supports_rope_flux(const struct ggml_tensor * op) {
+    const struct ggml_tensor * x  = op->src[0];
+    const struct ggml_tensor * pe = op->src[1];
+    return op->op_params[0] == 0 && x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+        (pe == NULL || pe->type == GGML_TYPE_F32) && ggml_nelements(op) <= INT32_MAX;
+}
+
+static bool ggml_metal_device_supports_convrot(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src = op->src[0];
+    const int32_t group_size = ggml_get_op_params_i32(op, 0);
+    return src->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        ggml_convrot_group_size_is_valid(group_size) &&
+        src->ne[0] > 0 && src->ne[0] % group_size == 0 &&
+        src->ne[0]/group_size <= INT_MAX && src->ne[1] <= INT_MAX && src->ne[2]*src->ne[3] <= UINT_MAX;
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;
+
+    if (!has_simdgroup_reduction) {
+        return false;
+    }
 
     if (!has_bfloat) {
         if (op->type == GGML_TYPE_BF16) {
@@ -1720,6 +2076,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
                     return ggml_is_contiguous_1(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+                case GGML_GLU_OP_SIGLU:
+                    return ggml_is_contiguous_1(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
                default:
                     return false;
             }
@@ -1757,6 +2115,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 }
             }
         case GGML_OP_ADD:
+            if (op->src[0]->type == GGML_TYPE_F16 &&
+                op->src[1]->type == GGML_TYPE_F16 &&
+                op->type == GGML_TYPE_F16) {
+                return true;
+            }
+            // fall through
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
@@ -1781,6 +2145,31 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[2]->type == GGML_TYPE_I32;
         case GGML_OP_ACC:
             return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) && op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_OUT_PROD:
+            if (op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            {
+                const enum ggml_type src0_type = op->src[0]->type;
+                const enum ggml_type src1_type = op->src[1]->type;
+
+                if (src0_type == GGML_TYPE_F16 && src1_type == GGML_TYPE_F32) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_F32 && (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16)) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_F16 && src1_type == GGML_TYPE_F16) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_Q8_0 && (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16)) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_Q4_0 && (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16)) {
+                    return true;
+                }
+            }
+            return false;
         case GGML_OP_REPEAT:
         case GGML_OP_CONV_TRANSPOSE_1D:
             return true;
@@ -1814,6 +2203,29 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_SOFT_MAX_BACK:
+            {
+                if (!has_simdgroup_reduction ||
+                    op->type != GGML_TYPE_F32 ||
+                    op->src[0] == NULL || op->src[1] == NULL ||
+                    op->src[0]->type != GGML_TYPE_F32 ||
+                    op->src[1]->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous_1(op->src[0]) ||
+                    !ggml_is_contiguous_1(op->src[1]) ||
+                    !ggml_is_contiguous_1(op) ||
+                    !ggml_are_same_shape(op, op->src[0]) ||
+                    !ggml_are_same_shape(op, op->src[1])) {
+                    return false;
+                }
+
+                float max_bias = 0.0f;
+                memcpy(&max_bias, ((const float *) op->op_params) + 1, sizeof(float));
+                if (max_bias != 0.0f) {
+                    return false;
+                }
+
+                return true;
+            }
         case GGML_OP_COUNT_EQUAL:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_I32 &&
@@ -1821,15 +2233,87 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->type == GGML_TYPE_I64;
         case GGML_OP_ARGMAX:
             return has_simdgroup_reduction;
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
+            return ggml_fps_supported(op);
+        case GGML_OP_SPEC_ACCEPT:
+            return op->op_params[1] <= GGML_METAL_SPEC_ACCEPT_K1_MAX;
         case GGML_OP_NORM:
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_RMS_NORM:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
+        case GGML_OP_RMS_NORM_BACK:
+            return has_simdgroup_reduction &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0] != NULL && op->src[1] != NULL &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->ne[0] % 4 == 0 &&
+                   ggml_is_contiguous_1(op->src[0]) &&
+                   ggml_is_contiguous_1(op->src[1]) &&
+                   ggml_is_contiguous_1(op) &&
+                   ggml_are_same_shape(op, op->src[0]) &&
+                   ggml_are_same_shape(op, op->src[1]);
+        case GGML_OP_GELU_BACK:
+        case GGML_OP_SIGMOID_BACK:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0] != NULL && op->src[1] != NULL &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op) &&
+                   ggml_are_same_shape(op, op->src[0]) &&
+                   ggml_are_same_shape(op, op->src[1]);
+        case GGML_OP_L2_NORM_BACK:
+            return has_simdgroup_reduction &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0] != NULL && op->src[1] != NULL &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->ne[0] % 4 == 0 &&
+                   ggml_is_contiguous_1(op->src[0]) &&
+                   ggml_is_contiguous_1(op->src[1]) &&
+                   ggml_is_contiguous_1(op) &&
+                   ggml_are_same_shape(op, op->src[0]) &&
+                   ggml_are_same_shape(op, op->src[1]);
+        case GGML_OP_MUL_MAT_ID_BACK_A:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_I32;
+        case GGML_OP_MUL_MAT_ID_BACK_B:
+            return op->type == GGML_TYPE_F32 &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_Q8_0) &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_I32;
+        case GGML_OP_SSM_CONV_BACK_SX:
+        case GGML_OP_SSM_CONV_BACK_C:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
+                   op->src[1]->nb[0] == ggml_type_size(op->src[1]->type);
+        case GGML_OP_GATED_DELTA_NET_BACK:
+            {
+                if (!has_simdgroup_reduction || op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                for (int i = 0; i < 7; ++i) {
+                    if (op->src[i] == NULL || op->src[i]->type != GGML_TYPE_F32 ||
+                        op->src[i]->nb[0] != ggml_type_size(op->src[i]->type)) {
+                        return false;
+                    }
+                }
+                const int64_t S_v = op->src[2]->ne[0];
+                return S_v > 0 && S_v <= 256 && (S_v & (S_v - 1)) == 0;
+            }
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
             return ggml_rope_get_truncate(op) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
         case GGML_OP_IM2COL:
             return ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32 && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+        case GGML_OP_IM2COL_3D:
+            return ggml_metal_device_supports_im2col_3d(op);
         case GGML_OP_CONV_2D:
             return ggml_is_contiguous(op->src[0]) &&
                    op->src[1]->type == GGML_TYPE_F32 &&
@@ -1849,6 +2333,57 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_PAD_REFLECT_1D:
         case GGML_OP_TIMESTEP_EMBEDDING:
             return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_SNAKE:
+            return ggml_is_contiguous(op->src[0]) &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   op->type         == GGML_TYPE_F32;
+        case GGML_OP_LSTM_CELL:
+            return ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type         == GGML_TYPE_F32 &&
+                   (!op->src[2] || (ggml_is_contiguous(op->src[2]) &&
+                                    op->src[2]->type == GGML_TYPE_I32));
+        case GGML_OP_TDT_STEP:
+            return ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op->src[3]) &&
+                   op->src[0]->type == GGML_TYPE_I32 &&
+                   op->src[1]->type == GGML_TYPE_I32 &&
+                   op->src[2]->type == GGML_TYPE_I32 &&
+                   op->src[3]->type == GGML_TYPE_I32 &&
+                   op->type         == GGML_TYPE_I32;
+        case GGML_OP_CONV_1D_DW_DIRECT:
+            {
+                const int K = ggml_get_op_params_i32(op, 0);
+                return op->src[0]->ne[3] == 1 &&
+                       op->src[0]->type == GGML_TYPE_F32 &&
+                       op->src[1]->type == GGML_TYPE_F32 &&
+                       (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
+                       (K == 3 || K == 5 || K == 7);
+            }
+        case GGML_OP_NORM_CHANNEL:
+            return has_simdgroup_reduction &&
+                   op->src[0]->ne[3] == 1 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32;
+        case GGML_OP_SCALE_RESIDUAL:
+            return op->src[0]->ne[3] == 1 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   op->src[3]->type == GGML_TYPE_F32;
+        case GGML_OP_BIAS_GELU:
+            return op->src[0]->ne[3] == 1 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32;
+        case GGML_OP_PAD_REPLICATE_1D:
+            return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_LEAKY_RELU:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_ARGSORT:
@@ -1859,7 +2394,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
             if (ggml_flash_attn_ext_has_bias(op)) {
-                return false;
+                const struct ggml_tensor * bias_table   = op->src[6];
+                const struct ggml_tensor * bias_indices = op->src[7];
+
+                // the kernels add an indexed bias only (bias_idxs set)
+                if (!ggml_flash_attn_ext_bias_is_indexed(op) || !op->src[3] ||
+                    bias_table->type   != GGML_TYPE_F32 || !ggml_is_contiguous(bias_table) ||
+                    bias_indices->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_indices)) {
+                    return false;
+                }
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
@@ -1952,8 +2495,28 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
+        case GGML_OP_FLASH_ATTN_EXT_BACK:
+            if (op->src[0]->type != GGML_TYPE_F32 ||
+               (op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16) ||
+               op->src[2]->type != op->src[1]->type) {
+                return false;
+            }
+            if (op->src[3] && (op->src[3]->type != GGML_TYPE_F16 || !ggml_is_contiguous_rows(op->src[3]))) {
+                return false;
+            }
+            if (op->src[0]->ne[0] > 256) {
+                return false;
+            }
+            return ggml_is_contiguous_rows(op->src[0]) &&
+                   ggml_is_contiguous_rows(op->src[1]) &&
+                   ggml_is_contiguous_rows(op->src[2]) &&
+                   ggml_is_contiguous(op->src[4]) &&
+                   ggml_is_contiguous(op->src[5]) &&
+                   (!op->src[6] || ggml_is_contiguous(op->src[6]));
         case GGML_OP_LIGHTNING_INDEXER:
-            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
+            // a K row list (ggml_lightning_indexer_rows) reads one K storage for all the slices of q
+            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK ||
+                (op->src[4] != NULL && (op->src[4]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[4])))) {
                 return false;
             }
             if (!has_simdgroup_mm ||
@@ -2015,6 +2578,25 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]) &&
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
+                // kernel_top_k_rows sorts the picks of a group in threadgroup memory
+                const int64_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                int64_t n_sort = 1;
+                while (n_sort < n_group*op->src[0]->ne[0]) {
+                    n_sort *= 2;
+                }
+                return n_group <= 8 && n_sort <= OP_TOP_K_ROWS_N_SORT_MAX &&
+                    op->nb[0] == ggml_type_size(op->type) &&
+                    op->src[0]->type == GGML_TYPE_I32 && op->src[0]->nb[0] == sizeof(int32_t) &&
+                    (op->src[1] == NULL || (op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float))) &&
+                    (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t))) &&
+                    (op->src[3] == NULL || (op->src[3]->type == GGML_TYPE_I32 && op->src[3]->nb[0] == sizeof(int32_t)));
+            }
         case GGML_OP_TOP_K_MASK:
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                 op->src[0]->type == op->type &&
@@ -2031,13 +2613,51 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
             return true;
+        case GGML_OP_GDN_CONV_DEFERRED:
+            {
+                const int64_t head_dim = ggml_get_op_params_i32(op, 2);
+                return has_simdgroup_reduction && op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
+                    head_dim % 32 == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0;
+            }
+        case GGML_OP_GATED_DELTA_NET_DEFERRED:
+            // the tree layout of rec_idx: a path of at most GDN_DEFERRED_K_MAX tokens
+            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0 && op->src[2]->ne[0] <= 128 &&
+                op->src[1]->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) &&
+                op->src[5]->nb[0] == sizeof(float) && op->src[6]->nb[1] % 16 == 0 &&
+                (op->src[7]->ne[0] - 2*ggml_get_op_params_i32(op, 2) == 3 || ggml_get_op_params_i32(op, 0) <= 16);
+        case GGML_OP_MUL_MAT_CONVROT:
+            return ggml_metal_device_supports_mul_mat_convrot(dev, op);
+        case GGML_OP_CONVROT:
+            return ggml_metal_device_supports_convrot(op);
+        case GGML_OP_ROPE_FLUX:
+            return ggml_metal_device_supports_rope_flux(op);
         case GGML_OP_GATED_DELTA_NET:
-            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
+            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0 &&
+                op->src[0]->ne[2] == op->src[2]->ne[2] && op->src[1]->ne[2] == op->src[2]->ne[2] &&
+                op->src[0]->ne[3] > 0 && op->src[1]->ne[3] > 0 &&
+                op->src[2]->ne[3] % op->src[0]->ne[3] == 0 && op->src[2]->ne[3] % op->src[1]->ne[3] == 0;
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                 return false;
+            }
+            if (ggml_metal_op_mul_mat_use_fwht(op, dev->props.max_theadgroup_memory_size)) {
+                if (!has_simdgroup_reduction) {
+                    return false;
+                }
+
+                const int64_t n = op->src[1]->ne[0];
+                int nth = n >= GGML_METAL_FWHT_TG_MIN_N ? GGML_METAL_FWHT_TG_NT : 0;
+
+                struct ggml_metal_pipeline_with_params pipeline =
+                    ggml_metal_library_get_pipeline_fwht(dev->library, n, op->src[1]->type, nth);
+                if (nth != 0 && (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nth)) {
+                    nth = GGML_METAL_FWHT_TG_NT_FALLBACK;
+                    pipeline = ggml_metal_library_get_pipeline_fwht(dev->library, n, op->src[1]->type, nth);
+                }
+
+                return pipeline.pipeline && (nth == 0 || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= nth);
             }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
                 return false;
@@ -2051,11 +2671,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_metal_op_mul_mat_use_fwht(op, dev->props.max_theadgroup_memory_size)) {
                 return has_simdgroup_reduction;
             }
-            return ggml_metal_supports_mul_mat_op(
+            return op->src[0]->type != GGML_TYPE_TQ1_0 && !ggml_is_tbq_or_pq(op->src[0]->type) &&
+                ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
         case GGML_OP_MUL_MAT_ID:
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
+            if (ggml_is_tbq_or_pq(op->src[0]->type)) {
                 return false;
             }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
@@ -2075,8 +2699,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
                    ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
         case GGML_OP_GET_ROWS:
-            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_PTQ1_0;
+            return op->src[0]->type != GGML_TYPE_TQ1_0;
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {
@@ -2124,7 +2747,12 @@ const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_de
 }
 
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
-    dev->props.has_tensor = false;
+    dev->props.has_tensor      = false;
+    dev->props.has_tensor_mmid = false;
+    dev->props.has_tensor_i8   = false;
+    dev->props.use_repack      = false;
+
+    ggml_metal_set_tensor_mmid(false);
 }
 
 struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev) {

@@ -7,6 +7,7 @@
 #include "json.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -62,10 +63,14 @@ struct server_context_meta {
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
 
+enum class server_spec_time_point { step_begin, lookup_begin, lookup_end, step_end };
+using server_spec_clock = std::function<int64_t(server_spec_time_point, int32_t /* rows */)>;
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 
-    server_context();
+    // Monotonic microseconds for adaptive draft timing; defaults to the device host clock.
+    explicit server_context(server_spec_clock clock = {});
     ~server_context();
 
     // load the model and initialize llama_context
@@ -95,6 +100,12 @@ struct server_context {
     // decode video with a custom decoder instead of ffmpeg, the decoder must outlive the server
     // note: must be set before load_model() is called
     void set_video_decoder(const mtmd_helper_video_decoder * decoder);
+
+    // qvac: size limits for the media files requests decode
+    // (mtmd_helper_init_opt), checked before a file is decoded; a file over a
+    // limit is rejected as an invalid request. 0 means no limit.
+    // note: call after load_model() and before requests arrive
+    void qvac_set_media_limits(uint64_t max_image_pixels, uint64_t max_audio_seconds);
 };
 
 

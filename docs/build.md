@@ -162,6 +162,23 @@ To disable the Metal build at compile time use the `-DGGML_METAL=OFF` cmake opti
 
 When built with Metal support, you can explicitly disable GPU inference with the `--n-gpu-layers 0` command-line argument.
 
+Metal fusion controls (set before starting the process):
+
+| Variable | Default | Effect when set |
+| --- | --- | --- |
+| `GGML_METAL_FUSION_ROUND_BF16_DISABLE` | unset | Disable F32 -> BF16 -> F32 fusion and the GELU_ERF fusion that contains it. |
+| `GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE` | unset | Disable only BF16 -> F32 -> GELU_ERF -> BF16 -> F32 fusion; keep standalone round-trip fusion enabled. |
+
+## Core ML embeddings
+
+On macOS 15 / iOS 18, enable EmbeddingGemma 2 Core ML support with `-DLLAMA_COREML=ON`. The runtime is part of the `llama` library and can use CPU + Neural Engine; it requires a matching exported sidecar with raw pooled output. The embedding CLI and server select it with `--coreml-model DIR` and retain ggml fallback. See the [Core ML guide](../examples/embedding-coreml/README.md) for export, public API configuration, and validation.
+
+The same option builds the Qwen Core ML FFN sidecar, which runs part of each prefill FFN, and of the Qwen3.5-0.8B/2B/4B/9B vision encoder FFN, on the Neural Engines; tools that use `common` enable it with `--coreml-ffn`, and the vision part with `--coreml-ffn-vision`. See [coreml-ffn.md](coreml-ffn.md).
+
+## Qwen3-TTS
+
+For the [Qwen3-TTS engine](../engines/speech/tts/docs/qwen3-tts.md), configure with `-DFABRIC_BUILD_SPEECH=ON -DTTS_CPP_QWEN3_TTS=ON`. The optional [Qwen3-TTS Core ML support](coreml-qwen3-tts.md) is controlled by `MTMD_QWEN3TTS_COREML`. Its empty default follows `LLAMA_COREML`, and `ON` or `OFF` overrides it.
+
 ## SYCL
 
 SYCL is a higher-level programming model to improve programming productivity on various hardware accelerators.
@@ -319,6 +336,34 @@ NVFP4 and MXFP4 layers marked as W4A16 request 8-bit activations, so on Blackwel
 
 For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with compute capability 12.x (RTX 50xx, RTX PRO Blackwell, DGX Spark), the few-row MMQ path uses W4A8 at every batch size, so that the precision of a decode batch does not depend on how many sequences or draft tokens it holds. With `q4` it uses W4A4 from 6 tokens (DGX Spark: 8 tokens). MoE experts and the dense layers that the few-row MMQ path does not support keep MMVQ (W4A8) up to 8 tokens and MMQ above.
 
+#### MiniMax-H3 on DGX Spark
+
+The optional Spark path targets GB10 only. Build on ARM64 with CUDA 13,
+`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121a-real -DGGML_CUDA_H3_FLASH_ATTN=ON`,
+leaving `GGML_CUDA_FA` enabled. Its pinned FlashAttention and CUTLASS sources
+are downloaded at configure time.
+
+At runtime, `GGML_CUDA_H3_FLASH_ATTN=1` enables the specialized 56-head,
+128-channel attention kernel and matching scale/cast fusions. Unsupported
+layouts, masked or indexed attention, other GPUs and unavailable workspace
+use the existing CUDA path. Graphs containing supported Spark attention
+execute without CUDA graph capture. Attention output stays in FP32 through
+rescaling to preserve small nonzero values. Scratch is capped at 768 MiB;
+the kernel tile is selected using its FP32 output shared-memory requirement.
+
+`GGML_CUDA_H3_BF16_PROJECTIONS=1` separately enables BF16 cuBLAS computation
+for the four supported MiniMax-H3 Q4_K projection shapes with at least 1024
+input columns. It changes numerical precision and remains opt-in. Explicit
+FP32 accumulation, a nonautomatic `GGML_CUDA_CUBLAS_COMPUTE_TYPE`, forced MMQ,
+and unsupported shapes keep the existing dispatch. Allocation failure falls
+back to MMQ before any conversion kernels run.
+
+Build `test-cuda-h3-attention` and `test-cuda-h3-projection`, then run
+`ctest --test-dir build -R '^test-cuda-h3-' --output-on-failure` on Spark.
+These checks cover numerical results, fused layouts, repeated inputs, graph
+capture and projection allocation failures. Tests skip when GB10 is absent;
+a skip is not device validation.
+
 ### Unified Memory
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.
@@ -339,6 +384,10 @@ The following compilation options are also available to tweak performance:
 | GGML_CUDA_FORCE_CUBLAS        | Boolean                | false   | Force the use of FP16 cuBLAS instead of custom matrix multiplication kernels for quantized models. There may be issues with numerical overflows (except for V100, CDNA and RDNA4 which use FP32 compute type by default) and memory use will be higher. Prompt processing may become faster on recent datacenter GPUs (the custom kernels were tuned primarily for RTX 3000/4000).   |
 | GGML_CUDA_FA_QUANTS           | `all` or `type_K-type_V` list | q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16 | Select which K/V type combinations to compile the FlashAttention CUDA kernels for. `all` compiles every combination, but compilation takes much longer. Otherwise a `;`-separated list of `type_K-type_V` pairs; f16-f16 is always compiled. Combinations that were not compiled fall back to f16-f16 kernel with a warning. Legal types: f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0. |
 | GGML_CUDA_FA_ALL_QUANTS       | Boolean                | false   | Deprecated alias for `GGML_CUDA_FA_QUANTS=all`.                                                                                                                                                                                                                                                                                                                               |
+
+`GGML_CUDA_CUTLASS=ON` enables optional block-scaled matrix multiplication for dense MXFP4 and NVFP4 weights on SM120/SM121 Blackwell GPUs. It requires CUDA 12.9 or newer. CMake downloads the pinned CUTLASS release unless `FETCHCONTENT_SOURCE_DIR_CUTLASS` points to a local CUTLASS source tree.
+
+Weights are repacked during loading without changing the GGUF format. Small batches use the repacked MMVQ kernels; larger batches use CUTLASS where supported, with the existing CUDA kernels as a fallback. MXFP4 uses FP8 activations and NVFP4 uses FP4 activations for CUTLASS prefill. Measure model accuracy as well as prompt processing and generation speed when enabling this option. `--no-repack`, `GGML_CUDA_FORCE_MMQ`, and `GGML_CUDA_FORCE_CUBLAS` disable automatic placement in the repacked buffer.
 
 ## MUSA
 
@@ -571,6 +620,44 @@ Finally, after finishing your build, you should be able to do something like thi
 # ggml_vulkan: Using Intel(R) Graphics (ADL GT2) | uma: 1 | fp16: 1 | warp size: 32
 ```
 
+### Opt-in relaxed numerics (RADV RDNA3)
+
+These switches are off by default. Each trades a small, measured KLD against the default routes for speed, and applies to Q8_0 mat-vecs of 9 to 48 columns on RADV RDNA3.
+
+- `GGML_VK_RELAXED_NUMERICS=1` turns on both routes below.
+- `GGML_VK_MMVQ_WMMA_WIDE=1` runs the mat-vecs on int8 WMMA with Q8_1 activations.
+- `GGML_VK_MMVQ_WMMA_WIDE_F16=1` runs them on f16 WMMA with f32 accumulation. It takes the shapes it covers (512 to 4095 rows and the 8192 x 256 shape) when both routes are on.
+
+A route's own switch wins over `GGML_VK_RELAXED_NUMERICS` when it is set: `GGML_VK_RELAXED_NUMERICS=1 GGML_VK_MMVQ_WMMA_WIDE=0` leaves the int8 route off. `GGML_VK_MMVQ_WMMA=0` also turns the int8 route off, because it builds on the same WMMA mat-vec device check; the f16 route does not read it.
+
+K is a multiple of 64 from 256: the int8 route takes K up to 4096, the f16 route K up to 4096 or, from 2048 rows, any larger K. The rule was fitted on K <= 4096; 2048 rows and up keep the shape the ship lease measured at K = 6144, and the other larger K (Qwen3.8 Q8_0, K = 5120 at 1024 rows, loses in-model) stays on the default routes.
+
+### Strix Halo (gfx1151) route switches
+
+These routes run on RADV gfx1151 only; other devices keep their routes and ignore the switches. A switch marked "on" is read as an integer, and `0` turns the route off. A switch marked "off" turns the route on for any nonzero integer. `GGML_VK_RELAXED_NUMERICS` does not change them.
+
+| Switch | Default | Effect |
+|---|---|---|
+| `GGML_VK_FUSE_FFN_ROUTER` | on | single-token FFN router fusion |
+| `GGML_VK_FUSE_SSM_GATES` | on | merged SSM gate projections |
+| `GGML_VK_FUSE_SSM_QKVZ` | on | the extra SSM QKVZ projection read with the gates |
+| `GGML_VK_FUSE_SSM_DEFERRED` | on | deferred-state SSM fusion |
+| `GGML_VK_MMVQ_ID_SWIGLU` | on | Q4_K and Q5_K gate and up `MUL_MAT_ID` with SwiGLU in one mat-vec (also needs `GGML_VK_MMID_ROUTED_PAIR`) |
+| `GGML_VK_MMVQ_Q8_0_8` | on | the q8_0_8 pipelines for 7 to 16 column Q8_0 projections of the verification step |
+| `GGML_VK_MMID_Q45` | on | the 64-lane Q4_K and Q5_K `MUL_MAT_ID` mat-vec |
+| `GGML_VK_MMID_WMMA_LANES` | on | alternating WMMA lanes in the routed expert tiles |
+| `GGML_VK_MMID_BATCH_KB` | 4096 and 16384 | stripe size in KB of batched K-quant expert reads; `0` dispatches per token |
+| `GGML_VK_SSM_IN_CONV_PACK` | on | packed SSM input convolution |
+| `GGML_VK_GDN_WINDOW` | on | 8-token gated delta net windows |
+| `GGML_VK_GDN_DEFERRED_PREFIX` | on | prefix kernel of the deferred gated delta net |
+| `GGML_VK_MMID_VEC_MAX` | off | raises the token limit of the `MUL_MAT_ID` mat-vec route to N, at most 32 |
+| `GGML_VK_MMID_GROUPS` | off | grouped `MUL_MAT_ID` expert tiles |
+| `GGML_VK_MMVQ_Q8_0_PACK` | off | packed Q8_0 tiles for the mat-vec |
+| `GGML_VK_MMVQ_Q4_K_PACK` | off | packed Q4_K tiles for the mat-vec |
+| `GGML_VK_Q8_0_WMMA_PACK` | off | packed Q8_0 tile reuse in the dense WMMA GEMM |
+| `GGML_VK_HC_UP_PACK` | off | packed hyper-connection up projection tiles |
+| `GGML_VK_HC_RESIDUAL` | off | `bf16` or `f16` stores the hyper-connection residual in that type instead of f32 |
+
 ### For Mac users:
 
 Generally, follow LunarG's [Getting Started with the MacOS Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/mac/getting_started.html) guide for installation and setup of the Vulkan SDK. There are two options of Vulkan drivers on macOS, both of which implement translation layers to map Vulkan to Metal. They can be hot-swapped by setting the `VK_ICD_FILENAMES` environment variable to point to the respective ICD JSON file.
@@ -601,6 +688,177 @@ This is the only step different from [above](#common-steps) instructions.
 cmake -B build -DGGML_VULKAN=1 -DGGML_METAL=OFF
 cmake --build build --config Release
 ```
+
+### Vulkan environment switches
+
+Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means any value, and `0` turns a default-on switch off.
+
+| Variable | Effect |
+| --- | --- |
+| `GGML_VK_ALLOW_CPU_DEVICES` | Any non-empty value other than 0 lets CPU Vulkan devices (lavapipe) be used; for tests |
+| `GGML_VK_ALLOW_GRAPHICS_QUEUE` | Set: also use a graphics-capable queue family for compute; off by default |
+| `GGML_VK_ALLREDUCE_SPIN_US` | Microseconds the multi-GPU all-reduce spins before sleeping; negative values count as 0 |
+| `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` | Set: use the dedicated transfer queue for async copies on devices that do not prefer it |
+| `GGML_VK_BF16_B_F16` | 0: keep B as F32 for BF16 weights on the f16 coopmat route, so B values beyond the f16 range stay finite; default on |
+| `GGML_VK_BF16_MATVEC` | Read exactly-BF16 F32 weights as BF16 in mat-vecs; unset: RADV GFX11 only, 1: every device, 0: never |
+| `GGML_VK_BF16_WEIGHTS` | 0: read F32 weights as F32 even where a BF16 copy holds the same values; default on |
+| `GGML_VK_COUNT_EXPERTS_WG` | 0: disable the workgroup expert-count kernel; default on |
+| `GGML_VK_DEBUG_MARKERS` | Set: enable VK_EXT_debug_utils so captures show named regions |
+| `GGML_VK_DENSE_F16COOPMAT` | 0: keep dense GEMMs on int8 MMQ instead of the f16 cooperative-matrix route; default on |
+| `GGML_VK_DENSE_N_CHUNK` | 0: run wide dense Q8_0 GEMMs whole instead of in column chunks; default on |
+| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for the wide dense Q8_0 case; 0 off; unset: the RADV RDNA3 default |
+| `GGML_VK_DISABLE_ALLREDUCE` | Set: disable the multi-GPU all-reduce |
+| `GGML_VK_DISABLE_ASYNC` | Set: disable async execution |
+| `GGML_VK_DISABLE_BFLOAT16` | Set: do not use VK_KHR_shader_bfloat16 |
+| `GGML_VK_DISABLE_CONV2D_SPLIT_K` | Set: do not use the split-K convolution tile for CONV_2D |
+| `GGML_VK_DISABLE_CONV3D_SPLIT_K` | Set: do not use the split-K convolution tile for CONV_3D |
+| `GGML_VK_DISABLE_CONV_HALO` | Set: do not use the cooperative-matrix halo kernel for CONV_2D and CONV_3D |
+| `GGML_VK_DISABLE_COOPMAT` | Set: do not use VK_KHR_cooperative_matrix |
+| `GGML_VK_DISABLE_COOPMAT2` | Set: do not use VK_NV_cooperative_matrix2 |
+| `GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR` | Set: do not use the cooperative-matrix decode-vector extension |
+| `GGML_VK_DISABLE_COOPMAT_MAINTENANCE1` | Set: do not use VK_EXT_cooperative_matrix_maintenance1 |
+| `GGML_VK_DISABLE_DESCRIPTOR_REUSE` | Set: build new descriptor sets instead of reusing them |
+| `GGML_VK_DISABLE_DOT2` | Set: do not use VK_VALVE_shader_mixed_float_dot_product |
+| `GGML_VK_DISABLE_F16` | Set: do not use f16 storage and compute |
+| `GGML_VK_DISABLE_FA_FLIP` | Set: never use the flipped-ownership flash-attention kernel |
+| `GGML_VK_DISABLE_FUSION` | Set: disable graph fusion on every device |
+| `GGML_VK_DISABLE_GDN_CHUNKED` | Set: do not use the chunked cooperative-matrix GATED_DELTA_NET prefill |
+| `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | Set: skip the backend graph reordering |
+| `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` | Set: do not use VK_KHR_shader_integer_dot_product |
+| `GGML_VK_DISABLE_MMVQ` | Set: never use the quantized-B mat-vec (MMVQ) |
+| `GGML_VK_DISABLE_MULTI_ADD` | Set: do not fuse chains of ADDs into one multi-add pass |
+| `GGML_VK_DISABLE_NARROW_MUL_MAT` | Set: disable the narrow MUL_MAT path |
+| `GGML_VK_DISABLE_OCP_FP4` | Set: do not use the OCP FP4 shader path |
+| `GGML_VK_DISABLE_SHADER_CLOCK` | Set: do not use VK_KHR_shader_clock |
+| `GGML_VK_DISABLE_SMALL_K_MATVEC` | Set: disable the small-K mat-vec on RADV GFX11 |
+| `GGML_VK_DISABLE_STREAM_K` | Set: disable stream-K scheduling |
+| `GGML_VK_ENABLE_MEMORY_PRIORITY` | Set: use VK_EXT_memory_priority where the device has it |
+| `GGML_VK_FA_BACK_SCALAR` | Set: force the scalar flash-attention path on devices with cooperative-matrix 2 |
+| `GGML_VK_FA_BC` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_BIAS_COOP` | Cooperative bias staging in flash attention; unset: coopmat1 on RADV GFX11, 1: every coopmat1 device, 0: off |
+| `GGML_VK_FA_BIAS_COOP_LOG` | Non-zero: log each flash-attention dispatch that takes the cooperative bias staging |
+| `GGML_VK_FA_BIAS_FOLD` | 0: do not fold the bias into the staging; default on where the cooperative staging is on |
+| `GGML_VK_FA_BIAS_FOLD_LOG` | Non-zero: log each flash-attention dispatch that folds the bias |
+| `GGML_VK_FA_BIAS_SUB` | 0: keep the flash-attention bias subtraction as its own pass; default on |
+| `GGML_VK_FA_BR` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_DEBUG` | Set: print the flash-attention override and tuning state |
+| `GGML_VK_FA_DEQUANT` | 1: always dequantize quantized K and V once per layer for flash attention; 0: never; unset: by shape |
+| `GGML_VK_FA_DEQUANT_RESERVE_MB` | Memory in MiB kept free when deciding to dequantize K and V; default 1024 |
+| `GGML_VK_FA_DSPLIT` | Flash-attention split override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_F16ACC` | 1: force f16 accumulation in flash attention |
+| `GGML_VK_FA_F32_KV_FP16` | Set: allow f16 staging for F32 K and V with f32 accumulation |
+| `GGML_VK_FA_MR` | Multi-row flash attention; unset: default routing, 1: every eligible shape, 0: off |
+| `GGML_VK_FA_MR_H` | Heads per multi-row workgroup; 0 or unset: default |
+| `GGML_VK_FA_MR_LAZY` | 0: multi-row kernel rescales O at every step; default skips identity rescales |
+| `GGML_VK_FA_MR_LIST4_MIN_KV` | Smallest KV length for 4-token key lists in multi-row flash attention; 0: never; unset: built-in default |
+| `GGML_VK_FA_MR_LOG` | Non-zero: log each multi-row flash-attention dispatch |
+| `GGML_VK_FA_MR_NOEB` | 0: multi-row kernel keeps its loop-end barrier; default drops it |
+| `GGML_VK_FA_MR_VPOST` | 0: multi-row kernel loads V^T after the softmax barrier; default loads it before |
+| `GGML_VK_FA_MR_VSTAGE` | 0: the group-list kernel reads V^T instead of staging V rows in LDS; default stages |
+| `GGML_VK_FA_NOSUBGROUP` | Flash-attention override: non-zero builds the kernel without subgroup ops, 0 keeps them |
+| `GGML_VK_FA_PREP_FUSE` | 0: keep the flash-attention input preparation as separate passes; default on |
+| `GGML_VK_FA_QTOK_FOLD_DISABLE` | Set: do not fold several query tokens into one GQA row tile in flash attention |
+| `GGML_VK_FA_RSPLIT` | Flash-attention split override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_SGS` | Flash-attention subgroup-size override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_SPARSE_DISABLE` | Set: never use the sparse flash-attention kernel |
+| `GGML_VK_FA_STAGING` | Flash-attention override: non-zero stages K/V in shared memory, 0 does not |
+| `GGML_VK_FA_VT` | V^T flash-attention kernel; unset: default routing, 1: everywhere, 0: off |
+| `GGML_VK_FA_WAVE32` | Wave32 pin for flash attention: 1 applies the rule (default), 0 off, 2 forces it; diagnostic |
+| `GGML_VK_FA_WG` | Flash-attention workgroup-size override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FIRST_NODES_PER_SUBMIT` | Nodes in the first command-buffer submit of a graph, clamped to the per-submit maximum |
+| `GGML_VK_FORCE_BF16_COPY_FAIL` | Non-zero: fail every BF16 weight-copy allocation, to test the F32 fallback |
+| `GGML_VK_FORCE_FA_FLIP` | Set: allow the flipped-ownership flash-attention kernel on every architecture |
+| `GGML_VK_FORCE_MAX_ALLOCATION_SIZE` | Override the maximum single allocation size, in bytes |
+| `GGML_VK_FORCE_MAX_BUFFER_SIZE` | Override the maximum buffer size, in bytes |
+| `GGML_VK_FORCE_MMVQ` | Set: use the quantized-B mat-vec (MMVQ) wherever it applies |
+| `GGML_VK_FORCE_STREAM_K` | Set: force stream-K scheduling |
+| `GGML_VK_FORCE_XE_FA` | Set: use the Xe flash-attention kernel on 32-wide subgroup devices with a 16x16x16 f32 cooperative matrix |
+| `GGML_VK_FUSE_ATTN_GATE_PACK` | 0: disable the attention gate pack fusion; default on |
+| `GGML_VK_FUSE_CONTROL_MIX` | 0: run the controller mix as separate passes; default on |
+| `GGML_VK_FUSE_DEPTH_MIX` | 0: run the depth mix as separate passes; default on |
+| `GGML_VK_FUSE_GDN_CACHE` | 0: keep the gated-delta-net and its state copy into the cache as two passes; default on |
+| `GGML_VK_FUSE_GDN_L2` | 0: disable the SSM input conv fusion that includes the L2 norm of Q and K; default on |
+| `GGML_VK_FUSE_GLU_MATVEC` | 0: do not fuse the GLU into the mat-vec; default on, RADV RDNA3 only |
+| `GGML_VK_FUSE_GLU_Q8_1` | 0: keep the SWIGLU apart from the pass that quantizes its result; default on |
+| `GGML_VK_FUSE_HC_ACT` | 0: disable the HC_ACT fusion and its graph reordering; default on |
+| `GGML_VK_FUSE_L2_CLIP` | 0: run the L2 clips as separate passes; default on |
+| `GGML_VK_FUSE_LOOP_CTRL` | 0: run the loop controller unfused; default on |
+| `GGML_VK_FUSE_MERGED_GATES` | 0: disable the four-node merged-gates fusion; default on |
+| `GGML_VK_FUSE_MMID_MUL_MUL` | 0: run the second MUL after a MUL_MAT_ID+MUL as its own pass; default on |
+| `GGML_VK_FUSE_MOE_GATE_ADD` | 0: disable the MoE gate-add fusion; default on |
+| `GGML_VK_FUSE_NORM_EXTRA` | 0: disable the RMS_NORM+MUL+MUL and RMS_NORM+SCALE fusions on the short-row kernel; default on |
+| `GGML_VK_FUSE_NORM_IMROPE` | 0: do not fuse RMS_NORM+MUL+IMROPE; default on |
+| `GGML_VK_FUSE_PLE_TAP` | 0: disable the PLE tap fusion; default on |
+| `GGML_VK_FUSE_ROUND_BF16` | 0: run F32 -> BF16 -> F32 casts separately; default on |
+| `GGML_VK_FUSE_SELECT_MASK` | 0: disable the select-mask fusion; default on |
+| `GGML_VK_FUSE_SHORT_CONV` | 0: disable the short-conv fusion; default on |
+| `GGML_VK_FUSE_SHORT_CONV_DYN` | 0: run the dynamic-tap short convs as separate passes; default on |
+| `GGML_VK_FUSE_SHORT_CONV_STATE` | 0: keep the concat and the state copy of a short conv as their own passes; default on |
+| `GGML_VK_FUSE_SHORT_CONV_STATE_ADD` | 0: leave the residual ADD behind the short-conv SCALE as its own pass; default on |
+| `GGML_VK_FUSE_SITU` | 0: keep the ten SITU nodes as separate passes; default on |
+| `GGML_VK_FUSE_SSM_CONV_SILU_STATE` | 0: disable the SSM conv SILU and state-write fusion; default on |
+| `GGML_VK_FUSE_SSM_IN_CONV` | 0: disable the packed SSM input conv fusion; default on |
+| `GGML_VK_FUSION_DEBUG` | Set: log at debug level why a direct SSM conv fusion did not match |
+| `GGML_VK_GDN_GATED_NORM` | 0: disable the gated-delta-net gated-norm fusion; default on |
+| `GGML_VK_GDN_OUT_F16B` | 0: keep the gated norm output in f32 for the GEMM to convert; default on |
+| `GGML_VK_GDN_REF` | 0: disable the reference gated-delta-net kernel, used from a minimum token count; default on |
+| `GGML_VK_GDN_WIDE` | 0: disable the wide gated-delta-net kernel; default on |
+| `GGML_VK_GET_ROWS_BCAST` | 0: disable the GET_ROWS broadcast fusion; default on |
+| `GGML_VK_HC_DEFER_POST` | 0: do not fuse the hyper-connection post step with the RMS norm after it; default on |
+| `GGML_VK_HC_GEMM` | 0: disable the hyper-connection GEMM path; default on |
+| `GGML_VK_HC_NORM_F16` | 0: do not use the f16 hyper-connection norm pipeline; default on |
+| `GGML_VK_HC_NORM_Q8` | 0: HC_PRE keeps a private F16 copy of the normalized input instead of reading the Q8 tiles; default on |
+| `GGML_VK_HC_PRODUCER_Q8` | 0: disable the hyper-connection producer Q8 route, which also needs HC_GEMM; default on |
+| `GGML_VK_HC_Q8_FOLD` | 0: disable the Q8 fold of the hyper-connection route; default on |
+| `GGML_VK_HC_SHARED_GATE` | 0: disable the shared-gate hyper-connection MoE fusion; default on |
+| `GGML_VK_HC_UP_PRE_DECODE` | 0: keep the decode hc_up mat-vec and DSV4_HC_PRE as two dispatches; default on |
+| `GGML_VK_INDEXER_FAST` | 0: disable the fast lightning-indexer kernel, which needs cooperative matrices; default on |
+| `GGML_VK_IRQ_KEEPER` | 0 off, other values on; unset: on for RADV gfx1151 only. Linux only, not Android |
+| `GGML_VK_KEEPALIVE` | Seconds between idle keep-alive writes to the device; 0 or unset: off |
+| `GGML_VK_MAX_NODES_PER_SUBMIT` | Nodes per command-buffer submit, at least 1; default 100 |
+| `GGML_VK_MEMORY_LOGGER` | Set: log device memory allocations |
+| `GGML_VK_MMID_EPILOGUE` | 0: disable the MUL_MAT_ID+MUL GEMM epilogue fusion (the mat-vec fusion is unaffected); default on |
+| `GGML_VK_MMID_PAIR_A_SELECT` | 0: use the plain exchange pipeline for the routed MoE pair; default uses A-select where the type has one |
+| `GGML_VK_MMID_PREFETCH` | 0: keep the MoE expert GEMMs on int8 MMQ instead of the prefetch route; default on, RADV GFX11 with cooperative matrices |
+| `GGML_VK_MMID_PREFETCH_LOG` | Non-zero: print the MUL_MAT_ID GEMM pipeline each time it changes |
+| `GGML_VK_MMID_ROUTED` | 0: keep every MUL_MAT_ID off the routed route; default on |
+| `GGML_VK_MMID_ROUTED_PAIR` | 0: disable the routed MoE pair route; default on |
+| `GGML_VK_MMQ_CM1_FEW_COLS` | 0: keep the one-wave and four-wave int8 coopmat tiles off below 65 columns on RADV RDNA3; default on |
+| `GGML_VK_MMQ_CM1_WIDE` | 0: keep the 32x32 warp tiles of the large int8 MMQ tile off on RDNA3; default on |
+| `GGML_VK_MMQ_PACKSTORE` | 0: keep the per-element store in int8 MMQ instead of the packed vec4 store; default on |
+| `GGML_VK_MMVQ_WIDE` | 0: keep 9-16 column dense mat-muls off the mat-vec; default on |
+| `GGML_VK_MMVQ_WMMA` | 0: keep the wide mat-vecs on the integer-dot shader instead of WMMA; default on |
+| `GGML_VK_MMVQ_WMMA_WIDE` | 1: run Q8_0 mat-vecs of 9 to 48 columns on int8 WMMA on RADV RDNA3; unset: follows `GGML_VK_RELAXED_NUMERICS`, off |
+| `GGML_VK_MMVQ_WMMA_WIDE_F16` | 1: run them on f16 WMMA with f32 accumulation on RADV RDNA3; unset: follows `GGML_VK_RELAXED_NUMERICS`, off |
+| `GGML_VK_MM_PREFETCH` | 0: run the f16-B GEMMs on the generic quant coopmat matmul, which has no XL tile; default on |
+| `GGML_VK_MM_XL` | 0: keep the prefetch matmuls on their 128x128 L tile; default on |
+| `GGML_VK_MOE_HC_COMBINE` | 0: disable the MoE hyper-connection combine; default on |
+| `GGML_VK_NORM_SMALL` | 0: disable the short-row RMS_NORM kernel and the fusions that only it has; default on |
+| `GGML_VK_OUT_PROD_MM` | 0: never run OUT_PROD as a mat-mul; 2: always; unset or 1: the device default |
+| `GGML_VK_OUT_PROD_MM_CHUNK_MB` | Memory in MiB for one chunk of the OUT_PROD mat-mul; default 256 |
+| `GGML_VK_PAIR_K256` | 0: disable the K256 pair-codes variant for Q4_K; default on |
+| `GGML_VK_PERF_LOGGER` | Set: log per-op timings |
+| `GGML_VK_PERF_LOGGER_CONCURRENT` | Set: the perf logger runs in its concurrent mode |
+| `GGML_VK_PERF_LOGGER_FREQUENCY` | Print the perf logger table once per this many graph computes |
+| `GGML_VK_PIPELINE_STATS` | Name filter: print compiler statistics for matching pipelines |
+| `GGML_VK_PREFER_HOST_MEMORY` | 0: allocate buffers in device memory; any other value: prefer host memory; unset: on for RADV gfx1151, where it avoids "Not enough memory for command submission" on large contexts, off elsewhere. Before this change any value, including 0, turned it on |
+| `GGML_VK_Q8_0_WMMA` | 0: keep dense Q8_0 GEMMs on int8 MMQ; default on |
+| `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
+| `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
+| `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
+| `GGML_VK_SHARED_AVAIL_REWRITE` | 0: keep the per-access shared availability operations on Mesa before 25.3; default on |
+| `GGML_VK_SSMCONV_DIRECT` | 0: keep the CONCAT before SSM_CONV; default reads the state directly for ubatches of 8 or more tokens |
+| `GGML_VK_SUBALLOCATION_BLOCK_SIZE` | Suballocation block size, in bytes |
+| `GGML_VK_SYNC_LOGGER` | Set: log queue synchronization |
+| `GGML_VK_TBQ_COPY_SG_SIZE` | Override the subgroup size of the TBQ copy shader; invalid values are warned about and ignored |
+| `GGML_VK_TILING_DISABLE` | Set: do not tile large operations on Adreno |
+| `GGML_VK_VISIBLE_DEVICES` | Comma-separated device indices to expose, as CUDA_VISIBLE_DEVICES |
+
+### Test hooks
+
+`-DGGML_VULKAN_TEST_HOOKS=ON` (default `OFF`) adds test-only entry points to the Vulkan backend and builds the tests that use them, such as `test-vk-cover-check`, which checks the graph optimizer on a simulated device and needs no GPU.
+
+Tests that need an AMD GFX11 device carry the `vulkan-strix` label and are not part of `ctest -L main`. Before each merge into the Vulkan stack, run `ctest -L "main|vulkan-strix"` on a Radeon 8060S (RADV, gfx1151): the `main` cases include ones that fuse only on RADV RDNA3, such as `test-vk-glue-fusions`.
 
 ## CANN
 This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/en/software/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.
@@ -862,11 +1120,55 @@ cmake -B build -DGGML_WEBGPU=ON
 cmake --build build --config Release
 ```
 
+Native builds must use a Dawn package compatible with the target platform and C++ runtime. For clang/libc++ builds, build Dawn with the same toolchain instead of combining it with a GCC/libstdc++ prebuilt package. Set `Dawn_DIR` or `CMAKE_PREFIX_PATH` to locate that package.
+
+WebGPU does not require disabling CUDA, Vulkan, or Metal. Disable other GPU backends when isolating WebGPU measurements, or select the WebGPU device explicitly with `--device WebGPU`. Dynamic backend builds must package the WebGPU module alongside their other backend modules. WebGPU discovery through `ggml_backend_load_all()` is opt-in: set `GGML_WEBGPU_AUTOLOAD=1` before starting the process. Otherwise a packaged WebGPU module is not loaded, preserving the existing CUDA, Vulkan, and Metal selection. `--device WebGPU` selects an already registered device; it does not enable loading. The automatic loader keeps WebGPU disabled on Adreno 6xx when the Vulkan probe identifies that device family. Explicit module loading through `ggml_backend_load()` or `GGML_BACKEND_PATH` remains available and bypasses the automatic loading policy.
+
 ### Browser Support
 
-WebGPU allows cross-platform access to the GPU from supported browsers. We utilize [Emscripten](https://emscripten.org/) to compile ggml's WebGPU backend to WebAssembly. Emscripten does not officially support WebGPU bindings yet, but Dawn currently maintains its own WebGPU bindings called emdawnwebgpu.
+Browser builds compile the engine to WebAssembly with [Emscripten](https://emscripten.org/) and use emdawnwebgpu to access the browser's WebGPU API. A native Bare addon cannot be loaded by a browser; the WASM build is a separate artifact.
 
 Follow the instructions [here](https://dawn.googlesource.com/dawn/+/refs/heads/main/src/emdawnwebgpu/) to download or build the emdawnwebgpu package (Note that it might be safer to build the emdawnwebgpu package locally, so that it stays in sync with the version of Dawn you have installed above). When building using CMake, the path to the emdawnwebgpu port file needs to be set with the flag `EMDAWNWEBGPU_DIR`.
+
+The backend requires the adapter to expose `shader-f16`. If it is missing, WebGPU registers no device and logs the reason. On affected Chromium NVIDIA/Vulkan configurations, launching Chromium with `--enable-dawn-features=vulkan_enable_f16_on_nvidia` can expose this feature. Check the actual adapter features and GPU offload logs before interpreting benchmark results.
+
+To build the browser benchmark, activate Emscripten and run from the repository root:
+
+```sh
+emcmake cmake -S . -B build-webgpu-wasm -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_WEBGPU=ON \
+    -DGGML_OPENMP=OFF \
+    -DLLAMA_OPENSSL=OFF \
+    -DLLAMA_BUILD_HTML=OFF \
+    -DLLAMA_BUILD_APP=OFF \
+    -DEMDAWNWEBGPU_DIR=/absolute/path/to/emdawnwebgpu_pkg
+cmake --build build-webgpu-wasm --target llama-bench
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+Open `http://localhost:8000/tests/test-webgpu-browser.html`, select a GGUF model, and run the benchmark. The page stages the model in WASM memory and explicitly selects WebGPU. It uses one CPU thread because this build does not enable Emscripten pthreads. The benchmark target reserves an 8 MiB stack for model graph construction. Reload the page for each run because the benchmark exits its runtime. Require positive GPU layer-offload counts, benchmark results, and `EXIT: 0`; a feature probe alone does not establish that inference used the GPU. The page holds the model in browser memory, so allow enough memory for the model, staging copies, and inference buffers.
+
+### Native registration test
+
+With `GGML_WEBGPU=ON` and `LLAMA_BUILD_TESTS=ON`, build and run the registry regression test:
+
+```sh
+cmake --build build --target test-webgpu-registry
+TEST_WEBGPU_REQUIRE_DEVICE=1 ctest --test-dir build -R '^test-webgpu-registry' --output-on-failure
+```
+
+Run this in separate native builds with `GGML_BACKEND_DL=ON` and `GGML_BACKEND_DL=OFF`. The test enables dynamic discovery with `GGML_WEBGPU_AUTOLOAD=1` and checks repeated registration and device reuse. A separate dynamic-build test verifies that `GGML_WEBGPU_AUTOLOAD=0` does not load WebGPU. Without `TEST_WEBGPU_REQUIRE_DEVICE=1`, an unavailable device or Dawn's Null test backend skips the test with exit code 77. With `TEST_WEBGPU_REQUIRE_DEVICE=1`, either condition fails the test. For a deliberately disabled adapter fixture, set `TEST_WEBGPU_EXPECT_DISABLED=1` instead; this requires zero devices and an explanatory warning. These environment variables control test expectations, not adapter capabilities.
+
+For inference validation, use the same model and workload on native and browser builds:
+
+```sh
+cmake --build build --target llama-bench test-backend-ops
+GGML_WEBGPU_AUTOLOAD=1 build/bin/test-backend-ops test -b WebGPU
+GGML_WEBGPU_AUTOLOAD=1 build/bin/llama-bench -v -m /absolute/path/to/model.gguf --load-mode none --device WebGPU -ngl 999 -fa on -t 1 -p 128 -n 16 -r 3
+```
+
+Check that the operator test actually exercises WebGPU and that the benchmark offloads layers to it. On hybrid GPU systems, also record the adapter identity without external ICD pinning to verify the high-performance preference. Compare throughput only with matching model, quantization, flash-attention settings, and prompt and generation lengths.
 
 ## WASI
 
@@ -917,6 +1219,36 @@ For build instructions and usage examples, refer to [OPENVINO.md](backend/OPENVI
 
 Check [README.md](./backend/snapdragon/README.md) for target specific build and run info.
 
+`GGML_HEXAGON_OPFUSION` controls operation fusion. The default value `1` enables all
+fusions; `0` disables them. Other positive values select the decimal bitmask below
+(add the desired bits). For example, `4194304` enables only exact F32 -> BF16 -> F32
+round-trip fusion, and `4194302` enables all listed fusions except that round trip.
+
+| Bit | Fusion |
+| ---: | --- |
+| 2 | ALLREDUCE_ADD |
+| 4 | RMS_NORM_MUL |
+| 8 | MUL_MAT_ADD |
+| 16 | MUL_MAT_NX |
+| 32 | MUL_MAT_ID_NX |
+| 64 | GDN_CPY |
+| 128 | REPEAT_GET_ROWS |
+| 256 | UNARY_MUL_GLU |
+| 512 | MUL_MUL_SCALAR |
+| 1024 | BINARY_NX |
+| 2048 | RMS_NORM_SCALE |
+| 4096 | SSM_CONV_SILU |
+| 8192 | RMS_NORM_MUL_ADD |
+| 16384 | UNARY_SCALE |
+| 32768 | GDN_STATE |
+| 65536 | CONCAT_SSM_CONV |
+| 131072 | MUL_MAT_NX_GLU |
+| 262144 | RMS_NORM_MUL_MM |
+| 524288 | RMS_NORM_MUL_GLU |
+| 1048576 | SSM_CONV_L2_NORM |
+| 2097152 | NORM_AFFINE |
+| 4194304 | ROUND_BF16 |
+
 ---
 ## Notes about GPU-accelerated backends
 
@@ -924,4 +1256,37 @@ The GPU may still be used to accelerate some parts of the computation even when 
 
 In most cases, it is possible to build and use multiple backends at the same time. For example, you can build llama.cpp with both CUDA and Vulkan support by using the `-DGGML_CUDA=ON -DGGML_VULKAN=ON` options with CMake. At runtime, you can specify which backend devices to use with the `--device` option. To see a list of available devices, use the `--list-devices` option.
 
+### Dynamic backend loading
+
 Backends can be built as dynamic libraries that can be loaded dynamically at runtime. This allows you to use the same llama.cpp binary on different machines with different GPUs. To enable this feature, use the `GGML_BACKEND_DL` option when building.
+
+#### QVAC shared-core linkage
+
+With `GGML_BACKEND_DL=ON`, backends and their consumers link the shared ggml
+core. The `qvac-ggml-*-1` library names and `QVAC_GGML_*_ABI_1` symbol nodes
+identify the first shared-core linkage generation. They do not promise ABI
+compatibility between Fabric releases.
+
+The default `GGML_MAX_NAME` is 160, including the terminating null byte, to
+retain diffusion tensor names. This changes `ggml_tensor` layout from the
+previous 128-byte name field. Rebuild the runtime, backend modules and all
+consuming addons together; compiling only diffusion with a larger value is
+not compatible with an existing runtime. RPC protocol 123 carries this layout;
+RPC clients and servers must be upgraded together.
+
+A process must use one Fabric release. Fabric, its core libraries, backend
+modules and consuming addons must be built and released in lockstep with
+matching build configurations. Mixing releases is unsupported; the library
+names and symbol nodes do not enforce this restriction.
+
+Upstream ggml changes, including changes to structures or backend interfaces,
+require rebuilding the dependent components together. They do not by themselves
+require a generation bump under this lockstep contract.
+
+Change the generation when replacing the shared-core linkage contract, such as
+moving the exported C++ runtime to another provider or restructuring the shared
+libraries so consumers need a different import contract. Update library names,
+symbol nodes, pkg-config files, package metadata and consumer imports together.
+
+Supporting independently updated consumers or multiple Fabric releases in one
+process would require a separate compatibility and loading design.

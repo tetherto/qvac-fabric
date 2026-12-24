@@ -95,6 +95,12 @@
 #define GGML_CUDA_CC_IS_CDNA3(cc)   (GGML_CUDA_CC_IS_CDNA(cc) && cc >= GGML_CUDA_CC_CDNA3 && cc < GGML_CUDA_CC_CDNA4)
 #define GGML_CUDA_CC_IS_CDNA4(cc)   (GGML_CUDA_CC_IS_CDNA(cc) && cc >= GGML_CUDA_CC_CDNA4 && cc < GGML_CUDA_CC_RDNA1)
 
+// an environment switch set to a non-zero number
+static inline bool ggml_cuda_env_flag(const char * name) {
+    const char * env = getenv(name);
+    return env != nullptr && atoi(env) != 0;
+}
+
 // Moore Threads
 #define MUSART_HMASK 40300 // MUSA rc4.3, min. ver. for half2 -> uint mask comparisons
 
@@ -242,16 +248,18 @@ static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
 }
 
 // Maximum number of bytes that can be copied in a single instruction.
+static constexpr __host__ __device__ int ggml_cuda_get_max_cpy_bytes(const int arch) {
+    return arch >= GGML_CUDA_CC_VOLTA ? 16 : 8;
+}
+
 static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return 16;
-#else
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    return 16;
+#elif defined(__CUDA_ARCH__)
+    return ggml_cuda_get_max_cpy_bytes(__CUDA_ARCH__);
 #else
     return 8;
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#endif
 }
 
 [[noreturn]]

@@ -34,12 +34,25 @@ struct llama_ubatch {
         return type != nullptr;
     }
 
+    // ragged: the sequence sets have different lengths, the tokens of set s are [seq_off[s], seq_off[s + 1])
+    bool is_ragged() const {
+        return seq_off != nullptr;
+    }
+
+    // first token and token count of sequence set s
+    uint32_t seq_start(uint32_t s) const {
+        return seq_off ? (uint32_t) seq_off[s] : s*n_seq_tokens;
+    }
+    uint32_t seq_len(uint32_t s) const {
+        return seq_off ? (uint32_t) (seq_off[s + 1] - seq_off[s]) : n_seq_tokens;
+    }
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?
 
     uint32_t n_tokens;     // total tokens (n_seq_tokens * n_seqs)
-    uint32_t n_seq_tokens; // tokens per sequence set
+    uint32_t n_seq_tokens; // tokens per sequence set (0 if ragged)
     uint32_t n_seqs;       // sequence sets in the ubatch
     uint32_t n_seqs_unq;   // unique sequence ids in the ubatch
     uint32_t n_pos;        // number of position inputs for each token/embedding
@@ -63,10 +76,10 @@ struct llama_ubatch {
     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
+    int32_t      *  seq_off;    // [n_seqs + 1]       | s   | -     (ragged ubatch only)
 
     struct data_t {
         std::vector<llama_token>    token;
-        std::vector<float>          embd;
         std::vector<float>          embd_state;
         std::vector<int32_t>        embd_row;
         std::vector<int32_t>        embd_state_row; // the state is this row of ctx_state_src's h_nextn device buffer, empty if none
@@ -81,12 +94,23 @@ struct llama_ubatch {
         std::vector<int32_t>        span;
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;
+        std::vector<int32_t>        seq_off;
+        std::vector<int32_t>        tree_parent;
 
         std::vector<llama_seq_id> seq_id_data;
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
+    // exception: the embd of a split ubatch points into its llama_batch_allocr, valid until the allocator's next split_reset()
     std::shared_ptr<data_t> data;
+
+    // tree verify (see llama_batch_ext_set_tree_parent): the ubatch index of the parent of each token, -1 for a token
+    // whose parent is the last token before the ubatch. NULL for a plain batch, whose tokens of a sequence follow each other
+    int32_t * tree_parent = nullptr; // [n_tokens]
+
+    bool is_tree() const {
+        return tree_parent != nullptr;
+    }
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -137,6 +161,7 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        int32_t      tree_parent = -2;   // see llama_batch_ext_set_tree_parent(), -2: not a tree entry
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
@@ -174,6 +199,7 @@ struct llama_batch_ext {
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);
     bool set_attn_scope(int32_t idx, int32_t scope);
+    bool set_tree_parent(int32_t idx, int32_t parent);
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -182,12 +208,17 @@ public:
     llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
+    // tree_ok: entries may have tree parents (the context verifies trees, llama_tree_verify_supported)
     bool init(
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
-            bool output_all);
+            bool output_all,
+            bool tree_ok = false);
 
     const llama_batch & get_batch() const;
+
+    // the batch has tree parents (llama_batch_ext_set_tree_parent)
+    bool is_tree() const { return !tree_parent.empty(); }
 
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
@@ -218,16 +249,25 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // up to n_ubatch tokens of non-overlapping sequence sets of any lengths, the tokens of each set
+    // contiguous and in order. a ragged ubatch unless all sets have the same length
+    // n_keep_tail: as for split_equal, the last n_keep_tail tokens of each sequence set stay in one ubatch (speculative
+    // rollback). a batch with a tree (tree verify) keeps the equal split
+    llama_ubatch split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail = 0);
+
     // a helper method for creating a well-defined ubatch of tokens
+    // ragged: shaped like a ragged ubatch (seq_off, not equal), for reserving the graphs of ragged ubatches
     // TODO: support embeddings if needed in the future
-    llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
+    llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs, bool ragged = false);
 
 private:
     void clear();
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
-    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+    // seq_lens: the token counts of the sequence sets of a ragged ubatch (else null)
+    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs,
+                            const std::vector<uint32_t> * seq_lens = nullptr);
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);
@@ -266,6 +306,10 @@ private:
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
+    std::vector<int32_t>        tree_parent;    // batch index of the parent of each entry, empty if no entry has one
+
+    // embeddings of the ubatches split from the batch, kept across batches so that large rows do not page-fault fresh memory
+    std::vector<float> ubatch_embd;
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;

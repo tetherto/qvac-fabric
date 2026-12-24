@@ -2,6 +2,65 @@
 #include "dequantize.h"
 #include "quantize.h"
 
+#if defined(GGML_METAL_HAS_BF16)
+// f32 -> bf16 bits as ggml_compute_fp32_to_bf16 computes them: round to nearest even, NaN kept
+// (sign and payload) and made quiet, no subnormal flush. bfloat(x) returns one canonical NaN and
+// flushes values that round to a bf16 subnormal.
+static inline ushort fp32_to_bf16_bits(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return ushort((u >> 16) | 64u);
+    }
+    return ushort((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+}
+
+static inline bfloat round_to_bf16(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
+}
+
+static inline bfloat round_to_bf16(bfloat x) {
+    return x;
+}
+
+template<typename T0, typename T1, bool gelu_erf>
+kernel void kernel_round_bf16(
+        constant uint64_t & ne,
+        device const T0 * src,
+        device       T1 * dst,
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint64_t base = uint64_t(tgid)*1024 + tid;
+    for (uint j = 0; j < 4; ++j) {
+        const uint64_t i = base + j*256;
+        if (i < ne) {
+            if (gelu_erf) {
+                const float x = float(src[i]);
+                dst[i] = T1(round_to_bf16(0.5f*x*(1.0f + erf_approx(SQRT_2_INV*x))));
+            } else {
+                dst[i] = T1(round_to_bf16(src[i]));
+            }
+        }
+    }
+}
+
+template [[host_name("kernel_round_bf16_f32")]]          kernel decltype(kernel_round_bf16<float,  float,  false>) kernel_round_bf16<float,  float,  false>;
+template [[host_name("kernel_round_bf16_gelu_erf_f32")]] kernel decltype(kernel_round_bf16<bfloat, float,  true>)  kernel_round_bf16<bfloat, float,  true>;
+template [[host_name("kernel_cast_f32_bf16")]]           kernel decltype(kernel_round_bf16<float,  bfloat, false>) kernel_round_bf16<float,  bfloat, false>;
+template [[host_name("kernel_cast_bf16_f32")]]           kernel decltype(kernel_round_bf16<bfloat, float,  false>) kernel_round_bf16<bfloat, float,  false>;
+#endif
+
+template<typename T1, typename T0>
+static inline T1 cpy_cast(T0 x) {
+    return (T1) x;
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+template<>
+inline bfloat cpy_cast<bfloat, float>(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
+}
+#endif
+
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
         constant ggml_metal_kargs_cpy & args,
@@ -30,7 +89,7 @@ kernel void kernel_cpy_t_t(
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
-        *(device T1 *)(dst_data + i00*args.nb0) = (T1) src[0];
+        *(device T1 *)(dst_data + i00*args.nb0) = cpy_cast<T1>(src[0]);
         break;
     }
 }
@@ -165,10 +224,11 @@ template [[host_name("kernel_cpy_f16_f8_e4m3")]]  kernel cpy_t_f8_e4m3_t kernel_
 template [[host_name("kernel_cpy_bf16_f8_e4m3")]] kernel cpy_t_f8_e4m3_t kernel_cpy_t_f8_e4m3<bfloat>;
 #endif
 
-template<short QK,
+template<typename T,
+         short QK,
          typename block_q,
-         void (*quantize_func)(device const float *, device block_q &)>
-kernel void kernel_cpy_f32_q(
+         void (*quantize_func)(device const T *, device block_q &)>
+kernel void kernel_cpy_q(
         constant ggml_metal_kargs_cpy & args,
         device const char * src0,
         device char * dst,
@@ -194,7 +254,7 @@ kernel void kernel_cpy_f32_q(
     device block_q * dst_data = (device block_q *)(dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.nk0;) {
-        device const float * src = (device const float *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + (i00*QK)*args.nb00);
+        device const T * src = (device const T *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + (i00*QK)*args.nb00);
 
         quantize_func(src, dst_data[i00]);
 
@@ -202,17 +262,21 @@ kernel void kernel_cpy_f32_q(
     }
 }
 
-typedef decltype(kernel_cpy_f32_q<QK8_0,  block_q8_0,  quantize_q8_0>)  cpy_f_q_t;
+typedef decltype(kernel_cpy_q<float, QK8_0, block_q8_0, quantize_q8_0>) cpy_f_q_t;
 
-template [[host_name("kernel_cpy_f32_q8_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK8_0,  block_q8_0,   quantize_q8_0>;
-template [[host_name("kernel_cpy_f32_q1_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK1_0,  block_q1_0,   quantize_q1_0>;
-template [[host_name("kernel_cpy_f32_q2_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK2_0,  block_q2_0,   quantize_q2_0>;
-template [[host_name("kernel_cpy_f32_q4_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK4_0,  block_q4_0,   quantize_q4_0>;
-template [[host_name("kernel_cpy_f32_q4_1")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK4_1,  block_q4_1,   quantize_q4_1>;
-template [[host_name("kernel_cpy_f32_q5_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_0,  block_q5_0,   quantize_q5_0>;
-template [[host_name("kernel_cpy_f32_q5_1")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_1,  block_q5_1,   quantize_q5_1>;
-template [[host_name("kernel_cpy_f32_iq4_nl")]] kernel cpy_f_q_t kernel_cpy_f32_q<QK4_NL, block_iq4_nl, quantize_iq4_nl>;
-template [[host_name("kernel_cpy_f32_tq2_0")]]  kernel cpy_f_q_t kernel_cpy_f32_q<QK_K,   block_tq2_0,  quantize_tq2_0>;
+template [[host_name("kernel_cpy_f32_q8_0")]]   kernel cpy_f_q_t kernel_cpy_q<float, QK8_0,  block_q8_0,   quantize_q8_0>;
+template [[host_name("kernel_cpy_f32_q1_0")]]   kernel cpy_f_q_t kernel_cpy_q<float, QK1_0,  block_q1_0,   quantize_q1_0>;
+template [[host_name("kernel_cpy_f32_q2_0")]]   kernel cpy_f_q_t kernel_cpy_q<float, QK2_0,  block_q2_0,   quantize_q2_0>;
+template [[host_name("kernel_cpy_f32_pq2_0")]]  kernel cpy_f_q_t kernel_cpy_q<float, QK_PQ2_0, block_pq2_0, quantize_pq2_0>;
+template [[host_name("kernel_cpy_f32_ptq1_0")]] kernel cpy_f_q_t kernel_cpy_q<float, QK_PTQ1_0, block_ptq1_0, quantize_ptq1_0<float>>;
+template [[host_name("kernel_cpy_f16_ptq1_0")]] kernel cpy_f_q_t kernel_cpy_q<half, QK_PTQ1_0, block_ptq1_0, quantize_ptq1_0<half>>;
+template [[host_name("kernel_cpy_f32_q4_0")]]   kernel cpy_f_q_t kernel_cpy_q<float, QK4_0,  block_q4_0,   quantize_q4_0>;
+template [[host_name("kernel_cpy_f32_q4_1")]]   kernel cpy_f_q_t kernel_cpy_q<float, QK4_1,  block_q4_1,   quantize_q4_1>;
+template [[host_name("kernel_cpy_f32_q5_0")]]   kernel cpy_f_q_t kernel_cpy_q<float, QK5_0,  block_q5_0,   quantize_q5_0>;
+template [[host_name("kernel_cpy_f32_q5_1")]]   kernel cpy_f_q_t kernel_cpy_q<float, QK5_1,  block_q5_1,   quantize_q5_1>;
+template [[host_name("kernel_cpy_f32_iq4_nl")]] kernel cpy_f_q_t kernel_cpy_q<float, QK4_NL, block_iq4_nl, quantize_iq4_nl>;
+template [[host_name("kernel_cpy_f32_tq2_0")]]  kernel cpy_f_q_t kernel_cpy_q<float, QK_K,   block_tq2_0,  quantize_tq2_0>;
+
 
 template<typename T4x4, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread T4x4 &)>
 kernel void kernel_cpy_q_f32(
@@ -254,6 +318,8 @@ typedef decltype(kernel_cpy_q_f32<float4x4, block_q4_0, 2, dequantize_q4_0>) cpy
 
 template [[host_name("kernel_cpy_q1_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_q1_0, 8, dequantize_q1_0>;
 template [[host_name("kernel_cpy_q2_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_q2_0, 4, dequantize_q2_0>;
+template [[host_name("kernel_cpy_pq2_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_pq2_0, 8, dequantize_pq2_0>;
+template [[host_name("kernel_cpy_ptq1_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_ptq1_0, 8, dequantize_ptq1_0>;
 template [[host_name("kernel_cpy_q4_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_q4_0, 2, dequantize_q4_0>;
 template [[host_name("kernel_cpy_q4_1_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_q4_1, 2, dequantize_q4_1>;
 template [[host_name("kernel_cpy_q5_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_q5_0, 2, dequantize_q5_0>;
@@ -265,6 +331,8 @@ template [[host_name("kernel_cpy_tq2_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32
 
 template [[host_name("kernel_cpy_q1_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q1_0, 8, dequantize_q1_0>;
 template [[host_name("kernel_cpy_q2_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q2_0, 4, dequantize_q2_0>;
+template [[host_name("kernel_cpy_pq2_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_pq2_0, 8, dequantize_pq2_0>;
+template [[host_name("kernel_cpy_ptq1_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_ptq1_0, 8, dequantize_ptq1_0>;
 template [[host_name("kernel_cpy_q4_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q4_0, 2, dequantize_q4_0>;
 template [[host_name("kernel_cpy_q4_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q4_1, 2, dequantize_q4_1>;
 template [[host_name("kernel_cpy_q5_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q5_0, 2, dequantize_q5_0>;
@@ -470,6 +538,52 @@ kernel void kernel_get_rows_q(
     }
 }
 
+// rows of a Q8_0 LM head in r32 tiles (GGML_METAL_R32_TILE_Q8_0 bytes per 32 rows and block, see
+// ggml_metal_r32_tile_offs): row r's block ib is in tile r/32 of block column ib; its scale at 1024 + 2 (4 (r%8) + (r%32)/8),
+// its quant bytes 8 k .. 8 k + 7 at 32 lane + 8 ((r%32)/8), lane = 16 ((r%8)/4) + 8 (k/2) + 2 (r%4) + k%2. A thread writes
+// 16 values (half a block), as kernel_get_rows_q does
+kernel void kernel_get_rows_q8_0_r32(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg  [[threads_per_threadgroup]]) {
+    const int32_t iw0 = tgpig.x/args.ne10;
+    const int32_t i10 = tgpig.x%args.ne10;
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    const int32_t ind = iw0*ntg.x + tiitg;
+    if (ind >= args.ne00t) {
+        return;
+    }
+
+    const int32_t ib = ind/2;
+    const int32_t il = ind%2;
+    const int32_t m0 = r%8;
+    const int32_t h  = (r%32)/8;
+
+    device const char * tile = (device const char *) src0 + (uint64_t) (r/32)*32*args.nb01 + (uint64_t) ib*GGML_METAL_R32_TILE_Q8_0;
+    const float d = (float) *((device const half *) (tile + 1024 + 2*(4*m0 + h)));
+
+    device float4x4 * pdst = (device float4x4 *) ((device char *) dst + i12*args.nb3 + i11*args.nb2 + i10*args.nb1);
+
+    float4x4 temp;
+    for (short c = 0; c < 2; ++c) {
+        const short k    = 2*il + c;
+        const short lane = 16*(m0/4) + 8*(k/2) + 2*(m0%4) + k%2;
+        device const char * q = tile + 32*lane + 8*h;
+        for (short e = 0; e < 8; ++e) {
+            temp[2*c + e/4][e%4] = (float) q[e]*d;
+        }
+    }
+    pdst[ind] = temp;
+}
+
 template<typename T0, typename T>
 kernel void kernel_get_rows_f(
         constant ggml_metal_kargs_get_rows & args,
@@ -499,13 +613,48 @@ kernel void kernel_get_rows_f(
     }
 }
 
+// rows of a few elements (fewer than a simdgroup): a thread per row instead of a threadgroup per row. tree verify gathers
+// single columns this way (the conv windows of build_conv_state_store), hundreds of thousands of 1-element rows
+template<typename T0, typename T>
+kernel void kernel_get_rows_f_small(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg [[threads_per_threadgroup]]) {
+    const int32_t i10 = tgpig.x*ntg.x + tiitg;
+    if (i10 >= args.ne10) {
+        return;
+    }
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    auto psrc = (const device T0 *) ((const device char *) src0 + i12*args.nb03 + i11*args.nb02 + r*args.nb01);
+    auto pdst = (      device T  *) ((      device char *)  dst + i12*args.nb3  + i11*args.nb2  + i10*args.nb1);
+
+    for (int ind = 0; ind < args.ne00t; ++ind) {
+        pdst[ind] = psrc[ind];
+    }
+}
+
 typedef decltype(kernel_get_rows_f<float, float>) get_rows_f_t;
 
 template [[host_name("kernel_get_rows_f32")]]  kernel get_rows_f_t kernel_get_rows_f<float, float>;
+template [[host_name("kernel_get_rows_f32_4")]] kernel get_rows_f_t kernel_get_rows_f<float4, float4>;
 template [[host_name("kernel_get_rows_f16")]]  kernel get_rows_f_t kernel_get_rows_f<half,  float>;
 template [[host_name("kernel_get_rows_i32")]]  kernel get_rows_f_t kernel_get_rows_f<int32_t, int32_t>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_get_rows_bf16")]] kernel get_rows_f_t kernel_get_rows_f<bfloat, float>;
+#endif
+template [[host_name("kernel_get_rows_f32_small")]] kernel get_rows_f_t kernel_get_rows_f_small<float, float>;
+template [[host_name("kernel_get_rows_f16_small")]] kernel get_rows_f_t kernel_get_rows_f_small<half,  float>;
+template [[host_name("kernel_get_rows_i32_small")]] kernel get_rows_f_t kernel_get_rows_f_small<int32_t, int32_t>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_get_rows_bf16_small")]] kernel get_rows_f_t kernel_get_rows_f_small<bfloat, float>;
 #endif
 
 [[host_name("kernel_get_rows_f8_e4m3")]]
@@ -540,6 +689,8 @@ typedef decltype(kernel_get_rows_q<block_q4_0, 2, dequantize_q4_0>) get_rows_q_t
 
 template [[host_name("kernel_get_rows_q1_0")]]    kernel get_rows_q_t kernel_get_rows_q<block_q1_0,    8, dequantize_q1_0>;
 template [[host_name("kernel_get_rows_q2_0")]]    kernel get_rows_q_t kernel_get_rows_q<block_q2_0,    4, dequantize_q2_0>;
+template [[host_name("kernel_get_rows_pq2_0")]]   kernel get_rows_q_t kernel_get_rows_q<block_pq2_0,   8, dequantize_pq2_0>;
+template [[host_name("kernel_get_rows_ptq1_0")]]  kernel get_rows_q_t kernel_get_rows_q<block_ptq1_0,  8, dequantize_ptq1_0>;
 template [[host_name("kernel_get_rows_q4_0")]]    kernel get_rows_q_t kernel_get_rows_q<block_q4_0,    2, dequantize_q4_0>;
 template [[host_name("kernel_get_rows_q4_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_q4_1,    2, dequantize_q4_1>;
 template [[host_name("kernel_get_rows_q5_0")]]    kernel get_rows_q_t kernel_get_rows_q<block_q5_0,    2, dequantize_q5_0>;
@@ -663,15 +814,19 @@ kernel void kernel_set_rows_f(
         device const  void * src1,
         device       float * dst,
         uint3                tgpig[[threadgroup_position_in_grid]],
-        uint                 tiitg[[thread_index_in_threadgroup]],
-        uint3                tptg [[threads_per_threadgroup]]) {
+        ushort3              tpitg[[thread_position_in_threadgroup]],
+        ushort3              tptg [[threads_per_threadgroup]]) {
+    // tptg.z planes of dim 2 a threadgroup, so that short rows (the 3-value conv state slots of speculative decoding) fill it
     const int32_t i03 = tgpig.z;
-    const int32_t i02 = tgpig.y;
+    const int32_t i02 = tgpig.y*tptg.z + tpitg.z;
+    if (i02 >= args.ne02) {
+        return;
+    }
 
     const int32_t i12 = i03%args.ne12;
     const int32_t i11 = i02%args.ne11;
 
-    const int32_t i01 = tgpig.x*tptg.y + tiitg/tptg.x;
+    const int32_t i01 = tgpig.x*tptg.y + tpitg.y;
     if (i01 >= args.ne01) {
         return;
     }
@@ -682,7 +837,7 @@ kernel void kernel_set_rows_f(
           device TD * dst_row = (      device TD *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
     const device TS * src_row = (const device TS *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
-    for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
+    for (int ind = tpitg.x; ind < args.nk0; ind += tptg.x) {
         dst_row[ind] = (TD) src_row[ind];
     }
 }
