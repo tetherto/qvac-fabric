@@ -14469,8 +14469,9 @@ static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml
 // The number of products from node_idx on that read the same activations and can take turns on each converted chunk of them
 static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
     constexpr int max_products = 8;
-    const auto active_product = [](const ggml_tensor * node) {
-        return node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node);
+    const auto active_product = [ctx](const ggml_tensor * node) {
+        return node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node) &&
+               !ggml_vk_can_use_fwht(ctx, node->src[1], node);
     };
     const ggml_tensor * first = cgraph->nodes[node_idx];
     if (!active_product(first) || !ggml_vk_shared_b_enabled() || !ggml_vk_is_gfx1151(ctx->device)) {
