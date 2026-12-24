@@ -9,8 +9,8 @@
 #include <optional>
 #include <vector>
 
-inline bool server_spec_can_tree(bool rejection, const llama_tokens & draft, uint32_t rollback_limit) {
-    return !rejection && draft.size() <= rollback_limit;
+inline bool server_spec_can_tree(bool rejection, const llama_tokens & draft, uint32_t rollback_limit, bool replay) {
+    return !rejection && !replay && draft.size() <= rollback_limit;
 }
 
 // A peer already drafted a tree. Keep one path, never verify siblings as consecutive tokens.

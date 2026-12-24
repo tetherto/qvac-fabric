@@ -491,17 +491,26 @@ static bool check_tree_nodes() {
            width.tree_nodes({1}, strong, 1) == 1 && width.tree_nodes({1, 3}, strong, 0) == 0;
 }
 
+static bool check_tree_replay() {
+    constexpr uint32_t cap = 15;
+    // The sampled peer finishes as the greedy request restores a checkpoint with one correction.
+    const llama_tokens correction = { 8 };
+    return !server_spec_can_tree(true, {}, cap, false) &&
+           !server_spec_can_tree(false, correction, cap, true) &&
+            server_spec_can_tree(false, correction, cap, false);
+}
+
 static bool check_lookup_trees() {
     constexpr uint32_t cap = 15;
     auto copy = common_ngram_simple_draft({ 12, 64, true }, llama_tokens(12, 7), 7);
-    if (server_spec_can_tree(false, copy, cap)) {
+    if (server_spec_can_tree(false, copy, cap, false)) {
         return false;
     }
     std::vector<int32_t> parents;
     server_spec_keep_chain(copy, parents);
     return copy == llama_tokens(47, 7) &&
-           !server_spec_can_tree(false, llama_tokens(27), cap) && !server_spec_can_tree(false, llama_tokens(cap + 1), cap) &&
-            server_spec_can_tree(false, llama_tokens(cap), cap) && server_spec_can_tree(false, llama_tokens(7), cap);
+           !server_spec_can_tree(false, llama_tokens(27), cap, false) && !server_spec_can_tree(false, llama_tokens(cap + 1), cap, false) &&
+            server_spec_can_tree(false, llama_tokens(cap), cap, false) && server_spec_can_tree(false, llama_tokens(7), cap, false);
 }
 
 static bool check_lookup_peer() {
@@ -512,7 +521,7 @@ static bool check_lookup_peer() {
     }
     llama_tokens peer = { 1, 2, 3, 4, 5 };
     std::vector<int32_t> parents = { -1, -1, 0, 1, 2 };
-    if (server_spec_can_tree(false, copy, 15)) {
+    if (server_spec_can_tree(false, copy, 15, false)) {
         return false;
     }
     server_spec_keep_chain(copy, copy_parents);
@@ -538,6 +547,7 @@ int main(int argc, char ** argv) {
         { check_tree_nodes,   "the rate policy sizes trees" },
         { check_lookup_trees, "only lookup drafts within rollback capacity verify as trees" },
         { check_lookup_peer,  "a long lookup preserves its copy and one path of a peer's tree" },
+        { check_tree_replay,  "a greedy replay stays a chain after its sampled peer finishes" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },
         { check_window_mean_gk, "a (slots, k) estimate is the mean of the last samples" },
