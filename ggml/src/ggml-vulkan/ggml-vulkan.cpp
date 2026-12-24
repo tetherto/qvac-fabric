@@ -21657,10 +21657,11 @@ void ggml_vk_upscale(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     });
 }
 
-// Scaling a tensor by zero in place, as the graphs clear a recurrent state: its old values need not be read
+// Scaling one row by zero in place is how the graphs clear a recurrent state: the old values are not read, so one that is not
+// finite becomes zero too. Tensors of more rows are scaled.
 static bool ggml_vk_scale_clears(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * dst) {
     return ggml_get_op_params_f32(dst, 0) == 0.0f && ggml_get_op_params_f32(dst, 1) == 0.0f && src0->data == dst->data &&
-           dst->type == GGML_TYPE_F32 && ggml_are_same_stride(src0, dst) && ggml_is_contiguous(dst) &&
+           dst->type == GGML_TYPE_F32 && ggml_is_vector(dst) && ggml_are_same_stride(src0, dst) && ggml_is_contiguous(dst) &&
            get_misalign_bytes(ctx, dst) == 0;
 }
 

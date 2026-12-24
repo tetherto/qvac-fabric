@@ -4867,6 +4867,56 @@ struct test_scale : public test_case {
     }
 };
 
+// Scaling values that are not finite by zero in place: on Vulkan it clears one row, as for a recurrent state, and otherwise
+// gives what the scale into another tensor gives
+struct test_scale_nonfinite : public test_case {
+    const int64_t rows;
+    ggml_tensor * input;
+    ggml_tensor * apart;
+    ggml_tensor * inplace;
+
+    explicit test_scale_nonfinite(int64_t rows) : rows(rows) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SCALE"; }
+    std::string vars() override { return VARS_TO_STR1(rows) + ",nonfinite=1"; }
+    bool use_host_reference() override { return true; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_queue_wait_count");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, rows);
+        apart = ggml_scale(ctx, input, 0.0f);
+        if (gf) {
+            ggml_build_forward_expand(gf, apart);
+        }
+        inplace = ggml_scale_inplace(ctx, input, 0.0f);
+        return inplace;
+    }
+
+    void initialize_tensors(ggml_context *) override {
+        const float pattern[] = { NAN, INFINITY, -INFINITY, 1.0f };
+        std::vector<float> values;
+        for (int64_t row = 0; row < rows; ++row) {
+            values.insert(values.end(), std::begin(pattern), std::end(pattern));
+        }
+        ggml_backend_tensor_set(input, values.data(), 0, ggml_nbytes(input));
+    }
+
+    std::string check_outputs(ggml_backend_t) override {
+        const auto a = tensor_to_float(apart);
+        const auto b = tensor_to_float(inplace);
+        for (size_t i = 0; i < b.size(); ++i) {
+            const bool same = a[i] == b[i] || (std::isnan(a[i]) && std::isnan(b[i]));
+            if (rows == 1 ? b[i] != 0.0f : !same) {
+                return "wrong value at index " + std::to_string(i);
+            }
+        }
+        return {};
+    }
+};
+
 // GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE
 struct test_softcap : public test_case {
     const ggml_type type;
@@ -31898,7 +31948,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_scale());
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f));
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true)); // inplace test
-    test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {1537, 3, 1, 1}, 0.0f, 0.0f, true)); // clears a recurrent state
+    for (int64_t rows : {1, 3}) {
+        test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {1537, rows, 1, 1}, 0.0f, 0.0f, true));
+        test_cases.emplace_back(new test_scale_nonfinite(rows));
+    }
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 0.0f, 0.0f, true, 1)); // the gaps of a view stay
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 0.0f, 1.0f, true));
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {100, 10, 10, 10}, 2.0f, 1.0f));
