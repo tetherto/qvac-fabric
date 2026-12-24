@@ -28468,6 +28468,11 @@ struct test_mul_mat_dense_q8_0_pw_wide : public test_mul_mat_dense_q8_0_wmma {
     bool expect_no_fusion() override { return has_counter && supported && !takes_pw_wide(); }
 };
 
+// These switches move products between the dense routes, so the counts below hold only without them. The results always must.
+static bool vk_dense_routes_moved() {
+    return getenv("GGML_VK_DENSE_N_CHUNK_WIDE") != nullptr || getenv("GGML_VK_BF16_B_F16") != nullptr;
+}
+
 // A dense Q8_0 GEMM that Vulkan on RADV RDNA3 runs as column chunks when it is wide and its weight large enough.
 struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     static constexpr int64_t chunk_cols = 512;
@@ -28501,9 +28506,11 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
         return !hc_down && (wide ? n > wide_chunk_cols && small : n > chunk_cols && large);
     }
 
-    bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
+    bool counts() const { return has_counter && supported && !vk_dense_routes_moved(); }
 
-    bool expect_no_fusion() override { return has_counter && supported && !takes_chunks(); }
+    bool expect_fusion() override { return counts() && takes_chunks(); }
+
+    bool expect_no_fusion() override { return counts() && !takes_chunks(); }
 };
 
 // Column chunks against the same GEMM run whole as batch 0 of a two-batch GEMM, which never chunks: bit for bit on the
@@ -28554,9 +28561,11 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     // a wide GEMM of exactly the chunk width stays whole: the control of the gate
     bool takes_chunks() const { return !wide || n > 2048; }
 
-    bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
+    bool counts() const { return has_counter && supported && !vk_dense_routes_moved(); }
 
-    int expected_fusion_delta() override { return has_counter && supported ? (takes_chunks() ? 1 : 0) : -1; }
+    bool expect_fusion() override { return counts() && takes_chunks(); }
+
+    int expected_fusion_delta() override { return counts() ? (takes_chunks() ? 1 : 0) : -1; }
 
     test_mul_mat_dense_n_chunk_bit_exact(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
         m(m), n(n), k(k), type_a(type_a), wide(wide) {}
@@ -28623,7 +28632,7 @@ struct test_mul_mat_float_wmma : public test_mul_mat_dense_n_chunk_bit_exact {
         return backend_fusion_count(backend, "ggml_backend_vk_float_wmma_count", "ggml_backend_vk_float_wmma_supported", has_counter, supported);
     }
 
-    bool expect_fusion() override { return has_counter && supported; }
+    bool expect_fusion() override { return counts(); }
 
     int expected_fusion_delta() override { return -1; }
 };
@@ -28668,9 +28677,11 @@ struct test_mul_mat_shared_b : public test_case {
 
     int products() const { return with_row ? 3 : 2; }
 
-    bool expect_fusion() override { return has_counter && supported && n > chunk_cols; }
+    bool counts() const { return has_counter && supported && !vk_dense_routes_moved(); }
 
-    int expected_fusion_delta() override { return has_counter && supported ? (n > chunk_cols ? products() - 1 : 0) : -1; }
+    bool expect_fusion() override { return counts() && n > chunk_cols; }
+
+    int expected_fusion_delta() override { return counts() ? (n > chunk_cols ? products() - 1 : 0) : -1; }
 
     ggml_tensor * multiply(ggml_context * ctx, const std::vector<ggml_tensor *> & weights, ggml_tensor * x, bool share) {
         ggml_tensor * res = nullptr;
@@ -28830,7 +28841,7 @@ struct test_mul_mat_shared_b_rotate : public test_mul_mat_shared_b {
         return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
     }
     bool expect_fusion() override { return false; }
-    int expected_fusion_delta() override { return getenv("GGML_VK_DENSE_N_CHUNK_WIDE") ? -1 : 0; }
+    int expected_fusion_delta() override { return vk_dense_routes_moved() ? -1 : 0; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
@@ -28876,9 +28887,9 @@ struct test_mul_mat_f32_weight_f16_b : public test_mul_mat_dense_n_chunk_bit_exa
     // at most one chunk of these cases reaches the size
     bool takes_f16_b() const { return m > tile_m && std::min<int64_t>(n, 2048) * k * (int64_t) sizeof(float) >= min_bytes; }
 
-    bool expect_fusion() override { return has_counter && supported && takes_f16_b(); }
+    bool expect_fusion() override { return counts() && takes_f16_b(); }
 
-    int expected_fusion_delta() override { return has_counter && supported ? (takes_f16_b() ? 1 : 0) : -1; }
+    int expected_fusion_delta() override { return counts() ? (takes_f16_b() ? 1 : 0) : -1; }
 };
 
 // BF16 values for test_mul_mat_bf16_f16: uniform, one value past the f16 range, all of them below f16's smallest subnormal,
