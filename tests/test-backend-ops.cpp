@@ -28664,6 +28664,39 @@ struct test_mul_mat_shared_b : public test_case {
     }
 };
 
+struct test_mul_mat_shared_b_select : public test_mul_mat_shared_b {
+    const int branch;
+    ggml_tensor * outputs[2];
+
+    explicit test_mul_mat_shared_b_select(int branch) : test_mul_mat_shared_b(4096, false), branch(branch) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_B_SELECT"; }
+    std::string vars() override { return VARS_TO_STR1(branch); }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    bool expect_fusion() override { return false; }
+    int expected_fusion_delta() override { return 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        for (auto & out : outputs) {
+            out = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 256), x);
+        }
+        candidate = gf ? ggml_build_forward_select(gf, outputs, 2, branch) : outputs[branch];
+        reference = ggml_mul_mat(ctx, candidate->src[0], ggml_view_2d(ctx, x, k, n, x->nb[1], 0));
+        return reference;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        for (auto * out : outputs) { ggml_backend_tensor_memset(out, 0xff, 0, ggml_nbytes(out)); }
+    }
+    std::string check_outputs(ggml_backend_t) override {
+        const auto bytes = test_select_list::tensor_bytes(outputs[1-branch]);
+        return std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0xff; }) ? "" : "inactive branch written";
+    }
+};
+
 // The wide F32 B of an F32 weight, rounded to f16 before the GEMM, against the same GEMM reading F32 as batch 0 of two
 struct test_mul_mat_f32_weight_f16_b : public test_mul_mat_dense_n_chunk_bit_exact {
     static constexpr int64_t min_bytes = 16 * 1024 * 1024;
@@ -32073,6 +32106,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // a last block of 384 rows is small enough to split K on 40 CUs
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk(8576, 2112, 2048, GGML_TYPE_BF16, true));
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(8576, 2112, 2048, GGML_TYPE_BF16, true));
+    for (int branch : {0, 1}) {
+        test_cases.emplace_back(new test_mul_mat_shared_b_select(branch));
+    }
     // 2048 columns stay whole; a ragged last chunk; whole chunks
     for (int64_t n : {2048, 4500, 8192}) {
         for (bool with_row : {false, true}) {
