@@ -42,7 +42,10 @@ static constexpr float    RMS_EPS      = 0.05f;
 static constexpr int64_t  MASK_ID      = N_VOCAB - 1;
 static constexpr float    WEIGHT_AMP   = 0.5f;
 static constexpr double   REL_TOL      = 1e-4;
-static constexpr double   REL_TOL_GPU  = 1e-2; // GPU products keep 11 bits (F16, or TF32 on CUDA); a wrong head row is off by far more
+// CUDA runs F32 mat-muls as TF32 and Vulkan at reduced precision too: the draft on such a GPU is 1.5e-3 (Vulkan) to
+// 4.4e-3 (CUDA) off the host reference on GB10, with an F32 head as with a Q8_0 one. Wrongly gathered head rows are off
+// by O(1)
+static constexpr double   GPU_REL_TOL  = 1e-2;
 static constexpr size_t   DATA_BYTES   = 1024 * 1024;
 static constexpr int32_t  ANCHORS[]    = { 5, 17 };
 static constexpr int32_t  MAX_BLOCKS   = 2;
@@ -529,12 +532,11 @@ static double refined_score(const host_draft & d, const host_row_state & s, int6
     return dot(row_of(d.head, cand, N_EMBD), output_norm(d, refined));
 }
 
-// the layers offloaded by load_model: 0, except in check_gpu_q8_0_head
-static int32_t g_n_gpu_layers = 0;
+// REL_TOL, or GPU_REL_TOL while check_gpu_q8_0_head checks a draft on a GPU other than Metal
+static double g_rel_tol = REL_TOL;
 
 static bool close(double value, double expected) {
-    const double tol = g_n_gpu_layers > 0 ? REL_TOL_GPU : REL_TOL;
-    return std::fabs(value - expected) <= tol * std::max(1.0, std::fabs(expected));
+    return std::fabs(value - expected) <= g_rel_tol * std::max(1.0, std::fabs(expected));
 }
 
 static std::vector<int64_t> row_candidates(const float * row) {
@@ -633,6 +635,9 @@ static llama_context_params block_context_params(int32_t n_ubatch, llama_context
     cparams.ctx_other = ctx_other;
     return cparams;
 }
+
+// the layers offloaded by load_model: 0, except in check_gpu_q8_0_head
+static int32_t g_n_gpu_layers = 0;
 
 static llama_model * load_model(const char * path, bool use_extra_bufts) {
     llama_model_params mparams = llama_model_default_params();
@@ -767,7 +772,10 @@ static bool check_gpu_q8_0_head() {
         if (repacked && !tiles) {
             ok = !opened && s.ctx_tgt != nullptr;
         } else {
+            const bool reduced = !buf.empty() && buf.find("CPU") == std::string::npos && buf.find("MTL") == std::string::npos;
+            g_rel_tol = reduced ? GPU_REL_TOL : REL_TOL;
             ok = opened && decode_and_check(s, MAX_BLOCKS, BLOCK_SIZE, false);
+            g_rel_tol = REL_TOL;
         }
     }
     g_n_gpu_layers = 0;

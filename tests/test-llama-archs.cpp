@@ -6013,7 +6013,9 @@ static int test_qsa_lists_plan() {
     int n_fail = 0;
     for (const auto & cfg : configs) {
         auto cp = llama_context_default_params();
-        cp.n_ctx      = 4096; // keeps the index cache below 128 MiB, the largest buffer llvmpipe binds
+        // the steps use at most ~830 cells; the indexer K cache of 128 sequences takes 33 streams of n_ctx cells,
+        // which at 8192 exceeds the 128 MiB storage buffer range of llvmpipe (Vulkan CI)
+        cp.n_ctx      = 4096;
         cp.n_batch    = 1024;
         cp.n_ubatch   = cfg.n_ubatch;
         cp.n_seq_max  = cfg.n_seq_max;
