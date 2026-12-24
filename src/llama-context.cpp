@@ -3325,6 +3325,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return 0;
     }
 
+    prepare_argmax(n_outputs_all);
+
     const auto causal_attn_org = cparams.causal_attn;
 
     // always use non-causal attention for encoder graphs
@@ -3366,6 +3368,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
     }
+    extract_argmax(res, 0);
 
     // extract embeddings
     if (embd.data && t_embd) {
@@ -3717,14 +3720,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
-    // the arg-max of each output row, filled by the ubatches below
-    output_argmax_ok   = cparams.output_argmax && n_outputs_all > 0;
-    output_argmax_only = false;
-    if (output_argmax_ok && output_argmax.size() < (size_t) n_outputs_all) {
-        // no copy of an earlier batch is still in flight into the buffer
-        synchronize();
-        output_argmax.resize(n_outputs_all);
-    }
+    prepare_argmax(n_outputs_all);
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
@@ -3876,17 +3872,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
-        // extract the arg-max of the logits rows
-        if (output_argmax_ok && n_outputs > 0) {
-            ggml_tensor * t_argmax = res->get_argmax();
-            if (t_argmax && t_argmax->ne[0] == n_outputs && n_outputs_prev + n_outputs <= (int64_t) output_argmax.size()) {
-                ggml_backend_t backend_am = ggml_backend_sched_get_tensor_backend(get_sched_ubatch(), t_argmax);
-                GGML_ASSERT(backend_am != nullptr);
-                ggml_backend_tensor_get_async(backend_am, t_argmax, output_argmax.data() + n_outputs_prev, 0, n_outputs*sizeof(int32_t));
-            } else {
-                output_argmax_ok = false;
-            }
-        }
+        extract_argmax(res, n_outputs_prev);
 
         // extract embeddings
         if (embd.data && t_embd && n_outputs > 0) {
@@ -4086,6 +4072,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 //
 // output
 //
+
+void llama_context::prepare_argmax(uint32_t n_outputs_all) {
+    output_argmax_ok   = cparams.output_argmax && n_outputs_all > 0;
+    output_argmax_only = false;
+    if (output_argmax_ok && output_argmax.size() < n_outputs_all) {
+        // Finish earlier asynchronous copies before moving the buffer.
+        synchronize();
+        output_argmax.resize(n_outputs_all);
+    }
+}
+
+void llama_context::extract_argmax(const llm_graph_result * res, int64_t offset) {
+    if (!output_argmax_ok || n_outputs == 0) {
+        return;
+    }
+    ggml_tensor * t_argmax = res->get_argmax();
+    if (!t_argmax || t_argmax->ne[0] != n_outputs || offset + n_outputs > (int64_t) output_argmax.size()) {
+        output_argmax_ok = false;
+        return;
+    }
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(get_sched_ubatch(), t_argmax);
+    GGML_ASSERT(backend != nullptr);
+    ggml_backend_tensor_get_async(backend, t_argmax, output_argmax.data() + offset, 0, n_outputs*sizeof(int32_t));
+}
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;

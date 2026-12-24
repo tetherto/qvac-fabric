@@ -337,6 +337,8 @@ private:
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
     uint32_t output_reserve(int32_t n_outputs);
+    void prepare_argmax(uint32_t n_outputs_all);
+    void extract_argmax(const llm_graph_result * res, int64_t offset);
 
     void output_reorder();
 

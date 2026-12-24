@@ -2355,6 +2355,25 @@ static void check_samplers_without_logits(const llama_model * model, llama_conte
     check_sample_without_logits(model, ctx, random, true, row, argmax);
 }
 
+static void check_llada_argmax(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_LLADA, false);
+    auto pair = get_model_and_ctx(gguf.get(), nullptr, seed, stdev, {});
+    auto * ctx = pair.second.get();
+    GGML_ASSERT(!llama_get_memory(ctx));
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(pair.first.get()));
+    const auto tokens = get_tokens(16, n_vocab, seed);
+    const auto logits = get_logits(pair.first.get(), ctx, tokens);
+
+    llama_set_output_argmax(ctx, true);
+    llama_set_output_logits(ctx, false);
+    decode_all_outputs(ctx, tokens);
+    GGML_ASSERT(!llama_get_logits(ctx));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const float * row = logits.data() + i*n_vocab;
+        GGML_ASSERT(llama_get_argmax_ith(ctx, i) == std::max_element(row, row + n_vocab) - row);
+    }
+}
+
 // llama_set_output_logits(ctx, false) keeps the arg-max of every row and takes the logits away, until it is set again
 static int test_output_logits_off(size_t seed, float stdev) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
@@ -2396,6 +2415,7 @@ static int test_output_logits_off(size_t seed, float stdev) {
     const float * restored = llama_get_logits(ctx);
     GGML_ASSERT(restored && std::equal(logits.begin(), logits.end(), restored));
     GGML_ASSERT(llama_get_logits_ith(ctx, 0) == restored && llama_get_argmax_ith(ctx, 0) == -1);
+    check_llada_argmax(seed, stdev);
     return 0;
 }
 
