@@ -27587,7 +27587,9 @@ static vk_pipeline ggml_vk_select_list_route(ggml_backend_vk_context * ctx, cons
     }
     const ggml_tensor * out    = graph->nodes[i + 1];
     const ggml_tensor * blocks = out->src[3];
+    const ggml_tensor * extra  = out->src[4];
     if (!blocks || blocks->ne[0] != select_list_blk || out->ne[0] % select_list_word != 0 ||
+        (extra && extra->ne[0] > select_list_lanes) ||
         !ggml_vk_select_list_aligned(ctx, out) || !ggml_vk_select_list_aligned(ctx, out->src[0])) {
         return nullptr;
     }
