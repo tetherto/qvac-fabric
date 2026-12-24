@@ -137,7 +137,8 @@ static int64_t ggml_vk_gdn_out_f16b_min_cols(const ggml_backend_vk_context * ctx
 // f16 from the side buffer instead; -1 otherwise.
 static int ggml_vk_gdn_out_f16b_consumer(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int out_idx) {
     const ggml_tensor * out = g->nodes[out_idx];
-    if (!ggml_vk_gdn_out_f16b_enabled() || !ctx->device->pipeline_gdn_gated_norm_f16out ||
+    // Attention and gated norm share one buffer until the reserved projection reads it.
+    if (ctx->gdn_f16b_consumer || !ggml_vk_gdn_out_f16b_enabled() || !ctx->device->pipeline_gdn_gated_norm_f16out ||
         !ggml_node_has_n_uses(g, out_idx, 1)) {
         return -1;
     }

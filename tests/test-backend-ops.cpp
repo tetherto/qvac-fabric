@@ -18849,6 +18849,34 @@ struct test_attn_gate_f16 : public test_vk_glue_fusion {
     }
 };
 
+struct test_attn_gate_f16_pair : test_attn_gate_f16 {
+    test_attn_gate_f16 second;
+
+    test_attn_gate_f16_pair() : test_attn_gate_f16(1014, 256, 16, false, 1, true), second(n, head, heads, false, 0, true) {}
+
+    std::string vars() override { return VARS_TO_STR3(n, head, heads) + ",pending=1"; }
+    bool needs_graph_optimizer(ggml_backend_t) override { return false; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        test_attn_gate_f16::build_graph(ctx);
+        second.build_graph(ctx);
+        if (gf) {
+            ggml_build_forward_expand(gf, gated);
+            ggml_build_forward_expand(gf, second.gated);
+            ggml_build_forward_expand(gf, out);
+        }
+        return ggml_scale(ctx, second.out, 0.5f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_attn_gate_f16::initialize_tensors(ctx);
+        second.initialize_tensors(ctx);
+        init_tensor_offset_pattern(second.attn, -0.5f, 0.01f);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return {out, second.out}; }
+};
+
 // the projection reads f16 rows only when it runs in chunks, which start above 512 columns
 static void add_attn_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     for (int64_t n : {512, 545, 1014, 4396}) {
@@ -18857,6 +18885,7 @@ static void add_attn_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & ca
     cases.emplace_back(new test_attn_gate_f16(1014, 128, 32, false, 1));
     cases.emplace_back(new test_attn_gate_f16(1014, 256, 16, true, 0));
     cases.emplace_back(new test_attn_gate_f16(1024, 256, 16, false, 0, true));
+    cases.emplace_back(new test_attn_gate_f16_pair());
 }
 
 struct test_hc_defer : public test_moe_hc_combine {
