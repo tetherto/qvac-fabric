@@ -34649,6 +34649,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 const ggml_tensor * top_k = op->src[0];
+                if (top_k->type != GGML_TYPE_I32) {
+                    return false;
+                }
                 // contiguous rows everywhere, and contiguous blocks
                 if (!ggml_is_contiguous_rows(op) || !ggml_is_contiguous_rows(top_k) ||
                     (op->src[1] && !ggml_is_contiguous_rows(op->src[1])) ||
