@@ -148,19 +148,22 @@ llama_memory_recurrent::llama_memory_recurrent(
         const bool arch_ok  = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
         // the states are offloaded and every layer kept by the filter runs on Metal
         bool all_mtl = offload;
+        bool has_layers = false;
         for (int32_t il = 0; all_mtl && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
+            has_layers = true;
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
             all_mtl = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
         }
+        all_mtl = all_mtl && has_layers;
         const int  mode     = env ? atoi(env) : (model.arch == LLM_ARCH_QWEN4EXP && all_mtl ? 1 : 0);
         // without offload the records live in host memory, so the deferred ops would run on the CPU
         if (!offload && env && mode != 0) {
             LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored when the recurrent states are not offloaded\n", __func__);
         }
-        gdn_deferred = offload && arch_ok && mode != 0;
+        gdn_deferred = offload && has_layers && arch_ok && mode != 0;
         gdn_append_rows = gdn_deferred ? gdn_append_rows_wanted() : 0;
         for (int32_t il = 0; gdn_append_rows > 0 && il < n_layer; ++il) {
             if ((!filter || filter(il)) &&
@@ -476,8 +479,8 @@ bool llama_memory_recurrent::tree_fix(llama_seq_id seq_id, const std::vector<lla
     // the parents of the tail cell's tree (rec_par, set_input_gdn_deferred), which tree_accept_check walks: the device's
     // in place of the placeholders' (every node a child of the root)
     const int32_t  tail_id = cells[seq_id].tail;
-    const uint32_t K       = n_rs_seq + 1;
-    if (!rec_tree[tail_id] || par.size() != rec_rows[tail_id] || par.size() > K) {
+    const uint32_t K       = gdn_k;
+    if (!rec_tree[tail_id] || par.size() != rec_last[tail_id] || par.size() > K) {
         LLAMA_LOG_ERROR("%s: the last ubatch of seq %d was not a tree of %zu tokens\n", __func__, seq_id, par.size());
         return false;
     }

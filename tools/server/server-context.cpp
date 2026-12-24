@@ -514,7 +514,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         if (can_speculate()) {
-            spec_draft.clear();
+            server_spec_reset_draft(spec_draft, spec_draft_q);
             spec_i_batch.clear();
             spec_tree_root = false;
             spec_ckpt.clear();
@@ -4789,13 +4789,16 @@ private:
         const bool spec_tree     = spec_tree_env < 0 ? spec_gdn_tree : spec_tree_env != 0;
         std::vector<server_slot *> tree_slots;
         std::vector<int32_t>       tree_seqs;
+        const auto can_tree = [&](const server_slot & slot) {
+            return server_spec_can_tree(slot.use_spec_rejection(), slot.spec_draft, spec_rollback_limit, slot.spec_is_replay);
+        };
         if (spec && spec_tree_tgt && spec_tree) {
             bool all_trees = true;
             for (auto & slot : slots) {
                 if (slot.state == SLOT_STATE_IDLE) {
                     continue;
                 }
-                if (slot.state == SLOT_STATE_GENERATING && !slot.use_spec_rejection() && slot.can_speculate() &&
+                if (slot.state == SLOT_STATE_GENERATING && can_tree(slot) && slot.can_speculate() &&
                         slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
                     tree_slots.push_back(&slot);
                     tree_seqs.push_back(slot.id);
@@ -5032,6 +5035,14 @@ private:
             for (auto * sp : tree_slots) {
                 spec_lookup_merge(*sp);
             }
+        }
+
+        // A lookup can exceed the rollback slots of one tree. The whole batch must then use chains.
+        if (tree_dev_step < 0 && std::any_of(tree_slots.begin(), tree_slots.end(), [&](const server_slot * slot) { return !can_tree(*slot); })) {
+            for (auto * slot : tree_slots) {
+                server_spec_keep_chain(slot->spec_draft, slot->spec_draft_parents);
+            }
+            tree_slots.clear();
         }
 
         // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at

@@ -31987,6 +31987,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));
         }
     }
+    // a last block of 384 rows is small enough to split K on 40 CUs
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk(8576, 2112, 2048, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(8576, 2112, 2048, GGML_TYPE_BF16, true));
     // 2048 columns stay whole; a ragged last chunk; whole chunks
     for (int64_t n : {2048, 4500, 8192}) {
         for (bool with_row : {false, true}) {

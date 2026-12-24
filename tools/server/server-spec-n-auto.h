@@ -9,6 +9,32 @@
 #include <optional>
 #include <vector>
 
+inline void server_spec_reset_draft(llama_tokens & draft, std::vector<std::vector<llama_token_data>> & candidates) {
+    draft.clear();
+    candidates.clear();
+}
+
+inline bool server_spec_can_tree(bool rejection, const llama_tokens & draft, uint32_t rollback_limit, bool replay) {
+    return !rejection && !replay && draft.size() <= rollback_limit;
+}
+
+// A peer already drafted a tree. Keep one path, never verify siblings as consecutive tokens.
+inline void server_spec_keep_chain(llama_tokens & draft, std::vector<int32_t> & parents) {
+    if (parents.empty()) {
+        return;
+    }
+    int32_t parent = -1;
+    size_t n = 0;
+    for (size_t i = 0; i < parents.size(); ++i) {
+        if (parents[i] == parent) {
+            draft[n++] = draft[i];
+            parent = (int32_t) i;
+        }
+    }
+    draft.resize(n);
+    parents.clear();
+}
+
 // --spec-draft-n-auto
 //
 // one draft length k per step for all generating slots: the k with the most expected tokens per second,

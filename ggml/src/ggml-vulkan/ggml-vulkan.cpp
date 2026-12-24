@@ -9798,9 +9798,9 @@ vk_context ggml_vk_get_transfer_ctx(ggml_backend_vk_context * ctx) {
     return result;
 }
 
-bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
+void ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     if (!ctx->device->async_use_transfer_queue || ctx->transfer_ctx.expired()) {
-        return false;
+        return;
     }
 
     vk_context cpy_ctx = ctx->transfer_ctx.lock();
@@ -9814,8 +9814,8 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     cpy_ctx->seqs.back().back().signal_semaphores.push_back(ctx->transfer_semaphore);
 
     ggml_vk_submit(cpy_ctx, {});
+    ggml_vk_note_submit(ctx);
     ctx->transfer_ctx.reset();
-    return true;
 }
 
 size_t ggml_vk_align_size(size_t width, size_t align) {
@@ -14414,9 +14414,11 @@ static int64_t ggml_vk_dense_row_block(const ggml_tensor * weight) {
     return weight->type == GGML_TYPE_BF16 && ggml_nbytes(weight) > dense_row_block_min_bytes ? dense_row_block_rows : weight->ne[1];
 }
 
-// One GEMM per block of weight rows. They share the converted B of src1 and split K as a GEMM of split_n columns would.
+// One GEMM per block of weight rows. They share the converted B of src1. A block keeps the row stride of the whole output,
+// which a split K cannot write, so only an undivided weight splits K, as a GEMM of split_n columns would.
 static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src0,
                                        const ggml_tensor * src1, const ggml_tensor * dst, int64_t block, int64_t split_n) {
+    const bool divided = block < src0->ne[1];
     for (int64_t m0 = 0; m0 < src0->ne[1]; m0 += block) {
         ggml_tensor src0_block = *src0;
         ggml_tensor dst_block  = *dst;
@@ -14424,7 +14426,7 @@ static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context
         src0_block.view_offs += m0 * src0->nb[1];
         dst_block.view_offs  += m0 * dst->nb[0];
         src0_block.ne[1] = dst_block.ne[0] = std::min(block, src0->ne[1] - m0);
-        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, false, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
+        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, divided, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
                               split_n);
     }
 }
@@ -25243,9 +25245,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     // event waits alone are no work to wait for: they stay recorded ahead of the next commands
     bool do_transfer = !ctx->compute_ctx.expired() && !ctx->compute_ctx_waits_only;
 
-    if (ggml_vk_submit_transfer_ctx(ctx)) {
-        ggml_vk_note_submit(ctx);
-    }
+    ggml_vk_submit_transfer_ctx(ctx);
 
     vk_context compute_ctx;
     vk_command_buffer* cmd_buf = nullptr;
@@ -35008,6 +35008,11 @@ static bool ggml_backend_vk_mmid_routed_takes(ggml_backend_t backend, ggml_type 
     return ggml_vk_mmid_routed_width(ctx->device, type, (uint64_t) n_experts, (uint64_t) slots);
 }
 
+static bool ggml_backend_vk_record_covers_all(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->record_covers_all;
+}
+
 static uint64_t ggml_backend_vk_queue_wait_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->queue_wait_count.load(std::memory_order_relaxed);
@@ -35800,6 +35805,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmid_routed_takes") == 0) {
         return (void *) ggml_backend_vk_mmid_routed_takes;
+    }
+    if (strcmp(name, "ggml_backend_vk_record_covers_all") == 0) {
+        return (void *) ggml_backend_vk_record_covers_all;
     }
     if (strcmp(name, "ggml_backend_vk_queue_wait_count") == 0) {
         return (void *) ggml_backend_vk_queue_wait_count;

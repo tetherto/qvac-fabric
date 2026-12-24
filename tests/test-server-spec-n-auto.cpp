@@ -1,4 +1,5 @@
 #include "server-spec-n-auto.h"
+#include "ngram-map.h"
 #include "speculative.h"
 
 #include <cmath>
@@ -490,6 +491,52 @@ static bool check_tree_nodes() {
            width.tree_nodes({1}, strong, 1) == 1 && width.tree_nodes({1, 3}, strong, 0) == 0;
 }
 
+static bool check_root_after_reset() {
+    llama_tokens draft = { 7 };
+    std::vector<std::vector<llama_token_data>> candidates = { { { 7, 1.0f, 0.8f }, { 8, 0.0f, 0.2f } } };
+    server_spec_reset_draft(draft, candidates);
+    // A greedy request with one token left verifies only its root, without asking for a new draft.
+    return draft.empty() && candidates.empty();
+}
+
+static bool check_tree_replay() {
+    constexpr uint32_t cap = 15;
+    // The sampled peer finishes as the greedy request restores a checkpoint with one correction.
+    const llama_tokens correction = { 8 };
+    return !server_spec_can_tree(true, {}, cap, false) &&
+           !server_spec_can_tree(false, correction, cap, true) &&
+            server_spec_can_tree(false, correction, cap, false);
+}
+
+static bool check_lookup_trees() {
+    constexpr uint32_t cap = 15;
+    auto copy = common_ngram_simple_draft({ 12, 64, true }, llama_tokens(12, 7), 7);
+    if (server_spec_can_tree(false, copy, cap, false)) {
+        return false;
+    }
+    std::vector<int32_t> parents;
+    server_spec_keep_chain(copy, parents);
+    return copy == llama_tokens(47, 7) &&
+           !server_spec_can_tree(false, llama_tokens(27), cap, false) && !server_spec_can_tree(false, llama_tokens(cap + 1), cap, false) &&
+            server_spec_can_tree(false, llama_tokens(cap), cap, false) && server_spec_can_tree(false, llama_tokens(7), cap, false);
+}
+
+static bool check_lookup_peer() {
+    llama_tokens copy(27, 7);
+    std::vector<int32_t> copy_parents;
+    for (int32_t i = 0; i < (int32_t) copy.size(); ++i) {
+        copy_parents.push_back(i - 1);
+    }
+    llama_tokens peer = { 1, 2, 3, 4, 5 };
+    std::vector<int32_t> parents = { -1, -1, 0, 1, 2 };
+    if (server_spec_can_tree(false, copy, 15, false)) {
+        return false;
+    }
+    server_spec_keep_chain(copy, copy_parents);
+    server_spec_keep_chain(peer, parents);
+    return copy_parents.empty() && copy == llama_tokens(27, 7) && parents.empty() && peer == llama_tokens({ 1, 3, 5 });
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2) {
         llama_backend_init();
@@ -506,6 +553,10 @@ int main(int argc, char ** argv) {
         { check_reserved_slots,       "confidence follows the only generating slot" },
         { check_request_width_modes,  "fixed, rate and history request routing" },
         { check_tree_nodes,   "the rate policy sizes trees" },
+        { check_lookup_trees, "only lookup drafts within rollback capacity verify as trees" },
+        { check_lookup_peer,  "a long lookup preserves its copy and one path of a peer's tree" },
+        { check_tree_replay,  "a greedy replay stays a chain after its sampled peer finishes" },
+        { check_root_after_reset, "a reused slot has no stale distribution for root-only verification" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },
         { check_window_mean_gk, "a (slots, k) estimate is the mean of the last samples" },
