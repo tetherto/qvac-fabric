@@ -536,6 +536,10 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    tree_cells.clear();
+    tree_strms.clear();
+    tree_seqs .clear();
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -562,12 +566,12 @@ bool llama_kv_cache::tree_fix(llama_seq_id seq_id, const std::vector<llama_token
         }
     }
     if (own.size() != tok.size() || own.size() != pos.size()) {
-        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens of seq %d\n", __func__, tok.size(), seq_id);
+        LLAMA_LOG_ERROR("%s: the last tree of seq %d does not have %zu tokens\n", __func__, seq_id, tok.size());
         return false;
     }
 
-    auto & cells = v_cells[tree_strm];
     for (size_t j = 0; j < own.size(); ++j) {
+        auto & cells = v_cells[tree_strms[own[j]]];
         const uint32_t idx = tree_cells[own[j]];
         if (!cells.seq_has(idx, seq_id)) {
             continue;
@@ -596,7 +600,7 @@ bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bo
     if (other) {
         return true;
     }
-    // the tokens of seq_id in the last ubatch, in order: keep has one entry each
+    // the tokens of seq_id's last tree verify, in order: keep has one entry each
     std::vector<size_t> own;
     for (size_t i = 0; i < tree_seqs.size(); ++i) {
         if (tree_seqs[i] == seq_id) {
@@ -604,7 +608,7 @@ bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bo
         }
     }
     if (own.size() != keep.size()) {
-        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens of seq %d\n", __func__, keep.size(), seq_id);
+        LLAMA_LOG_ERROR("%s: the last tree of seq %d does not have %zu tokens\n", __func__, seq_id, keep.size());
         return false;
     }
     return true;
@@ -627,10 +631,9 @@ bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & 
         }
     }
 
-    auto & cells = v_cells[tree_strm];
-    auto & head  = v_heads[tree_strm];
-
     for (size_t j = 0; j < own.size(); ++j) {
+        auto & cells = v_cells[tree_strms[own[j]]];
+        auto & head  = v_heads[tree_strms[own[j]]];
         const uint32_t idx = tree_cells[own[j]];
         if (!keep[j] && cells.seq_has(idx, seq_id) && cells.seq_rm(idx, seq_id)) {
             head = std::min(head, idx);
@@ -640,6 +643,7 @@ bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & 
 
     if (std::all_of(tree_seqs.begin(), tree_seqs.end(), [](llama_seq_id s) { return s < 0; })) {
         tree_cells.clear();
+        tree_strms.clear();
         tree_seqs.clear();
     }
 
@@ -1043,6 +1047,12 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // and the tree records: apply_ubatch() below records the trees of the ubatches it places, and only the apply of the
+    // committed ubatches may replace a sequence's verified tree (a later ubatch may find no space)
+    auto tree_cells_old = tree_cells;
+    auto tree_strms_old = tree_strms;
+    auto tree_seqs_old  = tree_seqs;
+
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
@@ -1087,6 +1097,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             head = it->v_heads_old[s];
         }
     }
+
+    tree_cells = std::move(tree_cells_old);
+    tree_strms = std::move(tree_strms_old);
+    tree_seqs  = std::move(tree_seqs_old);
 
     if (!success) {
         return {};
@@ -1384,16 +1398,32 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         return;
     }
 
-    tree_cells.clear();
-    tree_seqs .clear();
     if (ubatch.is_tree()) {
-        GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == ubatch.n_tokens);
-        tree_cells = sinfo.idxs[0];
-        tree_strm  = sinfo.strm[0];
-        tree_seqs.resize(ubatch.n_tokens);
+        GGML_ASSERT(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+        // the sequences of this ubatch drop their earlier trees
+        std::vector<bool> in_ub(LLAMA_MAX_SEQ, false);
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             GGML_ASSERT(ubatch.n_seq_id[i] == 1 && "tree verify: a token of one sequence");
-            tree_seqs[i] = ubatch.seq_id[i][0];
+            in_ub[ubatch.seq_id[i][0]] = true;
+        }
+        size_t n = 0;
+        for (size_t i = 0; i < tree_seqs.size(); ++i) {
+            if (tree_seqs[i] >= 0 && !in_ub[tree_seqs[i]]) {
+                tree_cells[n] = tree_cells[i];
+                tree_strms[n] = tree_strms[i];
+                tree_seqs [n] = tree_seqs [i];
+                ++n;
+            }
+        }
+        tree_cells.resize(n);
+        tree_strms.resize(n);
+        tree_seqs .resize(n);
+        // token i of the ubatch is cell i % size of stream i / size
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const uint32_t s = i / sinfo.size();
+            tree_cells.push_back(sinfo.idxs[s][i % sinfo.size()]);
+            tree_strms.push_back(sinfo.strm[s]);
+            tree_seqs .push_back(ubatch.seq_id[i][0]);
         }
     }
 

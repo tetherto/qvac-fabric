@@ -6114,8 +6114,8 @@ private:
             }
 
             // retry with half the batch size to try to find a free slot in the KV cache. A tree verify cannot be split
-            // (its entries read their ancestors in the same ubatch, and the memory keeps one ubatch's tree cells): when no
-            // idle slot frees cells, it ends the processing slots as a full context does at n_batch == 1
+            // (its entries read their ancestors in the same ubatch, and the memory keeps each sequence's last tree): when
+            // no idle slot frees cells, it ends the processing slots as a full context does at n_batch == 1
             bool view_tree = false;
             for (int32_t i = 0; i < batch.view.size() && !view_tree; ++i) {
                 view_tree = batch.view.tokens[i].tree_parent != -2;
