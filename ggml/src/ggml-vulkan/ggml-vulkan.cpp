@@ -25520,9 +25520,14 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             cpy_ctx = ggml_vk_get_compute_ctx(ctx);
         }
 
-        return ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
-                                          vk_tensor_offset(dst) + dst->view_offs,
-                                          src->data, ggml_nbytes(src));
+        const bool queued = ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
+                                                       vk_tensor_offset(dst) + dst->view_offs,
+                                                       src->data, ggml_nbytes(src));
+        if (queued && src_backend_synchronous) {
+            // the source backend cannot wait for this copy, and its next graph may overwrite the tensor
+            ggml_vk_synchronize(ctx);
+        }
+        return queued;
     }
 
     return false;

@@ -4,7 +4,8 @@
 // again on every round, and the results are read after synchronizing the consumer or its event. A wait that does not
 // order the consumer after the producer shows up as values of the previous round (Metal: the backends of a device share
 // one command queue, and a wait for an event signaled on it encodes nothing).
-// A second test reads and writes plain host memory asynchronously around an event and around a later graph.
+// A second test reads and writes plain host memory asynchronously around an event and around a later graph, and a third
+// runs two graphs whose first part is computed on the CPU while the device is busy.
 // Every device that supports events and async is tested; the others are skipped.
 
 #include "ggml.h"
@@ -273,6 +274,96 @@ static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
     return ok;
 }
 
+// a long graph on a second backend of the device, which delays the work queued after it
+struct queued_adds {
+    graph_ctx             g;
+    ggml_backend_t        backend = nullptr;
+    ggml_backend_buffer_t buf     = nullptr;
+
+    explicit queued_adds(ggml_backend_dev_t dev) : backend(ggml_backend_dev_init(dev, nullptr)) {
+        g.ctx = new_ctx(N_ADDS + 8);
+        g.gf  = ggml_new_graph(g.ctx);
+        ggml_tensor * t = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, N_ELEM);
+        for (int i = 0; i < N_ADDS; ++i) {
+            t = ggml_add_inplace(g.ctx, t, t);
+        }
+        ggml_build_forward_expand(g.gf, t);
+        buf = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+    }
+
+    ~queued_adds() {
+        ggml_backend_buffer_free(buf);
+        ggml_backend_free(backend);
+    }
+};
+
+// y = 3*(2*x): the CPU computes 2*x into the device's host buffer type, the device computes y from a copy of it
+struct cpu_then_device {
+    ggml_backend_t       backends[2];
+    ggml_backend_sched_t sched;
+    ggml_context       * ctx = new_ctx(8);
+    ggml_cgraph        * gf  = ggml_new_graph(ctx);
+    ggml_tensor        * x   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_ELEM);
+    ggml_tensor        * h   = ggml_scale(ctx, x, 2.0f);
+    ggml_tensor        * y   = ggml_scale(ctx, h, 3.0f);
+
+    explicit cpu_then_device(ggml_backend_dev_t dev) :
+        backends { ggml_backend_dev_init(dev, nullptr), ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr) } {
+        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(dev);
+        ggml_backend_buffer_type_t bufts[2] = { ggml_backend_dev_buffer_type(dev), host ? host : ggml_backend_cpu_buffer_type() };
+        sched = ggml_backend_sched_new(backends, bufts, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+
+        ggml_set_input(x);
+        ggml_set_output(y);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_sched_set_tensor_backend(sched, x, backends[1]);
+        ggml_backend_sched_set_tensor_backend(sched, h, backends[1]);
+        ggml_backend_sched_set_tensor_backend(sched, y, backends[0]);
+    }
+
+    ~cpu_then_device() {
+        ggml_backend_sched_free(sched);
+        ggml_backend_free(backends[1]);
+        ggml_backend_free(backends[0]);
+        ggml_free(ctx);
+    }
+
+    bool start(float value, std::vector<float> & out) {
+        const std::vector<float> in(N_ELEM, value);
+        ggml_backend_tensor_set(x, in.data(), 0, ggml_nbytes(x));
+        const bool ok = ggml_backend_sched_graph_compute_async(sched, gf) == GGML_STATUS_SUCCESS;
+        ggml_backend_tensor_get_async(backends[0], y, out.data(), 0, ggml_nbytes(y));
+        return ok;
+    }
+};
+
+// the device can copy a result of the CPU from host memory long after the scheduler returned: the CPU part of the next
+// graph must not overwrite it before that
+static bool test_host_split_overwrite(ggml_backend_dev_t dev) {
+    const queued_adds busy(dev);
+    cpu_then_device   work(dev);
+    if (!ggml_backend_sched_alloc_graph(work.sched, work.gf)) {
+        fprintf(stderr, "  failed to allocate the split graph\n");
+        return false;
+    }
+
+    std::vector<float> first(N_ELEM), second(N_ELEM);
+    bool ok = true;
+    for (int round = 0; round < N_ROUNDS && ok; ++round) {
+        const float value = float(2 * round + 1);
+        ok = run_scale(busy.backend, busy.g.gf);
+        ok = work.start(value, first) && ok;
+        ok = work.start(value + 1.0f, second) && ok;
+        ggml_backend_sched_synchronize(work.sched);
+        ok = check(first,  6.0f * value,          "first graph",  round) && ok;
+        ok = check(second, 6.0f * (value + 1.0f), "second graph", round) && ok;
+    }
+    ggml_backend_synchronize(busy.backend);
+    printf("  CPU results read by a queued copy: %s\n", ok ? "kept" : "OVERWRITTEN");
+
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -291,7 +382,8 @@ int main() {
         const bool ok_order     = test_device(dev);
         const bool ok_transfers = test_host_transfers(dev);
         const bool ok_own_work  = test_vulkan_own_work(dev);
-        const bool ok           = ok_order && ok_transfers && ok_own_work;
+        const bool ok_overwrite = test_host_split_overwrite(dev);
+        const bool ok           = ok_order && ok_transfers && ok_own_work && ok_overwrite;
         printf("%s: %s\n", ggml_backend_dev_name(dev), ok ? "OK" : "FAIL");
         n_tested++;
         n_failed += ok ? 0 : 1;
