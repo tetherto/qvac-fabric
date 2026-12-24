@@ -2843,6 +2843,11 @@ static size_t binding_alignment(ggml_backend_t backend) {
     return vk ? vk(backend) : ggml_backend_get_alignment(backend);
 }
 
+static bool backend_is_radv_gfx1151(ggml_backend_t backend) {
+    const auto fn = backend_proc<bool (*)(ggml_backend_dev_t)>(backend, "ggml_backend_vk_device_is_radv_gfx1151");
+    return fn != nullptr && fn(ggml_backend_get_device(backend));
+}
+
 // backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
 // runs the fusion
 static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
@@ -5716,10 +5721,8 @@ struct test_hc_pre_epilogue : public test_case {
     uint64_t fusion_count(ggml_backend_t backend) override {
         const auto read = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_count");
         const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_supported");
-        const char * proc = n_tokens == 1 ? "ggml_backend_vk_hc_up_gate_f32_supported" :
-                                           "ggml_backend_vk_hc_up_gate_supported";
-        const auto vec = backend_proc<backend_supported_fn>(backend, proc);
-        vec_supported = read && vec && vec(backend);
+        const auto vec = backend_proc<backend_expected_fn>(backend, "ggml_backend_vk_hc_up_gate_expected");
+        vec_supported = read && vec && vec(backend, (uint32_t) n_tokens);
         supported = read && has && has(backend);
         // the backend decides, from the pipeline the unfused gate would run on this device, whether the decode kernel replaces it;
         // GGML_TEST_VK_REQUIRE_HC_UP_PRE_DECODE=1 turns a library without that decision into a failure
@@ -5735,8 +5738,7 @@ struct test_hc_pre_epilogue : public test_case {
     }
     bool expect_fusion() override {
         const bool k_ok = n_lo % tile_k == 0 && (type_w != GGML_TYPE_Q8_0 || n_lo >= q8_0_tile_min_k);
-        const bool vec = vec_supported && type_w == GGML_TYPE_Q8_0 && n_lo == 256 && n_embd == 2048 &&
-                         n_tokens >= 1 && n_tokens <= 8;
+        const bool vec = vec_supported && type_w == GGML_TYPE_Q8_0 && n_lo == 256 && n_embd == 2048;
         return !gate_reader && (vec || (supported && ((n_tokens > producer_wave_cols && k_ok) || decode_vec_route())));
     }
     bool expect_no_fusion() override { return supported && !expect_fusion(); }
@@ -10869,6 +10871,38 @@ static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_s
     return idx;
 }
 
+// a replay path of n rising rows below n_rows, with holes where a tree verify left its other branches
+static std::vector<int32_t> gdn_deferred_rising_path(std::mt19937 & rng, int64_t n, int64_t n_rows) {
+    std::vector<int32_t> rows(n_rows);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::shuffle(rows.begin(), rows.end(), rng);
+    rows.resize(n);
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+// turns rec_idx rows of gdn_deferred_rec_idx(_ragged) into appends: every seq reads and writes the same row, and its
+// pending rows leave room for its tokens (see ggml_gdn_deferred_set_append). With tree the even seqs are chains, the odd
+// ones keep their random parents behind a path with holes
+static void gdn_deferred_append_rec_idx(std::mt19937 & rng, std::vector<int32_t> & idx, int64_t n_seqs, int64_t K, bool tree, int64_t max_tokens) {
+    const size_t n_idx = idx.size() / n_seqs;
+    GGML_ASSERT(max_tokens <= K);
+    for (int64_t s = 0; s < n_seqs; ++s) {
+        int32_t * r = idx.data() + n_idx * s;
+        r[0] = (int32_t) (r[0] % (K - max_tokens + 1));
+        r[2] = r[1];
+        if (tree && s % 2 == 1) {
+            const std::vector<int32_t> path = gdn_deferred_rising_path(rng, r[0], K - max_tokens);
+            std::copy(path.begin(), path.end(), r + 3);
+            continue;
+        }
+        for (int64_t i = 0; tree && i < K; ++i) {
+            r[3 + i]     = (int32_t) i;
+            r[3 + K + i] = (int32_t) i - 1;
+        }
+    }
+}
+
 struct test_gated_delta_net_deferred : public test_case {
     const ggml_type type;
 
@@ -10889,6 +10923,7 @@ struct test_gated_delta_net_deferred : public test_case {
     // fused norms than count slots, run concurrently, and the counts reused across the replays)
     const int     n_layers;
     const bool    full_pending; // every seq replays K recorded rows, read from rows the op does not write
+    const bool    append; // the blocks are recorded behind the pending rows and the base stays
 
     ggml_tensor * cpy_node = nullptr;
     ggml_tensor * out_node = nullptr;
@@ -10904,17 +10939,18 @@ struct test_gated_delta_net_deferred : public test_case {
             (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens)) +
             (norm_gate ? ",norm_gate=1" : "") +
             (n_layers > 1 ? ",n_layers=" + std::to_string(n_layers) : "") +
-            (full_pending ? ",pending=K" : "");
+            (full_pending ? ",pending=K" : "") +
+            (append ? ",append=1" : "");
     }
 
     test_gated_delta_net_deferred(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 2, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
             int v_repeat = 1, bool kda = false, int64_t K = 4, bool fuse_cache = false, bool gates = false,
             gdn_cache_state_src state_src = GDN_STATE_SEPARATE, bool tree = false, std::vector<int64_t> seq_lens = {},
-            bool norm_gate = false, int n_layers = 1, bool full_pending = false)
+            bool norm_gate = false, int n_layers = 1, bool full_pending = false, bool append = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), kda(kda), K(K), fuse_cache(fuse_cache), gates(gates), state_src(state_src), tree(tree),
-          seq_lens(std::move(seq_lens)), norm_gate(norm_gate), n_layers(n_layers), full_pending(full_pending) {
+          seq_lens(std::move(seq_lens)), norm_gate(norm_gate), n_layers(n_layers), full_pending(full_pending), append(append) {
         GGML_ASSERT(fuse_cache || state_src == GDN_STATE_SEPARATE);
         GGML_ASSERT(n_layers == 1 || (norm_gate && !fuse_cache));
         GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
@@ -11029,6 +11065,7 @@ struct test_gated_delta_net_deferred : public test_case {
         ggml_tensor * out = ragged ?
             ggml_gated_delta_net_deferred_ragged(ctx, q, k, v, g, beta, state, rec, idx, dt, a, K) :
             ggml_gated_delta_net_deferred       (ctx, q, k, v, g, beta, state, rec, idx, dt, a, K);
+        ggml_gdn_deferred_set_append(out, append);
         ggml_set_name(out, "gdn_out");
 
         // the gated RMS norm of each head's outputs, with z a slice of a wider tensor (as qwen4exp's z of the qkvz matmul)
@@ -11118,9 +11155,13 @@ struct test_gated_delta_net_deferred : public test_case {
             } else if (strcmp(t->name, "rec") == 0) {
                 init_tensor_uniform(t, -0.5f, 0.5f);
             } else if (strcmp(t->name, "rec_idx") == 0) {
-                const std::vector<int32_t> idx = seq_lens.empty() ?
+                std::vector<int32_t> idx = seq_lens.empty() ?
                     gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending, n_seq_tokens) :
                     gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
+                if (append) {
+                    gdn_deferred_append_rec_idx(rng, idx, n_seqs, K, tree,
+                        seq_lens.empty() ? n_seq_tokens : *std::max_element(seq_lens.begin(), seq_lens.end()));
+                }
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -11139,15 +11180,16 @@ struct test_gdn_conv_deferred : public test_case {
     const int64_t K;
     const bool    tree; // the tree layout of rec_idx: a window path and the parents of the block's tokens
     const std::vector<int64_t> seq_lens; // ragged (ggml_gdn_conv_deferred_ragged): the token counts of the seqs
+    const bool    append; // the inputs are recorded behind the pending rows
 
     std::string vars() override {
         return VARS_TO_STR6(C, head_dim, n_norm, n_tokens, n_seqs, K) + (tree ? ",tree=1" : "") +
-            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens));
+            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens)) + (append ? ",append=1" : "");
     }
 
     test_gdn_conv_deferred(int64_t C = 256, int64_t head_dim = 32, int64_t n_norm = 4, int64_t n_tokens = 4, int64_t n_seqs = 1, int64_t K = 4,
-            bool tree = false, std::vector<int64_t> seq_lens = {})
-        : C(C), head_dim(head_dim), n_norm(n_norm), n_tokens(n_tokens), n_seqs(n_seqs), K(K), tree(tree), seq_lens(std::move(seq_lens)) {
+            bool tree = false, std::vector<int64_t> seq_lens = {}, bool append = false)
+        : C(C), head_dim(head_dim), n_norm(n_norm), n_tokens(n_tokens), n_seqs(n_seqs), K(K), tree(tree), seq_lens(std::move(seq_lens)), append(append) {
         GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
     }
 
@@ -11159,17 +11201,23 @@ struct test_gdn_conv_deferred : public test_case {
         ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + 3) * C, 2 * n_seqs);
         ggml_tensor * idx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (tree ? 3 + 2 * K : 3) + (ragged ? 2 : 0), n_seqs);
         ggml_set_name(idx, "rec_idx");
-        return ragged ?
+        ggml_tensor * out = ragged ?
             ggml_gdn_conv_deferred_ragged(ctx, x, w, hist, idx, K, n_norm, head_dim, 1e-6f) :
             ggml_gdn_conv_deferred       (ctx, x, w, hist, idx, K, n_norm, head_dim, 1e-6f);
+        ggml_gdn_deferred_set_append(out, append);
+        return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 rng(7);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "rec_idx") == 0) {
-                const std::vector<int32_t> idx = seq_lens.empty() ?
-                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, n_tokens) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
+                std::vector<int32_t> idx = seq_lens.empty() ?
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, false, n_tokens) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
+                if (append) {
+                    gdn_deferred_append_rec_idx(rng, idx, n_seqs, K, tree,
+                        seq_lens.empty() ? n_tokens : *std::max_element(seq_lens.begin(), seq_lens.end()));
+                }
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -12584,7 +12632,10 @@ struct test_hc_gemm : public test_case {
         if (gf) {
             ggml_build_forward_expand(gf, low);
         }
-        verify = {mm, low, inject}; // check all four inject rows separately from the 256 low rows
+        verify = {low, inject}; // check all four inject rows separately from the 256 low rows
+        if (n_tokens > 1) {
+            verify.push_back(mm); // Vulkan folds the projection of a single token into its activations
+        }
         return inject;
     }
 
@@ -19117,6 +19168,88 @@ struct test_ffn_router : test_vk_glue_fusion {
     }
 };
 
+// The screened arg-max of a wide head must name the row that the arg-max of all exact scores names.
+struct test_head_screen : test_vk_glue_fusion {
+    static constexpr int64_t k = 2048, rows = 32768;
+    enum logits_use { unread, unread_output, output, second_reader };
+    const int64_t n;
+    const logits_use use;
+    std::vector<ggml_tensor *> outputs;
+
+    test_head_screen(int64_t n, logits_use use = unread) :
+        test_vk_glue_fusion("GGML_VK_HEAD_SCREEN", "ggml_backend_vk_head_screen_count", n <= 16 && (use == unread || use == unread_output)),
+        n(n), use(use) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HEAD_SCREEN"; }
+    std::string vars() override { return VAR_TO_STR(n) + ",use=" + std::to_string(int(use)); }
+    bool use_weight_context() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * weights) override {
+        ggml_tensor * head = ggml_new_tensor_2d(weights, GGML_TYPE_Q6_K, k, rows);
+        ggml_set_name(head, "head");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * logits = ggml_mul_mat(ctx, head, x);
+        if (use == unread_output || use == output) {
+            ggml_set_output(logits);
+        }
+        if (use == unread_output) {
+            ggml_mul_mat_set_hint(logits, GGML_HINT_ARGMAX_ONLY);
+        }
+        ggml_tensor * best = ggml_argmax(ctx, logits);
+        ggml_set_name(best, "best");
+        outputs = { best };
+        if (gf) {
+            ggml_build_forward_expand(gf, best);
+        }
+        if (use == second_reader) {
+            ggml_tensor * scaled = ggml_scale(ctx, logits, 0.5f);
+            ggml_set_name(scaled, "scaled");
+            if (gf) {
+                ggml_build_forward_expand(gf, scaled);
+            }
+        }
+        return best;
+    }
+
+    // every fourth row is a copy of an earlier one, so that the best score of an input is often a tie
+    void set_head(ggml_tensor * head) const {
+        const size_t row_size = ggml_row_size(head->type, k);
+        std::vector<uint8_t> data(ggml_nbytes(head));
+        init_quantized_rows(head->type, k, rows, row_size, data, 0x3c6ef372);
+        for (int64_t r = rows / 2 + 3; r < rows; r += 4) {
+            std::copy_n(data.begin() + (r - rows / 2) * row_size, row_size, data.begin() + r * row_size);
+        }
+        ggml_backend_tensor_set(head, data.data(), 0, data.size());
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "head") == 0) {
+                set_head(t);
+            } else if (strcmp(t->name, "x") == 0) {
+                std::mt19937 gen(0xa54ff53a);
+                std::normal_distribution<float> dist;
+                std::vector<float> data(ggml_nelements(t));
+                std::generate(data.begin(), data.end(), [&]() { return dist(gen); });
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_head_screen_supported");
+        supported = has && has(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
 // Replay the complete projection and both outputs with gate fusion toggled.
 // A separate reader of the bias sum keeps the ordinary ADD and SOFTPLUS.
 struct test_ssm_gates : test_vk_glue_fusion {
@@ -21149,10 +21282,10 @@ struct test_top_k : public test_case {
 
     // the backends may break ties in different ways, but each backend must break them in the same way in each run
     bool deterministic(ggml_backend_t backend) override {
-        // TODO: Vulkan is not deterministic yet, SYCL gathers the ties with an atomic counter as well
+        // SYCL gathers the ties with an atomic counter
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
         // ROCm has no cub::DeviceTopK, every row goes through the radix or bitonic path
-        if (strcmp(name, "ROCm") == 0) {
+        if (strcmp(name, "ROCm") == 0 || strcmp(name, "Vulkan") == 0) {
             return ties;
         }
         if (strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
@@ -28069,11 +28202,12 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     static constexpr int64_t chunk_cols = 512;
     static constexpr int64_t wide_chunk_cols = 2048;
     static constexpr int64_t tile_m = 128;
-    static constexpr int64_t min_weights = 2097152;
+    static constexpr int64_t small_weights = 2097152;
     bool has_counter = false;
     bool supported = false;
     bool hc_down = false;
-    // a small-weight GEMM wider than wide_chunk_cols: Q8_0, F32 or BF16, run in chunks of that width
+    bool gfx1151 = false;
+    // a GEMM wider than wide_chunk_cols with a small Q8_0 or F32 weight, or on gfx1151 any BF16 weight, run in chunks of that width
     const bool wide;
 
     test_mul_mat_dense_n_chunk(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
@@ -28083,6 +28217,7 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         hc_down = hc_down_replaces_dense(backend, m, n, k);
+        gfx1151 = backend_is_radv_gfx1151(backend);
         return wide ? backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_wide_count",
                                            "ggml_backend_vk_dense_n_chunk_wide_supported", has_counter, supported)
                     : backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_count",
@@ -28090,7 +28225,9 @@ struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     }
 
     bool takes_chunks() const {
-        return !hc_down && (wide ? n > wide_chunk_cols && m * k < min_weights && m > tile_m : n > chunk_cols && m * k >= min_weights);
+        const bool large = m * k > small_weights || (!gfx1151 && m * k == small_weights);
+        const bool small = type_a == GGML_TYPE_BF16 ? gfx1151 : !large && m > tile_m;
+        return !hc_down && (wide ? n > wide_chunk_cols && small : n > chunk_cols && large);
     }
 
     bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
@@ -28125,7 +28262,9 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     bool skip_backend(ggml_backend_t backend) override {
         auto support = backend_proc<backend_supported_fn>(backend, wide ? "ggml_backend_vk_dense_n_chunk_wide_supported" :
                                                                           "ggml_backend_vk_dense_n_chunk_supported");
-        return support == nullptr || !support(backend) || hc_down_replaces_dense(backend, m, n, k);
+        const bool gfx1151_only = wide && (type_a == GGML_TYPE_BF16 || m * k == test_mul_mat_dense_n_chunk::small_weights);
+        return support == nullptr || !support(backend) || hc_down_replaces_dense(backend, m, n, k) ||
+               (gfx1151_only && !backend_is_radv_gfx1151(backend));
     }
 
     double max_nmse_err() override { return 0.0; }
@@ -28166,6 +28305,31 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
         ggml_set_name(reference, "reference");
         return reference;
     }
+};
+
+// A Q8_0 GEMM of up to 48 columns on a few-column tile, against the tile it replaces, which runs it as batch 0 of two: bit for bit
+struct test_mul_mat_dense_q8_0_few_cols : public test_mul_mat_dense_n_chunk_bit_exact {
+    static constexpr int64_t max_n = 48;
+    bool mat_vec_takes = false;
+
+    test_mul_mat_dense_q8_0_few_cols(int64_t m, int64_t n, int64_t k) : test_mul_mat_dense_n_chunk_bit_exact(m, n, k) {}
+
+    std::string vars() override { return VARS_TO_STR3(m, n, k) + ",few_cols_bit_exact=1"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_dense_q8_0_few_cols_supported");
+        mat_vec_takes = any_wmma_wide_route_takes(backend, m, n, k);
+        return support == nullptr || !support(backend) || mat_vec_takes;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_dense_q8_0_few_cols_count", "ggml_backend_vk_dense_q8_0_few_cols_supported",
+                                    has_counter, supported);
+    }
+
+    bool expect_fusion() override { return has_counter && supported && n <= max_n; }
+
+    int expected_fusion_delta() override { return has_counter && supported ? (n <= max_n ? 1 : 0) : -1; }
 };
 
 // The wide F32 B of an F32 weight, rounded to f16 before the GEMM, against the same GEMM reading F32 as batch 0 of two
@@ -29295,13 +29459,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
         for (int64_t m : { 1, 128, 256, 2048 }) {
-            for (int64_t n : { 9, 16, 17, 27, 32, 33 }) {
-                const bool two_passes = type == GGML_TYPE_F32 || m >= 2048;
-                const int passes = m < 128 || n > 32 ? 0 : n <= 16 ? 1 : two_passes ? 2 : 0;
+            for (int64_t n : { 9, 16, 17, 27, 32, 33, 48, 49 }) {
+                const bool many_passes = type == GGML_TYPE_F32 || m >= 2048;
+                const int passes = m < 128 || n > 48 ? 0 : n <= 16 ? 1 : many_passes ? int(n + 15)/16 : 0;
                 // 17 columns are a pass of 9 and one of 8, which is not a wide one
                 test_cases.emplace_back(new test_float_mmv_wide(type, m, n, n == 17 && passes == 2 ? 1 : passes));
             }
         }
+    }
+    for (int64_t n : { 1, 2, 6, 7, 8, 9, 16, 17 }) {
+        test_cases.emplace_back(new test_head_screen(n));
+    }
+    for (auto use : { test_head_screen::unread_output, test_head_screen::output, test_head_screen::second_reader }) {
+        test_cases.emplace_back(new test_head_screen(1, use));
     }
     test_cases.emplace_back(new test_ffn_router(1, 256, false, false));
     test_cases.emplace_back(new test_ffn_router(1, 256, false, true));
@@ -31504,7 +31674,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(8192, 512, k));
     }
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{12288, 2048}, {8192, 256}, {260, 8192}}) {
-        for (int64_t n : {37, 512}) {
+        for (int64_t n : {37, 96, 512}) {
             test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(m, n, k));
         }
     }
@@ -31513,17 +31683,41 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {512, 513, 1000, 2048}) {
         test_cases.emplace_back(new test_mul_mat_dense_n_chunk(260, n, 8192));
     }
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2049, 1100, 1024));
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2048, 1100, 1024));
-    test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2047, 1100, 1024));
     // bit for bit at the Qwen4-35B-A3B shapes that chunk, with a whole last chunk and the ragged server prompt batches
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {12288, 2048}, {2048, 4096}, {8192, 2048}}) {
         for (int64_t n : {1000, 1029, 1759, 2044, 2048}) {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, k));
         }
     }
-    // wide small-weight GEMMs (the Qwen4-35B-A3B shared-expert and k/v projections at m512, the f32 router at m256 and the bf16 k/v projections at m512):
+    // the few-column tile at the Qwen4-35B-A3B shapes, which cover K in 1 to 8 parts, a ragged M and a last part shorter than the others
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{12288, 2048}, {8192, 2048}, {8192, 256}, {2048, 4096}, {2048, 512}, {2100, 2304}}) {
+        for (int64_t n : {17, 24, 31, 32, 33, 48, 49}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
+        }
+    }
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {1024, 2048}, {512, 2048}, {385, 2304}}) {
+        for (int64_t n : {32, 41, 48}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
+        }
+    }
+    // the int8 tile: up to 16 columns from 4096 rows (the mat-vec takes fewer rows), up to 31 columns below 2048 rows
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{12288, 2048}, {8192, 2048}, {8192, 256}, {4100, 2304}}) {
+        for (int64_t n : {9, 12, 16}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
+        }
+    }
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {1024, 2048}, {512, 2048}, {64, 2048}, {385, 2304}}) {
+        for (int64_t n : {17, 24, 31}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_few_cols(m, n, k));
+        }
+    }
+    // wide GEMMs of small and BF16 weights (the Qwen4-35B-A3B shared expert at m1024, k/v projections at m512, the f32 router at m256, the bf16 indexer
+    // projections at m128 and m512, and the bf16 PLE projection, which also runs in blocks of 1024 rows, with a ragged last block at m8000):
     // 2048 columns stay whole, wider ones run as 2048-column chunks, with a ragged last chunk, and match the whole GEMM bit for bit
-    for (auto [type_a, m] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_Q8_0, 512}, {GGML_TYPE_F32, 256}, {GGML_TYPE_BF16, 512}}) {
+    for (auto [type_a, m] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_Q8_0, 512}, {GGML_TYPE_Q8_0, 1024}, {GGML_TYPE_F32, 256},
+                                                                            {GGML_TYPE_BF16, 128}, {GGML_TYPE_BF16, 512}, {GGML_TYPE_BF16, 8000}, {GGML_TYPE_BF16, 8192}}) {
         for (int64_t n : {2048, 2304, 4096, 8192, 8200}) {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, n, 2048, type_a, true));
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));
@@ -33375,6 +33569,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k_nan({4288, 8, 1, 1}, 512));
     test_cases.emplace_back(new test_top_k_nan({1024, 4, 1, 1}, 64));
     test_cases.emplace_back(new test_top_k_inf({4288, 8, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k_nan({1088, 8, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k_inf({1088, 8, 1, 1}, 512));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4288, 64, 1, 1}, 512, true));
 
     for (int i = 0; i < 20; ++i) {
@@ -34159,6 +34355,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+
+    // Several sequences in a unified cache: 2 to 63 rows that see a small part of the mask, on both sides of the row
+    // counts, widths and ratios at which Vulkan gathers the finite positions.
+    for (int64_t nb : { 2, 8, 9, 12, 16, 17, 33, 48, 63, 64 }) {
+        for (std::array<int64_t, 2> kv_live : { std::array<int64_t, 2>{ 2048, 259 }, { 2560, 771 }, { 3328, 771 }, { 6144, 771 } }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, kv_live[0], nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, kv_live[1], 0, 1, kv_live[1]));
+        }
+    }
 
     // sparse mask + quantized cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
@@ -35146,6 +35350,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 8, 1, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 1, 4, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 2, 8, 8));
+    // long blocks with the gated norm (Vulkan: one kernel from 512 tokens), the commit falling anywhere in its 4-token windows
+    for (bool tree : { false, true }) {
+        for (int64_t n : { 511, 512, 513, 1030 }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 1, 2, false, 8, true, true,
+                GDN_STATE_IN_PLACE, tree, {}, true));
+        }
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 515, 2, 2, false, 5, true, true,
+            GDN_STATE_IN_PLACE, tree, {}, true));
+    }
+    // the base stays: read in place from the cache (nothing to write), or copied to the output
+    for (gdn_cache_state_src src : { GDN_STATE_IN_PLACE, GDN_STATE_SEPARATE }) {
+        for (int64_t n : { 1, 5 }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 8, 2, false, 8, true, true, src,
+                false, {}, false, 1, false, true));
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 1, 2, false, 8, true, true, src,
+                true, {}, false, 1, false, true));
+        }
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 3, 2, false, 8, true, true, src,
+            true, { 1, 4, 2 }, false, 1, false, true));
+        // several trees behind paths with holes
+        for (int64_t n : { 1, 3, 5 }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 4, 2, false, 16, true, true, src,
+                true, {}, false, 1, false, true));
+        }
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 6, 2, false, 16, true, true, src,
+            true, { 1, 4, 2, 7, 1, 3 }, false, 1, false, true));
+    }
+    for (bool tree : { false, true }) {
+        for (int64_t n : { 1, 3, 5 }) {
+            test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, n, 4, 16, tree, {}, true));
+        }
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 6, 16, tree, { 1, 4, 2, 7, 1, 3 }, true));
+    }
     test_cases.emplace_back(new test_gated_delta_net_deferred_bounds());
     test_cases.emplace_back(new test_gdn_conv_deferred_bounds());
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));
@@ -35414,8 +35651,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     add_single_query_softmax_tests(test_cases, true);
     add_qsa_prefill_tests(test_cases, true);
     // the Qwen4 QSA indexer selection around the radix-select width threshold
-    for (int64_t n_pool : {4032, 4288, 8448}) {
-        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, 512, 1, 1}, 512));
+    for (int64_t n_pool : {1024, 1088, 4288, 8448}) {
+        for (int64_t n_rows : {1, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, n_rows, 1, 1}, 512));
+        }
     }
     // Qwen4 MoE router weights (256 x 2048) over distinct copies, so every read comes from DRAM: read the mat-vec rows from GGML_VK_PERF_LOGGER
     for (ggml_type t : {GGML_TYPE_F32, GGML_TYPE_BF16}) {

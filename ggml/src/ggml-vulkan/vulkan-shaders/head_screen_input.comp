@@ -1,0 +1,74 @@
+#version 450
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "types.glsl"
+
+#ifdef INPUT_Q8_1
+layout(binding = 0, std430) readonly buffer Input { block_q8_1_x4 data_x[]; };
+#else
+layout(binding = 0, std430) readonly buffer Input { float data_x[]; };
+#endif
+layout(binding = 1, std430) buffer State { uint state[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+#define HEAD_ROTATE
+#include "head_screen.glsl"
+
+float load_input(const uint i) {
+#ifdef INPUT_Q8_1
+    const uint b = i / 32;
+    const int q = data_x[b / 4].qs[(b % 4) * 8 + (i % 32) / 4];
+    return float(data_x[b / 4].ds[b % 4].x) * float(bitfieldExtract(q, int(8 * (i % 4)), 8));
+#else
+    return data_x[i];
+#endif
+}
+
+// One input per workgroup, rotated like the rows and rounded to int8
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint col  = gl_WorkGroupID.x;
+    [[unroll]] for (uint i = lane; i < HEAD_K; i += HEAD_LANES) {
+        head_v[i] = load_input(col * HEAD_K + i);
+    }
+    head_rotate();
+
+    float xx = 0.0, largest = 0.0;
+    [[unroll]] for (uint i = lane; i < HEAD_K; i += HEAD_LANES) {
+        xx += head_v[i] * head_v[i];
+        largest = max(largest, abs(head_v[i]));
+    }
+    const vec4 stats = head_reduce(vec4(xx, 0, 0, largest));
+    const float scale = stats.w / 127.0;
+    const float inv_scale = scale > 0.0 ? 1.0 / scale : 0.0;
+
+    float sum = 0.0, lost = 0.0;
+    [[unroll]] for (uint i = lane; i < HEAD_K / 4; i += HEAD_LANES) {
+        uint w = 0;
+        [[unroll]] for (uint b = 0; b < 4; ++b) {
+            const float v = head_v[4 * i + b];
+            const float q = clamp(round(v * inv_scale), -127.0, 127.0);
+            sum  += q;
+            lost += (v - q * scale) * (v - q * scale);
+            w |= (uint(int(q)) & 0xFFu) << (8 * b);
+        }
+        state[HEAD_X + col * (HEAD_K / 4) + i] = w;
+    }
+    const vec4 sums = head_reduce(vec4(sum, lost, 0, 0));
+
+    if (lane == 0) {
+        const float len = sqrt(stats.x);
+        const float grow = len > 0.0 ? max(1.0, sqrt(sums.y) / (len * HEAD_INPUT_ERR)) : 1.0;
+        state[HEAD_INFO + col * 4 + 0] = floatBitsToUint(scale);
+        state[HEAD_INFO + col * 4 + 1] = floatBitsToUint(-1.5 * scale * sums.x);
+        state[HEAD_INFO + col * 4 + 2] = floatBitsToUint(HEAD_Z * inversesqrt(float(HEAD_K)) * len * grow);
+        state[HEAD_KEY + col] = 0;
+        if (col == 0) {
+            state[HEAD_COUNT] = 0;
+        }
+    }
+}

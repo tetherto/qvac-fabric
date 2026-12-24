@@ -321,8 +321,11 @@ llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-
 llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
 llama_test(test-llama-archs NAME test-qsa-lists-plan ARGS --qsa-lists-plan)
 llama_test(test-llama-archs NAME test-qsa-dense-eval-cb ARGS --qsa-dense-eval-cb)
+llama_test(test-llama-archs NAME test-qsa-dense-mask ARGS --qsa-dense-mask --seed 1)
 llama_test(test-llama-archs NAME test-rs-seq-cap ARGS --rs-seq-cap --seed 1)
+llama_test(test-llama-archs NAME test-output-logits-off ARGS --output-logits-off --seed 1)
 llama_test(test-llama-archs NAME test-qwen4-packed ARGS --qwen4-packed --seed 1)
+llama_test(test-llama-archs NAME test-qwen4-append ARGS --qwen4-append --seed 1)
 llama_test(test-llama-archs NAME test-qsa-output-rows ARGS --qsa-output-rows --seed 1)
 set_tests_properties(test-qsa-output-rows PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
 llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
@@ -341,6 +344,7 @@ llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draf
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-cohere-cross-attention-reuse ARGS --cohere-cross-attention-reuse)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+llama_test(test-llama-archs NAME test-graph-cache-kv-pad ARGS --graph-cache-kv-pad)
 # -ngl 0 and a partial -ngl do not count as RADV gfx1151; the device cases run only on a Radeon 8060S
 llama_test(test-llama-archs NAME test-radv-gfx1151-offload ARGS --radv-gfx1151-offload)
 if (LLAMA_BUILD_TOOLS AND GGML_CPU AND NOT CMAKE_CROSSCOMPILING)
@@ -718,6 +722,8 @@ add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+# the acceptance of draft trees on every GPU of the machine
+llama_test(test-backend-ops NAME test-spec-accept-ops LABEL main ARGS -o SPEC_ACCEPT)
 if (GGML_VULKAN)
     llama_build(test-vulkan-q8-wmma.cpp LINK ggml)
     if (GGML_BACKEND_DL)
