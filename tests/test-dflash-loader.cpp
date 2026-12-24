@@ -1,5 +1,6 @@
 #include "arg.h"
 #include "ggml-backend.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -1432,6 +1434,53 @@ static std::vector<tree_draft> draft_after_paths(llama_context * draft, common_s
     return res;
 }
 
+// Track the actual releases of these two buffers without counting a mapping of model data as an allocation.
+static size_t track_acceptance_buffer(ggml_backend_buffer_t buffer) {
+    static std::map<ggml_backend_buffer_t, decltype(buffer->iface.free_buffer)> tracked;
+    static size_t bytes = 0;
+    if (buffer) {
+        bytes += ggml_backend_buffer_get_size(buffer);
+        tracked.emplace(buffer, buffer->iface.free_buffer);
+        buffer->iface.free_buffer = [](ggml_backend_buffer_t buf) {
+            bytes -= ggml_backend_buffer_get_size(buf);
+            auto release = tracked.at(buf);
+            tracked.erase(buf);
+            if (release) {
+                release(buf);
+            }
+        };
+    }
+    return bytes;
+}
+
+static bool check_acceptance_memory(llama_context * ctx, llama_model * model) {
+    auto * buft = ggml_backend_dev_buffer_type(model->dev_output());
+    const auto context_bytes = [&]() { return llama_get_memory_breakdown(ctx)[buft].context; };
+    const size_t before = context_bytes();
+    GGML_ASSERT(track_acceptance_buffer(nullptr) == 0);
+    if (!llama_set_argmax_dev(ctx, true)) {
+        GGML_ASSERT(!common_model_is_radv_gfx1151(model));
+        return false;
+    }
+    auto * table = ctx->get_tok_embd_dev();
+    GGML_ASSERT(table);
+    const bool copy = table->data != model->tok_embd->data;
+    GGML_ASSERT(copy || !common_model_is_radv_gfx1151(model));
+    track_acceptance_buffer(ctx->get_argmax_dev()->buffer);
+    if (copy) {
+        track_acceptance_buffer(table->buffer);
+    }
+    const size_t allocated = track_acceptance_buffer(nullptr);
+    const size_t reported = context_bytes() - before;
+    GGML_ASSERT(llama_set_argmax_dev(ctx, false));
+    const size_t retained = track_acceptance_buffer(nullptr);
+    fprintf(stderr, "device acceptance (%s): allocated %zu, reported %zu, retained %zu bytes\n",
+            copy ? "copy" : "alias", allocated, reported, retained);
+    GGML_ASSERT(!ctx->get_tok_embd_dev() && !ctx->get_argmax_dev() && retained == 0);
+    GGML_ASSERT(reported == allocated && context_bytes() == before);
+    return true;
+}
+
 // the trees drafted after the accepted paths of VERIFIED_CHAINS, empty when the device cannot take the acceptance
 static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_model * draft_model, bool on_device) {
     auto cp = llama_context_default_params();
@@ -1456,9 +1505,10 @@ static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_mo
     GGML_ASSERT(spec && common_speculative_can_defer(spec.get()));
 
     llama_set_output_argmax(target.get(), true);
-    if (on_device && (!llama_set_argmax_dev(target.get(), true) || !target->get_tok_embd_dev())) {
+    if (on_device && !check_acceptance_memory(target.get(), target_model)) {
         return {};
     }
+    GGML_ASSERT(!on_device || llama_set_argmax_dev(target.get(), true));
     process_chain_prompts(target.get(), spec.get());
 
     chain_verify verify = make_chain_verify(target.get());

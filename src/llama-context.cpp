@@ -2218,6 +2218,9 @@ bool llama_context::set_argmax_dev(bool value) {
     argmax_dev_rows = 0;
     buf_argmax_dev.reset();
     ctx_argmax_dev.reset();
+    tok_embd_dev = nullptr;
+    buf_tok_embd_dev.reset();
+    ctx_tok_embd_dev.reset();
 
     if (!value) {
         return true;
@@ -2264,9 +2267,6 @@ bool llama_context::set_argmax_dev(bool value) {
 
     // the token embeddings for the anchors of a draft context: on the device as they are, else a device buffer over
     // their host memory (a unified-memory device such as Metal maps it without a copy)
-    tok_embd_dev = nullptr;
-    buf_tok_embd_dev.reset();
-    ctx_tok_embd_dev.reset();
     if (model.tok_embd != nullptr && model.tok_embd->buffer != nullptr) {
         ggml_backend_buffer_t buf_te = model.tok_embd->buffer;
         if (dev != nullptr && ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(buf_te))) {
@@ -6108,6 +6108,13 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    if (buf_argmax_dev) {
+        ret[ggml_backend_buffer_get_type(buf_argmax_dev.get())].context += ggml_backend_buffer_get_size(buf_argmax_dev.get());
+    }
+    // A device view over the model's host table owns no additional storage.
+    if (buf_tok_embd_dev && tok_embd_dev->data != model.tok_embd->data) {
+        ret[ggml_backend_buffer_get_type(buf_tok_embd_dev.get())].context += ggml_backend_buffer_get_size(buf_tok_embd_dev.get());
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
