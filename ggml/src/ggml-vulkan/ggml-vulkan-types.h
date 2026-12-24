@@ -1018,6 +1018,8 @@ struct vk_device_struct {
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
 
     bool serialize_submissions {};
+    // Most work (estimated flops) one dispatch or submission may hold, 0 for no limit
+    uint64_t dispatch_flops_cap {};
 
     // GGML_VK_IRQ_KEEPER: keeps the CPU that takes the completion interrupts awake while the host waits
     vk_irq_keeper * irq_keeper {};
@@ -2066,6 +2068,10 @@ struct ggml_backend_vk_context {
     std::vector<std::vector<vk::DescriptorBufferInfo>> descriptor_set_bindings;
     uint64_t descriptor_set_bindings_destroy_count {};
     uint32_t descriptor_set_idx {};
+    // Estimated flops of the node being recorded when its dispatches may be split, otherwise 0
+    uint64_t dispatch_flops {};
+    // The next dispatch may be split along any dimension, its shader does not read gl_NumWorkGroups
+    bool dispatch_split_any_dim {};
     uint32_t pipeline_descriptor_set_requirements {};
 
     vk_command_pool compute_cmd_pool;

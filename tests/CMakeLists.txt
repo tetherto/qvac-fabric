@@ -748,6 +748,11 @@ if (GGML_VULKAN)
     llama_test(test-backend-ops NAME test-vk-mmid-routed-off LABEL vulkan-strix ARGS -o MUL_MAT_ID,MUL_MAT_ID_FUSION
         -p "prefetch=taken|q4_k_wide=1")
     set_tests_properties(test-vk-mmid-routed-off PROPERTIES ENVIRONMENT "GGML_VK_MMID_ROUTED=0")
+    # long dispatches split into short jobs, as on Samsung GPUs, with a limit low enough for small cases; coopmat devices never split
+    llama_test(test-backend-ops NAME test-vk-dispatch-split LABEL main
+        ARGS -b Vulkan0 -o FLASH_ATTN_EXT,CONV_2D,MUL_MAT -p "type_a=f32,type_b=f32,m=(18|700),n=(16|32),k=(32|64),|kv=256,nb=256,mask=0|kv=77,nb=1024,mask=0|ne_input=.141,133,25,2.,ne_kernel=.3,3,25,12.")
+    set_tests_properties(test-vk-dispatch-split PROPERTIES ENVIRONMENT "GGML_VK_DISPATCH_FLOPS_CAP=100000;GGML_VK_DISABLE_COOPMAT=1"
+        SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # the opt-in wide WMMA mat-vec routes on: they engage on RADV RDNA3 only, elsewhere the cases repeat the default routes
     llama_test(test-backend-ops NAME test-vk-relaxed-numerics LABEL main
         ARGS -b Vulkan0 -o MUL_MAT_WMMA_WIDE,MUL_MAT_WMMA_WIDE_F16,MUL_MAT_WMMA_WIDE_F16_PARITY)

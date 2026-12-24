@@ -291,6 +291,9 @@ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t 
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+void ggml_vk_dispatch_split(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline, vk::DescriptorSet descriptor_set,
+                            const void * push_constants, uint32_t push_constants_size, const std::array<uint32_t, 3> & groups);
+
 template <typename T>
 inline void ggml_vk_dispatch_pipeline_bindings(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> descriptor_buffer_infos, const T &push_constants, std::array<uint32_t, 3> elements) {
     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
@@ -338,6 +341,11 @@ inline void ggml_vk_dispatch_pipeline_bindings(ggml_backend_vk_context* ctx, vk_
         vk::WriteDescriptorSet write_descriptor_set{ descriptor_set, 0, 0, pipeline->parameter_count, vk::DescriptorType::eStorageBuffer, nullptr, descriptor_buffer_infos.begin() };
         ctx->device->device.updateDescriptorSets({ write_descriptor_set }, {});
         bindings.assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
+    }
+
+    if (ctx->device->dispatch_flops_cap != 0 && ctx->dispatch_flops > ctx->device->dispatch_flops_cap) {
+        ggml_vk_dispatch_split(ctx, subctx, pipeline, descriptor_set, push_constant_data(push_constants), push_constant_size(push_constants), { wg0, wg1, wg2 });
+        return;
     }
 
     subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constant_size(push_constants), push_constant_data(push_constants));
