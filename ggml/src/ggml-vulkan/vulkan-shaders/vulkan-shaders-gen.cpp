@@ -1660,6 +1660,8 @@ void process_shaders() {
     string_to_spv("cross_entropy_loss_masked_f32", "cross_entropy_loss_masked.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"C_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("ple_tap", "ple_tap.comp", {});
+    string_to_spv("ple_gate", "ple_gate.comp", {});
+    string_to_spv("ple_inject", "ple_inject.comp", {});
     string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});

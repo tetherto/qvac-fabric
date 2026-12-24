@@ -1319,6 +1319,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_masked_f32, pipeline_cross_entropy_loss_masked_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_ple_tap;
+    vk_pipeline pipeline_ple_gate;
+    vk_pipeline pipeline_ple_inject;
     vk_pipeline pipeline_dw_conv_f32;
     vk_pipeline pipeline_dw_conv_silu_f32;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
@@ -2004,6 +2006,12 @@ struct vk_planned_flops {
     uint64_t flops;
 };
 
+struct vk_ple_gate_push_constants {
+    float key_eps, query_eps, out_eps;
+    float dot_scale, dot_bias;
+    float mag_min, mag_max;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -2249,6 +2257,24 @@ struct ggml_backend_vk_context {
     int fused_dflash2_conv_steps {};
     int fused_short_conv_dyn {-1};  // current SCALE runs a dynamic-tap conv (index into short_conv_dyn_matches)
     bool fused_fwht_signed {};
+    // per-layer embedding blocks matched in this graph (ggml-vulkan-ple.hpp); each pass runs at the block's last node
+    struct ple_gate_match {
+        std::array<const ggml_tensor *, 6> src; // key, query and value rows, then the key, query and output weights
+        ggml_tensor * gated;
+        ggml_tensor * out;
+        int first, end;
+        vk_ple_gate_push_constants pc;
+    };
+    struct ple_inject_match {
+        ssm_conv_direct_match conv; // the concat, whose tail alone is written, and the conv inputs
+        const ggml_tensor * gated, * hidden;
+        ggml_tensor * out;
+        int concat, end;
+    };
+    std::vector<ple_gate_match> ple_gates;
+    std::vector<ple_inject_match> ple_injects;
+    const ple_gate_match * fused_ple_gate {};
+    const ple_inject_match * fused_ple_inject {};
     bool fused_ple_tap {};
     bool fused_dw_conv {};
     // GLU whose result the next MUL_MAT writes as its B straight from the GLU inputs (GLU_MUL_MAT: q8_1, or f16 for XL)
@@ -2293,6 +2319,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> moe_gate_add_count {};
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> ple_tap_count {};
+    std::atomic<uint64_t> ple_gate_count {};
+    std::atomic<uint64_t> ple_inject_count {};
     std::atomic<uint64_t> dw_conv_count {};
     std::atomic<uint64_t> ple_tap_add_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};

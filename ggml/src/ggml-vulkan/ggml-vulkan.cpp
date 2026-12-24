@@ -3386,6 +3386,12 @@ static bool ggml_vk_rms_norm_uses_subgroups(const vk_device & device) {
            device->subgroup_arithmetic && device->subgroup_require_full_support;
 }
 
+// The PLE passes repeat the summation order of the passes they replace, which run in waves of 64 there
+static bool ggml_vk_ple_fits(const vk_device & device) {
+    return ggml_vk_is_radv_rdna3(device) && device->subgroup_size == ple_gate_wave && device->subgroup_size_control &&
+           device->subgroup_shuffle && ggml_vk_rms_norm_uses_subgroups(device);
+}
+
 // depth_mix.comp keeps one sum per score and subgroup in shared memory, so it needs subgroups of a fixed size; its norm
 // sums like the subgroup RMS_NORM, so it runs only where RMS_NORM does
 static bool ggml_vk_depth_mix_device_ok(const vk_device & device) {
@@ -6797,6 +6803,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (ggml_vk_is_radv_rdna3(device)) {
         ggml_vk_create_pipeline(device, device->pipeline_ple_tap, "ple_tap", ple_tap_len, ple_tap_data, "main", 4,
                                 sizeof(vk_ple_tap_pc), {ple_tap_tile, ple_tap_tile, 1}, {}, 1);
+    }
+    if (ggml_vk_ple_fits(device)) {
+        ggml_vk_create_pipeline(device, device->pipeline_ple_gate, "ple_gate", ple_gate_len, ple_gate_data, "main", 8,
+                                sizeof(vk_ple_gate_push_constants), {1, 1, 1}, {uint32_t(ple_gate_columns) / ple_gate_wave}, 1,
+                                true, true, ple_gate_wave);
+        ggml_vk_create_pipeline(device, device->pipeline_ple_inject, "ple_inject", ple_inject_len, ple_inject_data, "main", 6,
+                                sizeof(vk_ple_inject_push_constants), {4 * ple_gate_wave, ple_inject_dilation * ple_inject_steps, 1},
+                                {ple_inject_dilation, ple_inject_steps}, 1);
     }
     // Intel Windows driver in range [32.0.101.8509, 32.0.101.8860) will crash when using fwht kernels so we gate that here
     const bool can_use_fwht = device->driver_id != vk::DriverId::eIntelProprietaryWindows ||
@@ -14028,6 +14042,8 @@ static void ggml_vk_attn_gate_pack(ggml_backend_vk_context * ctx, vk_context & s
 static void ggml_vk_attn_gate_f16(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i);
 static ggml_backend_vk_context::fa_gate_plan ggml_vk_plan_fa_gate(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i);
 static void ggml_vk_dw_conv(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i);
+static void ggml_vk_ple_gate(ggml_backend_vk_context * ctx, vk_context & subctx);
+static void ggml_vk_ple_inject(ggml_backend_vk_context * ctx, vk_context & subctx);
 
 static bool ggml_vk_hc_act_enabled() {
     static const bool enabled = [] {
@@ -20476,11 +20492,12 @@ static void ggml_vk_ssm_conv_silu_state(ggml_backend_vk_context * ctx, vk_contex
     ctx->ssm_conv_silu_state_fusion_count.fetch_add(1, std::memory_order_relaxed);
 }
 
-// the concat columns [tail_from, T + 3) that the conv-state copies read; the conv itself runs direct
+// the concat columns from tail_from on, which the conv-state copies read; the conv itself runs direct
 static void ggml_vk_concat_tail(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_backend_vk_context::ssm_conv_direct_match & m) {
     const ggml_tensor * cc = m.concat;
     const uint32_t C = (uint32_t) cc->ne[1];
-    const uint32_t T = (uint32_t) cc->ne[0] - 3;
+    const uint32_t H = (uint32_t) m.state->ne[0];
+    const uint32_t T = (uint32_t) cc->ne[0] - H;
     const uint32_t S = (uint32_t) cc->ne[2];
     const uint32_t ncols = (uint32_t) (cc->ne[0] - m.tail_from);
     if (ncols == 0) {
@@ -20495,7 +20512,7 @@ static void ggml_vk_concat_tail(ggml_backend_vk_context * ctx, vk_context& subct
         0,
         (uint32_t) cc->nb[0], (uint32_t) cc->nb[1], (uint32_t) cc->nb[2],
         (uint32_t) m.tail_from,
-        3,
+        H,
         C, T, S,
     };
     // binding 1 is unused in this mode
@@ -24027,6 +24044,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                   ggml_vk_tensor_subbuffer(ctx, a[2]), ggml_vk_tensor_subbuffer(ctx, node) },
                 pc, { width4, uint32_t(node->ne[1]), 1 });
             ctx->dflash2_conv_fusion_count.fetch_add(1, std::memory_order_relaxed);
+        } else if (ctx->fused_ple_inject) {
+            ggml_vk_ple_inject(ctx, compute_ctx);
         } else if (ctx->num_additional_fused_ops) {
             ggml_vk_multi_add(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -24043,6 +24062,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_MUL:
         if (ctx->fused_l2_clip) {
             ggml_vk_l2_clip(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->fused_ple_gate) {
+            ggml_vk_ple_gate(ctx, compute_ctx);
         } else if (ctx->fused_fwht_signed) {
             ggml_vk_fwht_signed(ctx, compute_ctx, cgraph, node_idx);
         } else if (ctx->num_additional_fused_ops) {
@@ -25780,6 +25801,9 @@ static bool ggml_vk_hc_post_rms_norm_pair_ok(const struct ggml_cgraph * cgraph, 
 static bool ggml_vk_can_fuse_hc_post_rms_norm(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_vk_hc_post_rms_norm_pair_ok(cgraph, node_idx) || node_idx + 2 >= cgraph->n_nodes) {
         return false;
+    }
+    if (size_t(node_idx) + 1 < ctx->skip_node.size() && ctx->skip_node[node_idx + 1]) {
+        return false; // the norm belongs to a block that computes it later
     }
     const ggml_tensor * hc  = cgraph->nodes[node_idx];
     const ggml_tensor * rms = cgraph->nodes[node_idx + 1];
@@ -28946,6 +28970,8 @@ static int32_t ggml_vk_use_count(const ggml_cgraph * cgraph, const ggml_tensor *
     return ggml_bitset_get(cgraph->visited_hash_set.used, pos) ? cgraph->use_counts[pos] : 0;
 }
 
+#include "ggml-vulkan-ple.hpp"
+
 // index of the one node after i that reads nodes[i], -1 if nodes[i] has no use or several
 static int ggml_vk_only_reader(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * t = cgraph->nodes[i];
@@ -30273,6 +30299,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
         }
     }
+    ggml_vk_plan_ple(ctx, cgraph);
     ctx->moe_hc = {};
     ctx->moe_gate_add = {};
     const bool moe_gate_add_enabled = ggml_vk_moe_gate_add_enabled(ctx);
@@ -30467,6 +30494,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_fwht_signed = false;
         ctx->fused_ple_tap = false;
+        ctx->fused_ple_gate = nullptr;
+        ctx->fused_ple_inject = nullptr;
         ctx->fused_dw_conv = false;
         ctx->fused_glu_q8_1 = nullptr;
         ctx->fused_glu_matvec = false;
@@ -30512,6 +30541,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 std::copy_n(m.src, 3, ctx->fused_extra_srcs);
                 ctx->fused_dflash2_conv_steps = m.steps;
                 fusion_string = "DFLASH2_CONV";
+            } else if (const char * ple = ggml_vk_select_ple(ctx, i)) {
+                fusion_string = ple;
             } else if (ctx->moe_hc.hc == i) {
                 const auto & m = ctx->moe_hc;
                 ctx->num_additional_fused_ops = m.norm ? 2 : 0;
@@ -32956,6 +32987,9 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
     if (ggml_vk_fuse_norm_extra_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_sigmoid_gated_norm_add_alloc_deps(graph, params);
     }
+    if (params && params->add_alloc_dep) {
+        ggml_vk_ple_add_alloc_deps(ctx, graph, params);
+    }
     if (ggml_vk_fa_bias_sub_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_fa_bias_sub_add_alloc_deps(ctx, graph, params);
     }
@@ -34686,6 +34720,16 @@ static uint64_t ggml_backend_vk_ple_tap_count(ggml_backend_t backend) {
     return static_cast<ggml_backend_vk_context *>(backend->context)->ple_tap_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_ple_gate_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->ple_gate_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_ple_inject_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->ple_inject_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_ple_tap_add_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->ple_tap_add_count.load(std::memory_order_relaxed);
@@ -35921,6 +35965,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_ple_tap_count") == 0) {
         return (void *) ggml_backend_vk_ple_tap_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_ple_gate_count") == 0) {
+        return (void *) ggml_backend_vk_ple_gate_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_ple_inject_count") == 0) {
+        return (void *) ggml_backend_vk_ple_inject_count;
     }
     if (strcmp(name, "ggml_backend_vk_ple_tap_add_count") == 0) {
         return (void *) ggml_backend_vk_ple_tap_add_count;

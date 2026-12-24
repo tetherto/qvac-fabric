@@ -775,6 +775,8 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSE_MOE_GATE_ADD` | 0: disable the MoE gate-add fusion; default on |
 | `GGML_VK_FUSE_NORM_EXTRA` | 0: disable the RMS_NORM+MUL+MUL and RMS_NORM+SCALE fusions on the short-row kernel; default on |
 | `GGML_VK_FUSE_NORM_IMROPE` | 0: do not fuse RMS_NORM+MUL+IMROPE; default on |
+| `GGML_VK_FUSE_PLE_GATE` | 0: run the gate of the per-layer embedding block as separate passes; default on |
+| `GGML_VK_FUSE_PLE_INJECT` | 0: run the conv and the adds of the per-layer embedding block as separate passes; default on |
 | `GGML_VK_FUSE_PLE_TAP` | 0: disable the PLE tap fusion; default on |
 | `GGML_VK_FUSE_ROUND_BF16` | 0: run F32 -> BF16 -> F32 casts separately; default on |
 | `GGML_VK_FUSE_SELECT_MASK` | 0: disable the select-mask fusion; default on |
