@@ -4073,8 +4073,10 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if ((op->op == GGML_OP_SSM_CONV && op->src[2] != nullptr) || (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr)) {
         return false; // trees (ggml_ssm_conv_tree, ggml_gated_delta_net_tree): CPU and Metal only
     }
-    if (op->op == GGML_OP_SPEC_ACCEPT) {
-        return false; // the device-side tree accept (ggml_spec_accept): CPU and Metal only
+    if (op->op == GGML_OP_SPEC_ACCEPT || op->op == GGML_OP_SPEC_TREE || op->op == GGML_OP_TREE_WALK ||
+        op->op == GGML_OP_TREE_MASK   || op->op == GGML_OP_NGRAM_HASH) {
+        return false; // the device-side tree ops (ggml_spec_accept, ggml_spec_tree, ggml_tree_walk, ggml_tree_mask,
+                      // ggml_ngram_hash): CPU and Metal only
     }
     if (op->op == GGML_OP_MUL_MAT_ID_X) {
         return false; // a shared expert in the routed pass (ggml_mul_mat_id_x): CPU and Metal (fused only)
