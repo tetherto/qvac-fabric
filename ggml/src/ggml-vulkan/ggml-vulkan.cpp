@@ -14330,9 +14330,11 @@ static int64_t ggml_vk_dense_row_block(const ggml_tensor * weight) {
     return weight->type == GGML_TYPE_BF16 && ggml_nbytes(weight) > dense_row_block_min_bytes ? dense_row_block_rows : weight->ne[1];
 }
 
-// One GEMM per block of weight rows. They share the converted B of src1 and split K as a GEMM of split_n columns would.
+// One GEMM per block of weight rows. They share the converted B of src1. A block keeps the row stride of the whole output,
+// which a split K cannot write, so only an undivided weight splits K, as a GEMM of split_n columns would.
 static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src0,
                                        const ggml_tensor * src1, const ggml_tensor * dst, int64_t block, int64_t split_n) {
+    const bool divided = block < src0->ne[1];
     for (int64_t m0 = 0; m0 < src0->ne[1]; m0 += block) {
         ggml_tensor src0_block = *src0;
         ggml_tensor dst_block  = *dst;
@@ -14340,7 +14342,7 @@ static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context
         src0_block.view_offs += m0 * src0->nb[1];
         dst_block.view_offs  += m0 * dst->nb[0];
         src0_block.ne[1] = dst_block.ne[0] = std::min(block, src0->ne[1] - m0);
-        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, false, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
+        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, divided, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
                               split_n);
     }
 }
