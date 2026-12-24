@@ -1231,6 +1231,11 @@ private:
     bool spec_tree_tgt       = false;
     bool spec_tree_multi_tgt = false;
 
+    // --pp-chunk-gen / --pp-gap-gen: the last step took prompt tokens while slots generated, and when the last such step
+    // ended (the start of the next update)
+    bool    pp_prev   = false;
+    int64_t pp_end_us = 0;
+
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_width spec_width;
     int32_t spec_n_auto_rows = 0;
@@ -2485,6 +2490,11 @@ private:
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
+        }
+
+        if (params_base.pp_chunk_gen > 0 || params_base.pp_gap_gen_ms > 0) {
+            SRV_INF("while slots generate: at most %d prompt tokens per step (0 = n_batch), a step with prompt tokens at most every %d ms\n",
+                    params_base.pp_chunk_gen, params_base.pp_gap_gen_ms);
         }
 
         if (!params_base.model_alias.empty()) {
@@ -5044,12 +5054,36 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // while slots generate, a step takes at most --pp-chunk-gen prompt tokens, and a step with prompt tokens comes
+        // at most every --pp-gap-gen ms after the last one ended: the generating requests then decode between the chunks
+        // instead of waiting a whole n_batch chunk for each step. 0 (the default) for either: as before
+        const int32_t pp_chunk  = params_base.pp_chunk_gen;
+        const int64_t pp_gap_us = 1000*(int64_t) params_base.pp_gap_gen_ms;
+
+        const bool    pp_gen     = batch.size() > 0;
+        const int32_t n_batch_pp = pp_gen && pp_chunk > 0 ? std::min(n_batch, batch.size() + std::min(pp_chunk, n_batch)) : n_batch;
+        {
+            const int64_t t_now_us = ggml_time_us();
+            if (pp_prev) {
+                pp_end_us = t_now_us;
+                pp_prev   = false;
+            }
+        }
+        const bool pp_ok = !pp_gen || pp_gap_us <= 0 || ggml_time_us() - pp_end_us >= pp_gap_us;
+        const int32_t n_batch_gen = batch.size();
+
+        // multimodal chunks that process_mtmd_chunk() decoded on their own in this step: they are not in the batch, but
+        // with --pp-chunk-gen they count as prompt tokens for the cap while slots generate (n_pp_mtmd), and they always
+        // count for the gap (pp_mtmd)
+        int32_t n_pp_mtmd = 0;
+        bool    pp_mtmd   = false;
+
         // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.size() == 0) {
+        if (pp_ok && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() + n_pp_mtmd >= n_batch_pp) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -5469,6 +5503,12 @@ private:
                             break;
                         }
 
+                        // while slots generate and --pp-chunk-gen is set, decode at most one chunk per step (a chunk
+                        // is not split), and none once the step has its prompt tokens
+                        if (pp_gen && pp_chunk > 0 && (n_pp_mtmd > 0 || batch.size() >= n_batch_pp)) {
+                            break;
+                        }
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
@@ -5489,6 +5529,10 @@ private:
                         }
 
                         metrics_queue_prompt(n_tokens_out);
+                        if (pp_gen && pp_chunk > 0) {
+                            n_pp_mtmd += (int32_t) n_tokens_out;
+                        }
+                        pp_mtmd = true;
                         slot.stats.n_prompt_processed += n_tokens_out;
                         slot.stats.update_prompt_last();
 
@@ -5508,7 +5552,10 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    // the cap only splits what may be split anywhere
+                    // (minus the multimodal tokens this step already decoded)
+                    const int32_t n_batch_lim = slot.can_split() && n_decision_first < 0 ? n_batch_pp - n_pp_mtmd : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_lim) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5585,6 +5632,14 @@ private:
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
+                    // --pp-chunk-gen ended this step: near the end of the prompt only the steps that start at a
+                    // checkpoint offset skip the min spacing, as without the cap, not every chunk
+                    const bool pp_capped = n_batch_lim < n_batch && batch.size() >= n_batch_lim &&
+                        slot.prompt.n_tokens() < slot.task->n_tokens();
+                    const int32_t n_left_start = slot.task->n_tokens() - n_tokens_start;
+                    const bool near_end_any = near_prompt_end && (!pp_capped ||
+                        n_left_start == std::min(n_batch, 4 + n_ubatch) || n_left_start == std::min(n_batch, 4));
+
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
@@ -5621,10 +5676,14 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
+                    // nor when the slot added nothing in this step (e.g. --pp-chunk-gen stopped it at a multimodal chunk
+                    // because another slot decoded one): the state is the same as in the step before
+                    do_checkpoint = do_checkpoint && n_tokens_cur > 0;
+
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_end_any ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -5640,6 +5699,7 @@ private:
                 }
             });
         }
+        pp_prev = batch.size() > n_batch_gen || pp_mtmd;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
