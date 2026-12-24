@@ -2387,6 +2387,15 @@ static int test_output_logits_off(size_t seed, float stdev) {
     llama_set_output_logits(ctx, true);
     llama_memory_clear(llama_get_memory(ctx), true);
     GGML_ASSERT(get_logits(model, ctx, tokens) == logits);
+
+    llama_set_output_logits(ctx, false);
+    decode_all_outputs(ctx, tokens);
+    GGML_ASSERT(llama_get_logits(ctx) == nullptr);
+    llama_set_output_argmax(ctx, false);
+    decode_all_outputs(ctx, tokens);
+    const float * restored = llama_get_logits(ctx);
+    GGML_ASSERT(restored && std::equal(logits.begin(), logits.end(), restored));
+    GGML_ASSERT(llama_get_logits_ith(ctx, 0) == restored && llama_get_argmax_ith(ctx, 0) == -1);
     return 0;
 }
 
