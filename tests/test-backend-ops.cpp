@@ -14387,9 +14387,10 @@ struct test_mul_mat_convrot : public test_case {
     const std::array<int64_t, 3> nb;
     const bool v;
     const bool f16_compat;
+    const float a_max; // above 65504 the rotated activations do not fit F16
 
     std::string vars() override {
-        return VARS_TO_STR6(type_a, k, n, nb, v, f16_compat);
+        return VARS_TO_STR7(type_a, k, n, nb, v, f16_compat, a_max);
     }
 
     double max_nmse_err() override {
@@ -14402,8 +14403,8 @@ struct test_mul_mat_convrot : public test_case {
     }
 
     test_mul_mat_convrot(ggml_type type_a = GGML_TYPE_F32, int64_t k = 512, int64_t n = 37,
-            std::array<int64_t, 3> nb = {7, 1, 1}, bool v = false, bool f16_compat = false)
-        : type_a(type_a), k(k), n(n), nb(nb), v(v), f16_compat(f16_compat) {}
+            std::array<int64_t, 3> nb = {7, 1, 1}, bool v = false, bool f16_compat = false, float a_max = 1.0f)
+        : type_a(type_a), k(k), n(n), nb(nb), v(v), f16_compat(f16_compat), a_max(a_max) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -14429,6 +14430,7 @@ struct test_mul_mat_convrot : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_convrot_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, v ? "a_storage" : "a"), -a_max, a_max);
     }
 };
 
@@ -32171,6 +32173,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_src1_f16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512,  12, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_src1_f16(GGML_TYPE_Q3_K, GGML_TYPE_F32, 512,  9,  256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_src1_f16(GGML_TYPE_Q6_K, GGML_TYPE_F32, 4096, 16, 256, {1, 1}, {1, 1}));
+
+    // the widths of the F16 split (gfx1151), with activations that fit it and that need the FP32 path
+    for (int64_t k : {5376, 7168}) {
+        for (float a_max : {1.0f, 1e6f}) {
+            test_cases.emplace_back(new test_mul_mat_convrot(GGML_TYPE_F32, k, 64, {9, 1, 1}, false, false, a_max));
+        }
+    }
 
     for (int32_t group_size : {4, 16, 64, 256, 1024}) {
         for (bool inplace : {false, true}) {

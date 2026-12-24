@@ -13049,6 +13049,20 @@ static void ggml_vk_convrot_k_columns(ggml_backend_vk_context * ctx, vk_context 
     }
 }
 
+// Submits the recorded work and waits for it. No command uses a replaced buffer after that
+static void ggml_vk_drain(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    ggml_vk_ctx_end(subctx);
+    ggml_vk_submit(subctx, {});
+    ggml_vk_note_submit(ctx);
+    ggml_vk_synchronize(ctx);
+    GGML_ASSERT(ctx->compute_ctx.expired());
+    for (auto & context : ctx->gc.contexts) {
+        context->keep_alive.clear();
+    }
+    ggml_vk_ctx_begin(ctx->device, subctx);
+    ctx->compute_ctx = subctx;
+}
+
 // Long reductions use explicit K tiles with FP32 accumulation instead of internal split-K.
 static void ggml_vk_convrot_k_tiled(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
     const ggml_tensor * a = dst->src[0];
@@ -13104,8 +13118,8 @@ static bool ggml_vk_convrot_split_activations(ggml_backend_vk_context * ctx, vk_
         pc, uint32_t(ggml_nelements(a) / 256));
     ggml_vk_sync_buffers(ctx, subctx);
 
-    // submits and waits, so the flag below is the one the split wrote
-    ggml_vk_preallocate_buffers(ctx, subctx);
+    // the flag below must be the one the split wrote
+    ggml_vk_drain(ctx, subctx);
     uint32_t unsafe = 0;
     ggml_vk_buffer_read(ctx->prealloc_convrot_flag, 0, &unsafe, sizeof(unsafe));
     return unsafe == 0;
@@ -23669,22 +23683,39 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_LEAKY_RELU, std::move(p));
 }
 
-static void ggml_vk_ensure_device_buffer(ggml_backend_vk_context * ctx, vk_buffer & buf, size_t size) {
-    if (size > 0 && (!buf || buf->size < size)) {
-        ggml_vk_destroy_buffer(buf);
+// Replaces a scratch buffer with a larger one. The commands recorded so far may still use the old one, so their context
+// keeps it; the device is drained only if it has no room for both
+static void ggml_vk_replace_buffer(ggml_backend_vk_context * ctx, vk_context & subctx, vk_buffer & buf, size_t size) {
+    if (buf && subctx) {
+        subctx->keep_alive.push_back(buf);
+    }
+    ggml_vk_destroy_buffer(buf);
+    try {
+        buf = ggml_vk_create_buffer_device(ctx->device, size);
+    } catch (const vk::SystemError &) {
+        if (!subctx) {
+            throw;
+        }
+        ggml_vk_drain(ctx, subctx);
         buf = ggml_vk_create_buffer_device(ctx->device, size);
     }
 }
 
-static void ggml_vk_preallocate_convrot_buffers(ggml_backend_vk_context * ctx) {
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_w, ctx->prealloc_size_convrot_w);
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_a, ctx->prealloc_size_convrot_a);
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_low_a, ctx->prealloc_size_convrot_low_a);
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_low_d, ctx->prealloc_size_convrot_low_d);
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_flag, ctx->prealloc_size_convrot_low_a > 0 ? sizeof(uint32_t) : 0);
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_tile_hi, ctx->prealloc_size_convrot_tile_a);
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_tile_lo, ctx->prealloc_size_convrot_tile_a);
-    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_convrot_tile_d, ctx->prealloc_size_convrot_tile_d);
+static void ggml_vk_ensure_device_buffer(ggml_backend_vk_context * ctx, vk_context & subctx, vk_buffer & buf, size_t size) {
+    if (size > 0 && (!buf || buf->size < size)) {
+        ggml_vk_replace_buffer(ctx, subctx, buf, size);
+    }
+}
+
+static void ggml_vk_preallocate_convrot_buffers(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_w, ctx->prealloc_size_convrot_w);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_a, ctx->prealloc_size_convrot_a);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_low_a, ctx->prealloc_size_convrot_low_a);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_low_d, ctx->prealloc_size_convrot_low_d);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_flag, ctx->prealloc_size_convrot_low_a > 0 ? sizeof(uint32_t) : 0);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_tile_hi, ctx->prealloc_size_convrot_tile_a);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_tile_lo, ctx->prealloc_size_convrot_tile_a);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->prealloc_convrot_tile_d, ctx->prealloc_size_convrot_tile_d);
 }
 
 void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx) {
@@ -23777,32 +23808,13 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     GGML_ABORT("fatal error");
 #endif
 
-    if (subctx) {
-        // Submit and wait for any pending work before reallocating the buffers
-        ggml_vk_ctx_end(subctx);
-        ggml_vk_submit(subctx, {});
-        ggml_vk_note_submit(ctx);
-        ggml_vk_synchronize(ctx);
-        GGML_ASSERT(ctx->compute_ctx.expired());
-        ggml_vk_ctx_begin(ctx->device, subctx);
-        ctx->compute_ctx = subctx;
-    }
-
     if (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(x_size: " << ctx->prealloc_size_x << ")");
-        // Resize buffer
-        if (ctx->prealloc_x != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_x);
-        }
-        ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x);
+        ggml_vk_replace_buffer(ctx, subctx, ctx->prealloc_x, ctx->prealloc_size_x);
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
-        // Resize buffer
-        if (ctx->prealloc_y != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_y);
-        }
-        ctx->prealloc_y = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_y);
+        ggml_vk_replace_buffer(ctx, subctx, ctx->prealloc_y, ctx->prealloc_size_y);
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
         ctx->prealloc_y_last_k_padded = false;
@@ -23810,34 +23822,22 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     if (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k)) {
         ctx->routed_map_down = nullptr;
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(split_k_size: " << ctx->prealloc_size_split_k << ")");
-        // Resize buffer
-        if (ctx->prealloc_split_k != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_split_k);
-        }
-        ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_split_k);
+        ggml_vk_replace_buffer(ctx, subctx, ctx->prealloc_split_k, ctx->prealloc_size_split_k);
     }
     if (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(add_partials_size: " << ctx->prealloc_add_rms_partials << ")");
-        // Resize buffer
-        if (ctx->prealloc_add_rms_partials != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
-        }
-        ctx->prealloc_add_rms_partials = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_add_rms_partials);
+        ggml_vk_replace_buffer(ctx, subctx, ctx->prealloc_add_rms_partials, ctx->prealloc_size_add_rms_partials);
     }
     if (ctx->prealloc_tile == nullptr || (ctx->prealloc_size_tile > 0 && ctx->prealloc_tile->size < ctx->prealloc_size_tile)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(tile_size: " << ctx->prealloc_size_tile << ")");
-        // Resize buffer
-        if (ctx->prealloc_tile != nullptr) {
-            ggml_vk_destroy_buffer(ctx->prealloc_tile);
-        }
-        ctx->prealloc_tile = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_tile);
+        ggml_vk_replace_buffer(ctx, subctx, ctx->prealloc_tile, ctx->prealloc_size_tile);
     }
-    ggml_vk_ensure_device_buffer(ctx, ctx->hc_producer_tiles, ctx->hc_producer_bytes);
-    ggml_vk_ensure_device_buffer(ctx, ctx->key_list, ctx->key_list_bytes);
-    ggml_vk_ensure_device_buffer(ctx, ctx->hc_residual_buffer, ctx->hc_residual_bytes);
-    ggml_vk_ensure_device_buffer(ctx, ctx->gdn_f16b_buf, ctx->gdn_f16b_bytes);
-    ggml_vk_ensure_device_buffer(ctx, ctx->hc_pre_f16_buf, ctx->hc_pre_f16_bytes);
-    ggml_vk_preallocate_convrot_buffers(ctx);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->hc_producer_tiles, ctx->hc_producer_bytes);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->key_list, ctx->key_list_bytes);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->hc_residual_buffer, ctx->hc_residual_bytes);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->gdn_f16b_buf, ctx->gdn_f16b_bytes);
+    ggml_vk_ensure_device_buffer(ctx, subctx, ctx->hc_pre_f16_buf, ctx->hc_pre_f16_bytes);
+    ggml_vk_preallocate_convrot_buffers(ctx, subctx);
 }
 
 // whether the RMS_NORM right after the ADD at add_idx takes the sum of squares of its one row from the ADD's partial sums

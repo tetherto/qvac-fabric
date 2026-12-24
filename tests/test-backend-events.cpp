@@ -274,6 +274,77 @@ static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
     return ok;
 }
 
+// Products of ever more input rows. The rows are not contiguous, so each product copies them to scratch memory
+struct growing_products {
+    static constexpr int64_t width = 256, stride = 2 * width, max_rows = 1024;
+
+    graph_ctx                  g;
+    ggml_backend_buffer_t      buf = nullptr;
+    std::vector<ggml_tensor *> out;
+
+    explicit growing_products(ggml_backend_t backend) {
+        g.ctx = new_ctx(32);
+        g.gf  = ggml_new_graph(g.ctx);
+        ggml_tensor * w = ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, width, width);
+        ggml_tensor * x = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, stride, max_rows);
+        for (int64_t rows = 64; rows <= max_rows; rows *= 2) {
+            out.push_back(ggml_mul_mat(g.ctx, w, ggml_view_2d(g.ctx, x, width, rows, x->nb[1], 0)));
+            ggml_build_forward_expand(g.gf, out.back());
+        }
+        buf = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+
+        std::vector<float> values(stride * max_rows);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = float(int(i * 541 % 2003) - 1001) / 997.0f;
+        }
+        std::vector<uint8_t> blocks(ggml_nbytes(w));
+        ggml_quantize_chunk(w->type, values.data(), blocks.data(), 0, width, width, nullptr);
+        ggml_backend_tensor_set(w, blocks.data(), 0, blocks.size());
+        ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+    }
+
+    ~growing_products() { ggml_backend_buffer_free(buf); }
+
+    std::vector<std::vector<float>> read() const {
+        std::vector<std::vector<float>> values;
+        for (ggml_tensor * t : out) {
+            values.emplace_back(ggml_nelements(t));
+            ggml_backend_tensor_get(t, values.back().data(), 0, ggml_nbytes(t));
+        }
+        return values;
+    }
+};
+
+// Vulkan scratch buffers that grow while a graph is recorded: the device must not be drained for it, and the commands
+// recorded before keep the buffers they use
+static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto * queue_waits = (uint64_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_queue_wait_count");
+    if (!queue_waits) {
+        return true;
+    }
+
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    bool ok = false;
+    {
+        const growing_products products(backend);
+        const uint64_t before = queue_waits(backend);
+        ok = run_scale(backend, products.g.gf);
+        const uint64_t waits = queue_waits(backend) - before;
+        ggml_backend_synchronize(backend);
+        const auto grown = products.read();
+
+        ok = run_scale(backend, products.g.gf) && ok;
+        ggml_backend_synchronize(backend);
+        const bool same = grown == products.read(); // no buffer grows the second time
+        printf("  scratch growth: %d queue waits while recording, results %s\n", (int) waits, same ? "equal" : "DIFFER");
+        ok = ok && waits == 0 && same;
+    }
+    ggml_backend_free(backend);
+
+    return ok;
+}
+
 // a long graph on a second backend of the device, which delays the work queued after it
 struct queued_adds {
     graph_ctx             g;
@@ -382,8 +453,9 @@ int main() {
         const bool ok_order     = test_device(dev);
         const bool ok_transfers = test_host_transfers(dev);
         const bool ok_own_work  = test_vulkan_own_work(dev);
+        const bool ok_growth    = test_vulkan_scratch_growth(dev);
         const bool ok_overwrite = test_host_split_overwrite(dev);
-        const bool ok           = ok_order && ok_transfers && ok_own_work && ok_overwrite;
+        const bool ok           = ok_order && ok_transfers && ok_own_work && ok_growth && ok_overwrite;
         printf("%s: %s\n", ggml_backend_dev_name(dev), ok ? "OK" : "FAIL");
         n_tested++;
         n_failed += ok ? 0 : 1;
