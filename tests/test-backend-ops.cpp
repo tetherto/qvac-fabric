@@ -12009,19 +12009,19 @@ struct test_gdn_gated_norm_cpu : test_gdn_gated_norm {
 struct test_gdn_out_f16b : test_vk_glue_fusion {
     static constexpr int64_t dim = 128, k_heads = 16, heads = 2 * k_heads, rows = 2048, min_cols = 3072, min_cols_with_gap = 513;
     const int64_t n_tokens;
-    const bool reader, output_flag, split;
+    const bool reader, output_flag, split, projection_last;
     ggml_tensor * qkv, * projection, * g, * beta, * gamma, * cache, * weight, * output, * mm;
     ggml_tensor * extra = nullptr;
     gdn_ref_probe ref;
     std::vector<uint8_t> initial_cache;
 
-    test_gdn_out_f16b(int64_t n_tokens, bool reader = false, bool output_flag = false, bool split = false) :
+    test_gdn_out_f16b(int64_t n_tokens, bool reader = false, bool output_flag = false, bool split = false, bool projection_last = false) :
         test_vk_glue_fusion("GGML_VK_GDN_OUT_F16B", "ggml_backend_vk_gdn_out_f16b_count",
                             0),
-        n_tokens(n_tokens), reader(reader), output_flag(output_flag), split(split) {}
+        n_tokens(n_tokens), reader(reader), output_flag(output_flag), split(split), projection_last(projection_last) {}
 
     std::string op_desc(ggml_tensor *) override { return "GDN_OUT_F16B"; }
-    std::string vars() override { return VARS_TO_STR4(n_tokens, reader, output_flag, split); }
+    std::string vars() override { return VARS_TO_STR5(n_tokens, reader, output_flag, split, projection_last); }
     double max_nmse_err() override { return 5e-4; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -12065,10 +12065,11 @@ struct test_gdn_out_f16b : test_vk_glue_fusion {
             ggml_set_name(extra, "norm_reader");
             return extra;
         }
-        return mm;
+        return projection_last ? mm : ggml_scale(ctx, mm, 0.5f);
     }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (projection_last) { return {mm, mm->src[1]}; }
         return extra ? std::vector<ggml_tensor *>{mm, extra} : std::vector<ggml_tensor *>{mm};
     }
 
@@ -12096,7 +12097,7 @@ struct test_gdn_out_f16b : test_vk_glue_fusion {
         auto norm = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_gdn_gated_norm_supported");
         auto gap  = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_row_padding_supported");
         supported = f16b && norm && f16b(backend) && norm(backend);
-        hits = n_tokens >= (gap && gap(backend) ? min_cols_with_gap : min_cols) && !reader && !output_flag;
+        hits = n_tokens >= (gap && gap(backend) ? min_cols_with_gap : min_cols) && !reader && !output_flag && !projection_last;
         counter.sample(backend);
         ref.sample(backend);
         return counter.before;
@@ -18791,15 +18792,15 @@ static void add_hc_pre_f16_cases(std::vector<std::unique_ptr<test_case>> & cases
 // input as f16 rows as when the projection converts the F32 product.
 struct test_attn_gate_f16 : public test_vk_glue_fusion {
     const int64_t n, head, heads;
-    const bool second_reader;
+    const bool second_reader, projection_last;
     ggml_tensor * query_gate, * attn, * weight, * gated, * out;
 
-    test_attn_gate_f16(int64_t n, int64_t head, int64_t heads, bool second_reader, int hits) :
+    test_attn_gate_f16(int64_t n, int64_t head, int64_t heads, bool second_reader, int hits, bool projection_last = false) :
         test_vk_glue_fusion("GGML_VK_ATTN_GATE_F16", "ggml_backend_vk_attn_gate_f16_count", hits), n(n), head(head), heads(heads),
-        second_reader(second_reader) {}
+        second_reader(second_reader), projection_last(projection_last) {}
 
     std::string op_desc(ggml_tensor *) override { return "ATTN_GATE_F16"; }
-    std::string vars() override { return VARS_TO_STR4(n, head, heads, second_reader); }
+    std::string vars() override { return VARS_TO_STR5(n, head, heads, second_reader, projection_last); }
     double max_nmse_err() override { return 5e-4; } // the CPU quantizes the activations of a Q8_0 product
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -18812,7 +18813,7 @@ struct test_attn_gate_f16 : public test_vk_glue_fusion {
         gated = ggml_mul(ctx, ggml_reshape_3d(ctx, attn, head, heads, n), ggml_sigmoid(ctx, gate));
         out = ggml_mul_mat(ctx, weight, ggml_reshape_2d(ctx, gated, width, n));
         if (!second_reader) {
-            return out;
+            return projection_last ? out : ggml_scale(ctx, out, 0.5f);
         }
         if (gf) {
             ggml_build_forward_expand(gf, out);
@@ -18821,6 +18822,7 @@ struct test_attn_gate_f16 : public test_vk_glue_fusion {
     }
 
     void initialize_tensors(ggml_context *) override {
+        ggml_backend_tensor_memset(gated, 0xff, 0, ggml_nbytes(gated));
         std::vector<uint8_t> data(ggml_nbytes(weight));
         init_quantized_rows(weight->type, weight->ne[0], weight->ne[1], weight->nb[1], data, 409);
         ggml_backend_tensor_set(weight, data.data(), 0, data.size());
@@ -18833,6 +18835,8 @@ struct test_attn_gate_f16 : public test_vk_glue_fusion {
     }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override {
+        // Compare every F32 activation the imatrix callback would square, not just the projection.
+        if (projection_last) { return {out, out->src[1]}; }
         return second_reader ? std::vector<ggml_tensor *>{ out, gated } : std::vector<ggml_tensor *>{ out };
     }
 
@@ -18852,6 +18856,7 @@ static void add_attn_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & ca
     }
     cases.emplace_back(new test_attn_gate_f16(1014, 128, 32, false, 1));
     cases.emplace_back(new test_attn_gate_f16(1014, 256, 16, true, 0));
+    cases.emplace_back(new test_attn_gate_f16(1024, 256, 16, false, 0, true));
 }
 
 struct test_hc_defer : public test_moe_hc_combine {
@@ -24940,7 +24945,7 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
 // GGML_VK_ATTN_GATE_F16: the multi-row attention kernel multiplies its output by the sigmoid gate and stores the f16 rows of the
 // output projection. The projection computes the bytes that it computes after a separate gate.
 struct test_fa_gate_f16 : public test_vk_glue_fusion {
-    enum reader { projection_only, attention_twice, product_twice };
+    enum reader { projection_only, attention_twice, product_twice, projection_last };
     static constexpr int64_t heads = 16;
     const int64_t kv, nb;
     const reader readers;
@@ -24970,7 +24975,7 @@ struct test_fa_gate_f16 : public test_vk_glue_fusion {
         if (other && gf) {
             ggml_build_forward_expand(gf, out);
         }
-        return other ? other : out;
+        return other ? other : readers == projection_last ? out : ggml_scale(ctx, out, 0.5f);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -24985,6 +24990,7 @@ struct test_fa_gate_f16 : public test_vk_glue_fusion {
     }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (readers == projection_last) { return {out, out->src[1]}; }
         return other ? std::vector<ggml_tensor *>{ out, other } : std::vector<ggml_tensor *>{ out };
     }
 
@@ -25005,6 +25011,7 @@ static void add_fa_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & case
     }
     cases.emplace_back(new test(8192, 1033, test::attention_twice, 0));
     cases.emplace_back(new test(8192, 1033, test::product_twice, 0));
+    cases.emplace_back(new test(8192, 1033, test::projection_last, 0));
 }
 
 // 512 pools + a 3-cell tail; {kv, nb}: the d16384 ubatch, a short ubatch whose last 8-token block is partial, and the
@@ -37991,6 +37998,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
             test_cases.emplace_back(new test_gdn_out_f16b(3072, false, false, true));
             test_cases.emplace_back(new test_gdn_out_f16b(4096, true));
             test_cases.emplace_back(new test_gdn_out_f16b(4096, false, true));
+            test_cases.emplace_back(new test_gdn_out_f16b(1024, false, false, false, true));
         }
         // On a hooks build: test-backend-ops test -b Vulkan0 -o ROW_PADDING
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "ROW_PADDING")) {

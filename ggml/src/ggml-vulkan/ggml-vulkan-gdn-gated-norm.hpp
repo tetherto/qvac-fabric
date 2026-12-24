@@ -146,7 +146,8 @@ static int ggml_vk_gdn_out_f16b_consumer(ggml_backend_vk_context * ctx, const gg
         return -1;
     }
     const int mm_idx = ggml_vk_gdn_out_f16b_find(g, reshape + 1, GGML_OP_MUL_MAT, g->nodes[reshape], 1);
-    if (mm_idx < 0) {
+    // An eval callback at the projection can read its F32 input (llama-imatrix).
+    if (mm_idx < 0 || !ggml_vk_has_compute_node_after(g, mm_idx)) {
         return -1;
     }
     const ggml_tensor * mm = g->nodes[mm_idx];
