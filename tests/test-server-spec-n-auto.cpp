@@ -491,6 +491,14 @@ static bool check_tree_nodes() {
            width.tree_nodes({1}, strong, 1) == 1 && width.tree_nodes({1, 3}, strong, 0) == 0;
 }
 
+static bool check_root_after_reset() {
+    llama_tokens draft = { 7 };
+    std::vector<std::vector<llama_token_data>> candidates = { { { 7, 1.0f, 0.8f }, { 8, 0.0f, 0.2f } } };
+    server_spec_reset_draft(draft, candidates);
+    // A greedy request with one token left verifies only its root, without asking for a new draft.
+    return draft.empty() && candidates.empty();
+}
+
 static bool check_tree_replay() {
     constexpr uint32_t cap = 15;
     // The sampled peer finishes as the greedy request restores a checkpoint with one correction.
@@ -548,6 +556,7 @@ int main(int argc, char ** argv) {
         { check_lookup_trees, "only lookup drafts within rollback capacity verify as trees" },
         { check_lookup_peer,  "a long lookup preserves its copy and one path of a peer's tree" },
         { check_tree_replay,  "a greedy replay stays a chain after its sampled peer finishes" },
+        { check_root_after_reset, "a reused slot has no stale distribution for root-only verification" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },
         { check_window_mean_gk, "a (slots, k) estimate is the mean of the last samples" },

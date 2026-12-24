@@ -514,7 +514,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         if (can_speculate()) {
-            spec_draft.clear();
+            server_spec_reset_draft(spec_draft, spec_draft_q);
             spec_i_batch.clear();
             spec_tree_root = false;
             spec_ckpt.clear();

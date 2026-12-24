@@ -9,6 +9,11 @@
 #include <optional>
 #include <vector>
 
+inline void server_spec_reset_draft(llama_tokens & draft, std::vector<std::vector<llama_token_data>> & candidates) {
+    draft.clear();
+    candidates.clear();
+}
+
 inline bool server_spec_can_tree(bool rejection, const llama_tokens & draft, uint32_t rollback_limit, bool replay) {
     return !rejection && !replay && draft.size() <= rollback_limit;
 }
