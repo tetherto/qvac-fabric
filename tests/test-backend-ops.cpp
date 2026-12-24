@@ -26989,13 +26989,18 @@ struct test_select_list : public test_fuse_select_mask {
 // A single mask reader keeps SELECT_LIST eligible without requiring an attention kernel.
 struct test_select_list_ties : public test_fuse_select_mask {
     const int top, extras;
+    const bool signed_zero;
     ggml_tensor * copy;
     backend_dispatch_counter selections{"ggml_backend_vk_select_list_count"};
 
-    explicit test_select_list_ties(int top, int extras = 0) :
-        test_fuse_select_mask(extras ? 1024 : 128, extras ? 1 : 128), top(top), extras(extras) {}
+    explicit test_select_list_ties(int top, int extras = 0, int zero_queries = 0) :
+        test_fuse_select_mask(zero_queries ? 64 : extras ? 1024 : 128, zero_queries ? zero_queries : extras ? 1 : 128),
+        top(top), extras(extras), signed_zero(zero_queries != 0) {}
 
-    std::string op_desc(ggml_tensor *) override { return extras ? "SELECT_LIST_EXTRAS" : "SELECT_LIST_TIES"; }
+    std::string op_desc(ggml_tensor *) override {
+        if (signed_zero) { return "SELECT_LIST_SIGNED_ZERO"; }
+        return extras ? "SELECT_LIST_EXTRAS" : "SELECT_LIST_TIES";
+    }
     std::string vars() override { return VARS_TO_STR4(pools, queries, top, extras); }
     bool use_host_reference() override { return true; }
 
@@ -27015,7 +27020,14 @@ struct test_select_list_ties : public test_fuse_select_mask {
         std::vector<int32_t> ids(cells);
         std::iota(ids.begin(), ids.end(), 0);
         ggml_backend_tensor_set(blocks, ids.data(), 0, ggml_nbytes(blocks));
-        if (extras) {
+        if (signed_zero) {
+            std::vector<float> s(pools*queries, -1.f);
+            for (int q = 0; q < queries; ++q) {
+                s[q*pools] = -0.f;
+                s[q*pools + 1] = +0.f;
+            }
+            ggml_backend_tensor_set(scores, s.data(), 0, ggml_nbytes(scores));
+        } else if (extras) {
             std::vector<float> dead(pools, -INFINITY);
             ggml_backend_tensor_set(scores, dead.data(), 0, ggml_nbytes(scores));
             ids.assign(extras, -1);
@@ -27029,17 +27041,24 @@ struct test_select_list_ties : public test_fuse_select_mask {
         for (auto * t : sentinels) { ggml_backend_tensor_memset(t, 0x3c, 0, ggml_nbytes(t)); }
     }
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
-        if (vulkan) { selections.sample(backend); }
+        if (vulkan) {
+            selections.sample(backend);
+            counter.sample(backend);
+        }
         return selections.before;
     }
     std::string check_outputs(ggml_backend_t backend) override {
-        bool fused = false;
+        bool lowest_ids = false;
         if (vulkan) {
             auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_select_list_supported");
             if (!support || !selections.read) { return "missing Vulkan select-list test proc"; }
-            fused = support(backend) && extras <= 1024;
+            const bool available = support(backend);
+            const bool fused = available && top > 1 && extras <= 1024;
             auto error = selections.check_delta(backend, fused);
             if (!error.empty()) { return error; }
+            error = counter.check_delta(backend, 0);
+            if (!error.empty()) { return error; }
+            lowest_ids = fused || (signed_zero && available); // The K=1 tournament keeps pool 0 on equality.
         }
         for (auto * t : sentinels) {
             const auto bytes = test_select_list::tensor_bytes(t);
@@ -27052,7 +27071,8 @@ struct test_select_list_ties : public test_fuse_select_mask {
             }
             int kept = 0;
             for (int p = 0; p < pools; ++p) {
-                const bool selected = fused ? p < top : row[4*p] == 0;
+                const bool selected = lowest_ids ? p < top : row[4*p] == 0;
+                if (signed_zero && selected && p > 1) { return "negative score beat zero"; }
                 kept += selected;
                 for (int j = 0; j < 4; ++j) {
                     if (row[4*p+j] != (selected ? 0 : ninf)) { return "wrong tie mask"; }
@@ -30167,6 +30187,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int extras : {1024, 1025}) {
         test_cases.emplace_back(new test_select_list_ties(2, extras));
+    }
+    for (int queries : {1, 512}) {
+        test_cases.emplace_back(new test_select_list_ties(1, 0, queries));
     }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

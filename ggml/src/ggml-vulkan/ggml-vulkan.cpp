@@ -27565,7 +27565,8 @@ static bool ggml_vk_can_fuse_select_mask(const ggml_cgraph * graph, int i) {
     return (out->flags & top_k->flags & GGML_TENSOR_FLAG_COMPUTE) &&
            out->src[1] == top_k && out->src[2] == score && score->type == GGML_TYPE_F32 &&
            top_k->type == GGML_TYPE_I32 && out->type == GGML_TYPE_F16 && out->src[0]->type == out->type &&
-           top_k->ne[0] > 0 && top_k->ne[0] <= score->ne[0] && ggml_is_contiguous(score) && ggml_is_contiguous(top_k) &&
+           // The single-winner tournament ties signed zeros, but both fused passes rank +0 first.
+           top_k->ne[0] > 1 && top_k->ne[0] <= score->ne[0] && ggml_is_contiguous(score) && ggml_is_contiguous(top_k) &&
            ggml_is_contiguous_rows(out->src[0]) && ggml_is_contiguous_rows(out) &&
            (!pools || (pools->type == GGML_TYPE_I32 && pools->ne[1] == score->ne[0] && ggml_is_contiguous(pools))) &&
            (!tail || (tail->type == GGML_TYPE_I32 && ggml_is_contiguous(tail)));
