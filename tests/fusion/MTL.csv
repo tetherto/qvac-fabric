@@ -230,7 +230,8 @@ glm4                ,0   ,any     ,RMS_NORM+MUL                ,      5
 glm4                ,0   ,any     ,RMS_NORM+MUL+ADD            ,      4
 glm4moe             ,1   ,any     ,MUL+ADD                     ,      2
 glm4moe             ,1   ,any     ,RMS_NORM+MUL                ,      5
-glm4moe             ,1   ,any     ,RMS_NORM+MUL+ROPE           ,      4
+glm4moe             ,1   ,any     ,RMS_NORM+MUL+ROPE           ,      2
+glm4moe             ,1   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      2
 glm4moe             ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
 glm4moe             ,1   ,decode  ,ADD+ADD                     ,      1
 glm4moe             ,1   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
@@ -596,7 +597,8 @@ qwen3               ,0   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      2
 qwen3               ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 qwen3               ,0   ,prefill ,MUL_MAT+ADD                 ,      3
 qwen35              ,0   ,any     ,RMS_NORM+MUL                ,      5
-qwen35              ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      2
+qwen35              ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      1
+qwen35              ,0   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      1
 qwen35              ,0   ,any     ,RMS_NORM+MUL+UNARY+MUL      ,      1
 qwen35              ,0   ,decode  ,ADD+UNARY+MUL+UNARY+GATED_DELTA_NET+CPY,      1
 qwen35              ,0   ,decode  ,CONCAT+CPY+SSM_CONV+UNARY+RMS_NORM+SCALE+RMS_NORM+SCALE,      1
@@ -608,7 +610,8 @@ qwen35              ,0   ,prefill ,RMS_NORM+SCALE              ,      2
 qwen35              ,0   ,prefill ,SSM_CONV+UNARY              ,      1
 qwen35              ,0   ,prefill ,UNARY+MUL                   ,      2
 qwen35-merged       ,0   ,any     ,RMS_NORM+MUL                ,      5
-qwen35-merged       ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      2
+qwen35-merged       ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      1
+qwen35-merged       ,0   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      1
 qwen35-merged       ,0   ,any     ,RMS_NORM+MUL+UNARY+MUL      ,      1
 qwen35-merged       ,0   ,decode  ,ADD+UNARY+MUL+UNARY+GATED_DELTA_NET+CPY,      1
 qwen35-merged       ,0   ,decode  ,CONCAT+CPY+SSM_CONV+UNARY+RMS_NORM+SCALE+RMS_NORM+SCALE,      1
@@ -622,7 +625,8 @@ qwen35-merged       ,0   ,prefill ,UNARY+MUL                   ,      2
 qwen35moe           ,1   ,any     ,MUL+ADD                     ,      4
 qwen35moe           ,1   ,any     ,MUL_MAT+UNARY+MUL+ADD       ,      2
 qwen35moe           ,1   ,any     ,RMS_NORM+MUL                ,      5
-qwen35moe           ,1   ,any     ,RMS_NORM+MUL+ROPE           ,      2
+qwen35moe           ,1   ,any     ,RMS_NORM+MUL+ROPE           ,      1
+qwen35moe           ,1   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      1
 qwen35moe           ,1   ,any     ,RMS_NORM+MUL+UNARY+MUL      ,      1
 qwen35moe           ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 qwen35moe           ,1   ,decode  ,ADD+UNARY+MUL+UNARY+GATED_DELTA_NET+CPY,      1
@@ -658,16 +662,19 @@ qwen3next           ,1   ,decode  ,MUL_MAT_ID+GLU              ,      2
 qwen3next           ,1   ,prefill ,MUL_MAT+ADD                 ,      1
 qwen3next           ,1   ,prefill ,SSM_CONV+UNARY              ,      1
 qwen3tts            ,0   ,any     ,RMS_NORM+MUL                ,      5
-qwen3tts            ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      4
+qwen3tts            ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      2
+qwen3tts            ,0   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      2
 qwen3tts            ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 qwen3tts            ,0   ,prefill ,MUL_MAT+ADD                 ,      3
 qwen3vl             ,0   ,any     ,RMS_NORM+MUL                ,      5
-qwen3vl             ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      4
+qwen3vl             ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      2
+qwen3vl             ,0   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      2
 qwen3vl             ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 qwen3vl             ,0   ,prefill ,MUL_MAT+ADD                 ,      3
 qwen3vlmoe          ,1   ,any     ,MUL+ADD                     ,      4
 qwen3vlmoe          ,1   ,any     ,RMS_NORM+MUL                ,      5
-qwen3vlmoe          ,1   ,any     ,RMS_NORM+MUL+ROPE           ,      4
+qwen3vlmoe          ,1   ,any     ,RMS_NORM+MUL+ROPE           ,      2
+qwen3vlmoe          ,1   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      2
 qwen3vlmoe          ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 qwen3vlmoe          ,1   ,decode  ,MUL_MAT_ID+MUL_MAT_ID+GLU   ,      2
 qwen3vlmoe          ,1   ,prefill ,MUL_MAT+ADD                 ,      1
@@ -675,19 +682,21 @@ qwen4exp            ,0   ,any     ,ADD+ADD+ADD                 ,      1
 qwen4exp            ,0   ,any     ,GATED_DELTA_NET+CPY         ,      1
 qwen4exp            ,0   ,any     ,GET_ROWS+ADD+ADD+ADD+RMS_NORM+MUL+ROPE+SET_ROWS,      1
 qwen4exp            ,0   ,any     ,RMS_NORM+MUL                ,      5
+qwen4exp            ,0   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      1
 qwen4exp            ,0   ,any     ,RMS_NORM+SCALE              ,      2
 qwen4exp            ,0   ,any     ,SSM_CONV+UNARY              ,      1
 qwen4exp            ,0   ,any     ,UNARY+MUL                   ,      4
 qwen4exp            ,0   ,any     ,UNARY+SCALE+DSV4_HC_POST+RMS_NORM+MUL,      4
 qwen4exp            ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
-qwen4exp            ,0   ,decode  ,RMS_NORM+MUL+ROPE           ,      2
-qwen4exp            ,0   ,prefill ,RMS_NORM+MUL+ROPE           ,      3
+qwen4exp            ,0   ,decode  ,RMS_NORM+MUL+ROPE           ,      1
+qwen4exp            ,0   ,prefill ,RMS_NORM+MUL+ROPE           ,      2
 qwen4exp            ,1   ,any     ,ADD+ADD+ADD                 ,      1
 qwen4exp            ,1   ,any     ,GATED_DELTA_NET+CPY         ,      1
 qwen4exp            ,1   ,any     ,GET_ROWS+ADD+ADD+ADD+RMS_NORM+MUL+ROPE+SET_ROWS,      1
 qwen4exp            ,1   ,any     ,MUL+ADD                     ,      4
 qwen4exp            ,1   ,any     ,MUL_MAT+UNARY+MUL+ADD       ,      2
 qwen4exp            ,1   ,any     ,RMS_NORM+MUL                ,      5
+qwen4exp            ,1   ,any     ,RMS_NORM+MUL+ROPE+SET_ROWS  ,      1
 qwen4exp            ,1   ,any     ,RMS_NORM+SCALE              ,      2
 qwen4exp            ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 qwen4exp            ,1   ,any     ,SSM_CONV+UNARY              ,      1
@@ -695,8 +704,8 @@ qwen4exp            ,1   ,any     ,UNARY+MUL                   ,      4
 qwen4exp            ,1   ,any     ,UNARY+SCALE+DSV4_HC_POST+RMS_NORM+MUL,      4
 qwen4exp            ,1   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 qwen4exp            ,1   ,decode  ,MUL_MAT_ID+GLU              ,      2
-qwen4exp            ,1   ,decode  ,RMS_NORM+MUL+ROPE           ,      2
-qwen4exp            ,1   ,prefill ,RMS_NORM+MUL+ROPE           ,      3
+qwen4exp            ,1   ,decode  ,RMS_NORM+MUL+ROPE           ,      1
+qwen4exp            ,1   ,prefill ,RMS_NORM+MUL+ROPE           ,      2
 raon1               ,1   ,any     ,ADD+ADD+ADD                 ,      1
 raon1               ,1   ,any     ,GATED_DELTA_NET+CPY         ,      1
 raon1               ,1   ,any     ,MUL+ADD                     ,      2
