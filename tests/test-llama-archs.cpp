@@ -4914,6 +4914,88 @@ static bool compare_tree_append(ggml_backend_dev_t dev) {
     return ok;
 }
 
+static void upload_tree_round(llama_context * ctx, common_batch & batch, const tree_round & round, llama_pos pos) {
+    const int32_t stride = llama_tree_dev_n_out(ctx);
+    std::vector<int32_t> planes(6*stride, 0);
+    for (int32_t i = 0; i < batch.size(); ++i) {
+        planes[i] = planes[4*stride + i] = batch.tokens[i].id;
+        planes[stride + i] = planes[5*stride + i] = round.parents[i];
+        planes[2*stride + i] = tree_depth_of(round, i);
+    }
+    GGML_ASSERT(llama_tree_dev_upload(ctx, planes.data()));
+    const llama_token root = batch.tokens.front().id;
+    batch.clear();
+    for (size_t i = 0; i < round.parents.size(); ++i) {
+        batch.add(root, pos + (i > 0), 0, true);
+        batch.tokens.back().tree_parent = i == 0 ? -1 : 0;
+    }
+    llama_tree_dev_next(ctx, true);
+}
+
+static std::vector<float> run_tree_upload(llama_model * model, bool upload) {
+    const scoped_env_var deferred("LLAMA_GDN_DEFERRED", "1");
+    const scoped_env_var append("LLAMA_GDN_APPEND_ROWS", "12");
+    const scoped_env_var allow_growth("GGML_SCHED_DEBUG_REALLOC", "0");
+    auto ctx = tree_test_ctx(model, 7, 64);
+    GGML_ASSERT(tree_append_memory(ctx.get())->gdn_k == 12);
+    GGML_ASSERT(!upload || llama_set_tree_dev(ctx.get(), 7));
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const auto tokens = get_tokens(16, n_vocab, 1234);
+    std::vector<float> logits;
+    common_batch batch(ctx.get());
+    auto decode = [&]() {
+        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        const float * rows = llama_get_logits(ctx.get());
+        logits.insert(logits.end(), rows, rows + batch.size()*n_vocab);
+    };
+    llama_pos pos = 3;
+    for (llama_pos i = 0; i < pos; ++i) {
+        batch.add(tokens[i], i, 0, true);
+    }
+    decode();
+    const tree_round rounds[] = {
+        { { -1, 0, 0, 1, 2, 2, 3, 4 }, { true, false, true, false, true, false, false, false }, 3 },
+        { { -1, 0, 0, 2 },             { true, false, true, true }, 3 },
+    };
+    for (const auto & round : rounds) {
+        batch.clear();
+        add_tree_round(batch, round, tokens, pos, 0, 0);
+        if (upload) {
+            upload_tree_round(ctx.get(), batch, round, pos);
+        }
+        decode();
+        GGML_ASSERT(count_appended(*tree_append_memory(ctx.get())) == 1);
+        if (upload) {
+            std::vector<llama_pos> positions;
+            for (int32_t i = 0; i < batch.size(); ++i) {
+                positions.push_back(pos + tree_depth_of(round, i));
+            }
+            GGML_ASSERT(llama_memory_tree_fix(llama_get_memory(ctx.get()), 0, tokens.data(), positions.data(), round.parents.data(), batch.size()));
+        }
+        accept_tree_round(ctx.get(), round, pos, 0);
+        pos += round.n_keep;
+    }
+    batch.clear();
+    batch.add(tokens.back(), pos, 0, true);
+    decode();
+    return logits;
+}
+
+static void compare_tree_upload(ggml_backend_dev_t dev) {
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    mp.devices = devices;
+    mp.n_gpu_layers = 1; // device output, CPU recurrent records
+    tensor_data_params data = { 1234, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &data, mp));
+    GGML_ASSERT(model);
+    const auto host = run_tree_upload(model.get(), false);
+    const auto uploaded = run_tree_upload(model.get(), true);
+    GGML_ASSERT(nmse(host, uploaded) < 1e-10);
+    printf("appended device trees on %s matched host parents\n", ggml_backend_dev_name(dev));
+}
+
 static int test_tree_append() {
     init_normal_pool(1234, 0.1f);
     int n_fail = 0;
@@ -4921,6 +5003,9 @@ static int test_tree_append() {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
             n_fail += compare_tree_append(dev) ? 0 : 1;
+            if (llama_tree_dev_supported(dev)) {
+                compare_tree_upload(dev);
+            }
         }
     }
     return n_fail;

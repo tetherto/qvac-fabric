@@ -367,7 +367,7 @@ public:
     ggml_tensor * s_copy_base       = nullptr; // I32 [n_rs]
     ggml_tensor * s_copy_base_main  = nullptr; // I32 [n_seqs]
     ggml_tensor * s_copy_base_extra = nullptr; // I32 [n_rs - n_seqs]
-    ggml_tensor * rec_idx           = nullptr; // I32 [3, n_seqs] {pending, read_row, write_row}
+    ggml_tensor * rec_idx           = nullptr; // {pending, read_row, write_row}, then path[K] and parents[K] for trees
     ggml_tensor * rec_idx_host      = nullptr; // the input rec_idx derives from with the tree on the device, else rec_idx
     bool          s_base_inplace    = false;   // the base states are read and written in place (s_copy_moved)
 
