@@ -16,16 +16,49 @@
 #include "flux_coreml.h"
 #endif
 
+inline bool flux_reference_input(const DiffusionParams& params, sd::Tensor<float>& packed, const sd::Tensor<float>*& input) {
+    input = nullptr;
+    if (!params.ref_image_params.pass_to_dit || !params.ref_latents || params.ref_latents->empty())
+        return true;
+
+    const auto& refs = *params.ref_latents;
+    const auto& first = refs.front();
+    if (refs.size() > 4 || params.ref_image_params.ref_index_mode == Rope::RefIndexMode::DECREASE ||
+        first.empty() || first.dim() < 3 || first.dim() > 4 || (first.dim() == 4 && first.shape()[3] != 1))
+        return false;
+    if (refs.size() == 1) {
+        input = &first;
+        return true;
+    }
+
+    // Contiguous ggml [W,H,C,N] is the exporter's [N,C,H,W].
+    std::vector<float> data;
+    data.reserve(first.numel() * refs.size());
+    for (const auto& ref : refs) {
+        if (ref.shape() != first.shape())
+            return false;
+        data.insert(data.end(), ref.values().begin(), ref.values().end());
+    }
+    auto shape = first.shape();
+    shape.resize(4);
+    shape[3] = refs.size();
+    packed = sd::Tensor<float>(std::move(shape), std::move(data));
+    input = &packed;
+    return true;
+}
+
 // Capture real invocations for comparison with another denoiser backend.
 // SDCPP_FLUX_CAPTURE_DIR writes the first call. Set SDCPP_FLUX_CAPTURE_ALL=1
 // to write every call into a numbered subdirectory.
 inline bool capture_flux_call(const char* directory, const DiffusionParams& params, const sd::Tensor<float>& output) {
     const auto* extra = std::get_if<FluxDiffusionExtra>(&params.extra);
+    sd::Tensor<float> packed;
+    const sd::Tensor<float>* reference = nullptr;
     if (params.x == nullptr || params.timesteps == nullptr ||
         params.context == nullptr || output.empty() ||
-        params.c_concat != nullptr || (params.ref_latents && !params.ref_latents->empty()) ||
+        (params.c_concat && !params.c_concat->empty()) || !flux_reference_input(params, packed, reference) ||
         (extra && extra->skip_layers && !extra->skip_layers->empty())) {
-        LOG_WARN("FLUX capture supports text-to-image calls without reference latents or skipped layers");
+        LOG_WARN("FLUX capture received unsupported inputs or skipped layers");
         return false;
     }
     std::filesystem::path dir(directory);
@@ -42,6 +75,7 @@ inline bool capture_flux_call(const char* directory, const DiffusionParams& para
         {"context", params.context},
         {"pooled", params.y},
         {"guidance", extra ? extra->guidance : nullptr},
+        {"reference_latent", reference},
         {"output", &output},
     };
     std::ostringstream manifest;
@@ -213,16 +247,13 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
                 return true;
             };
             const auto* guidance_tensor = extra ? extra->guidance : nullptr;
-            const sd::Tensor<float>* reference_tensor = nullptr;
-            if (params.ref_image_params.pass_to_dit && params.ref_latents && !params.ref_latents->empty()) {
-                if (params.ref_latents->size() != 1 ||
-                    params.ref_image_params.ref_index_mode == Rope::RefIndexMode::DECREASE) {
-                    LOG_ERROR("Core ML FLUX.2 requires one reference image with fixed or increasing reference positions");
-                    return {};
-                }
-                reference_tensor = &params.ref_latents->front();
-            }
             FluxCoreMLTensor latent{}, timesteps{}, context{}, pooled{}, guidance{}, reference{};
+            sd::Tensor<float> packed;
+            const sd::Tensor<float>* reference_tensor = nullptr;
+            if (!flux_reference_input(params, packed, reference_tensor)) {
+                LOG_ERROR("Core ML FLUX.2 requires up to four matching reference latents with increasing positions");
+                return {};
+            }
             const bool has_pooled   = params.y && !params.y->empty();
             const bool has_guidance = guidance_tensor && !guidance_tensor->empty();
             if (!read_input(params.x, latent) || !read_input(params.timesteps, timesteps) ||

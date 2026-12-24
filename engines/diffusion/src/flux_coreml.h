@@ -15,7 +15,7 @@ struct FluxCoreMLTensor {
 };
 
 // A model, or a folder of chunk<k> models run in order. A multifunction model (iOS 18 / macOS 15) holds one
-// fixed-shape function per resolution; each prediction uses the function whose latent shape matches,
+// fixed-shape function per combination of output and packed reference shapes,
 // loading it on first use and releasing the one used before.
 struct FluxCoreMLModel;
 
@@ -23,7 +23,7 @@ using FluxCoreMLShape = std::array<int64_t, 4>;
 
 struct FluxCoreMLInputs {
     FluxCoreMLShape latent;
-    std::optional<FluxCoreMLShape> reference;
+    std::optional<FluxCoreMLShape> reference;  // [W,H,C,reference count]
 
     bool operator==(const FluxCoreMLInputs& other) const {
         return latent == other.latent && reference == other.reference;

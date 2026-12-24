@@ -20,9 +20,10 @@
 #include "core/util.h"
 #include "coreml_utils.h"
 
-// One fixed-shape denoiser. A multifunction model has one per resolution, all sharing the same weights.
+// One fixed-shape denoiser. A multifunction model has one per input shape, all sharing the same weights.
 struct FluxFunction {
     std::string name;
+    std::vector<bool> gpu_stages;
     NSArray<NSNumber*>* __strong latent    = nil;
     NSArray<NSNumber*>* __strong reference = nil;
     NSArray<MLModel*>* __strong stages     = nil;
@@ -168,6 +169,12 @@ namespace flux_coreml_detail {
                                  : "?";
     }
 
+    std::string function_label(const FluxFunction& f) {
+        if (!f.name.empty())
+            return f.name;
+        return size_name(f.latent) + (f.reference ? "+reference:" + size_name(f.reference) : "");
+    }
+
     struct FluxInputShapes {
         NSArray<NSNumber*>* __strong latent    = nil;
         NSArray<NSNumber*>* __strong reference = nil;
@@ -199,7 +206,7 @@ namespace flux_coreml_detail {
 
 #if TARGET_OS_OSX
     static bool has_at_least_tokens(NSArray<NSNumber*>* shape, int tokens) {
-        return shape.count == 4 && shape[2].doubleValue * shape[3].doubleValue >= tokens;
+        return shape.count == 4 && shape[0].doubleValue * shape[2].doubleValue * shape[3].doubleValue >= tokens;
     }
 
     static MLComputeUnits function_compute_units(const FluxCoreMLModel& model, const FluxFunction& f) {
@@ -215,6 +222,28 @@ namespace flux_coreml_detail {
     }
 #endif
 
+    static MLModel* load_stage(NSURL* url, MLModelConfiguration* config, std::string* error) {
+        NSError* ns_error = nil;
+        MLModel* stage    = [MLModel modelWithContentsOfURL:url configuration:config error:&ns_error];
+        if (!stage)
+            *error = std::string(url.path.UTF8String) + ": " +
+                     (ns_error ? ns_error.localizedDescription.UTF8String : "Core ML model load failed");
+        return stage;
+    }
+
+    static NSArray<MLModel*>* load_stages(const FluxCoreMLModel& model, MLModelConfiguration* config, std::string* error) {
+        @autoreleasepool {
+            NSMutableArray<MLModel*>* stages = [NSMutableArray arrayWithCapacity:model.urls.size()];
+            for (NSURL* url : model.urls) {
+                MLModel* stage = load_stage(url, config, error);
+                if (!stage)
+                    return nil;
+                [stages addObject:stage];
+            }
+            return stages;
+        }
+    }
+
     // Loads f's chunks and releases the other functions', so one resolution's Core ML programs are
     // resident at a time (iOS counts them against the app's memory limit).
     bool load_function(FluxCoreMLModel* model, FluxFunction& f, std::string* error) {
@@ -229,20 +258,22 @@ namespace flux_coreml_detail {
         }
         for (FluxFunction& other : model->functions)
             other.stages = nil;
-        const auto start                 = std::chrono::steady_clock::now();
-        NSMutableArray<MLModel*>* stages = [NSMutableArray arrayWithCapacity:model->urls.size()];
-        std::vector<MLModelDescription*> descriptions;
-        for (size_t i = 0; i < model->urls.size(); ++i) {
-            NSError* ns_error = nil;
-            MLModel* stage    = [MLModel modelWithContentsOfURL:model->urls[i] configuration:config error:&ns_error];
-            if (!stage) {
-                *error = std::string(model->urls[i].path.UTF8String) + ": " +
-                         (ns_error ? ns_error.localizedDescription.UTF8String : "Core ML model load failed");
-                return false;
-            }
-            [stages addObject:stage];
-            descriptions.push_back(stage.modelDescription);
+        const auto start = std::chrono::steady_clock::now();
+        NSArray<MLModel*>* stages = load_stages(*model, config, error);
+#if TARGET_OS_OSX
+        if (!stages && model->automatic_compute_units && !f.name.empty() && units == MLComputeUnitsCPUAndNeuralEngine) {
+            LOG_WARN("coreml flux: cannot load %s with cpu_ne (%s), retrying with cpu_gpu", f.name.c_str(), error->c_str());
+            error->clear();
+            units = MLComputeUnitsCPUAndGPU;
+            config.computeUnits = units;
+            stages = load_stages(*model, config, error);
         }
+#endif
+        if (!stages)
+            return false;
+        std::vector<MLModelDescription*> descriptions;
+        for (MLModel* stage in stages)
+            descriptions.push_back(stage.modelDescription);
         if (!check_stages(descriptions, "Core ML FLUX.2 model", error))
             return false;
         f.latent    = input_shape(descriptions, @"latent");
@@ -298,7 +329,7 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
             }
             result->urls.push_back(url);
         }
-        // A multifunction model (export_flux2_klein_coreml.py --sizes) has one function per resolution in
+        // A multifunction model (export_flux2_klein_coreml.py --sizes or --unified) has one function per input shape in
         // every chunk. Each is checked from its description here and loaded when a latent of its size arrives.
         std::vector<std::map<std::string, MLModelDescription*>> listed(result->urls.size());
         for (size_t i = 0; i < result->urls.size(); ++i) {
@@ -336,8 +367,8 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
         }
         std::string sizes;
         for (const FluxFunction& f : result->functions)
-            sizes += " " + flux_coreml_detail::size_name(f.latent);
-        LOG_INFO("coreml flux: %zu stage(s), %zu function(s), WxH:%s, base compute units %s", paths.size(),
+            sizes += " " + flux_coreml_detail::function_label(f);
+        LOG_INFO("coreml flux: %zu stage(s), %zu function(s):%s, base compute units %s", paths.size(),
                  result->functions.size(), sizes.c_str(), sd_coreml::compute_units_name(result->compute_units));
         return result.release();
     }
@@ -408,22 +439,51 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
             *error = "no Core ML function for a " + std::to_string(latent.ne[0] * 16) + "x" +
                      std::to_string(latent.ne[1] * 16) + " image";
             if (reference)
-                *error += " and a " + std::to_string(reference->ne[0] * 16) + "x" +
+                *error += " and " + std::to_string(reference->ne[3]) + " x " + std::to_string(reference->ne[0] * 16) + "x" +
                           std::to_string(reference->ne[1] * 16) + " reference";
             *error += "; the model has:";
-            for (const FluxFunction& f : model->functions) {
-                *error += " " + flux_coreml_detail::size_name(f.latent);
-                if (f.reference)
-                    *error += "+reference:" + flux_coreml_detail::size_name(f.reference);
-            }
+            for (const FluxFunction& f : model->functions)
+                *error += " " + flux_coreml_detail::function_label(f);
             return false;
         }
-        if (!function->stages && !flux_coreml_detail::load_function(model, *function, error))
+        MLModelConfiguration* streaming = nil;
+#if TARGET_OS_IOS
+        // Resident ANE programs can exhaust memory during denoising or leave too little for VAE decoding.
+        if (!function->name.empty() && model->urls.size() > 1 &&
+            model->compute_units == MLComputeUnitsCPUAndNeuralEngine) {
+            for (FluxFunction& other : model->functions)
+                other.stages = nil;
+            streaming = sd_coreml::model_config(model->compute_units, function->name, "coreml flux");
+            if (!streaming) {
+                *error = "multifunction models need iOS 18";
+                return false;
+            }
+            function->gpu_stages.resize(model->urls.size());
+            LOG_VERBOSE("coreml flux: running %s one chunk at a time", function->name.c_str());
+        }
+#endif
+        if (!streaming && !function->stages && !flux_coreml_detail::load_function(model, *function, error))
             return false;
         NSMutableDictionary<NSString*, MLFeatureValue*>* values = [NSMutableDictionary dictionary];
         id<MLFeatureProvider> result                            = nil;
-        for (NSUInteger i = 0; i < function->stages.count; ++i) {
-            MLModel* stage = function->stages[i];
+        for (NSUInteger i = 0; i < model->urls.size(); ++i) @autoreleasepool {
+            MLModel* stage = nil;
+            if (streaming) {
+                streaming.computeUnits = function->gpu_stages[i] ? MLComputeUnitsCPUAndGPU : model->compute_units;
+                stage = flux_coreml_detail::load_stage(model->urls[i], streaming, error);
+                if (!stage && model->automatic_compute_units && !function->gpu_stages[i]) {
+                    LOG_WARN("coreml flux: cannot load %s chunk %zu with cpu_ne (%s), retrying with cpu_gpu",
+                             function->name.c_str(), i + 1, error->c_str());
+                    error->clear();
+                    streaming.computeUnits = MLComputeUnitsCPUAndGPU;
+                    stage = flux_coreml_detail::load_stage(model->urls[i], streaming, error);
+                    function->gpu_stages[i] = stage != nil;
+                }
+            } else {
+                stage = function->stages[i];
+            }
+            if (!stage)
+                return false;
             NSDictionary<NSString*, MLFeatureDescription*>* descriptions =
                 stage.modelDescription.inputDescriptionsByName;
             NSMutableDictionary<NSString*, MLFeatureValue*>* feed =

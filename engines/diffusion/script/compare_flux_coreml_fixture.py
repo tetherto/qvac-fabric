@@ -60,6 +60,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True,
                         help="compiled .mlmodelc, or a folder of chunk<k>.mlmodelc (export_flux2_klein_coreml.py chunk)")
+    parser.add_argument("--unified", action="store_true", help="select the Klein function from the captured shapes")
     parser.add_argument("--compute-units", choices=("all", "cpu_ne", "cpu_gpu", "cpu"), default="all")
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="JSON comparison report")
@@ -87,6 +88,14 @@ def main():
     if len(names) != len(set(names)) or not {"latent", "timesteps", "context"}.issubset(names) or \
             any(name not in ("latent", "timesteps", "context", "pooled", "guidance") for name in names):
         parser.error("--inputs must contain latent,timesteps,context and optional pooled,guidance")
+    if "reference_latent" in tensors:
+        names.append("reference_latent")
+    function = None
+    if args.unified:
+        width, height = tensors["latent"]["ne"][:2]
+        function = f"flux_{width * 16}x{height * 16}"
+        if "reference_latent" in tensors:
+            function += f"_ref{tensors['reference_latent']['ne'][3]}"
     inputs = {}
     for name in names:
         if name not in tensors:
@@ -106,7 +115,9 @@ def main():
     # Each chunk takes the engine inputs and earlier chunks' outputs it needs; Core ML ignores the rest.
     prediction = dict(inputs)
     for path in paths:
-        prediction.update(ct.models.CompiledMLModel(str(path.resolve()), compute_units=units).predict(prediction))
+        chunk = ct.models.CompiledMLModel(str(path.resolve()), compute_units=units, function_name=function)
+        prediction.update(chunk.predict(prediction))
+        del chunk
     output_entry = tensors["output"]
     output_shape = tuple(reversed(output_entry["ne"]))
     if args.finite_only:

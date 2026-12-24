@@ -489,17 +489,21 @@ void test_flux(const std::string& dir) {
         }
     }
     // Runs one latent of width w through the model and returns the max abs error, or INFINITY if it fails.
-    auto run = [&](FluxCoreMLModel* model, const char* name, int64_t w, bool use_reference = false) {
+    auto run = [&](FluxCoreMLModel* model, const char* name, int64_t w, int count = 0) {
         auto latent = ramp(C * H * w, 1.0f, -0.5f);
         // ggml order (ne): latent [W, H, C, 1], timesteps [1, 1, 1, 1], context [D, T, 1, 1].
         const FluxCoreMLTensor x{latent.data(), {w, H, C, 1}};
         std::vector<float> out(latent.size(), NAN);
         std::string error;
-        if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error, use_reference ? &x : nullptr)) {
+        std::vector<float> refs;
+        for (int i = 0; i < count; ++i)
+            refs.insert(refs.end(), latent.begin(), latent.end());
+        const FluxCoreMLTensor reference{refs.data(), {w, H, C, count}};
+        if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error, count ? &reference : nullptr)) {
             fprintf(stderr, "  %s: %s\n", name, error.c_str());
             return INFINITY;
         }
-        const float scale = use_reference ? 1.5f : 0.5f;
+        const float scale = 0.5f + count;
         float err         = 0.0f;
         for (size_t i = 0; i < out.size(); i++) {
             const float e = std::fabs(out[i] - (scale * latent[i] + bias));
@@ -508,7 +512,7 @@ void test_flux(const std::string& dir) {
         printf("  %s, latent %lldx%lld: max abs error %.2e\n", name, (long long)w, (long long)H, err);
         return err;
     };
-    for (const char* name : {"flux.mlpackage", "flux_chunks", "flux_multi"}) {
+    for (const char* name : {"flux.mlpackage", "flux_chunks", "flux_multi", "flux_unified.mlpackage"}) {
         std::string error;
         FluxCoreMLModel* model = flux_coreml_open((dir + "/" + name).c_str(), &error);
         CHECK(model != nullptr);
@@ -520,6 +524,12 @@ void test_flux(const std::string& dir) {
         const auto inputs = flux_coreml_inspect_inputs((dir + "/" + name).c_str());
         CHECK(inputs && *inputs == flux_coreml_input_shapes(model));
         CHECK(run(model, name, W) < 2e-3f);  // the chunks pass the hidden state in fp16
+        if (std::strcmp(name, "flux_unified.mlpackage") == 0) {
+            CHECK(inputs && inputs->size() == 5);
+            for (int count : {1, 4, 2, 3, 0})
+                CHECK(run(model, name, W, count) < 2e-3f);
+            CHECK(std::isinf(run(model, name, W, 5)));
+        }
         if (multi) {
             // The second size, then the first again: each switch reloads that size's function.
             CHECK(run(model, name, 2 * W) < 2e-3f);
@@ -535,7 +545,7 @@ void test_flux(const std::string& dir) {
     if (reference_model) {
         const auto inputs = flux_coreml_inspect_inputs((dir + "/flux_reference.mlpackage").c_str());
         CHECK(inputs && inputs->size() == 1 && inputs->front().reference.has_value());
-        CHECK(run(reference_model, "flux_reference", W, true) < 2e-3f);
+        CHECK(run(reference_model, "flux_reference", W, 1) < 2e-3f);
         CHECK(std::isinf(run(reference_model, "flux_reference without reference", W)));
         flux_coreml_close(reference_model);
     }
