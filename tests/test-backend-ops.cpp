@@ -28734,6 +28734,49 @@ struct test_mul_mat_bf16_rows : public test_case {
     }
 };
 
+struct test_mul_mat_shared_b_fwht : public test_case {
+    static constexpr int width = 256, n = 4096;
+    const bool first;
+    ggml_tensor * x, * weight, * transform, * reference;
+
+    explicit test_mul_mat_shared_b_fwht(bool first) : first(first) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_B_FWHT"; }
+    std::string vars() override { return VARS_TO_STR1(first); }
+    bool use_host_reference() override { return true; }
+    bool run_whole_graph() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n);
+        weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, width);
+        transform = ggml_mul_mat(ctx, weight, x);
+        ggml_mul_mat_set_hint(transform, GGML_HINT_SRC0_IS_HADAMARD);
+        auto * plain = ggml_mul_mat(ctx, weight, x);
+        if (gf) {
+            ggml_build_forward_expand(gf, first ? transform : plain);
+            ggml_build_forward_expand(gf, first ? plain : transform);
+        }
+        reference = ggml_mul_mat(ctx, weight, ggml_view_2d(ctx, x, width, n, x->nb[1], 0));
+        ggml_mul_mat_set_hint(reference, GGML_HINT_SRC0_IS_HADAMARD);
+        return reference;
+    }
+    void initialize_tensors(ggml_context *) override {
+        init_tensor_hadamard(weight);
+        std::vector<float> data(width*n, 0.f);
+        for (int i = 0; i < n; ++i) { data[i*width] = 65536.f; }
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        const auto values = tensor_to_float(transform);
+        if (backend_is_radv_gfx1151(backend) && !std::all_of(values.begin(), values.end(), [](float v) { return v == 4096.f; })) {
+            return "incorrect Hadamard product";
+        }
+        return values == tensor_to_float(reference) ? "" : "sharing changed the Hadamard product";
+    }
+};
+
 // The wide F32 B of an F32 weight, rounded to f16 before the GEMM, against the same GEMM reading F32 as batch 0 of two
 struct test_mul_mat_f32_weight_f16_b : public test_mul_mat_dense_n_chunk_bit_exact {
     static constexpr int64_t min_bytes = 16 * 1024 * 1024;
@@ -32147,6 +32190,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_shared_b_select(branch));
     }
     test_cases.emplace_back(new test_mul_mat_bf16_rows());
+    for (bool first : {false, true}) {
+        test_cases.emplace_back(new test_mul_mat_shared_b_fwht(first));
+    }
     // 2048 columns stay whole; a ragged last chunk; whole chunks
     for (int64_t n : {2048, 4500, 8192}) {
         for (bool with_row : {false, true}) {
