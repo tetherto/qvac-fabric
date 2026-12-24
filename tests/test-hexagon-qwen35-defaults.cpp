@@ -81,6 +81,16 @@ int main() {
     assert(!enabled(parse({"-dev", device, "--spec-ngram-simple-size-m", "1024"})));
     assert(!enabled(parse({"-dev", device, "--spec-ngram-simple-size-m", "512"}, "512")));
 
+    // A lookup longer than the draft can never match the minimum copy length.
+    const auto ordinary = parse({"-dev", device, "--spec-type", "none"});
+    const auto lookup = parse({"-dev", device, "--spec-ngram-simple-size-n", "4"});
+    assert(!enabled(lookup) && lookup.speculative.ngram_simple.size_n == 4);
+    assert(lookup.speculative.ngram_simple.size_m == ordinary.speculative.ngram_simple.size_m);
+    assert(lookup.n_batch == ordinary.n_batch && lookup.n_ubatch == ordinary.n_ubatch);
+    assert(lookup.n_parallel == ordinary.n_parallel && lookup.fit_params == ordinary.fit_params);
+    assert(!enabled(parse({"-dev", device, "--spec-ngram-simple-size-m", "1"})));
+    assert(enabled(parse({"-dev", device, "--spec-ngram-simple-size-n", "3"})));
+
     setenv("LLAMA_ARG_UBATCH", "256", 1);
     const auto custom = parse({"--device", device, "--batch-size", "2048", "--spec-ngram-simple-size-n", "4",
                                "--spec-ngram-simple-size-m", "5", "--repack", "--backend-sampling-auto"});

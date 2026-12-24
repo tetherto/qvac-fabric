@@ -593,6 +593,51 @@ def test_n_probs_post_sampling():
             # if the ones we did get already sum to 1.0.
             assert sum(p["prob"] for p in tok["top_probs"]) == pytest.approx(1.0)
 
+def test_n_probs_post_sampling_ngram():
+    # Repeat a 16-token cycle and force its first token to trigger a draft.
+    request = {
+        "prompt": list(range(300, 316)) * 5,
+        "logit_bias": [[300, 30.0]],
+        "cache_prompt": False,
+        "n_predict": 6,
+        "n_probs": 5,
+        "post_sampling_probs": True,
+        "temperature": 2.0,
+        "top_k": 5,
+        "top_p": 1.0,
+        "min_p": 0.0,
+        "seed": 42,
+    }
+    server.n_slots = 1
+    server.n_batch = 128
+    server.spec_type = "none"
+    server.start()
+    baseline = server.make_request("POST", "/completion", data=request)
+    assert baseline.status_code == 200
+    server.stop()
+
+    server.spec_type = "ngram-simple"
+    server.start()
+    result = server.make_request("POST", "/completion", data=request)
+    assert result.status_code == 200
+    assert result.body["timings"].get("draft_n", 0) == 0
+    expected = baseline.body["completion_probabilities"]
+    actual = result.body["completion_probabilities"]
+    assert len(actual) == len(expected) == request["n_predict"]
+    for token, ref in zip(actual, expected):
+        assert token["id"] == ref["id"]
+        assert token["prob"] == pytest.approx(ref["prob"])
+        assert token["top_probs"]
+        assert [p["id"] for p in token["top_probs"]] == [p["id"] for p in ref["top_probs"]]
+        assert [p["prob"] for p in token["top_probs"]] == pytest.approx([p["prob"] for p in ref["top_probs"]])
+
+    # Pre-sampling probabilities or no probabilities still allow drafting on the same slot.
+    for override in ({"post_sampling_probs": False}, {"n_probs": 0}):
+        control = server.make_request("POST", "/completion", data={**request, **override})
+        assert control.status_code == 200
+        assert control.body["timings"]["draft_n"] > 0
+
+
 def test_n_probs_post_backend_sampling():
     """Verify that the same probabilities are returned with and without backend sampling."""
     global server

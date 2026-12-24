@@ -152,12 +152,13 @@ export GGML_HEXAGON_DEVICES=HTP0:0
 Both tools use six threads, a 1,024-token batch, Flash Attention, completion polling and the Hexagon weight layout.
 The benchmark uses mmap and a 512-token microbatch. The server defaults to one slot, a 128-token microbatch and
 `ngram-simple` with a two-token lookup and up to three proposed tokens. Acceptance depends on the prompt.
+Requests with `n_probs > 0` and `post_sampling_probs: true` skip drafting so the server can return the sampled probabilities.
 The example context leaves 512 slots beyond a 1,024-token prompt. Set the generation length in the request.
 
 Explicit options take precedence. Use `--spec-type none` for the ordinary server defaults or
 `GGML_HEXAGON_OPPOLL=0` to disable polling. Multiple server slots and separate draft models keep the ordinary defaults.
-The server also keeps the ordinary defaults if the batch or context cannot hold one sampled token plus the entire
-draft (four tokens with the default settings).
+The server also keeps the ordinary defaults if the draft length is shorter than the lookup length, or if the batch
+or context cannot hold one sampled token plus the entire draft (four tokens with the default settings).
 
 For explicit contexts up to 4,608 tokens, the server disables memory fitting and requests full offload by default.
 Automatic and larger contexts keep memory fitting. Use `--fit on`, `--fit-target`, `--fit-ctx` or `-ngl auto`

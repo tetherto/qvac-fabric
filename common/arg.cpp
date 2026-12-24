@@ -985,6 +985,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 #if defined(__ANDROID__) && defined(GGML_USE_HEXAGON)
     // Preserve explicit options, even when their value matches the generic default.
     const int32_t batch = supplied.count("-b") ? params.n_batch : 1024;
+    const uint16_t lookup_tokens = supplied.count("--spec-ngram-simple-size-n") ? params.speculative.ngram_simple.size_n : 2;
     const uint16_t draft_tokens = supplied.count("--spec-ngram-simple-size-m") ? params.speculative.ngram_simple.size_m : 3;
     if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.embedding &&
             !params.usage && !params.completion && !params.model.path.empty() &&
@@ -992,6 +993,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             (params.n_parallel == 1 || (params.n_parallel < 0 && !supplied.count("-np"))) &&
             (params.n_gpu_layers < 0 || params.n_gpu_layers >= 33) &&
             !params.speculative.has_dft() && spec_types_is_default(params) && !supplied.count("--spec-type") &&
+            // The ordinary ngram-simple path rejects copies shorter than the lookup.
+            draft_tokens >= lookup_tokens &&
             // Verification needs one sampled token and the entire draft in the same batch.
             batch > draft_tokens && (params.n_ctx == 0 || params.n_ctx > draft_tokens) &&
             common_hexagon_qwen35_defaults(params.model.path, params.devices)) {
@@ -1011,7 +1014,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
         if (!params.fit_params && !supplied.count("-ngl")) params.n_gpu_layers = 99;
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
-        if (!supplied.count("--spec-ngram-simple-size-n")) params.speculative.ngram_simple.size_n = 2;
+        params.speculative.ngram_simple.size_n = lookup_tokens;
         params.speculative.ngram_simple.size_m = draft_tokens;
         LOG_INF("Hexagon v79 Qwen3.5-4B defaults: batch %d, ubatch %d, ngram-simple %d/%d\n",
                 params.n_batch, params.n_ubatch, params.speculative.ngram_simple.size_n, params.speculative.ngram_simple.size_m);
