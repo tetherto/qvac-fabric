@@ -13919,7 +13919,8 @@ static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & s
 
 // Whether t is mask, or a reshape of it that keeps its rows (the attention takes a 4D mask).
 static bool ggml_vk_has_rows_of(const ggml_tensor * t, const ggml_tensor * mask) {
-    return t && mask && (t == mask || (t->op == GGML_OP_RESHAPE && t->view_src == mask && t->view_offs == 0 && t->ne[0] == mask->ne[0]));
+    return t && mask && (t == mask || (t->op == GGML_OP_RESHAPE && t->src[0] == mask && t->view_src == mask &&
+                                       t->view_offs == 0 && t->ne[0] == mask->ne[0]));
 }
 
 // The buffer a selection fills for the attention over its mask. Its last content is gone.
@@ -27932,9 +27933,9 @@ static bool ggml_vk_only_attention_reads(const ggml_cgraph * graph, int i) {
     for (int j = i + 1; j < graph->n_nodes && graph->nodes[j]->op != GGML_OP_TOP_K; ++j) {
         const ggml_tensor * node = graph->nodes[j];
         if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_vk_has_rows_of(node->src[3], mask)) {
-            return true;
+            return ggml_vk_has_compute_node_after(graph, j);
         }
-        if (ggml_vk_has_rows_of(node, mask) && ggml_node_get_use_count(graph, j) != 1) {
+        if (ggml_vk_has_rows_of(node, mask) && ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(graph, j) != 1)) {
             return false;
         }
     }

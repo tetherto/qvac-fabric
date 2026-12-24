@@ -27447,7 +27447,10 @@ struct test_select_list : public test_fuse_select_mask {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * mask = test_fuse_select_mask::build_graph(ctx);
+        return build_attention(ctx, test_fuse_select_mask::build_graph(ctx));
+    }
+
+    ggml_tensor * build_attention(ggml_context * ctx, ggml_tensor * mask) {
         query = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head, queries, kv_heads*gqa);
         key   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head, cells, kv_heads);
         value = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head, cells, kv_heads);
@@ -27510,7 +27513,7 @@ struct test_select_list : public test_fuse_select_mask {
 // The pass that hands the prompt attention one bit per cell instead of the mask (GGML_VK_SELECT_BITS). A replay over the
 // whole mask must give the same attention bytes.
 struct test_select_bits : public test_select_list {
-    enum setup { bits_read, bits_expanded, nonzero_base, mask_read_twice, reshape_read_twice };
+    enum setup { bits_read, bits_expanded, nonzero_base, mask_read_twice, reshape_read_twice, view_read_twice, reshape_output, attention_last };
     const setup how;
     ggml_tensor * mask_copy = nullptr;
     backend_dispatch_counter masks{"ggml_backend_vk_select_mask_count"};
@@ -27522,7 +27525,8 @@ struct test_select_bits : public test_select_list {
 
     std::string op_desc(ggml_tensor *) override { return "SELECT_BITS"; }
     std::string vars() override {
-        static const char * const names[] = {"bits_read", "bits_expanded", "nonzero_base", "mask_read_twice", "reshape_read_twice"};
+        static const char * const names[] = {"bits_read", "bits_expanded", "nonzero_base", "mask_read_twice", "reshape_read_twice",
+                                             "view_read_twice", "reshape_output", "attention_last"};
         return test_select_list::vars() + ",setup=" + names[how];
     }
     bool skip_backend(ggml_backend_t backend) override {
@@ -27535,9 +27539,16 @@ struct test_select_bits : public test_select_list {
         return ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells), how == nonzero_base ? -0.5f : 0.0f);
     }
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * attention = test_select_list::build_graph(ctx);
-        mask_copy = how == mask_read_twice ? ggml_dup(ctx, out) : how == reshape_read_twice ? ggml_dup(ctx, shown) : nullptr;
-        return attention;
+        auto * mask = test_fuse_select_mask::build_graph(ctx);
+        if (how == view_read_twice) {
+            mask = ggml_view_2d(ctx, mask, cells, queries, mask->nb[1], 0);
+        }
+        auto * attention = build_attention(ctx, mask);
+        if (how == reshape_output) { ggml_set_output(shown); }
+        if (how == mask_read_twice || how == view_read_twice || how == reshape_read_twice) {
+            mask_copy = ggml_dup(ctx, how == reshape_read_twice ? shown : mask);
+        }
+        return how == attention_last ? attention : ggml_scale(ctx, attention, 0.5f);
     }
     void prepare_graph(ggml_cgraph * graph) override {
         if (mask_copy) { ggml_build_forward_expand(graph, mask_copy); }
@@ -27580,9 +27591,12 @@ struct test_select_bits : public test_select_list {
         std::string error = check_bit_counts(backend, true);
         if (!error.empty()) { return error; }
         const auto attn_bytes = tensor_bytes(attn);
+        const auto * observed = how == reshape_output || how == attention_last ? shown : mask_copy;
+        const auto mask_bytes = observed ? tensor_bytes(observed) : std::vector<uint8_t>{};
         if (compute_with(backend, false) != GGML_STATUS_SUCCESS) { return "replay failed"; }
         error = check_bit_counts(backend, false);
         if (!error.empty()) { return "replay: " + error; }
+        if (observed && tensor_bytes(observed) != mask_bytes) { return "the replay changed visible mask bytes"; }
         return tensor_bytes(attn) == attn_bytes ? "" : "the replay changed attention bytes";
     }
 };
@@ -30789,7 +30803,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_select_bits(4352, 1033));
     test_cases.emplace_back(new test_select_bits(4352, 512, test_select_bits::bits_read, test_fuse_select_mask::cutoff_tie));
     for (auto how : {test_select_bits::bits_expanded, test_select_bits::nonzero_base, test_select_bits::mask_read_twice,
-                     test_select_bits::reshape_read_twice}) {
+                     test_select_bits::reshape_read_twice, test_select_bits::view_read_twice, test_select_bits::reshape_output,
+                     test_select_bits::attention_last}) {
         test_cases.emplace_back(new test_select_bits(4352, 512, how));
     }
     test_cases.emplace_back(new test_select_list(4352, 2, test_fuse_select_mask::offset_view));
