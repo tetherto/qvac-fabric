@@ -450,6 +450,8 @@ static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
         return true;
     }
 
+    auto * logged_bytes = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_logged_bytes");
+    const bool logged = logged_bytes && getenv("GGML_VK_MEMORY_LOGGER");
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     bool ok = false;
     {
@@ -457,7 +459,14 @@ static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
         const uint64_t before = queue_waits(backend);
         ok = run_scale(backend, products.g.gf);
         const uint64_t waits = queue_waits(backend) - before;
+        const size_t pending = logged ? logged_bytes(backend) : 0;
         ggml_backend_synchronize(backend);
+        if (logged) {
+            // the replaced buffers count until the commands that use them are done
+            const size_t settled = logged_bytes(backend);
+            printf("  logged memory: %zu bytes before the wait, %zu after it\n", pending, settled);
+            ok = ok && pending > settled && settled > 0;
+        }
         const auto grown = products.read();
 
         ok = run_scale(backend, products.g.gf) && ok;

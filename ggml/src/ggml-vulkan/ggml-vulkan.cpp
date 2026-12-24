@@ -35435,6 +35435,14 @@ static uint64_t ggml_backend_vk_queue_wait_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->queue_wait_count.load(std::memory_order_relaxed);
 }
 
+#ifdef GGML_VULKAN_MEMORY_DEBUG
+// the memory in the totals of GGML_VK_MEMORY_LOGGER, 0 without it
+static size_t ggml_backend_vk_logged_bytes(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->device->memory_logger->live_bytes();
+}
+#endif
+
 // the VkEvents that an event has created
 static size_t ggml_backend_vk_event_handles(ggml_backend_event_t event) {
     const vk_event * vkev = (const vk_event *) event->context;
@@ -36294,6 +36302,11 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_vk_queue_wait_count") == 0) {
         return (void *) ggml_backend_vk_queue_wait_count;
     }
+#ifdef GGML_VULKAN_MEMORY_DEBUG
+    if (strcmp(name, "ggml_backend_vk_logged_bytes") == 0) {
+        return (void *) ggml_backend_vk_logged_bytes;
+    }
+#endif
     if (strcmp(name, "ggml_backend_vk_event_handles") == 0) {
         return (void *) ggml_backend_vk_event_handles;
     }

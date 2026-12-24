@@ -1541,16 +1541,7 @@ struct vk_buffer_struct {
 
     vk_device device;
 
-    ~vk_buffer_struct() {
-        if (size == 0) {
-            return;
-        }
-        VK_LOG_DEBUG("~vk_buffer_struct(" << buffer << ", " << size << ")");
-
-        // bump before destroying, so a thread that sees the buffer gone also sees the new count
-        device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        vmaDestroyBuffer(device->allocator, buffer, allocation);
-    }
+    ~vk_buffer_struct();
 };
 
 struct vk_subbuffer {
@@ -1709,7 +1700,8 @@ class vk_memory_logger {
 public:
     vk_memory_logger(): total_device(0), total_host(0) {}
     void log_allocation(vk_buffer_ref buf_ref, size_t size);
-    void log_deallocation(vk_buffer_ref buf_ref);
+    void log_deallocation(const vk_buffer_struct & buf);
+    size_t live_bytes() const;
 
 private:
     std::map<vk::Buffer, size_t> allocations; // Track allocations
