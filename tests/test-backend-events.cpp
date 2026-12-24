@@ -217,8 +217,52 @@ static bool test_host_transfers(ggml_backend_dev_t dev) {
     return ok;
 }
 
-// Vulkan backends of one device share its queue: a synchronize waits for the work of its own backend, an event wait alone is
-// no work, and an event that only the device waits for reuses its handles
+static bool test_vulkan_transfer_after_record(ggml_backend_t backend, ggml_backend_event_t event, ggml_tensor * x,
+        uint64_t (*queue_waits)(ggml_backend_t)) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    auto * host = ggml_backend_dev_host_buffer_type(dev);
+    if (!props.caps.copy_stream || !host || ggml_backend_buft_get_device(host) != dev) {
+        printf("  transfer after record: skipped (no separate queue with pinned host memory)\n");
+        return true;
+    }
+
+    // Ordinary host memory takes the synchronous staging path. A view submits the pinned copy without a compute node.
+    ggml_backend_buffer_t pinned = ggml_backend_buft_alloc_buffer(host, sizeof(float));
+    if (!pinned || ggml_backend_buffer_get_type(pinned) != host) {
+        ggml_backend_buffer_free(pinned);
+        return false;
+    }
+    auto * src = static_cast<float *>(ggml_backend_buffer_get_base(pinned));
+    *src = 17.0f;
+    graph_ctx empty;
+    empty.ctx = new_ctx(1);
+    empty.gf = ggml_new_graph(empty.ctx);
+    ggml_build_forward_expand(empty.gf, ggml_view_1d(empty.ctx, x, 1, 0));
+
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    auto * covers = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_record_covers_all");
+    GGML_ASSERT(covers);
+    ggml_backend_event_record(event, backend);
+    const bool recorded = covers(backend);
+    const uint64_t before = queue_waits(backend);
+    ggml_backend_tensor_set_async(backend, x, src, 0, sizeof(float));
+    const bool submitted = ggml_backend_graph_compute_async(backend, empty.gf) == GGML_STATUS_SUCCESS;
+    const bool async = queue_waits(backend) == before;
+    // Check before synchronize: submitting the graph's scratch clear there would mask a stale record.
+    const bool stale = covers(backend);
+    ggml_backend_synchronize(backend);
+    const uint64_t waits = queue_waits(backend) - before;
+    float value = 0.0f;
+    ggml_backend_tensor_get(x, &value, 0, sizeof(value));
+    printf("  transfer after record and view: record covers transfer %d, queue waits %d, value %g\n", stale, (int) waits, value);
+    const bool ok = recorded && submitted && async && !stale && waits == 1 && value == *src;
+    ggml_backend_buffer_free(pinned);
+    return ok;
+}
+
+// Vulkan backends share a compute queue. Only submissions after the last record need a queue wait.
 static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     auto * queue_waits   = (uint64_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_queue_wait_count");
@@ -253,16 +297,21 @@ static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
         ggml_backend_synchronize(prod);
         ggml_backend_synchronize(cons);
     }
-    ok = queue_waits(cons) == 0 && queue_waits(prod) == 0 && ok;
+    // A separate transfer queue submits a timeline wait for each event, even without a tensor copy.
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    const uint64_t transfer_waits = props.caps.copy_stream ? n_steps : 0;
+    ok = queue_waits(cons) == transfer_waits && queue_waits(prod) == 0 && ok;
 
     ok = run_scale(cons, g.gf) && ok;
     ggml_backend_synchronize(cons);
-    ok = queue_waits(cons) == 1 && ok; // no event covers this graph
+    ok = queue_waits(cons) == transfer_waits + 1 && ok; // no event covers this graph
 
     const size_t n_handles = event_handles(event);
     ok = n_handles <= n_handles_max && ok;
     printf("  own work: %d queue waits of the producer, %d of the consumer, %zu event handles after %d steps\n",
             (int) queue_waits(prod), (int) queue_waits(cons), n_handles, n_steps);
+    ok = test_vulkan_transfer_after_record(prod, event, x, queue_waits) && ok;
 
     ggml_backend_event_free(event);
     ggml_backend_event_free(done);
