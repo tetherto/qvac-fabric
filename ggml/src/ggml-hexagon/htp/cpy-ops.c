@@ -678,7 +678,6 @@ static cpy_convert_block_fn_t cpy_sameshape_convert_block(uint32_t src_type, uin
 
 static int cpy_sameshape_staged(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams, cpy_convert_block_fn_t convert_block) {
     const struct htp_tensor * src0 = octx->src[0];
-    const struct htp_tensor * dst  = octx->dst;
 
     if (!convert_block) {
         return HTP_STATUS_NO_SUPPORT;
