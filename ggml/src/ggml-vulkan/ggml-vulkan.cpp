@@ -9320,18 +9320,6 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->record_semaphore = { ctx->device->device.createSemaphore(record_info), 0 };
 
     ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
-#ifndef GGML_VULKAN_CHECK_RESULTS
-    if (ggml_vk_is_gfx1151(ctx->device) && ggml_vk_is_radv_gfx11(ctx->device) && ctx->device->fp16) {
-        const char * storage = getenv("GGML_VK_HC_RESIDUAL");
-        if (storage) {
-            if (strcmp(storage, "bf16") == 0) {
-                ctx->hc_residual_type = GGML_TYPE_BF16;
-            } else if (strcmp(storage, "f16") == 0) {
-                ctx->hc_residual_type = GGML_TYPE_F16;
-            }
-        }
-    }
-#endif
     if (ctx->device->async_use_transfer_queue) {
         vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
         vk::SemaphoreCreateInfo ci{};
@@ -13759,6 +13747,21 @@ static vk_pipeline & ggml_vk_select_moe_hc_pipeline(const ggml_backend_vk_contex
     return ggml_vk_moe_hc_pipeline(ctx->device, mask, norm);
 }
 
+// GGML_VK_HC_RESIDUAL: 0 keeps the hyper-connection state between two layers in f32, f16 replaces the default bf16
+static ggml_type ggml_vk_hc_residual_type(const vk_device & device) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED(device);
+    return GGML_TYPE_F32;
+#else
+    const char * value = getenv("GGML_VK_HC_RESIDUAL");
+    if (!ggml_vk_is_gfx1151(device) || !ggml_vk_is_radv_gfx11(device) || !device->fp16 ||
+        (value != nullptr && strcmp(value, "0") == 0)) {
+        return GGML_TYPE_F32;
+    }
+    return value != nullptr && strcmp(value, "f16") == 0 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+#endif
+}
+
 static vk_subbuffer ggml_vk_hc_residual_buffer(const ggml_backend_vk_context * ctx, const ggml_tensor * hc) {
     return { ctx->hc_residual_buffer, 0, ggml_nbytes(hc) / 2 };
 }
@@ -13814,6 +13817,7 @@ static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & s
             }
             b[5] = ggml_vk_hc_residual_buffer(ctx, hc);
             residual_flags |= hc_write_packed;
+            ctx->hc_residual_count.fetch_add(1, std::memory_order_relaxed);
         }
         if (ctx->hc_residual_type == GGML_TYPE_F16) {
             residual_flags |= hc_packed_f16;
@@ -30370,6 +30374,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
     }
     ctx->hc_residual = nullptr;
+    ctx->hc_residual_type = ggml_vk_hc_residual_type(ctx->device);
     ctx->key_list_mask = nullptr;
     ctx->key_bits_mask = nullptr;
     const uint64_t graph_flops = ggml_vk_current_graph_flops(ctx, cgraph);
@@ -35591,6 +35596,11 @@ static uint64_t ggml_backend_vk_hc_pre_f16_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->hc_pre_f16_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_hc_residual_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->hc_residual_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_row_padding_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto * ctx = (const ggml_backend_vk_context *) backend->context;
@@ -36375,6 +36385,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_hc_pre_f16_count") == 0) {
         return (void *) ggml_backend_vk_hc_pre_f16_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_hc_residual_count") == 0) {
+        return (void *) ggml_backend_vk_hc_residual_count;
     }
     if (strcmp(name, "ggml_backend_vk_row_padding_supported") == 0) {
         return (void *) ggml_backend_vk_row_padding_supported;

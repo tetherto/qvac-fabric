@@ -645,7 +645,7 @@ These routes run on RADV gfx1151 only; other devices keep their routes and ignor
 | `GGML_VK_MMVQ_Q4_K_PACK` | off | packed Q4_K tiles for the mat-vec |
 | `GGML_VK_Q8_0_WMMA_PACK` | off | packed Q8_0 tile reuse in the dense WMMA GEMM |
 | `GGML_VK_HC_UP_PACK` | on | a copy of each Q8_0 hyper-connection up projection with the rows of the four streams side by side, for steps of up to 5 tokens (Strix Halo; about 180 MB for Qwen4-35B-A3B) |
-| `GGML_VK_HC_RESIDUAL` | off | `bf16` or `f16` stores the hyper-connection residual in that type instead of f32 |
+| `GGML_VK_HC_RESIDUAL` | `bf16` on Strix Halo | type of the hyper-connection state between two layers in batches of 512 tokens and more: `bf16`, `f16`, or `0` for f32. The 16-bit types round the state and use a second buffer, 128 MiB for 8192 tokens of Qwen4-35B-A3B |
 
 ### For Mac users:
 

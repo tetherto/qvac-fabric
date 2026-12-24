@@ -2307,6 +2307,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> fa_gate_f16_count {};  // attentions that stored the gated f16 rows themselves
     std::atomic<uint64_t> attn_gate_f16_count {};  // attention gates stored as the f16 rows of the output projection
+    std::atomic<uint64_t> hc_residual_count {};  // hyper-connection states stored in 16 bits for the next layer
     std::atomic<uint64_t> hc_pre_f16_count {};  // GEMMs and GEMM groups that read the f16 rows of a DSV4_HC_PRE
     std::atomic<uint64_t> f32_weight_f16_b_count {};  // F32 weight GEMMs whose wide F32 B was rounded to f16 first
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1

@@ -17326,6 +17326,8 @@ struct test_moe_hc_combine : public test_case {
     bool fill_between; // a FILL of an unrelated tensor runs between the routed down and the HC post
     ggml_tensor * w, * a, * ids, * router, * shared, * residual, * gate, * gamma, * crop;
     ggml_tensor * down, * slots, * hc, * normalized, * reader;
+    ggml_tensor * given_residual = nullptr; // a computed state in place of the test's own input
+    bool observable = true;                 // the state is an output of the graph
     backend_dispatch_counter counter {"ggml_backend_vk_moe_hc_combine_count"};
     backend_dispatch_counter combine_v2 {"ggml_backend_vk_hc_combine_v2_count"};
 
@@ -17383,7 +17385,7 @@ struct test_moe_hc_combine : public test_case {
         ids      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens);
         router   = weighted ? new_input(ctx, 1, used, tokens) : nullptr;
         shared   = new_input(ctx, m, tokens); // already gated, as at the model's final ADD
-        residual = new_input(ctx, m, streams, tokens, offset_residual);
+        residual = given_residual ? given_residual : new_input(ctx, m, streams, tokens, offset_residual);
         gate     = new_input(ctx, streams, tokens);
     }
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -17410,7 +17412,7 @@ struct test_moe_hc_combine : public test_case {
         sum = ggml_add(ctx, sum, shared_term);
         ggml_tensor * post = norm ? ggml_scale(ctx, ggml_sigmoid(ctx, gate), 2.0f) : gate;
         hc = ggml_dsv4_hc_post(ctx, sum, previous, post, nullptr);
-        ggml_set_output(hc); // the residual is still observable when the next grouped norm is fused
+        if (observable) { ggml_set_output(hc); } // the residual is still observable when the next grouped norm is fused
         normalized = gamma = crop = reader = nullptr;
         if (norm) {
             ggml_tensor * next = hc;
@@ -17512,9 +17514,11 @@ struct test_moe_hc_combine : public test_case {
         fill_rows(shared, [&](float * p, int t) {
             for (int r = 0; r < m; ++r) { p[r] = shared_value(t, r); }
         });
-        fill_rows(residual, [&](float * p, int i) {
-            for (int r = 0; r < m; ++r) { p[r] = residual_value(i/streams, i%streams, r); }
-        });
+        if (!given_residual) {
+            fill_rows(residual, [&](float * p, int i) {
+                for (int r = 0; r < m; ++r) { p[r] = residual_value(i/streams, i%streams, r); }
+            });
+        }
         fill_rows(gate, [&](float * p, int t) {
             for (int h = 0; h < streams; ++h) { p[h] = gate_value(t, h); }
         });
@@ -18878,6 +18882,94 @@ struct test_hc_defer : public test_moe_hc_combine {
         return dump(backend, has_tiles, outputs);
     }
 };
+
+// GGML_VK_HC_RESIDUAL: the state a layer hands to the next one is stored in 16 bits instead of f32. The next state then differs
+// by exactly that rounding, and the norm of the first layer, which reads the state before it is stored, not at all.
+struct test_hc_residual : public test_vk_glue_fusion {
+    test_moe_hc_combine first;
+    test_hc_defer second;
+
+    test_hc_residual(int tokens, bool observable, int hits) :
+        test_vk_glue_fusion("GGML_VK_HC_RESIDUAL", "ggml_backend_vk_hc_residual_count", hits),
+        first(GGML_TYPE_Q6_K, 2048, 8, tokens, true), second(test_hc_defer::defer, tokens) {
+        first.observable = observable;
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "HC_RESIDUAL"; }
+    // the pairs have separate inputs, so the optimizer would interleave them, unlike the layers of a model
+    bool needs_graph_optimizer(ggml_backend_t) override { return false; }
+    std::string vars() override { return "tokens=" + std::to_string(first.tokens) + ",observable=" + std::to_string(first.observable); }
+    double max_nmse_err() override { return 1e-4; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        const auto padding = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_row_padding_supported");
+        return test_vk_glue_fusion::skip_backend(backend) || second.skip_backend(backend) || !second.can_defer || !second.q8 ||
+               !padding || !padding(backend);
+    }
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        supported = true;
+        counter.sample(backend);
+        return counter.before;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        first.gf   = second.gf   = gf;
+        first.mode = second.mode = mode;
+        ggml_tensor * norm = first.build_graph(ctx);
+        if (gf) { ggml_build_forward_expand(gf, norm); }
+        second.given_residual = first.hc;
+        return second.build_graph(ctx);
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        first.initialize_tensors(ctx);
+        second.initialize_tensors(ctx);
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return {second.hc, first.normalized}; }
+
+    static std::vector<float> read_floats(const ggml_tensor * t) {
+        std::vector<float> values(ggml_nelements(t));
+        ggml_backend_tensor_get(t, values.data(), 0, ggml_nbytes(t));
+        return values;
+    }
+    static float round_state(float x) {
+        const char * type = getenv("GGML_VK_HC_RESIDUAL");
+        return type && strcmp(type, "f16") == 0 ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(x)) : ggml_bf16_to_fp32(ggml_fp32_to_bf16(x));
+    }
+    static std::string compare_rounding(const std::vector<float> & state, const float * rounded, const float * exact) {
+        const float tolerance = 32 * FLT_EPSILON; // the last digits of values up to 8
+        for (size_t i = 0; i < state.size(); ++i) {
+            const float want = round_state(state[i]) - state[i];
+            if (!(std::fabs(rounded[i] - exact[i] - want) <= tolerance)) {
+                return "state value " + std::to_string(i) + " moved by " + std::to_string(rounded[i] - exact[i]) +
+                       ", its rounding is " + std::to_string(want);
+            }
+        }
+        return {};
+    }
+    std::string replay_mismatch(ggml_tensor * t, const std::vector<uint8_t> & expected) override {
+        if (t != second.hc || hits == 0) {
+            return test_vk_glue_fusion::replay_mismatch(t, expected);
+        }
+        const auto replayed = read_floats(t);
+        const auto * before = reinterpret_cast<const float *>(expected.data());
+        const bool rounded_first = expected_fusion_delta() != 0;
+        return compare_rounding(read_floats(first.hc), rounded_first ? before : replayed.data(),
+                                rounded_first ? replayed.data() : before);
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        uint32_t word;
+        ggml_backend_tensor_get(first.hc, &word, 0, sizeof(word));
+        if (expected_fusion_delta() != 0 && word != UINT32_MAX) { return "the f32 state was still written"; }
+        return test_vk_glue_fusion::check_outputs(backend);
+    }
+};
+
+static void add_hc_residual_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    cases.emplace_back(new test_hc_residual(511, false, 0));
+    cases.emplace_back(new test_hc_residual(512, false, 1));
+    cases.emplace_back(new test_hc_residual(1014, false, 1));
+    cases.emplace_back(new test_hc_residual(1014, true, 0));
+}
 
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
@@ -37054,6 +37146,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
         // On a hooks build: test-backend-ops test -b Vulkan0 -o FA_GATE_F16
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "FA_GATE_F16")) {
             add_fa_gate_f16_cases(test_cases);
+        }
+        // On a hooks build: test-backend-ops test -b Vulkan0 -o HC_RESIDUAL
+        if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "HC_RESIDUAL")) {
+            add_hc_residual_cases(test_cases);
         }
         // On a hooks build: test-backend-ops test -b Vulkan0 -o HC_PRE_F16
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "HC_PRE_F16")) {
