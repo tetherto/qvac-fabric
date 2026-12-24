@@ -2003,6 +2003,8 @@ struct ggml_backend_vk_context {
     bool fa_prep_fuse_enabled = true;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // host copies of submitted asynchronous reads, done after the next fence wait
+    std::vector<vk_staging_memcpy> pending_host_reads;
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
     std::vector<ggml_backend_buffer_t> bf16_pending_writes;
     bool almost_ready_fence_pending {};
