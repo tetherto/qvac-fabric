@@ -86,7 +86,10 @@ void clear_work(const uint n) {
 
 // sum of the counts of all lanes before this one, and of all lanes
 uvec2 lanes_before(const uint count) {
-    sg_count[gl_SubgroupID] = subgroupAdd(count);
+    const uint total = subgroupAdd(count);
+    if (subgroupElect()) {
+        sg_count[gl_SubgroupID] = total;
+    }
     const uint in_subgroup = subgroupExclusiveAdd(count);
     barrier();
     const uint s = gl_SubgroupInvocationID;
@@ -117,9 +120,14 @@ uvec3 live_range() {
             ++live;
         }
     }
-    sg_count[gl_SubgroupID] = subgroupAdd(live);
-    sg_low[gl_SubgroupID] = subgroupMin(low);
-    sg_high[gl_SubgroupID] = subgroupMax(high);
+    live = subgroupAdd(live);
+    low  = subgroupMin(low);
+    high = subgroupMax(high);
+    if (subgroupElect()) {
+        sg_count[gl_SubgroupID] = live;
+        sg_low[gl_SubgroupID] = low;
+        sg_high[gl_SubgroupID] = high;
+    }
     barrier();
     const uint s = min(gl_SubgroupInvocationID, SUBGROUPS - 1);
     const uint count = gl_SubgroupInvocationID < SUBGROUPS ? sg_count[s] : 0;
@@ -140,6 +148,7 @@ uint last_tie(const uint key, const uint rank) {
     barrier();
     locate(rank, bitCount(work[tid]));
     uint bits = work[hit_bin];
+    barrier(); // All subgroups must read the tie word before mark_cells clears it.
     for (uint i = 1; i < hit_rank; ++i) {
         bits &= bits - 1;
     }

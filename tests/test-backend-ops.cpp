@@ -26986,6 +26986,68 @@ struct test_select_list : public test_fuse_select_mask {
     }
 };
 
+// A single mask reader keeps SELECT_LIST eligible without requiring an attention kernel.
+struct test_select_list_ties : public test_fuse_select_mask {
+    const int top;
+    ggml_tensor * copy;
+    backend_dispatch_counter selections{"ggml_backend_vk_select_list_count"};
+
+    explicit test_select_list_ties(int top) : test_fuse_select_mask(128, 128), top(top) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SELECT_LIST_TIES"; }
+    std::string vars() override { return VARS_TO_STR3(pools, queries, top); }
+    bool use_host_reference() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        reader = nullptr;
+        scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pools, queries);
+        mask_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells);
+        blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, pools);
+        picks = ggml_top_k(ctx, scores, top);
+        out = ggml_top_k_mask(ctx, mask_base, picks, scores, blocks, nullptr);
+        add_sentinel(ctx);
+        copy = ggml_dup(ctx, out);
+        return copy;
+    }
+    void initialize_tensors(ggml_context *) override {
+        std::vector<int32_t> ids(cells);
+        std::iota(ids.begin(), ids.end(), 0);
+        ggml_backend_tensor_set(blocks, ids.data(), 0, ggml_nbytes(blocks));
+        ggml_backend_tensor_memset(scores, 0, 0, ggml_nbytes(scores));
+        ggml_backend_tensor_memset(mask_base, 0, 0, ggml_nbytes(mask_base));
+        for (auto * t : {out, copy}) { ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t)); }
+        for (auto * t : sentinels) { ggml_backend_tensor_memset(t, 0x3c, 0, ggml_nbytes(t)); }
+    }
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        if (vulkan) { selections.sample(backend); }
+        return selections.before;
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        bool fused = false;
+        if (vulkan) {
+            auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_select_list_supported");
+            if (!support || !selections.read) { return "missing Vulkan select-list test proc"; }
+            fused = support(backend);
+            if (selections.read(backend) - selections.before != unsigned(fused)) { return "wrong select-list count"; }
+        }
+        for (auto * t : sentinels) {
+            const auto bytes = test_select_list::tensor_bytes(t);
+            if (!std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0x3c; })) { return "guard overwritten"; }
+        }
+        return check_rows<ggml_fp16_t>(copy, [&](int, const ggml_fp16_t * row) -> std::string {
+            int kept = 0;
+            for (int p = 0; p < pools; ++p) {
+                const bool selected = fused ? p < top : row[4*p] == 0;
+                kept += selected;
+                for (int j = 0; j < 4; ++j) {
+                    if (row[4*p+j] != (selected ? 0 : ninf)) { return "wrong tie mask"; }
+                }
+            }
+            return kept == top ? "" : "wrong number of tied pools";
+        });
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -29937,6 +29999,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_select_list(4352, 16));
     test_cases.emplace_back(new test_select_list(4352, 2, test_fuse_select_mask::offset_view));
+    for (int top : {1, 2}) {
+        test_cases.emplace_back(new test_select_list_ties(top));
+    }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
