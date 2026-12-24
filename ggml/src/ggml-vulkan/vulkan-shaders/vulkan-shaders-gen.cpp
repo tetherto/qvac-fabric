@@ -1347,6 +1347,8 @@ void process_shaders() {
     string_to_spv("contig_cpy_32", "contig_copy.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
     string_to_spv("contig_cpy_f32_i32", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "int"}});
     string_to_spv("contig_cpy_i32_f32", "contig_copy.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float"}});
+    string_to_spv("narrow_rows", "narrow_rows.comp", {});
+    string_to_spv("attn_gate_f16", "attn_gate_f16.comp", {});
     string_to_spv("contig_cpy_f32_f16", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
     string_to_spv("contig_cpy_16", "contig_copy.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("contig_cpy_f16_f32", "contig_copy.comp", {{"A_TYPE", "float16_t"}, {"D_TYPE", "float"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}});
@@ -1658,6 +1660,8 @@ void process_shaders() {
     string_to_spv("cross_entropy_loss_masked_f32", "cross_entropy_loss_masked.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"C_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("ple_tap", "ple_tap.comp", {});
+    string_to_spv("ple_gate", "ple_gate.comp", {});
+    string_to_spv("ple_inject", "ple_inject.comp", {});
     string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
@@ -1689,6 +1693,8 @@ void process_shaders() {
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
     string_to_spv("select_mask_f16", "select_mask.comp", {{"MASK_TYPE", "uint16_t"}});
+    string_to_spv("select_bits", "select_mask.comp", {{"MASK_TYPE", "uint16_t"}, {"SELECT_BITS", "1"}});
+    string_to_spv("key_bits_mask", "key_bits_mask.comp", {});
     string_to_spv("select_list_f16", "select_list.comp", {});
     string_to_spv("situ_f32", "situ.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"SITU_FUSION", "1"}});
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

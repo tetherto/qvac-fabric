@@ -78,23 +78,27 @@ void vk_memory_logger::log_allocation(vk_buffer_ref buf_ref, size_t size) {
     VK_LOG_MEMORY(buf->device->name << ": +" << format_size(size) << " " << type << " at " << buf->buffer << ". Total device: " << format_size(total_device) << ", total host: " << format_size(total_host));
 }
 
-void vk_memory_logger::log_deallocation(vk_buffer_ref buf_ref) {
-    if (buf_ref.expired() || buf_ref.lock()->size == 0 || !vk_memory_logger_enabled) {
+size_t vk_memory_logger::live_bytes() const {
+    std::lock_guard<std::mutex> guard(log_mutex);
+    return total_device + total_host;
+}
+
+void vk_memory_logger::log_deallocation(const vk_buffer_struct & buf) {
+    if (!vk_memory_logger_enabled) {
         return;
     }
 
     std::lock_guard<std::mutex> guard(log_mutex);
-    vk_buffer buf = buf_ref.lock();
-    const bool device = bool(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+    const bool device = bool(buf.memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
     std::string type = device ? "device" : "host";
-    auto it = allocations.find(buf->buffer);
+    auto it = allocations.find(buf.buffer);
     if (it != allocations.end()) {
         total_device -= device ? it->second : 0;
         total_host -= device ? 0 : it->second;
-        VK_LOG_MEMORY(buf->device->name << ": -" << format_size(it->second) << " " << type << " at " << buf->buffer << ". Total device: " << format_size(total_device) << ", total host: " << format_size(total_host));
+        VK_LOG_MEMORY(buf.device->name << ": -" << format_size(it->second) << " " << type << " at " << buf.buffer << ". Total device: " << format_size(total_device) << ", total host: " << format_size(total_host));
         allocations.erase(it);
     } else {
-        VK_LOG_MEMORY("ERROR " << buf->device->name << ": Attempted to deallocate unknown " << type << " memory at " << buf->buffer);
+        VK_LOG_MEMORY("ERROR " << buf.device->name << ": Attempted to deallocate unknown " << type << " memory at " << buf.buffer);
     }
 }
 

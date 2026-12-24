@@ -1,0 +1,70 @@
+#version 450
+
+// Causal depthwise conv (4 taps, DILATION apart) over rows of channels, then SiLU and the two residual adds. The rows
+// before the first token come from the conv state. A thread follows every DILATION-th token, so it loads each row once.
+layout(constant_id = 0) const uint DILATION = 3;
+layout(constant_id = 1) const uint STEPS = 8; // tokens per thread
+layout(local_size_x = 64, local_size_y_id = 0) in;
+const uint TAPS = 4;
+
+layout(binding = 0) readonly buffer Rows   { vec4 rows[]; };
+layout(binding = 1) readonly buffer Kernel { mat4 taps[]; };
+layout(binding = 2) readonly buffer State  { float state[]; }; // [(TAPS - 1) * DILATION, channels]
+layout(binding = 3) readonly buffer Gated  { vec4 gated[]; };
+layout(binding = 4) readonly buffer Hidden { vec4 hidden[]; };
+layout(binding = 5) writeonly buffer Out   { vec4 data_out[]; };
+
+layout(push_constant) uniform Params {
+    uint channels, tokens; // tokens per sequence
+} p;
+
+uint row_at(uint t, uint c4) {
+    return (gl_WorkGroupID.z * p.tokens + t) * (p.channels / 4) + c4;
+}
+
+vec4 load_row(int t, uint c4) {
+    if (t >= 0) {
+        return rows[row_at(uint(t), c4)];
+    }
+    const uint columns = (TAPS - 1) * DILATION;
+    const uint s = (gl_WorkGroupID.z * p.channels + 4 * c4) * columns + uint(t + int(columns));
+    return vec4(state[s], state[s + columns], state[s + 2 * columns], state[s + 3 * columns]);
+}
+
+// Not precise: the driver may fuse each product into the sum, as it does in ssm_conv.comp.
+vec4 conv_silu(mat4 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    vec4 sum = vec4(0.0);
+    sum += x0 * w[0];
+    sum += x1 * w[1];
+    sum += x2 * w[2];
+    sum += x3 * w[3];
+    return sum / (1.0f + exp(-sum));
+}
+
+void main() {
+    const uint c4 = gl_GlobalInvocationID.x;
+    if (c4 >= p.channels / 4) {
+        return;
+    }
+    const int first = int(gl_WorkGroupID.y * DILATION * STEPS + gl_LocalInvocationID.y);
+    const mat4 w = transpose(taps[c4]);
+    vec4 x0 = load_row(first - 3 * int(DILATION), c4);
+    vec4 x1 = load_row(first - 2 * int(DILATION), c4);
+    vec4 x2 = load_row(first - int(DILATION), c4);
+    for (uint i = 0; i < STEPS; ++i) {
+        const uint t = uint(first) + i * DILATION;
+        if (t >= p.tokens) {
+            break;
+        }
+        const uint at = row_at(t, c4);
+        const vec4 x3 = rows[at];
+        const vec4 conv = conv_silu(w, x0, x1, x2, x3);
+        // The separate passes store the SiLU before they add it.
+        precise vec4 sum = gated[at] + conv;
+        sum += hidden[at];
+        data_out[at] = sum;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+}

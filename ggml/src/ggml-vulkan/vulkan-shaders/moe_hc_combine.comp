@@ -24,6 +24,8 @@
 #define HC_LANES 256
 #endif
 
+#include "convrot_f16.glsl"
+
 // One workgroup owns a token. Each lane gathers four adjacent channels of each expert
 // together and reuses their F32 sum across all four residual streams.
 layout(local_size_x = HC_LANES) in;
@@ -113,7 +115,7 @@ void write_residual(uint idx, vec4 x) {
     if ((residual_flags() & 2u) == 0u) {
         hc[idx] = x;
     } else if ((residual_flags() & 4u) != 0u) {
-        hc16[idx] = uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
+        hc16[idx] = uvec2(convrot_pack_f16_rne(x.xy), convrot_pack_f16_rne(x.zw)); // packHalf2x16 truncates on RADV
     } else {
         // Round to nearest with ties to even, as in fp32_to_bf16.
         uvec4 u = floatBitsToUint(x);

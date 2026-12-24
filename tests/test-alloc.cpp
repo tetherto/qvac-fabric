@@ -776,6 +776,81 @@ static void alloc_two_inputs(ggml_gallocr_t galloc, size_t size_a, size_t size_b
     check_all_allocated(graph);
 }
 
+static void alloc_two_scales(ggml_gallocr_t galloc, size_t size_a, size_t size_b) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    make_scale_graph(ctx, graph, size_a);
+    make_scale_graph(ctx, graph, size_b);
+    assign_names(ctx);
+    GGML_ASSERT(ggml_gallocr_reserve(galloc, graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, graph));
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+}
+
+// a plan of its own would put 28 bytes into the chunk of 16, but the two chunks can hold the graph the other way around
+static void test_replan_packs_into_existing_chunks() {
+    dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    alloc_two_scales(galloc.get(), 28, 16);
+    const size_t n_alloc = backend.context->n_alloc;
+    const size_t total   = backend.context->allocated_total();
+    GGML_ASSERT(total == 44);
+    alloc_two_scales(galloc.get(), 16, 28);
+    GGML_ASSERT(backend.context->n_alloc == n_alloc);
+    GGML_ASSERT(backend.context->allocated_total() == total);
+}
+
+// the scheduler that packs into the buffers it shares keeps sharing them
+static void test_replan_keeps_shared_chunks() {
+    dummy_backend backend = dummy_backend_init(32, /*align*/ 4);
+
+    auto src = dummy_backend_sched_new(backend);
+    auto a   = make_context();
+    make_scale_graph(a.ctx, a.graph, 28);
+    make_scale_graph(a.ctx, a.graph, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), a.graph));
+
+    auto sharer = dummy_backend_sched_new(backend);
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(sharer.get(), src.get()));
+    const size_t n_alloc = backend.context->n_alloc;
+
+    auto b = make_context();
+    make_scale_graph(b.ctx, b.graph, 16);
+    make_scale_graph(b.ctx, b.graph, 28);
+    ggml_backend_sched_reset(src.get());
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), b.graph));
+    GGML_ASSERT(backend.context->n_alloc == n_alloc);
+}
+
+static void test_replan_empty_tensor(bool shared) {
+    dummy_backend backend = dummy_backend_init(32, /*align*/ 4);
+    auto sched = dummy_backend_sched_new(backend);
+    auto a = make_context();
+    make_scale_graph(a.ctx, a.graph, 28);
+    make_scale_graph(a.ctx, a.graph, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), a.graph));
+
+    ggml_backend_sched_ptr sharer;
+    if (shared) {
+        sharer = dummy_backend_sched_new(backend);
+        GGML_ASSERT(ggml_backend_sched_share_compute_buffers(sharer.get(), sched.get()));
+    }
+
+    auto b = make_context();
+    make_scale_graph(b.ctx, b.graph, 16);
+    make_scale_graph(b.ctx, b.graph, 28);
+    ggml_tensor * empty = make_scale_graph(b.ctx, b.graph, 0);
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), b.graph));
+    GGML_ASSERT(empty->src[0]->buffer != nullptr && empty->buffer != nullptr);
+    check_no_overlap(b.graph);
+    if (shared) {
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sharer.get(), a.graph));
+        check_all_allocated(a.graph);
+    }
+}
+
 // graphs that split the same total differently over the chunks take turns on one allocator: once each chunk is as large
 // as either graph needs, no buffer is allocated again
 static void test_alternating_chunk_sizes_settle() {
@@ -2321,6 +2396,10 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
     run("test_alternating_chunk_sizes_settle", test_alternating_chunk_sizes_settle);
+    run("test_replan_packs_into_existing_chunks", test_replan_packs_into_existing_chunks);
+    run("test_replan_keeps_shared_chunks", test_replan_keeps_shared_chunks);
+    run("test_replan_empty_tensor(false)", []() { test_replan_empty_tensor(false); });
+    run("test_replan_empty_tensor(true)",  []() { test_replan_empty_tensor(true); });
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_device_alloc_deps_keep_tensor_alive", test_device_alloc_deps_keep_tensor_alive);
     run("test_device_alloc_deps_checked_before_layout_reuse", test_device_alloc_deps_checked_before_layout_reuse);

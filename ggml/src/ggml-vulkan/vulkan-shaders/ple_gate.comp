@@ -1,0 +1,84 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// One wave of 64 per row. A lane owns every 64th column, so the sums run in the order of rms_norm.comp (512 threads
+// in waves of 64) and sum_rows.comp (64 threads), and the output has the bits of the separate passes.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint COLS = 32; // columns per lane, a multiple of PARTIALS
+const uint PARTIALS = 8;                      // waves of an rms_norm workgroup
+
+layout(binding = 0) readonly buffer Key         { float key[]; };
+layout(binding = 1) readonly buffer Query       { float query[]; };
+layout(binding = 2) readonly buffer Value       { float value[]; };
+layout(binding = 3) readonly buffer KeyWeight   { float key_weight[]; };
+layout(binding = 4) readonly buffer QueryWeight { float query_weight[]; };
+layout(binding = 5) readonly buffer OutWeight   { float out_weight[]; };
+layout(binding = 6) writeonly buffer Gated      { float gated[]; };
+layout(binding = 7) writeonly buffer Normalized { float normalized[]; };
+
+layout(push_constant) uniform Params {
+    float key_eps, query_eps, out_eps;
+    float dot_scale, dot_bias;
+    float mag_min, mag_max;
+} p;
+
+float row[COLS];
+
+// Not precise: the driver may fuse the squares into the sum, as it does in rms_norm.comp.
+float row_scale(float eps) {
+    float part[PARTIALS];
+    for (uint w = 0; w < PARTIALS; ++w) {
+        part[w] = 0.0;
+    }
+    for (uint j = 0; j < COLS; ++j) {
+        part[j % PARTIALS] += row[j] * row[j];
+    }
+    const vec4 lo = subgroupAdd(vec4(part[0], part[1], part[2], part[3]));
+    const vec4 hi = subgroupAdd(vec4(part[4], part[5], part[6], part[7]));
+    const uint lane = gl_SubgroupInvocationID;
+    const float sum = subgroupAdd(lane < 4 ? lo[lane] : lane < PARTIALS ? hi[lane - 4] : 0.0);
+    return inversesqrt(sum / float(COLS * 64) + eps);
+}
+
+float gate_of(float dot_sum) {
+    const float s = dot_sum * p.dot_scale + p.dot_bias;
+    const float mag = sqrt(clamp(abs(s), p.mag_min, p.mag_max));
+    return 1.0 / (1.0 + exp(-(sign(s) * mag)));
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, stream = gl_WorkGroupID.x, token = gl_WorkGroupID.y;
+    const uint n = COLS * 64, w0 = stream * n + lane, r0 = (token * gl_NumWorkGroups.x + stream) * n + lane;
+    float k[COLS], q[COLS], kw[COLS], qw[COLS], v[COLS], vw[COLS];
+    for (uint j = 0; j < COLS; ++j) { k[j] = key[r0 + 64 * j]; }
+    for (uint j = 0; j < COLS; ++j) { q[j] = query[r0 + 64 * j]; }
+    for (uint j = 0; j < COLS; ++j) { kw[j] = key_weight[w0 + 64 * j]; }
+    for (uint j = 0; j < COLS; ++j) { qw[j] = query_weight[w0 + 64 * j]; }
+    for (uint j = 0; j < COLS; ++j) { v[j] = value[token * n + lane + 64 * j]; }
+    for (uint j = 0; j < COLS; ++j) { vw[j] = out_weight[w0 + 64 * j]; }
+
+    for (uint j = 0; j < COLS; ++j) { row[j] = k[j]; }
+    const float ks = row_scale(p.key_eps);
+    for (uint j = 0; j < COLS; ++j) { row[j] = q[j]; }
+    const float qs = row_scale(p.query_eps);
+
+    // The separate passes store each product before they sum it.
+    precise float sum = 0.0;
+    for (uint j = 0; j < COLS; ++j) {
+        const float product = (ks * k[j] * kw[j]) * (qs * q[j] * qw[j]);
+        sum += product;
+    }
+    for (uint d = 32; d > 0; d >>= 1) {
+        sum += subgroupShuffleXor(sum, d);
+    }
+
+    const float gate = gate_of(sum);
+    for (uint j = 0; j < COLS; ++j) {
+        row[j] = v[j] * gate;
+        gated[r0 + 64 * j] = row[j];
+    }
+    const float vs = row_scale(p.out_eps);
+    for (uint j = 0; j < COLS; ++j) { normalized[r0 + 64 * j] = vs * row[j] * vw[j]; }
+}

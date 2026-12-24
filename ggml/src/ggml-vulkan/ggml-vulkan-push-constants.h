@@ -251,6 +251,15 @@ struct vk_ple_tap_pc {
     uint32_t add_sum;
 };
 
+static constexpr int64_t  ple_gate_columns    = 2048;
+static constexpr uint32_t ple_gate_wave       = 64;
+static constexpr int      ple_inject_taps     = 4;
+static constexpr uint32_t ple_inject_dilation = 3;
+static constexpr uint32_t ple_inject_steps    = 8; // tokens per thread
+struct vk_ple_inject_push_constants {
+    uint32_t channels, tokens;
+};
+
 struct vk_op_fwht_push_constants {
     uint32_t n_rows;
     uint32_t n_blk;
@@ -386,6 +395,12 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t b_offset;
     uint32_t e_offset;
     uint32_t d_offset;
+};
+
+struct vk_op_key_bits_mask_push_constants {
+    uint32_t n_kv;
+    uint32_t row_words;
+    uint32_t row_stride;
 };
 
 struct vk_op_count_experts_push_constants {

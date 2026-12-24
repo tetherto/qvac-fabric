@@ -415,6 +415,11 @@ static size_t ggml_vbuffer_chunk_size(struct vbuffer * buf, int chunk) {
     return buf->chunks[chunk] ? ggml_backend_buffer_get_size(buf->chunks[chunk]) : 0;
 }
 
+// Even an empty tensor needs a backing buffer for its planned chunk.
+static bool ggml_vbuffer_needs_chunk(const struct vbuffer * buf, int chunk, size_t size) {
+    return buf == NULL || buf->chunks[chunk] == NULL || size > ggml_backend_buffer_get_size(buf->chunks[chunk]);
+}
+
 static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     size_t size = 0;
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
@@ -459,6 +464,17 @@ static void ggml_vbuffer_tensor_alloc(struct vbuffer * buf, struct ggml_tensor *
 static void ggml_vbuffer_reset(struct vbuffer * buf) {
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
         ggml_backend_buffer_reset(buf->chunks[i]);
+    }
+}
+
+
+// starts a plan with the chunks of buf, all free and at their full size
+static void ggml_dyn_tallocr_reset_to_buffer(struct ggml_dyn_tallocr * alloc, struct vbuffer * buf) {
+    ggml_dyn_tallocr_reset(alloc);
+    for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
+        struct tallocr_chunk * chunk = alloc->chunks[ggml_dyn_tallocr_new_chunk(alloc, 0)];
+        chunk->max_size = ggml_vbuffer_chunk_size(buf, i);
+        chunk->free_blocks[0].size = chunk->max_size;
     }
 }
 
@@ -1211,13 +1227,53 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
     for (int i = 0; i < galloc->n_buffers; ++i) {
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; ++c) {
-            const size_t current = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
-            if (ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > current) {
+            if (ggml_vbuffer_needs_chunk(galloc->buffers[i], c, ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c))) {
                 return true;
             }
         }
     }
     return false;
+}
+
+// a plan in the buffers at hand needs all of them, and a free chunk slot for what does not fit
+static bool ggml_gallocr_can_plan_in_buffers(ggml_gallocr_t galloc) {
+    for (int i = 0; i < galloc->n_buffers; ++i) {
+        if (galloc->buffers[i] == NULL || galloc->buffers[i]->chunks[GGML_VBUFFER_MAX_CHUNKS - 1] != NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_gallocr_reset_plan(ggml_gallocr_t galloc, bool in_buffers) {
+    for (int i = 0; i < galloc->n_buffers; ++i) {
+        if (in_buffers) {
+            ggml_dyn_tallocr_reset_to_buffer(galloc->buf_tallocs[i], galloc->buffers[i]);
+        } else {
+            ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
+        }
+    }
+}
+
+// Growing a chunk replaces every buffer. A plan often outgrows one chunk while the buffers have room for all of it:
+// plan again inside them, and grow only if that fails.
+static void ggml_gallocr_plan_graph(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+    ggml_gallocr_reset_plan(galloc, /*in_buffers =*/ false);
+    ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    if (no_alloc || !ggml_gallocr_shared_buffers_need_grow(galloc) || !ggml_gallocr_can_plan_in_buffers(galloc)) {
+        return;
+    }
+
+    const bool deps_collected = galloc->deps_collected;
+    galloc->deps_collected = true;
+    ggml_gallocr_reset_plan(galloc, /*in_buffers =*/ true);
+    ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    if (ggml_gallocr_shared_buffers_need_grow(galloc)) {
+        ggml_gallocr_reset_plan(galloc, /*in_buffers =*/ false);
+        ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    }
+    galloc->deps_collected = deps_collected;
 }
 
 static void ggml_gallocr_shared_buffers_unwrap(ggml_gallocr_t galloc) {
@@ -1261,13 +1317,8 @@ static bool ggml_gallocr_reserve_n_impl(
         GGML_ASSERT(galloc->hash_values != NULL);
     }
 
-    // reset allocators
-    for (int i = 0; i < galloc->n_buffers; i++) {
-        ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
-    }
-
     // allocate in hash table
-    ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    ggml_gallocr_plan_graph(galloc, graph, node_buffer_ids, leaf_buffer_ids, no_alloc);
     ggml_gallocr_copy_deps(&galloc->planned_deps, &galloc->deps);
     galloc->merge_planned_deps = false;
 
@@ -1349,7 +1400,7 @@ static bool ggml_gallocr_reserve_n_impl(
             }
             bool grows = galloc->shared_buffers != NULL;
             for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks && !seen && !grows; c++) {
-                grows = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                grows = ggml_vbuffer_needs_chunk(galloc->buffers[i], c, ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c));
             }
             if (!seen && grows) {
                 galloc->sync_cb(galloc->bufts[i], galloc->sync_cb_user_data);
@@ -1387,10 +1438,9 @@ static bool ggml_gallocr_reserve_n_impl(
         bool realloc = galloc->buffers[i] == NULL;
         size_t new_size = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
             size_t new_chunk_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
             new_size += new_chunk_size;
-            if (new_chunk_size > cur_chunk_size) {
+            if (ggml_vbuffer_needs_chunk(galloc->buffers[i], c, new_chunk_size)) {
                 realloc = true;
             }
         }

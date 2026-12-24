@@ -568,6 +568,31 @@ uint32_t kpool_list(const llama_memory_hybrid_idx::kpool_layout & lay, const std
     return n;
 }
 
+// The pool mask row of one token, kept for the next: the tokens of a sequence see the same pools and a few more.
+template <typename T>
+struct kpool_mask_row {
+    const T keep = llama_cast<T>(0.0f);
+    const T drop = llama_cast<T>(-INFINITY);
+
+    std::vector<T> row;
+    llama_seq_id   seq = -1;
+    uint32_t       n   = 0;
+
+    explicit kpool_mask_row(uint32_t n_pool) : row(n_pool, drop) {}
+
+    // shows the first n_visible pools of the sequence, given by the row of each and the list entry of each row
+    void show(llama_seq_id s, const std::vector<int64_t> & rows, const std::vector<uint32_t> & ent, uint32_t n_visible) {
+        if (s != seq || n_visible < n) {
+            std::fill(row.begin(), row.end(), drop);
+            seq = s;
+            n   = 0;
+        }
+        for (; n < n_visible; ++n) {
+            row[ent[rows[n]]] = keep;
+        }
+    }
+};
+
 // Tokens attend for the pools of their first sequence only (set_input_kpool, like the dense KQ mask).
 std::array<uint8_t, LLAMA_MAX_SEQ> kpool_list_seqs(const llama_ubatch & ubatch) {
     std::array<uint8_t, LLAMA_MAX_SEQ> res{};
@@ -1428,15 +1453,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // a pool is visible when it belongs to the token's sequence and ends at or before it
     auto fill_mask = [&](auto * data) {
         using T = std::remove_pointer_t<decltype(data)>;
-        const T keep = llama_cast<T>(0.0f);
-        const T drop = llama_cast<T>(-INFINITY);
+        kpool_mask_row<T> visible(n_pool);
 
         for (uint32_t i = 0; i < n_tokens; ++i) {
             const llama_seq_id s = ubatch->seq_id[i][0];
             const llama_pos    p = ubatch->pos[i];
 
             T * row = data + (size_t) i*n_pool;
-            std::fill(row, row + n_pool, drop);
 
             // the first nv pools of the sequence, at their list entries (kpool_list)
             const auto & sq = lay.seqs[s];
@@ -1448,18 +1471,16 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             if (drow != nullptr) {
                 GGML_ASSERT(nv <= n_dtop && "a dense step's token sees more pools than the indexer picks");
             }
-            for (uint32_t k = 0; k < nv; ++k) {
-                const uint32_t ip = lay.ent[sq.rows[k]];
-                row[ip] = keep;
-                if (drow != nullptr) {
-                    drow[k] = (int32_t) ip;
-                }
+            visible.show(s, sq.rows, lay.ent, nv);
+            std::copy(visible.row.begin(), visible.row.end(), row);
+            for (uint32_t k = 0; drow != nullptr && k < nv; ++k) {
+                drow[k] = (int32_t) lay.ent[sq.rows[k]];
             }
 
             // a tree token also sees the tree pools that end on its path
             for (int32_t a = st.tree ? (int32_t) i : -1; a >= 0; a = ubatch->tree_parent[a]) {
                 if (st.tree_pool_of[a] >= 0) {
-                    row[tree_ip[st.tree_pool_of[a]]] = keep;
+                    row[tree_ip[st.tree_pool_of[a]]] = visible.keep;
                     if (drow != nullptr) {
                         GGML_ASSERT(nv < n_dtop && "a dense step's token sees more pools than the indexer picks");
                         drow[nv] = (int32_t) tree_ip[st.tree_pool_of[a]];
