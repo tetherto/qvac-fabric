@@ -51,9 +51,29 @@ void check_default_rule() {
     check(!ggml_vk_irq_keeper_wanted(nullptr, false), "unset: off when the default says so");
     check(!ggml_vk_irq_keeper_wanted("0", true), "0 turns it off");
     check(ggml_vk_irq_keeper_wanted("1", false), "1 turns it on");
-    check(ggml_vk_irq_keeper_measured_part(true, "AMD Radeon Graphics (RADV GFX1151)"), "gfx1151 is the measured part");
-    check(!ggml_vk_irq_keeper_measured_part(true, "AMD Radeon Graphics (RADV GFX1100)"), "other AMD parts default off");
-    check(!ggml_vk_irq_keeper_measured_part(false, "GFX1151"), "a non-AMD vendor never matches");
+}
+
+void check_wait_spin_rule() {
+    check(ggml_vk_wait_spin_us(nullptr, true) == VK_WAIT_SPIN_US, "unset: the measured part spins");
+    check(ggml_vk_wait_spin_us(nullptr, false) == 0, "unset: other parts sleep at once");
+    check(ggml_vk_wait_spin_us("0", true) == 0, "0 turns it off");
+    check(ggml_vk_wait_spin_us("1500", false) == 1500, "a value sets the bound");
+    check(ggml_vk_wait_spin_us("-1", true) == 0, "a negative value is off");
+}
+
+int polls_until_done(int64_t spin_us, int done_after) {
+    int polls = 0;
+    ggml_vk_spin_while(spin_us, [&] { return ++polls <= done_after; }, [] { std::this_thread::yield(); });
+    return polls;
+}
+
+void check_wait_spin() {
+    ggml_time_init();
+    check(polls_until_done(0, 3) == 0, "no bound: no poll");
+    check(polls_until_done(INT64_MAX, 3) == 4, "stops at the first poll that finds the wait over");
+    const int64_t start_us = ggml_time_us();
+    check(polls_until_done(GRACE_US, INT32_MAX) > 0, "polls inside the bound");
+    check(ggml_time_us() - start_us >= GRACE_US, "keeps polling up to the bound");
 }
 
 bool busy(int waiters, int pollers, int64_t now, int64_t start, int64_t last_end) {
@@ -324,6 +344,8 @@ void check_keeper_thread() {
 int main() try {
     check_cpu_lists();
     check_default_rule();
+    check_wait_spin_rule();
+    check_wait_spin();
     check_busy_rule();
     check_controlled_wait();
     check_stop_joins();

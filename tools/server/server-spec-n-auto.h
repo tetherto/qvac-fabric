@@ -9,6 +9,32 @@
 #include <optional>
 #include <vector>
 
+inline void server_spec_reset_draft(llama_tokens & draft, std::vector<std::vector<llama_token_data>> & candidates) {
+    draft.clear();
+    candidates.clear();
+}
+
+inline bool server_spec_can_tree(bool rejection, const llama_tokens & draft, uint32_t rollback_limit, bool replay) {
+    return !rejection && !replay && draft.size() <= rollback_limit;
+}
+
+// A peer already drafted a tree. Keep one path, never verify siblings as consecutive tokens.
+inline void server_spec_keep_chain(llama_tokens & draft, std::vector<int32_t> & parents) {
+    if (parents.empty()) {
+        return;
+    }
+    int32_t parent = -1;
+    size_t n = 0;
+    for (size_t i = 0; i < parents.size(); ++i) {
+        if (parents[i] == parent) {
+            draft[n++] = draft[i];
+            parent = (int32_t) i;
+        }
+    }
+    draft.resize(n);
+    parents.clear();
+}
+
 // --spec-draft-n-auto
 //
 // one draft length k per step for all generating slots: the k with the most expected tokens per second,
@@ -272,6 +298,19 @@ struct server_spec_width {
         return rate ? &*rate : nullptr;
     }
 
+    // The rate policy sizes the drafts of all these slots.
+    bool all_rated(const std::vector<int32_t> & seqs) {
+        return !seqs.empty() && std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; });
+    }
+
+    // The nodes that the trees of a step keep in all, at most n_max: a prefix of values, the acceptance probabilities,
+    // largest first.
+    size_t tree_nodes(const std::vector<int32_t> & seqs, const std::vector<double> & values, size_t n_max) {
+        const size_t n = seqs.size() == 1 ? rate_for(seqs[0])->choose_nodes(values) :
+                                            common_spec_draft_rate::packed_rows(seqs.size(), values);
+        return std::min(n, n_max);
+    }
+
     void begin_request(int32_t seq, const common_params_speculative_draft & draft,
                        const common_params_sampling & sampling, bool eligible) {
         auto & rate = rates.at(seq);
@@ -295,8 +334,7 @@ struct server_spec_width {
         if (!n_auto) {
             return nullptr;
         }
-        if (!seqs.empty() && (seqs.size() == 1 || packed) &&
-                std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; })) {
+        if ((seqs.size() == 1 || packed) && all_rated(seqs)) {
             return nullptr;
         }
         return &history;

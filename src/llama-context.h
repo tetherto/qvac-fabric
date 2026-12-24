@@ -59,6 +59,17 @@ struct llama_compute_state {
     uint64_t generation = 0;
 };
 
+// verify batches: tree or chain drafts of up to 8 slots at the sizes n-auto picks there
+static constexpr uint32_t LLAMA_GRAPH_CACHE_TOKENS_DEFAULT = 64;
+
+// the largest ubatch, in tokens, that runs from the graph cache of a context (0: no graph cache)
+// env: LLAMA_GRAPH_CACHE_TOKENS
+uint32_t llama_graph_cache_tokens(const llama_model & model);
+
+// ubatches of up to this many tokens attend to a window that grows in wider steps, which rebuilds fewer cached graphs:
+// those of the graph cache on Strix Halo, where the wider window was measured, or with LLAMA_GRAPH_CACHE_TOKENS set
+uint32_t llama_wide_kv_pad_tokens(const llama_model & model);
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -194,6 +205,8 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_output_argmax(bool value);
+    void set_output_logits(bool value);
+    bool screens_argmax() const;
     bool set_draft_vocab(const int32_t * ranges, int32_t n_ranges);
     void set_causal_attn(bool value);
 
@@ -324,6 +337,8 @@ private:
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
     uint32_t output_reserve(int32_t n_outputs);
+    void prepare_argmax(uint32_t n_outputs_all);
+    void extract_argmax(const llm_graph_result * res, int64_t offset);
 
     void output_reorder();
 
@@ -500,6 +515,8 @@ private:
     // the arg-max of each output's logits row (cparams.output_argmax), valid while output_argmax_ok
     std::vector<int32_t> output_argmax;
     bool                 output_argmax_ok = false;
+    // the last batch left its logits out (cparams.output_logits)
+    bool                 output_argmax_only = false;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
@@ -666,7 +683,7 @@ private:
     // which shares the compute buffers of the main one (one graph of the context runs at a time), so ubatches of
     // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
     // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
-    // Metal layers, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    // Metal or Strix Halo layers on desktops, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
     // the shape that selects an entry; its graph is reused only if res->can_reuse() agrees
     struct graph_cache_key {
         uint32_t n_tokens   = 0;
@@ -682,11 +699,8 @@ private:
         }
     };
 
-    // defaults: with Metal layers, ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
-    // sizes n-auto picks there), 16 shapes (the decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near
-    // a round's end)
-    static constexpr uint32_t graph_cache_tokens_metal = 64;
-    static constexpr uint32_t graph_cache_n_default    = 16;
+    // 16 shapes: the decode shapes at 8 requests (5 tree sizes, ragged or not, fewer slots near a round's end)
+    static constexpr uint32_t graph_cache_n_default = 16;
 
     struct graph_cache_entry {
         graph_cache_key        key;
@@ -745,10 +759,13 @@ private:
     int32_t                 argmax_dev_rows = 0; // rows of the last batch it holds
 
     // the token embeddings as the device reads them, for the anchors a draft context takes from argmax_dev: the model's
-    // table itself, or a device buffer over the host memory of the table (no copy)
+    // table itself, a device buffer over the host memory of the table (no copy), or tok_embd_dev_copy()
     ggml_context_ptr        ctx_tok_embd_dev;
     ggml_backend_buffer_ptr buf_tok_embd_dev;
     ggml_tensor *           tok_embd_dev = nullptr;
+
+    // copies the model's table to an integrated GPU that cannot map it
+    void tok_embd_dev_copy(ggml_backend_dev_t dev);
 
     // device-side acceptance of ctx_other's last batch (llama_spec_accept_set), shape.n_seq == 0 when off
     llama_spec_accept_state spec_accept;

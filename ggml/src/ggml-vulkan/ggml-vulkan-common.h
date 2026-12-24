@@ -85,6 +85,8 @@ void ggml_vk_command_pool_cleanup(vk_device& device, vk_command_pool& p);
 void ggml_vk_queue_command_pools_cleanup(vk_device& device);
 vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const vk_buffer& buf, size_t offset = 0);
 void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx);
+// to be called after a submission of the context's work
+void ggml_vk_note_submit(ggml_backend_vk_context * ctx);
 void ggml_vk_set_event(vk_context& ctx, vk::Event& event);
 void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events);
 vk_subbuffer ggml_vk_tensor_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign = false);
@@ -94,7 +96,7 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx);
 vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx);
 vk::Semaphore ggml_vk_create_binary_semaphore(ggml_backend_vk_context * ctx);
 vk_context ggml_vk_get_transfer_ctx(ggml_backend_vk_context * ctx);
-bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx);
+void ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx);
 size_t ggml_vk_align_size(size_t width, size_t align);
 void deferred_memcpy(void * dst, const void * src, size_t size, std::vector<vk_staging_memcpy>* memcpys = nullptr);
 void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_staging_memset>* memsets = nullptr);

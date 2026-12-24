@@ -41,6 +41,26 @@ static std::string common_tokens_to_str(const llama_tokens & inp, size_t start, 
 // an overlapping match shorter than this (n plus the distance) is not taken as a period
 constexpr size_t min_period_evidence = 6;
 
+// A copy may go on for twice the length it has matched so far. A young one gets 47 tokens: Strix Halo has faster tiles up
+// to 48 rows, so a longer first try would not be cheaper per row and costs more when the copy ends early.
+constexpr size_t young_copy_draft  = 47;
+constexpr size_t copy_match_growth = 2;
+
+// tokens before position at that agree with those distance earlier, counted up to limit
+static size_t count_matches_before(const llama_tokens & tokens, size_t at, size_t distance, size_t limit) {
+    const size_t end = std::min(limit, at - distance);
+    size_t count = 0;
+    while (count < end && tokens[at - 1 - count] == tokens[at - 1 - count - distance]) {
+        ++count;
+    }
+    return count;
+}
+
+static size_t copy_draft_limit(const llama_tokens & tokens, size_t at, size_t distance, size_t n, size_t m) {
+    const size_t matched = n + count_matches_before(tokens, at, distance, m);
+    return std::min(m, std::max(young_copy_draft, copy_match_growth * matched));
+}
+
 /**
  * Perform speculative generation using the model's own token history.
  * Searches for a matching pattern in the token history and returns draft tokens.
@@ -61,13 +81,13 @@ llama_tokens common_ngram_simple_draft(
     if (n == 0 || m == 0 || len < n) {
         return {};
     }
-    const bool period = config.strix_period;
+    const bool period = config.strix_lookup;
     if (!period && len <= n + m + 1) {
         return {};
     }
 
     // Search from the nearest previous occurrence, comparing the final token first.
-    // With strix_period, an overlapping match (distance <= n) proves that the suffix
+    // With strix_lookup, an overlapping match (distance <= n) proves that the suffix
     // contains at least two complete periods. Continue it even if no full m-gram fits
     // in the history. Each proposed token still goes through the ordinary verifier.
     const size_t at = len + 1 - n;
@@ -84,21 +104,22 @@ llama_tokens common_ngram_simple_draft(
             const auto source = tokens.begin() + (len + 1 - distance);
             return copy_max < n ? llama_tokens() : llama_tokens(source, source + copy_max);
         }
+        const size_t limit = copy_draft_limit(tokens, at, distance, n, m);
         if (distance <= n) {
             // Avoid extrapolating long runs from just one or two matching tokens.
             if (n + distance < min_period_evidence) {
                 continue;
             }
             llama_tokens draft;
-            draft.reserve(m);
-            for (size_t i = 0; i < m; ++i) {
+            draft.reserve(limit);
+            for (size_t i = 0; i < limit; ++i) {
                 const size_t pos = len + 1 - distance + i % distance;
                 draft.push_back(pos == len ? sampled : tokens[pos]);
             }
             return draft;
         }
 
-        const size_t count = std::min(m, distance - 1);
+        const size_t count = std::min(limit, distance - 1);
         const auto start = tokens.begin() + (len + 1 - distance);
         return llama_tokens(start, start + count);
     }

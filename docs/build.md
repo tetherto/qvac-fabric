@@ -624,7 +624,9 @@ These routes run on RADV gfx1151 only; other devices keep their routes and ignor
 
 | Switch | Default | Effect |
 |---|---|---|
-| `GGML_VK_FUSE_FFN_ROUTER` | on | single-token FFN router fusion |
+| `GGML_VK_FUSE_FFN_ROUTER` | on | single-token pass for the router, the shared expert gate and the gate and up projections of the shared expert with SwiGLU |
+| `GGML_VK_HEAD_SCREEN` | on | greedy batches of up to 16 output rows find the best token of a Q6_K output head without computing every logit: a 2-bit copy of the head (about 0.6 KB a row) rules out nearly all rows and the usual mat-vec scores the others |
+| `GGML_VK_FUSE_HC_DOWN_ACT` | on | single-token pass for the hyper-connection down projection and the activations of its features and gates |
 | `GGML_VK_FUSE_SSM_GATES` | on | merged SSM gate projections |
 | `GGML_VK_FUSE_SSM_QKVZ` | on | the extra SSM QKVZ projection read with the gates |
 | `GGML_VK_FUSE_SSM_DEFERRED` | on | deferred-state SSM fusion |
@@ -636,12 +638,13 @@ These routes run on RADV gfx1151 only; other devices keep their routes and ignor
 | `GGML_VK_SSM_IN_CONV_PACK` | on | packed SSM input convolution |
 | `GGML_VK_GDN_WINDOW` | on | 8-token gated delta net windows |
 | `GGML_VK_GDN_DEFERRED_PREFIX` | on | prefix kernel of the deferred gated delta net |
-| `GGML_VK_MMID_VEC_MAX` | off | raises the token limit of the `MUL_MAT_ID` mat-vec route to N, at most 32 |
-| `GGML_VK_MMID_GROUPS` | off | grouped `MUL_MAT_ID` expert tiles |
+| `GGML_VK_FLOAT_MMV_MAX_COLS` | 16 | column limit of one mat-vec pass with an F32 or BF16 weight of at least 2048 columns, from 8 to 16; up to three passes cover three times as many columns, `8` keeps the GEMM from 9 columns on |
+| `GGML_VK_MMID_VEC_MAX` | 31 | token limit of the `MUL_MAT_ID` mat-vec route, from 16 to 32 |
+| `GGML_VK_MMID_GROUPS` | on | Q4_K and Q5_K `MUL_MAT_ID` mat-vecs of 9 to 31 tokens read an expert once for up to four of the tokens that chose it; `1` also groups Q6_K |
 | `GGML_VK_MMVQ_Q8_0_PACK` | off | packed Q8_0 tiles for the mat-vec |
 | `GGML_VK_MMVQ_Q4_K_PACK` | off | packed Q4_K tiles for the mat-vec |
 | `GGML_VK_Q8_0_WMMA_PACK` | off | packed Q8_0 tile reuse in the dense WMMA GEMM |
-| `GGML_VK_HC_UP_PACK` | off | packed hyper-connection up projection tiles |
+| `GGML_VK_HC_UP_PACK` | on | a copy of each Q8_0 hyper-connection up projection with the rows of the four streams side by side, for steps of up to 5 tokens (Strix Halo; about 180 MB for Qwen4-35B-A3B) |
 | `GGML_VK_HC_RESIDUAL` | off | `bf16` or `f16` stores the hyper-connection residual in that type instead of f32 |
 
 ### For Mac users:
@@ -692,7 +695,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DEBUG_MARKERS` | Set: enable VK_EXT_debug_utils so captures show named regions |
 | `GGML_VK_DENSE_F16COOPMAT` | 0: keep dense GEMMs on int8 MMQ instead of the f16 cooperative-matrix route; default on |
 | `GGML_VK_DENSE_N_CHUNK` | 0: run wide dense Q8_0 GEMMs whole instead of in column chunks; default on |
-| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for the wide dense Q8_0 case; 0 off; unset: the RADV RDNA3 default |
+| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for wide dense Q8_0 and F32 GEMMs with a small weight, on Strix Halo also for BF16 GEMMs; 0 off; unset: the RADV RDNA3 default |
 | `GGML_VK_DISABLE_ALLREDUCE` | Set: disable the multi-GPU all-reduce |
 | `GGML_VK_DISABLE_ASYNC` | Set: disable async execution |
 | `GGML_VK_DISABLE_BFLOAT16` | Set: do not use VK_KHR_shader_bfloat16 |
@@ -713,6 +716,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DISABLE_SMALL_K_MATVEC` | Set: disable the small-K mat-vec on RADV GFX11 |
 | `GGML_VK_DISABLE_STREAM_K` | Set: disable stream-K scheduling |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` | Set: use VK_EXT_memory_priority where the device has it |
+| `GGML_VK_F32_WEIGHT_F16_B` | 0: a GEMM with an F32 weight reads its wide F32 activations directly; default: Strix Halo rounds them to f16 with a copy first |
 | `GGML_VK_FA_BACK_SCALAR` | Set: force the scalar flash-attention path on devices with cooperative-matrix 2 |
 | `GGML_VK_FA_BC` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
 | `GGML_VK_FA_BIAS_COOP` | Cooperative bias staging in flash attention; unset: coopmat1 on RADV GFX11, 1: every coopmat1 device, 0: off |
@@ -755,6 +759,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSE_ATTN_GATE_PACK` | 0: disable the attention gate pack fusion; default on |
 | `GGML_VK_FUSE_CONTROL_MIX` | 0: run the controller mix as separate passes; default on |
 | `GGML_VK_FUSE_DEPTH_MIX` | 0: run the depth mix as separate passes; default on |
+| `GGML_VK_FUSE_DW_CONV` | 0: run a depthwise 1D conv as im2col and mat-mul passes; default on |
 | `GGML_VK_FUSE_GDN_CACHE` | 0: keep the gated-delta-net and its state copy into the cache as two passes; default on |
 | `GGML_VK_FUSE_GDN_L2` | 0: disable the SSM input conv fusion that includes the L2 norm of Q and K; default on |
 | `GGML_VK_FUSE_GLU_MATVEC` | 0: do not fuse the GLU into the mat-vec; default on, RADV RDNA3 only |
@@ -780,7 +785,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSION_DEBUG` | Set: log at debug level why a direct SSM conv fusion did not match |
 | `GGML_VK_GDN_GATED_NORM` | 0: disable the gated-delta-net gated-norm fusion; default on |
 | `GGML_VK_GDN_OUT_F16B` | 0: keep the gated norm output in f32 for the GEMM to convert; default on |
-| `GGML_VK_GDN_REF` | 0: disable the reference gated-delta-net kernel, used from a minimum token count; default on |
+| `GGML_VK_GDN_REF` | 0: disable the reference gated-delta-net kernel (deferred commit included), used from a minimum token count; default on |
 | `GGML_VK_GDN_WIDE` | 0: disable the wide gated-delta-net kernel; default on |
 | `GGML_VK_GET_ROWS_BCAST` | 0: disable the GET_ROWS broadcast fusion; default on |
 | `GGML_VK_HC_DEFER_POST` | 0: do not fuse the hyper-connection post step with the RMS norm after it; default on |
@@ -792,6 +797,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_HC_SHARED_GATE` | 0: disable the shared-gate hyper-connection MoE fusion; default on |
 | `GGML_VK_HC_UP_PRE_DECODE` | 0: keep the decode hc_up mat-vec and DSV4_HC_PRE as two dispatches; default on |
 | `GGML_VK_INDEXER_FAST` | 0: disable the fast lightning-indexer kernel, which needs cooperative matrices; default on |
+| `GGML_VK_WAIT_SPIN_US` | Microseconds a host wait polls before it sleeps, 0 to sleep at once; unset: 20000 on RADV gfx1151, else 0 |
 | `GGML_VK_IRQ_KEEPER` | 0 off, other values on; unset: on for RADV gfx1151 only. Linux only, not Android |
 | `GGML_VK_KEEPALIVE` | Seconds between idle keep-alive writes to the device; 0 or unset: off |
 | `GGML_VK_MAX_NODES_PER_SUBMIT` | Nodes per command-buffer submit, at least 1; default 100 |
@@ -820,6 +826,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_PIPELINE_STATS` | Name filter: print compiler statistics for matching pipelines |
 | `GGML_VK_PREFER_HOST_MEMORY` | 0: allocate buffers in device memory; any other value: prefer host memory; unset: on for RADV gfx1151, where it avoids "Not enough memory for command submission" on large contexts, off elsewhere. Before this change any value, including 0, turned it on |
 | `GGML_VK_Q8_0_WMMA` | 0: keep dense Q8_0 GEMMs on int8 MMQ; default on |
+| `GGML_VK_Q8_0_WMMA_FEW_COLS` | 0: keep Q8_0 GEMMs of up to 48 columns on the dense and int8 tiles on Strix Halo; same bits; default on |
 | `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
 | `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
 | `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |

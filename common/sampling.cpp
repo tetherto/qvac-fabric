@@ -144,25 +144,27 @@ struct common_sampler {
             return LLAMA_TOKEN_NULL;
         }
 
-        const float * logits = llama_get_logits_ith(ctx, idx);
-        if (logits == nullptr) {
-            return LLAMA_TOKEN_NULL;
-        }
-
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
 
         // the arg-max the backend computed with the logits (llama_set_output_argmax), else a pass over the row here
         // (which also defers ties and NaN rows to the chain)
         const int32_t id_backend = llama_get_argmax_ith(ctx, idx);
+        const bool    has_argmax = id_backend >= 0 && id_backend < n_vocab;
 
-        const llama_token id = id_backend >= 0 && id_backend < n_vocab ? id_backend : common_argmax_unique(logits, n_vocab);
+        // none after llama_set_output_logits(ctx, false)
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        if (logits == nullptr && !has_argmax) {
+            return LLAMA_TOKEN_NULL;
+        }
+
+        const llama_token id = has_argmax ? id_backend : common_argmax_unique(logits, n_vocab);
         if (id < 0 || std::find(greedy_lowered.begin(), greedy_lowered.end(), id) != greedy_lowered.end()) {
             return LLAMA_TOKEN_NULL;
         }
 
         // the candidates the chain would leave after greedy selection
         cur.resize(1);
-        cur[0] = llama_token_data{id, logits[id], 1.0f};
+        cur[0] = llama_token_data{id, logits ? logits[id] : 0.0f, 1.0f};
         cur_p = { cur.data(), cur.size(), 0, true };
 
         return id;
@@ -752,6 +754,10 @@ bool common_sampler_is_argmax(const struct common_sampler * gsmpl, const struct 
     llama_vocab_get_suppress_tokens(vocab, &n_suppress);
 
     return !gsmpl->grmr && !gsmpl->rbudget && n_suppress == 0 && common_sampler_params_is_argmax(gsmpl->params);
+}
+
+bool common_sampler_reads_logits(const struct common_sampler * gsmpl) {
+    return !gsmpl->greedy || !gsmpl->greedy_lowered.empty();
 }
 
 struct llama_sampler * common_sampler_init_argmax_backend() {

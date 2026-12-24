@@ -4257,6 +4257,31 @@ bool common_speculative_drafts_trees(const common_speculative * spec) {
     return true;
 }
 
+// the only model drafter of spec if it can draft behind the verify, nullptr otherwise. The lookup drafters beside it read
+// no rows of the target, so they have no work there
+static common_speculative_impl * deferrable_drafter(const common_speculative * spec) {
+    common_speculative_impl * res = nullptr;
+    if (spec == nullptr) {
+        return res;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (!is_model_drafter(impl->type)) {
+            continue;
+        }
+        if (res != nullptr) {
+            return nullptr;
+        }
+        res = impl.get();
+    }
+
+    return res != nullptr && res->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ? res : nullptr;
+}
+
+bool common_speculative_can_defer(const common_speculative * spec) {
+    return deferrable_drafter(spec) != nullptr;
+}
+
 int32_t common_speculative_n_max(const common_speculative * spec, bool include_prompt_copy) {
     int32_t n_max = 0;
 
@@ -4749,7 +4774,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 auto config_simple = common_ngram_simple_config {
                     /* .size_ngram   = */ ngram_size_key,
                     /* .size_mgram   = */ mgram_size_value,
-                    /* .strix_period = */ config.params.radv_gfx1151.value_or(false)
+                    /* .strix_lookup = */ config.params.radv_gfx1151.value_or(false)
                 };
                 auto state = std::make_unique<common_speculative_impl_ngram_simple>(
                     /* .params = */ config.params,
@@ -4907,11 +4932,9 @@ bool common_speculative_process_rows(common_speculative * spec, const common_bat
 
 bool common_speculative_draft_deferred(common_speculative * spec, const std::vector<common_speculative_deferred_seq> & seqs,
         const std::vector<int32_t> & tree, int32_t n_draft) {
-    if (spec == nullptr || spec->impls.size() != 1) {
-        return false;
-    }
+    common_speculative_impl * impl = deferrable_drafter(spec);
 
-    return spec->impls[0]->draft_deferred(seqs, tree, n_draft);
+    return impl != nullptr && impl->draft_deferred(seqs, tree, n_draft);
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {

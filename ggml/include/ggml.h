@@ -302,6 +302,9 @@ extern "C" {
         // Internal proposal ranking only. The caller rescores shortlisted
         // rows from src0. A backend may approximate this matrix product.
         GGML_HINT_DRAFT_SHORTLIST      = 3,
+        // The caller reads the product through the ARGMAX that follows only. A backend that
+        // computes both at once may leave any values in the product.
+        GGML_HINT_ARGMAX_ONLY          = 4,
     };
 
     // model file types
@@ -3306,6 +3309,13 @@ extern "C" {
             int64_t               n_norm,
             int64_t               head_dim,
             float                 eps);
+
+    // lets the sequences of a deferred gated delta net op (ggml_gated_delta_net_deferred, ggml_gdn_conv_deferred) keep
+    // their base: where write_row == read_row the block's rows are recorded behind the last replayed one and the new base
+    // is the old one. the first new row is `pending`, with the tree layout path[pending - 1] + 1 (0 without pending rows),
+    // and at most K - n_tokens
+    GGML_API void ggml_gdn_deferred_set_append(struct ggml_tensor * a, bool append);
+    GGML_API bool ggml_gdn_deferred_can_append(const struct ggml_tensor * a);
 
     // DSA lightning indexer
     //

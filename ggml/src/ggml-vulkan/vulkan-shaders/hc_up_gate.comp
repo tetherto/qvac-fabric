@@ -39,7 +39,7 @@ void main() {
 
     float mixed = 0.0;
     [[unroll]] for (uint i = 0; i < 4; ++i) {
-        const uint pos = (ch + i * 2048) * 32 + lane;
+        const uint pos = (ch * 4 + i) * 32 + lane;
         const uint offset = (pos / 64) * 68;
         const ivec2 q = a[offset + pos % 64];
         const float s = unpackHalf2x16(scales[2 * offset + 128 + (pos % 64) / 8])[(pos / 4) % 2];

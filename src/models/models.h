@@ -1747,6 +1747,12 @@ struct llama_model_dflash : public llama_model_base {
     static ggml_tensor * get_tok_rows(const llm_graph_context & g, const llama_model & model, ggml_tensor * ids);
     static std::pair<ggml_tensor *, ggml_tensor *> get_lm_head(const llm_graph_context & g, const llama_model & model);
 
+    // the head's mat-mul behind DFlash2 draft logits, bare or under a positive logit scale, which keeps the order; else null
+    static ggml_tensor * dflash2_head_mul_mat(ggml_tensor * logits, float logit_scale);
+
+    // LLAMA_DFLASH2_SHORTLIST: 32 asks for the shortlist, any other value turns it off, unset leaves it to the device
+    static bool dflash2_shortlist_wanted(const char * option, bool has_kernel);
+
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
     static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side);
 
@@ -3060,7 +3066,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
                     ggml_tensor * sel_rows,
-                        int64_t   n_sel,
+                        int64_t   n_visible,
                           float   kq_scale,
                             int   il);
 
@@ -3095,6 +3101,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
               const qsa_query & qry,
                     ggml_tensor ** sel_rows,
+                            int   il);
+
+        ggml_tensor * build_qsa_mask(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * top_k,
+                    ggml_tensor * score,
+                    ggml_tensor * tail_idxs,
                             int   il);
 
         // constants every QSA layer reads, filled once per graph: the indexer head weights and the base of the mask

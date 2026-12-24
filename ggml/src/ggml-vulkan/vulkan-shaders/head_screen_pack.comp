@@ -1,0 +1,72 @@
+#version 450
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "types.glsl"
+
+layout(binding = 0, std430) readonly  buffer Weight  { A_TYPE data_a[]; };
+layout(binding = 1, std430) writeonly buffer Codes   { uvec2 codes[]; };
+layout(binding = 2, std430) writeonly buffer Scales  { float scales[]; };
+layout(binding = 3, std430) writeonly buffer Margins { float margins[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+#include "dequant_funcs.glsl"
+
+#define HEAD_ROTATE
+#include "head_screen.glsl"
+
+uint code_of(const float v, const float inv_step) {
+    return uint(clamp(floor(v * inv_step) + 2.0, 0.0, 3.0));
+}
+
+// One row per workgroup: 2-bit codes with levels -1.5 .. 1.5, one scale a row
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= p.rows) {
+        return;
+    }
+    const uint row_block = row * (HEAD_K / QUANT_K);
+    [[unroll]] for (uint j = 0; j < HEAD_K / HEAD_LANES; j += 2) {
+        const uint i = lane * (HEAD_K / HEAD_LANES) + j;
+        const vec2 w = dequantize(i / QUANT_K, i % QUANT_K, row_block);
+        head_v[i]     = w.x;
+        head_v[i + 1] = w.y;
+    }
+    head_rotate();
+
+    float ww = 0.0;
+    [[unroll]] for (uint i = lane; i < HEAD_K; i += HEAD_LANES) {
+        ww += head_v[i] * head_v[i];
+    }
+    ww = head_reduce(vec4(ww, 0, 0, 0)).x;
+    const float inv_step = ww > 0.0 ? sqrt(float(HEAD_K) / ww) : 0.0;
+
+    float cw = 0.0, cc = 0.0;
+    [[unroll]] for (uint i = lane; i < HEAD_K; i += HEAD_LANES) {
+        const float c = float(code_of(head_v[i], inv_step)) - 1.5;
+        cw += c * head_v[i];
+        cc += c * c;
+    }
+    const vec4 dots = head_reduce(vec4(cw, cc, 0, 0));
+
+    // the scale that leaves an error at a right angle to the row, so that a row close to the input has no bias
+    const float scale = ww > 0.0 ? ww / dots.x : 0.0;
+    const float len   = scale * sqrt(dots.y);
+    if (lane == 0) {
+        scales[row]  = scale;
+        margins[row] = sqrt(max(len * len - ww, 0.0)) + HEAD_INPUT_ERR * len;
+    }
+    // lane l of head_screen.comp reads the codes 32 l .. 32 l + 31 of two rows at once
+    if (lane < HEAD_K / 32) {
+        uvec2 w = uvec2(0);
+        [[unroll]] for (uint i = 0; i < 32; ++i) {
+            const uint c = code_of(head_v[lane * 32 + i], inv_step);
+            w[i / 16] |= c << (8 * (i % 4) + 2 * ((i % 16) / 4));
+        }
+        codes[(row / 2) * (HEAD_K / 16) + lane * 2 + row % 2] = w;
+    }
+}
