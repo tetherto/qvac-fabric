@@ -28589,7 +28589,7 @@ struct test_mul_mat_float_wmma : public test_mul_mat_dense_n_chunk_bit_exact {
 // Neighbouring products of the same activations, which Vulkan runs in turns on every converted chunk, must equal the same
 // products of a view each, bit for bit. Shapes: the MoE router and the shared expert of Qwen4-35B-A3B.
 struct test_mul_mat_shared_b : public test_case {
-    static constexpr int64_t k = 2048;
+    const int64_t k;
     static constexpr int64_t chunk_cols = 2048;
     const int64_t n;
     const bool with_row;
@@ -28598,7 +28598,7 @@ struct test_mul_mat_shared_b : public test_case {
     bool has_counter = false;
     bool supported = false;
 
-    test_mul_mat_shared_b(int64_t n, bool with_row) : n(n), with_row(with_row) {}
+    test_mul_mat_shared_b(int64_t n, bool with_row, int64_t k = 2048) : k(k), n(n), with_row(with_row) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -28774,6 +28774,41 @@ struct test_mul_mat_shared_b_fwht : public test_case {
             return "incorrect Hadamard product";
         }
         return values == tensor_to_float(reference) ? "" : "sharing changed the Hadamard product";
+    }
+};
+
+struct test_mul_mat_shared_b_rotate : public test_mul_mat_shared_b {
+    ggml_tensor * x, * matrix, * row;
+
+    test_mul_mat_shared_b_rotate() : test_mul_mat_shared_b(4096, true, 3072) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_B_ROTATE"; }
+    std::string vars() override { return VARS_TO_STR2(k, n); }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    bool expect_fusion() override { return false; }
+    int expected_fusion_delta() override { return getenv("GGML_VK_DENSE_N_CHUNK_WIDE") ? -1 : 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        matrix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 256);
+        row = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        candidate = multiply(ctx, {matrix, row}, x, true);
+        reference = multiply(ctx, {matrix, row}, x, false);
+        return reference;
+    }
+    void initialize_tensors(ggml_context *) override {
+        init_tensor_uniform(matrix, 1.f, 1.f);
+        init_tensor_uniform(row, 1.f, 1.f);
+        // The small term survives only when the two large terms cancel first.
+        std::vector<float> data(k*n, 0.f);
+        for (int64_t i = 0; i < n; ++i) {
+            data[i*k]        = 1.f;
+            data[i*k + 256]  = -1.f;
+            data[i*k + 2048] = std::ldexp(1.f, -25);
+        }
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
     }
 };
 
@@ -32186,6 +32221,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // a last block of 384 rows is small enough to split K on 40 CUs
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk(8576, 2112, 2048, GGML_TYPE_BF16, true));
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(8576, 2112, 2048, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_mul_mat_shared_b_rotate());
     for (int branch : {0, 1}) {
         test_cases.emplace_back(new test_mul_mat_shared_b_select(branch));
     }
