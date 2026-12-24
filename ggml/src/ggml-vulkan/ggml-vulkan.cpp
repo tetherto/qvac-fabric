@@ -14460,10 +14460,20 @@ static bool ggml_vk_shared_b_enabled() {
 }
 
 // A one-row F32 product, which reads its activations as they are: they are still in the cache after their conversion.
-static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
-    return dst->ne[0] == 1 && dst->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(dst) && ggml_is_contiguous(dst) &&
-           ggml_is_vector(dst->src[0]) && get_misalign_bytes(ctx, dst->src[0]) == 0 && get_misalign_bytes(ctx, dst->src[1]) == 0 &&
-           get_misalign_bytes(ctx, dst) == 0;
+static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, int64_t chunk) {
+    if (dst->ne[0] != 1 || dst->src[0]->type != GGML_TYPE_F32 || !ggml_is_matrix(dst) || !ggml_is_contiguous(dst) ||
+        !ggml_is_vector(dst->src[0]) || get_misalign_bytes(ctx, dst->src[0]) || get_misalign_bytes(ctx, dst->src[1]) ||
+        get_misalign_bytes(ctx, dst)) {
+        return false;
+    }
+    // The swapped F32 mat-vec rotates K once per row. Each chunk restarts at row zero.
+    const auto & dmmv = ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_SUBGROUP][GGML_TYPE_F32][0];
+    const uint64_t k = dst->src[1]->ne[0];
+    if (!ggml_vk_dmmv_k_rotate(ctx, dmmv, GGML_TYPE_F32, k, 1)) {
+        return true;
+    }
+    const uint64_t period = k / (dmmv_float_k_per_iter * ctx->device->subgroup_size);
+    return chunk % period == 0;
 }
 
 // The number of products from node_idx on that read the same activations and can take turns on each converted chunk of them
@@ -14491,7 +14501,7 @@ static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml
     while (span < max_products && node_idx + span < cgraph->n_nodes) {
         const ggml_tensor * next = cgraph->nodes[node_idx + span];
         if (!active_product(next) || next->src[1] != first->src[1] || ctx->skip_node[node_idx + span] || !writes_apart(next, span) ||
-            (!ggml_vk_shared_b_row(ctx, next) && ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx + span, true) != chunk)) {
+            (!ggml_vk_shared_b_row(ctx, next, chunk) && ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx + span, true) != chunk)) {
             break;
         }
         ++span;
