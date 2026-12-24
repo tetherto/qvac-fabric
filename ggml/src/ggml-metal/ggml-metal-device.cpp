@@ -108,8 +108,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_base(ggml
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_round_bf16(ggml_metal_library_t lib) {
-    const char * name = "kernel_round_bf16_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_round_bf16(ggml_metal_library_t lib, ggml_type tsrc, ggml_type tdst, bool gelu_erf) {
+    const char * name = gelu_erf ? "kernel_round_bf16_gelu_erf_f32" :
+                        tdst == GGML_TYPE_BF16 ? "kernel_cast_f32_bf16" :
+                        tsrc == GGML_TYPE_BF16 ? "kernel_cast_bf16_f32" : "kernel_round_bf16_f32";
     auto res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -678,7 +680,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K_ROWS);
 
-    const char * name = "kernel_top_k_rows";
+    // ggml_top_k_rows_sel: an F32 score in src[0]
+    const char * name = op->src[0]->type == GGML_TYPE_F32 ? "kernel_top_k_rows_sel" : "kernel_top_k_rows";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2748,6 +2751,44 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final(ggm
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_spec_tree(ggml_metal_library_t lib) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_spec_tree");
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, "kernel_spec_tree", "kernel_spec_tree", nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ngram_hash(ggml_metal_library_t lib) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_ngram_hash");
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, "kernel_ngram_hash", "kernel_ngram_hash", nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tree_walk(ggml_metal_library_t lib) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_tree_walk");
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, "kernel_tree_walk", "kernel_tree_walk", nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tree_mask(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char name[64];
+    snprintf(name, sizeof(name), "kernel_tree_mask_%s", ggml_type_name(op->type));
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_spec_accept(ggml_metal_library_t lib) {
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_spec_accept");
     if (!res.pipeline) {
@@ -3949,8 +3990,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope(ggml_m
     char name[256];
 
     if (mode == GGML_ROPE_TYPE_IMROPE || mode == GGML_ROPE_TYPE_MROPE) {
-        GGML_ASSERT(tdst == GGML_TYPE_F32 && (n_dims == 64 || n_dims == 128 || n_dims == 256));
-        snprintf(base, 256, "kernel_rms_norm_rope_%s_q%d_f32", mode == GGML_ROPE_TYPE_IMROPE ? "imrope" : "mrope", n_dims/64);
+        GGML_ASSERT(n_dims == 64 || n_dims == 128 || n_dims == 256);
+        snprintf(base, 256, "kernel_rms_norm_rope_%s_q%d_%s", mode == GGML_ROPE_TYPE_IMROPE ? "imrope" : "mrope", n_dims/64,
+                ggml_type_name(tdst));
     } else {
         snprintf(base, 256, "kernel_rms_norm_rope_%s_%s", mode == GGML_ROPE_TYPE_NEOX ? "neox" : "norm", ggml_type_name(tdst));
     }
@@ -4006,20 +4048,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col(ggml_meta
     const int64_t KH = is_2D ? ne01 : 1;
     const int64_t KW = ne00;
 
-    char base[256];
     char name[256];
-
-    if (KH*KW <= 1024) {
-        snprintf(base, 256, "kernel_im2col_%s", ggml_type_name(op->type));
-    } else {
-        snprintf(base, 256, "kernel_im2col_ext_%s", ggml_type_name(op->type));
+    snprintf(name, sizeof(name), "kernel_im2col_%s", ggml_type_name(op->type));
+    auto res = ggml_metal_library_get_or_compile(lib, name);
+    // Select the kernel and dispatch layout together using the compiled pipeline's limit.
+    const bool use_ext = KH*KW > ggml_metal_pipeline_max_theads_per_threadgroup(res);
+    if (use_ext) {
+        snprintf(name, sizeof(name), "kernel_im2col_ext_%s", ggml_type_name(op->type));
+        res = ggml_metal_library_get_or_compile(lib, name);
     }
-    snprintf(name, 256, "%s", base);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
-    }
+    res.im2col_ext = use_ext;
 
     return res;
 }
@@ -4103,6 +4141,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv(ggm
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv_norm(ggml_metal_library_t lib) {
+    const char * name = "kernel_dflash2_conv_norm_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.smem = 32*sizeof(float);
 
     return res;
 }

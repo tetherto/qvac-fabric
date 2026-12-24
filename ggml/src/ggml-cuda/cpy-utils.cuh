@@ -211,7 +211,25 @@ static __device__ void cpy_blck_f32_iq4_nl(const char * cxi, char * cdsti) {
     quantize_f32_iq4_nl_block((const float *)cxi, (block_iq4_nl *)cdsti);
 }
 
+// Element conversion for CPY. f32 -> bf16 matches ggml_compute_fp32_to_bf16 bit for bit: round to
+// nearest even, NaN keeps its sign and payload and is made quiet (__float2bfloat16 returns 0x7fff for
+// every NaN).
+template<typename dst_t, typename src_t>
+static __device__ __forceinline__ dst_t ggml_cuda_cpy_cast(src_t x) {
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, nv_bfloat16>) {
+        const uint32_t u = __float_as_uint(x);
+        const uint16_t bits = (u & 0x7fffffffu) > 0x7f800000u
+            ? (uint16_t) ((u >> 16) | 64u)
+            : (uint16_t) ((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+        dst_t r;
+        memcpy(&r, &bits, sizeof(r));
+        return r;
+    } else {
+        return ggml_cuda_cast<dst_t>(x);
+    }
+}
+
 template<typename src_t, typename dst_t>
 static __device__ void cpy_1_scalar(const char * cxi, char * cdsti) {
-    *(dst_t *) cdsti = ggml_cuda_cast<dst_t>(*(const src_t *) cxi);
+    *(dst_t *) cdsti = ggml_cuda_cpy_cast<dst_t>(*(const src_t *) cxi);
 }

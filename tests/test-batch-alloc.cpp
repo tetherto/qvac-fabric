@@ -64,9 +64,10 @@ struct batch_builder {
             llama_seq_id n_seq_max = 4,
             uint32_t n_pos_per_embd = 1,
             llama_token n_vocab = 0,
-            uint32_t n_embd_inp_enc = 0)
+            uint32_t n_embd_inp_enc = 0,
+            size_t n_tokens_max = 64)
         : n_embd(n_embd),
-          b(/*n_tokens_max*/ 64, n_embd, n_embd_inp_enc > 0 ? n_embd_inp_enc : n_embd, n_seq_max, mem, n_vocab, n_pos_per_embd) {}
+          b(n_tokens_max, n_embd, n_embd_inp_enc > 0 ? n_embd_inp_enc : n_embd, n_seq_max, mem, n_vocab, n_pos_per_embd) {}
 
     // one embedding row for batch index i, values 100*i + k so ubatch contents can be traced back
     std::vector<float> row(int32_t i, uint32_t width) const {
@@ -756,6 +757,49 @@ static void test_split(testing & t) {
 
         t.assert_equal(0u, ba.split_seq(8).n_tokens);
         t.assert_equal(6u, ba.get_n_used());
+    });
+
+    // the last step of the llama-context "ragged" case: 70, 1 and 80 tokens of seqs 0, 1, 2 in a ubatch of 16. seqs 0 and
+    // 2 are long sets (more than the default LLAMA_RAGGED_LONG, 64): they share a ubatch with each other, never with the
+    // short seq 1, which split_ragged puts in a ubatch of its own
+    t.test("split_ragged_long_short", [&](testing & t) {
+        if (getenv("LLAMA_RAGGED_LONG") != nullptr) {
+            return; // the case is for the default class threshold
+        }
+        mock_memory mem;
+        mem.ranges[0] = {0, 19};
+        mem.ranges[1] = {0, 11};
+        mem.ranges[2] = {0, 29};
+
+        const std::pair<llama_pos, llama_pos> ranges[3] = { {20, 90}, {12, 13}, {30, 110} };
+        batch_builder bb(2, &mem, 4, 1, 0, 0, 256);
+        for (llama_seq_id s = 0; s < 3; ++s) {
+            for (llama_pos p = ranges[s].first; p < ranges[s].second; ++p) {
+                bb.add(p, {s}, p + 1 == ranges[s].second);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        uint32_t n_tokens = 0;
+        uint32_t n_seq1   = 0; // ubatches with seq 1
+        bool     long_together = false;
+        for (llama_ubatch ub = ba.split_ragged(16); ub.n_tokens > 0; ub = ba.split_ragged(16)) {
+            n_tokens += ub.n_tokens;
+            bool has[3] = {};
+            for (uint32_t i = 0; i < ub.n_seqs_unq; ++i) {
+                has[ub.seq_id_unq[i]] = true;
+            }
+            if (has[1]) {
+                ++n_seq1;
+                t.assert_true("the short seq has a ubatch of its own", !has[0] && !has[2]);
+            }
+            long_together = long_together || (has[0] && has[2]);
+        }
+        t.assert_equal(151u, n_tokens);
+        t.assert_equal(1u, n_seq1);
+        t.assert_true("the long seqs share a ubatch", long_together);
     });
 
     t.test("ubatch_reserve", [&](testing & t) {

@@ -3,19 +3,61 @@
 #include "quantize.h"
 
 #if defined(GGML_METAL_HAS_BF16)
-kernel void kernel_round_bf16_f32(
+// f32 -> bf16 bits as ggml_compute_fp32_to_bf16 computes them: round to nearest even, NaN kept
+// (sign and payload) and made quiet, no subnormal flush. bfloat(x) returns one canonical NaN and
+// flushes values that round to a bf16 subnormal.
+static inline ushort fp32_to_bf16_bits(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return ushort((u >> 16) | 64u);
+    }
+    return ushort((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+}
+
+static inline bfloat round_to_bf16(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
+}
+
+static inline bfloat round_to_bf16(bfloat x) {
+    return x;
+}
+
+template<typename T0, typename T1, bool gelu_erf>
+kernel void kernel_round_bf16(
         constant uint64_t & ne,
-        device const float * src,
-        device       float * dst,
+        device const T0 * src,
+        device       T1 * dst,
         uint tgid [[threadgroup_position_in_grid]],
         uint tid  [[thread_index_in_threadgroup]]) {
     const uint64_t base = uint64_t(tgid)*1024 + tid;
     for (uint j = 0; j < 4; ++j) {
         const uint64_t i = base + j*256;
         if (i < ne) {
-            dst[i] = float(bfloat(src[i]));
+            if (gelu_erf) {
+                const float x = float(src[i]);
+                dst[i] = T1(round_to_bf16(0.5f*x*(1.0f + erf_approx(SQRT_2_INV*x))));
+            } else {
+                dst[i] = T1(round_to_bf16(src[i]));
+            }
         }
     }
+}
+
+template [[host_name("kernel_round_bf16_f32")]]          kernel decltype(kernel_round_bf16<float,  float,  false>) kernel_round_bf16<float,  float,  false>;
+template [[host_name("kernel_round_bf16_gelu_erf_f32")]] kernel decltype(kernel_round_bf16<bfloat, float,  true>)  kernel_round_bf16<bfloat, float,  true>;
+template [[host_name("kernel_cast_f32_bf16")]]           kernel decltype(kernel_round_bf16<float,  bfloat, false>) kernel_round_bf16<float,  bfloat, false>;
+template [[host_name("kernel_cast_bf16_f32")]]           kernel decltype(kernel_round_bf16<bfloat, float,  false>) kernel_round_bf16<bfloat, float,  false>;
+#endif
+
+template<typename T1, typename T0>
+static inline T1 cpy_cast(T0 x) {
+    return (T1) x;
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+template<>
+inline bfloat cpy_cast<bfloat, float>(float x) {
+    return as_type<bfloat>(fp32_to_bf16_bits(x));
 }
 #endif
 
@@ -47,7 +89,7 @@ kernel void kernel_cpy_t_t(
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
-        *(device T1 *)(dst_data + i00*args.nb0) = (T1) src[0];
+        *(device T1 *)(dst_data + i00*args.nb0) = cpy_cast<T1>(src[0]);
         break;
     }
 }

@@ -104,6 +104,11 @@ struct llama_ubatch {
     // whose parent is the last token before the ubatch. NULL for a plain batch, whose tokens of a sequence follow each other
     int32_t * tree_parent = nullptr; // [n_tokens]
 
+    // the tree is on the device (llama_tree_dev_next): token, tree_parent and pos are placeholders, a star of n_tokens - 1
+    // children of the root at pos[0] + 1, which the graph replaces by the device's tree; the memory modules lay out
+    // what any tree of that size needs
+    bool tree_dev = false;
+
     bool is_tree() const {
         return tree_parent != nullptr;
     }
@@ -230,7 +235,8 @@ public:
     // up to n_ubatch tokens of non-overlapping sequence sets of any lengths, the tokens of each set
     // contiguous and in order. a ragged ubatch unless all sets have the same length
     // n_keep_tail: as for split_equal, the last n_keep_tail tokens of each sequence set stay in one ubatch (speculative
-    // rollback). a batch with a tree (tree verify) keeps the equal split
+    // rollback). each tree (tree verify) goes whole into one ubatch, which can hold the trees of several sequences
+    // (split_equal takes one tree a ubatch)
     llama_ubatch split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail = 0);
 
     // a helper method for creating a well-defined ubatch of tokens
@@ -282,6 +288,11 @@ private:
     std::vector<int8_t>         output;
     std::vector<int32_t>        decision_order; // empty if no entry has one
     std::vector<int32_t>        tree_parent;    // batch index of the parent of each entry, empty if no entry has one
+
+public:
+    bool tree_dev = false; // the next tree batch's tree is on the device, see llama_ubatch::tree_dev
+
+private:
 
     // embeddings of the ubatches split from the batch, kept across batches so that large rows do not page-fault fresh memory
     std::vector<float> ubatch_embd;

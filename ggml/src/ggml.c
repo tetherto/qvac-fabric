@@ -1234,9 +1234,14 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ROPE_FLUX",
     "FARTHEST_POINT_SAMPLE",
     "SPEC_ACCEPT",
+    "MUL_MAT_ID_X",
+    "SPEC_TREE",
+    "TREE_WALK",
+    "TREE_MASK",
+    "NGRAM_HASH",
 };
 
-static_assert(GGML_OP_COUNT == 133, "GGML_OP_COUNT != 133");
+static_assert(GGML_OP_COUNT == 138, "GGML_OP_COUNT != 138");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1386,9 +1391,14 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rope_flux(x,pe)",
     "farthest_point_sample(x)",
     "spec_accept(argmax,tree,seqs)",
+    "X*ids(as,ax)",
+    "spec_tree(lattice,anchor)",
+    "tree_walk(parents,tv,hv)",
+    "tree_mask(mask,parents,cols)",
+    "ngram_hash(win,hp)",
 };
 
-static_assert(GGML_OP_COUNT == 133, "GGML_OP_COUNT != 133");
+static_assert(GGML_OP_COUNT == 138, "GGML_OP_COUNT != 138");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3540,6 +3550,7 @@ bool ggml_prec_set_acc(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             {
                 const int32_t prec_i32 = (int32_t) prec;
                 ggml_set_op_params_i32(a, 0, prec_i32);
@@ -3567,6 +3578,7 @@ bool ggml_prec_set_src(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             {
                 if (idx != 1) {
                     return false;
@@ -3588,6 +3600,7 @@ enum ggml_prec ggml_prec_get_acc(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 0);
         case GGML_OP_FLASH_ATTN_EXT:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 3);
@@ -3604,6 +3617,7 @@ enum ggml_prec ggml_prec_get_src(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             if (idx != 1) {
                 return GGML_PREC_UNDEFINED;
             }
@@ -3814,6 +3828,26 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[0] = as;
     result->src[1] = b;
     result->src[2] = ids;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_mul_mat_id_x(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * ax,
+        int32_t               x_id) {
+    GGML_ASSERT(ax->ne[0] == as->ne[0] && ax->ne[1] == as->ne[1] && ax->ne[2] == 1 && ax->ne[3] == 1);
+    GGML_ASSERT(!ggml_is_transposed(ax));
+    GGML_ASSERT(x_id >= 0 && x_id < as->ne[2]);
+
+    struct ggml_tensor * result = ggml_mul_mat_id(ctx, as, b, ids);
+
+    result->op     = GGML_OP_MUL_MAT_ID_X;
+    result->src[3] = ax;
+    ggml_set_op_params_i32(result, 1, x_id);
 
     return result;
 }
@@ -6247,7 +6281,8 @@ struct ggml_tensor * ggml_spec_accept(
         enum ggml_spec_accept_mode mode,
         int32_t               k1,
         int32_t               nb,
-        int32_t               mask_token) {
+        int32_t               mask_token,
+        int32_t               n_cells) {
     GGML_ASSERT(argmax->type == GGML_TYPE_I32 && ggml_is_contiguous(argmax));
     GGML_ASSERT(tree->type   == GGML_TYPE_I32 && ggml_is_contiguous(tree) && tree->ne[0] == 2);
     GGML_ASSERT(seqs->type   == GGML_TYPE_I32 && ggml_is_contiguous(seqs) && seqs->ne[0] == 2);
@@ -6279,12 +6314,16 @@ struct ggml_tensor * ggml_spec_accept(
             GGML_ASSERT(a != NULL && a->type == GGML_TYPE_F16);
             GGML_ASSERT(b != NULL && b->type == GGML_TYPE_I32 && ggml_is_contiguous(b) && b->ne[0] == k1 && b->ne[1] == n_seq);
             GGML_ASSERT(c != NULL && c->type == GGML_TYPE_I64 && ggml_is_contiguous(c) && ggml_nelements(c) == nb*n_seq);
+            GGML_ASSERT(n_cells >= 0);
             if (d != NULL) {
                 // one cell list (slice) a sequence, its nb rows
                 GGML_ASSERT(d->type == GGML_TYPE_I32 && d->ne[0] == a->ne[0] && d->ne[1] == n_seq);
                 GGML_ASSERT(a->ne[1] == nb && a->ne[2] == 1 && a->ne[3] == n_seq);
+            } else if (a->ne[3] > 1) {
+                // a slice a sequence: one KV stream each (no unified cache)
+                GGML_ASSERT(a->ne[1] >= nb && a->ne[2] == 1 && a->ne[3] == n_seq);
             } else {
-                GGML_ASSERT(a->ne[1] >= nb*n_seq && a->ne[2] == 1 && a->ne[3] == 1);
+                GGML_ASSERT(a->ne[1] >= nb*n_seq && a->ne[2] == 1);
             }
             // a copy of the mask with the entries of the sequences' lists set (not in place: a backend may read a copy
             // of the mask input, made for its split)
@@ -6298,7 +6337,7 @@ struct ggml_tensor * ggml_spec_accept(
             GGML_ABORT("unknown spec accept mode");
     }
 
-    const int32_t params[] = { (int32_t) mode, k1, nb, mask_token };
+    const int32_t params[] = { (int32_t) mode, k1, nb, mask_token, n_cells };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_SPEC_ACCEPT;
@@ -6309,6 +6348,153 @@ struct ggml_tensor * ggml_spec_accept(
     result->src[4] = b;
     result->src[5] = c;
     result->src[6] = d;
+
+    return result;
+}
+
+// ggml_spec_tree
+
+struct ggml_tensor * ggml_spec_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * lattice,
+        struct ggml_tensor  * anchor,
+        int32_t               top_k,
+        int32_t               n_nodes,
+        const float         * cal,
+        int32_t               n_cal) {
+    GGML_ASSERT(lattice->type == GGML_TYPE_F32 && lattice->nb[0] == sizeof(float));
+    GGML_ASSERT(anchor->type  == GGML_TYPE_I32 && ggml_is_contiguous(anchor));
+    GGML_ASSERT(top_k >= 1 && lattice->ne[0] >= top_k + (int64_t) top_k*top_k);
+    GGML_ASSERT(lattice->ne[1] >= 2 && lattice->ne[3] == 1);
+    GGML_ASSERT(ggml_nelements(anchor) == lattice->ne[2]);
+    // the K first-row candidates keep the best-first frontier from running dry
+    GGML_ASSERT(n_nodes >= 1 && n_nodes <= top_k);
+    GGML_ASSERT(n_cal >= 0 && n_cal <= GGML_SPEC_TREE_CAL_MAX && (n_cal == 0 || cal != NULL));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1 + n_nodes, 6, lattice->ne[2]);
+
+    int32_t params[3 + GGML_SPEC_TREE_CAL_MAX] = { top_k, n_nodes, n_cal };
+    for (int32_t i = 0; i < n_cal; ++i) {
+        memcpy(&params[3 + i], &cal[i], sizeof(float));
+    }
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_SPEC_TREE;
+    result->src[0] = lattice;
+    result->src[1] = anchor;
+
+    return result;
+}
+
+// ggml_tree_walk
+
+struct ggml_tensor * ggml_tree_walk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * parents,
+        struct ggml_tensor  * tv,
+        struct ggml_tensor  * hv,
+        struct ggml_tensor  * base,
+        struct ggml_tensor  * phase,
+        int32_t               step0,
+        int32_t               step_inc,
+        int32_t               n_steps,
+        int32_t               cnt_a,
+        int32_t               cnt_m,
+        int32_t               sentinel,
+        int32_t               d_mul,
+        int32_t               e_mul,
+        int32_t               tv_add,
+        int32_t               h_add,
+        int64_t               off,
+        int64_t               s_row,
+        int64_t               s_step) {
+    GGML_ASSERT(parents->type == GGML_TYPE_I32 && ggml_is_contiguous(parents));
+    const int64_t n_rows = ggml_nelements(parents);
+    GGML_ASSERT(tv == NULL || (tv->type == GGML_TYPE_I32 && ggml_is_contiguous(tv) && ggml_nelements(tv) == n_rows));
+    GGML_ASSERT(hv == NULL || (hv->type == GGML_TYPE_I32 && ggml_is_contiguous(hv)));
+    GGML_ASSERT(phase == NULL || (phase->type == GGML_TYPE_I32 && ggml_nelements(phase) >= 1));
+    // phase[1] moves the offset, which only a base result has room for (the result's bounds are checked against base)
+    GGML_ASSERT(base != NULL || phase == NULL || ggml_nelements(phase) == 1);
+    GGML_ASSERT(n_steps >= 1 && cnt_m >= 0 && step0 >= 0 && step0 + (int64_t) (n_steps - 1)*step_inc >= 0);
+
+    struct ggml_tensor * result;
+    if (base == NULL) {
+        result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_steps, n_rows);
+        off = 0; s_row = n_steps; s_step = 1;
+    } else {
+        GGML_ASSERT(base->type == GGML_TYPE_I32 && ggml_is_contiguous(base));
+        GGML_ASSERT(off >= 0 && off + (n_rows - 1)*s_row + (int64_t) (n_steps - 1)*s_step < ggml_nelements(base));
+        result = ggml_new_tensor(ctx, GGML_TYPE_I32, GGML_MAX_DIMS, base->ne);
+    }
+    GGML_ASSERT(off <= INT32_MAX && s_row <= INT32_MAX && s_step <= INT32_MAX);
+
+    const int32_t params[] = { n_steps, cnt_a, cnt_m, sentinel, (int32_t) off, (int32_t) s_row, (int32_t) s_step, step0, step_inc, d_mul, e_mul, tv_add, h_add };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_TREE_WALK;
+    result->src[0] = parents;
+    result->src[1] = tv;
+    result->src[2] = hv;
+    result->src[3] = base;
+    result->src[4] = phase;
+
+    return result;
+}
+
+// ggml_tree_mask
+
+struct ggml_tensor * ggml_tree_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * parents,
+        struct ggml_tensor  * cols,
+        struct ggml_tensor  * phase,
+        int32_t               d_a,
+        int32_t               d_m) {
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(mask));
+    GGML_ASSERT(parents->type == GGML_TYPE_I32 && ggml_is_contiguous(parents));
+    GGML_ASSERT(cols->type    == GGML_TYPE_I32 && ggml_is_contiguous(cols) && ggml_nelements(cols) == ggml_nelements(parents));
+    GGML_ASSERT(mask->ne[1]*mask->ne[2]*mask->ne[3] >= ggml_nelements(parents));
+    GGML_ASSERT(phase == NULL || (phase->type == GGML_TYPE_I32 && ggml_nelements(phase) >= 1));
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, mask->type, GGML_MAX_DIMS, mask->ne);
+
+    GGML_ASSERT(d_m >= 0);
+    const int32_t params[] = { d_a, d_m };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_TREE_MASK;
+    result->src[0] = mask;
+    result->src[1] = parents;
+    result->src[2] = cols;
+    result->src[3] = phase;
+
+    return result;
+}
+
+// ggml_ngram_hash
+
+struct ggml_tensor * ggml_ngram_hash(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * win,
+        struct ggml_tensor  * hp,
+        int32_t               per_gram,
+        int32_t               eos) {
+    GGML_ASSERT(win->type == GGML_TYPE_I32 && ggml_is_contiguous(win) && win->ne[2] == 1 && win->ne[3] == 1);
+    GGML_ASSERT(hp->type  == GGML_TYPE_I32 && ggml_is_contiguous(hp));
+    const int64_t n_gram  = win->ne[0];
+    const int64_t n_heads = (n_gram - 1)*per_gram;
+    GGML_ASSERT(n_gram >= 2 && n_gram <= 16 && per_gram >= 1 && ggml_nelements(hp) == 2*n_gram + 2*n_heads);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_heads, win->ne[1]);
+
+    const int32_t params[] = { per_gram, eos };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_NGRAM_HASH;
+    result->src[0] = win;
+    result->src[1] = hp;
 
     return result;
 }
@@ -8355,6 +8541,51 @@ struct ggml_tensor * ggml_top_k_rows(
 
     result->op     = GGML_OP_TOP_K_ROWS;
     result->src[0] = top_k;
+    result->src[1] = score;
+    result->src[2] = blocks;
+    result->src[3] = extra;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_top_k_rows_sel(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int64_t               n_top,
+        int64_t               n_kv,
+        int64_t               n_res,
+        enum ggml_type        type) {
+    GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(score->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    GGML_ASSERT(n_top > 0 && n_top <= score->ne[0] && n_top <= INT32_MAX);
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(blocks->ne[1] == score->ne[0]);
+    }
+
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[1] == score->ne[1] && extra->ne[2] == score->ne[2] && extra->ne[3] == score->ne[3]);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    GGML_ASSERT(n_res >= n_top*n_blk + n_extra);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_res, score->ne[1], score->ne[2], score->ne[3]);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_kv);
+    ggml_set_op_params_i32(result, 1, 1);
+    ggml_set_op_params_i32(result, 2, (int32_t) n_top);
+
+    // src[0] is the score as well: a top_k tensor is I32, and no source before the blocks is NULL
+    result->op     = GGML_OP_TOP_K_ROWS;
+    result->src[0] = score;
     result->src[1] = score;
     result->src[2] = blocks;
     result->src[3] = extra;

@@ -1102,6 +1102,10 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
         if (!init_backend()) {
             return false;
         }
+        if (native->uses_coreml() && !sd_backend_is_metal(backend_for(SDBackendModule::DIFFUSION))) {
+            LOG_ERROR("DFlow Core ML prefix requires a Metal diffusion backend");
+            return false;
+        }
         version = VERSION_DFLOW;
         config_ = std::move(configuration);
         dflow = std::move(native);

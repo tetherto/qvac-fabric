@@ -259,6 +259,7 @@ if(SD_COREML)
     endif()
     enable_language(OBJC OBJCXX)
     list(APPEND SD_LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/flux_coreml.mm"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/src/dflow_coreml.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_unet.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_image_decoder.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_image_coreml.mm"
@@ -401,6 +402,19 @@ if(SD_COREML)
     target_compile_definitions(${SD_LIB} PRIVATE SD_USE_COREML)
     set_source_files_properties(src/flux_coreml.mm src/coreml_unet.mm src/coreml_image_decoder.mm src/qwen_image_coreml.mm src/coreml_te.mm src/coreml_fit.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(${SD_LIB} PRIVATE "-framework CoreML" "-framework Foundation" "-framework Accelerate")
+
+    set_source_files_properties(src/dflow_coreml.mm PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
+        INCLUDE_DIRECTORIES "${SD_GGML_SOURCE_DIR}/src")
+    # The shared-buffer query must be built into the Metal backend as well as declared here.
+    if(TARGET ggml-metal AND NOT SD_USE_SYSTEM_GGML AND EXISTS "${sd_ggml_public_include}/ggml-metal.h")
+        file(STRINGS "${sd_ggml_public_include}/ggml-metal.h" SD_METAL_SHARED_QUERY REGEX "ggml_backend_metal_tensor_is_shared")
+        get_target_property(SD_METAL_IMPORTED ggml-metal IMPORTED)
+        if(SD_METAL_SHARED_QUERY AND NOT SD_METAL_IMPORTED)
+            target_compile_definitions(ggml-metal PRIVATE GGML_METAL_CUSTOM_OPS)
+            set_property(SOURCE src/dflow_coreml.mm APPEND PROPERTY COMPILE_DEFINITIONS GGML_METAL_CUSTOM_OPS)
+        endif()
+    endif()
 endif()
 
 # GGML's logical-buffer capacity query is append-only, but this branch also

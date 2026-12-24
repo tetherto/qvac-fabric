@@ -1858,6 +1858,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--pp-chunk-gen"}, "N",
+        string_format("while slots generate, take at most N prompt tokens per step, so the generating requests decode "
+            "between the chunks; a multimodal chunk is not split; trades aggregate throughput and TTFT for per-request decode "
+            "speed (default: %d, 0 = n_batch)", params.pp_chunk_gen),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("pp-chunk-gen must be non-negative");
+            }
+            params.pp_chunk_gen = value;
+        }
+    ).set_env("LLAMA_ARG_PP_CHUNK_GEN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--pp-gap-gen"}, "MS",
+        string_format("while slots generate, start a step with prompt tokens at most every MS milliseconds after the last "
+            "one ended (default: %d, 0 = no gap)", params.pp_gap_gen_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("pp-gap-gen must be non-negative");
+            }
+            params.pp_gap_gen_ms = value;
+        }
+    ).set_env("LLAMA_ARG_PP_GAP_GEN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
