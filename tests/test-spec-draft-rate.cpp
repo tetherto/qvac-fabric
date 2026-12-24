@@ -151,6 +151,8 @@ static void test_other_devices_keep_the_learned_rate() {
 static void test_packed_step_cost() {
     using rate = common_spec_draft_rate;
     const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+    // Worked example in docs/speculative.md: two sequences sharing four verification rows.
+    assert(near(rate::packed_step_ms(2, 4), 27.3));
     const auto & points = rate::packed_verify_ms;
     const auto fixed = [](std::size_t n_seqs) { return rate::packed_fixed_ms + double(n_seqs) * rate::packed_per_seq_ms; };
     for (std::size_t i = 0; i < points.size(); ++i) {
