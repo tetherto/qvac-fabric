@@ -134,7 +134,12 @@ void epilogue(uint slot, uint zslot, uint row, uint lane, uint token) {
                         raw_tile[slot][row][lane + 64u], raw_tile[slot][row][lane + 96u]);
     const float ss = subgroupClusteredAdd(dot(x, x), 32u);
     const vec4 y = x * inversesqrt(ss * (1.0 / 128.0) + eps);
-    const uint dst = dst_off + ((gl_WorkGroupID.y * n_tokens + token) * H + gl_WorkGroupID.x) * 128u;
+    const uint out_row = gl_WorkGroupID.y * n_tokens + token;
+#if GDN_OUT_F16
+    const uint dst = out_row * (H * 128u + dst_off) + gl_WorkGroupID.x * 128u; // dst_off is the gap between the private rows
+#else
+    const uint dst = dst_off + (out_row * H + gl_WorkGroupID.x) * 128u;
+#endif
     store_channel(zslot, row, lane,       dst, y.x);
     store_channel(zslot, row, lane + 32u, dst, y.y);
     store_channel(zslot, row, lane + 64u, dst, y.z);

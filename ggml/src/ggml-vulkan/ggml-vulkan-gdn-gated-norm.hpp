@@ -123,16 +123,22 @@ static bool ggml_vk_gdn_out_f16b_route_ok(ggml_backend_vk_context * ctx, const g
     return true;
 }
 
-// Measured on RADV RDNA3: below this width the f16 B route loses to the f32 B route at 993 columns and ties at 2049; from 3071
-// every measured width gains. 3072 is a multiple of the 512-column chunk.
+// Measured on RADV RDNA3 without a gap between the rows: below this width the f16 B route loses to the f32 B route at 993
+// columns and ties at 2049; from 3071 every measured width gains. 3072 is a multiple of the 512-column chunk.
 static constexpr int64_t gdn_out_f16b_min_cols = 3072;
 static_assert(gdn_token_ahead_min_tokens <= gdn_out_f16b_min_cols, "the f16 output variant always runs above the token-ahead threshold");
+
+// Rows with a gap gain at every width that runs in chunks.
+static int64_t ggml_vk_gdn_out_f16b_min_cols(const ggml_backend_vk_context * ctx, const ggml_tensor * b) {
+    return ggml_vk_f16_row_padding(ctx->device, b->ne[0], b->ne[1]) ? f16_row_padding_min_rows : gdn_out_f16b_min_cols;
+}
 
 // The node of the GEMM that reads the gated norm output at out_idx through one reshape, when that GEMM can read the output as
 // f16 from the side buffer instead; -1 otherwise.
 static int ggml_vk_gdn_out_f16b_consumer(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int out_idx) {
     const ggml_tensor * out = g->nodes[out_idx];
-    if (!ggml_vk_gdn_out_f16b_enabled() || !ctx->device->pipeline_gdn_gated_norm_f16out ||
+    // Attention and gated norm share one buffer until the reserved projection reads it.
+    if (ctx->gdn_f16b_consumer || !ggml_vk_gdn_out_f16b_enabled() || !ctx->device->pipeline_gdn_gated_norm_f16out ||
         !ggml_node_has_n_uses(g, out_idx, 1)) {
         return -1;
     }
@@ -141,12 +147,13 @@ static int ggml_vk_gdn_out_f16b_consumer(ggml_backend_vk_context * ctx, const gg
         return -1;
     }
     const int mm_idx = ggml_vk_gdn_out_f16b_find(g, reshape + 1, GGML_OP_MUL_MAT, g->nodes[reshape], 1);
-    if (mm_idx < 0) {
+    // An eval callback at the projection can read its F32 input (llama-imatrix).
+    if (mm_idx < 0 || !ggml_vk_has_compute_node_after(g, mm_idx)) {
         return -1;
     }
     const ggml_tensor * mm = g->nodes[mm_idx];
     const int64_t chunk = ggml_vk_dense_n_chunk_cols_for(ctx, g, mm_idx, true);
-    if (chunk == 0 || mm->src[1]->ne[1] < gdn_out_f16b_min_cols || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->ne[0] != mm->src[0]->ne[0] ||
+    if (chunk == 0 || mm->src[1]->ne[1] < ggml_vk_gdn_out_f16b_min_cols(ctx, mm->src[1]) || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->ne[0] != mm->src[0]->ne[0] ||
         ggml_vk_hc_gemm_shape(mm) || ctx->fused_glu_q8_1 == mm->src[1] ||
         ggml_vk_can_fuse(ctx, g, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD }) ||
         ggml_vk_can_fuse(ctx, g, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {

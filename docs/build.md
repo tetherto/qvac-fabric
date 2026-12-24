@@ -645,7 +645,7 @@ These routes run on RADV gfx1151 only; other devices keep their routes and ignor
 | `GGML_VK_MMVQ_Q4_K_PACK` | off | packed Q4_K tiles for the mat-vec |
 | `GGML_VK_Q8_0_WMMA_PACK` | off | packed Q8_0 tile reuse in the dense WMMA GEMM |
 | `GGML_VK_HC_UP_PACK` | on | a copy of each Q8_0 hyper-connection up projection with the rows of the four streams side by side, for steps of up to 5 tokens (Strix Halo; about 180 MB for Qwen4-35B-A3B) |
-| `GGML_VK_HC_RESIDUAL` | off | `bf16` or `f16` stores the hyper-connection residual in that type instead of f32 |
+| `GGML_VK_HC_RESIDUAL` | `bf16` on Strix Halo | type of the hyper-connection state between two layers in batches of 512 tokens and more: `bf16`, `f16`, or `0` for f32. The 16-bit types round the state and use a second buffer, 128 MiB for 8192 tokens of Qwen4-35B-A3B |
 
 ### For Mac users:
 
@@ -688,6 +688,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_ALLOW_GRAPHICS_QUEUE` | Set: also use a graphics-capable queue family for compute; off by default |
 | `GGML_VK_ALLREDUCE_SPIN_US` | Microseconds the multi-GPU all-reduce spins before sleeping; negative values count as 0 |
 | `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` | Set: use the dedicated transfer queue for async copies on devices that do not prefer it |
+| `GGML_VK_ATTN_GATE_F16` | 0: store the gated attention output as f32 for the output projection to convert; default on: the attention kernel or the gate stores f16 rows (Strix Halo); same bits in the output |
 | `GGML_VK_BF16_B_F16` | 0: keep B as F32 for BF16 weights on the f16 coopmat route, so B values beyond the f16 range stay finite; default on |
 | `GGML_VK_BF16_MATVEC` | Read exactly-BF16 F32 weights as BF16 in mat-vecs; unset: RADV GFX11 only, 1: every device, 0: never |
 | `GGML_VK_BF16_WEIGHTS` | 0: read F32 weights as F32 even where a BF16 copy holds the same values; default on |
@@ -774,6 +775,8 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSE_MOE_GATE_ADD` | 0: disable the MoE gate-add fusion; default on |
 | `GGML_VK_FUSE_NORM_EXTRA` | 0: disable the RMS_NORM+MUL+MUL and RMS_NORM+SCALE fusions on the short-row kernel; default on |
 | `GGML_VK_FUSE_NORM_IMROPE` | 0: do not fuse RMS_NORM+MUL+IMROPE; default on |
+| `GGML_VK_FUSE_PLE_GATE` | 0: run the gate of the per-layer embedding block as separate passes; default on |
+| `GGML_VK_FUSE_PLE_INJECT` | 0: run the conv and the adds of the per-layer embedding block as separate passes; default on |
 | `GGML_VK_FUSE_PLE_TAP` | 0: disable the PLE tap fusion; default on |
 | `GGML_VK_FUSE_ROUND_BF16` | 0: run F32 -> BF16 -> F32 casts separately; default on |
 | `GGML_VK_FUSE_SELECT_MASK` | 0: disable the select-mask fusion; default on |
@@ -794,6 +797,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_HC_GEMM` | 0: disable the hyper-connection GEMM path; default on |
 | `GGML_VK_HC_NORM_F16` | 0: do not use the f16 hyper-connection norm pipeline; default on |
 | `GGML_VK_HC_NORM_Q8` | 0: HC_PRE keeps a private F16 copy of the normalized input instead of reading the Q8 tiles; default on |
+| `GGML_VK_HC_PRE_F16` | 0: every matrix product that reads a wide HC_PRE output converts it to f16 itself; default: on Strix Halo HC_PRE stores its output as f16 rows too (34 MB for 8192 tokens), unless `GGML_VK_ROW_PADDING` is 0; same bits in the output |
 | `GGML_VK_HC_PRODUCER_Q8` | 0: disable the hyper-connection producer Q8 route, which also needs HC_GEMM; default on |
 | `GGML_VK_HC_Q8_FOLD` | 0: disable the Q8 fold of the hyper-connection route; default on |
 | `GGML_VK_HC_SHARED_GATE` | 0: disable the shared-gate hyper-connection MoE fusion; default on |
@@ -831,6 +835,8 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_Q8_0_WMMA_FEW_COLS` | 0: keep Q8_0 GEMMs of up to 48 columns on the dense and int8 tiles on Strix Halo; same bits; default on |
 | `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
 | `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
+| `GGML_VK_ROW_PADDING` | 0: store the f16 activations of wide prompts without gaps between their rows; default: on Strix Halo rows a multiple of 4 KiB apart get a gap of 64 bytes; same bits in the output |
+| `GGML_VK_SELECT_BITS` | 0: write the whole f16 mask of the picked keys for the attention of a prompt; default: on Strix Halo one bit per cell; same bits in the output |
 | `GGML_VK_SELECT_LIST` | 0: pick the top keys, build their mask and list the visible cells for the attention in separate passes; default: on Strix Halo one pass does all three for fewer than 512 rows; same bits |
 | `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
 | `GGML_VK_SHARED_AVAIL_REWRITE` | 0: keep the per-access shared availability operations on Mesa before 25.3; default on |
