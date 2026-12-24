@@ -154,7 +154,7 @@ struct llama_memory_i {
         return false;
     }
 
-    // tree verify (see llama_batch_ext_set_tree_parent): after the last ubatch, a tree of seq_id, keep[i] tells whether its
+    // tree verify (see llama_batch_ext_set_tree_parent): after the last tree verify of seq_id, keep[i] tells whether its
     // token i was accepted, pos_last is the position of the last accepted token. The memory drops the other tokens of the
     // tree and moves its recurrent state to the last accepted one; seq_rm(seq_id, pos_last + 1, -1) then ends the rollback
     // Fails without changing the memory (see tree_accept_check)
