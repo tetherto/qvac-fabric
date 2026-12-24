@@ -521,6 +521,15 @@ static void dit_retain_input(ggml_backend_sched_t sched, ggml_backend_t backend,
     ggml_backend_sched_set_tensor_backend(sched, input, backend);
 }
 
+static void dit_retain_condition(Dit * m) {
+    if (m->resident_condition) {
+        for (auto * fixed_input : { m->in_source, m->in_mask, m->in_marks, m->in_codes, m->in_prompt, m->in_lyric,
+                                    m->in_positions, m->in_reverse }) {
+            dit_retain_input(m->sched, m->backends.backend, fixed_input);
+        }
+    }
+}
+
 // Build the backbone graph for `prompt` + `lyric` text tokens and `audio` frames.
 static void dit_build(Dit * m, int prompt, int lyric, int audio) {
     if (m->graph_ctx) {
@@ -554,12 +563,7 @@ static void dit_build(Dit * m, int prompt, int lyric, int audio) {
 
     auto * reg            = ggml_backend_dev_backend_reg(ggml_backend_get_device(m->backends.backend));
     m->resident_condition = std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
-    if (m->resident_condition) {
-        for (auto * fixed_input : { m->in_source, m->in_mask, m->in_marks, m->in_codes, m->in_prompt, m->in_lyric,
-                                    m->in_positions, m->in_reverse }) {
-            dit_retain_input(m->sched, m->backends.backend, fixed_input);
-        }
-    }
+    dit_retain_condition(m);
 
     // Audio tokens: one projection of [noisy latent, source latent, mask, time mark] per
     // frame, plus the frame's music token.
