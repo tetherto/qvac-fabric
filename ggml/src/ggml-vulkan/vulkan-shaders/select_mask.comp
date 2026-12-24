@@ -3,7 +3,8 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : enable
 
-// One workgroup per output row. Binding 2 is the TOP_K input; binding 1 is unused.
+// One workgroup per output row. Binding 2 is the TOP_K input.
+// SELECT_BITS writes the row's cell bits to binding 1 instead of the mask: for a mask base of zeros they say the same.
 // Specialize to 256 lanes and n_pick <= CAPACITY <= 65536 keys.
 layout(constant_id = 0) const uint BLOCK_SIZE = 256;
 layout(constant_id = 1) const uint CAPACITY = 4096;
@@ -34,7 +35,7 @@ layout(push_constant) uniform parameter
 };
 
 layout(binding = 0, std430) readonly buffer M { MASK_TYPE data_m[]; };
-layout(binding = 1, std430) readonly buffer K { int data_k[]; };
+layout(binding = 1, std430) writeonly buffer L { uint data_l[]; };
 layout(binding = 2, std430) readonly buffer S { uint data_s[]; };
 layout(binding = 3, std430) readonly buffer B { int data_b[]; };
 layout(binding = 4, std430) readonly buffer E { int data_e[]; };
@@ -258,6 +259,12 @@ void main() {
             mark_cell(data_e[e_offset + row*n_extra + i], base, len);
         }
         barrier();
+#ifdef SELECT_BITS
+        const uint row_words = (n_kv + 31u) / 32u;
+        for (uint i = tid; i < (len + 31u) / 32u; i += BLOCK_SIZE) {
+            data_l[row * row_words + base / 32u + i] = work[i];
+        }
+#else
         for (uint i = tid; i < len; i += BLOCK_SIZE) {
             if ((work[i >> 5u] & (1u << (i & 31u))) != 0u) {
                 data_d[d_row + base + i] = data_m[m_row + base + i];
@@ -265,6 +272,7 @@ void main() {
                 data_d[d_row + base + i] = MASK_TYPE(ninf);
             }
         }
+#endif
         base += len;
         if (base < n_kv) {
             barrier(); // finish reading the bitset before clearing it for the next tile

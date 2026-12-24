@@ -171,15 +171,21 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
     return buf;
 }
 
-void ggml_vk_destroy_buffer(vk_buffer& buf) {
-    if (buf == nullptr) {
+vk_buffer_struct::~vk_buffer_struct() {
+    if (size == 0) {
         return;
     }
+    VK_LOG_DEBUG("~vk_buffer_struct(" << buffer << ", " << size << ")");
+#ifdef GGML_VULKAN_MEMORY_DEBUG
+    device->memory_logger->log_deallocation(*this);
+#endif
 
-    if (buf->device != nullptr) {
-        buf->device->memory_logger->log_deallocation(buf);
-    }
+    // bump before destroying, so a thread that sees the buffer gone also sees the new count
+    device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
+    vmaDestroyBuffer(device->allocator, buffer, allocation);
+}
 
+void ggml_vk_destroy_buffer(vk_buffer& buf) {
     buf.reset();
 }
 

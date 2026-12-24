@@ -4,15 +4,18 @@
 // again on every round, and the results are read after synchronizing the consumer or its event. A wait that does not
 // order the consumer after the producer shows up as values of the previous round (Metal: the backends of a device share
 // one command queue, and a wait for an event signaled on it encodes nothing).
-// A second test reads and writes plain host memory asynchronously around an event and around a later graph.
+// A second test reads and writes plain host memory asynchronously around an event and around a later graph, and a third
+// runs two graphs whose first part is computed on the CPU while the device is busy.
 // Every device that supports events and async is tested; the others are skipped.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 // the producer's graph: N_ADDS adds of a one-element tensor broadcast over n floats, long enough to still run when the
@@ -217,6 +220,81 @@ static bool test_host_transfers(ggml_backend_dev_t dev) {
     return ok;
 }
 
+static bool test_vulkan_cpu_copy(ggml_backend_t cpu, ggml_backend_t gpu, ggml_tensor * src, ggml_tensor * dst) {
+    std::vector<float> out(N_ELEM);
+    bool ok = true;
+    for (int round = 0; round < N_ROUNDS && ok; ++round) {
+        const float value = float(round + 1);
+        std::fill_n(static_cast<float *>(src->data), N_ELEM, value);
+        if (round % 2 == 0) {
+            ggml_backend_tensor_copy_async(cpu, gpu, src, dst);
+        } else {
+            ggml_backend_tensor_set_async(gpu, dst, src->data, 0, ggml_nbytes(dst));
+            ggml_backend_synchronize(gpu);
+        }
+        std::fill_n(static_cast<float *>(src->data), N_ELEM, -value);
+        ggml_backend_tensor_get(dst, out.data(), 0, ggml_nbytes(dst));
+        ok = check(out, value, "pinned source reuse", round);
+    }
+    printf("  pinned source reuse: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+// Leave an upload pending when the compute queue records the copy that reads it.
+static bool test_vulkan_copy_order(ggml_backend_dev_t dev) {
+    if (!ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_queue_wait_count")) {
+        return true;
+    }
+
+    ggml_backend_ptr gpu(ggml_backend_dev_init(dev, nullptr));
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_backend_event_ptr event(ggml_backend_event_new(dev));
+    ggml_context_ptr host(new_ctx(2)), device(new_ctx(3));
+    ggml_tensor * upload = ggml_new_tensor_1d(host.get(), GGML_TYPE_F32, N_ELEM);
+    ggml_tensor * other  = ggml_dup_tensor(host.get(), upload);
+    ggml_tensor * a = ggml_dup_tensor(device.get(), upload);
+    ggml_tensor * b = ggml_dup_tensor(device.get(), upload);
+    ggml_tensor * c = ggml_dup_tensor(device.get(), upload);
+    ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_ptr src(ggml_backend_alloc_ctx_tensors_from_buft(host.get(), pinned));
+    ggml_backend_buffer_ptr dst(ggml_backend_alloc_ctx_tensors(device.get(), gpu.get()));
+    if (!src || !dst || !cpu || !event || ggml_backend_buffer_get_type(src.get()) != pinned) {
+        return false;
+    }
+
+    constexpr float other_value = -7.0f;
+    std::fill_n(static_cast<float *>(other->data), N_ELEM, other_value);
+    std::vector<float> out(N_ELEM, -1.0f);
+    ggml_backend_tensor_set(a, out.data(), 0, ggml_nbytes(a));
+    bool ok = true;
+    for (int round = 0; round < N_ROUNDS && ok; ++round) {
+        const float value = float(round + 1);
+        std::fill_n(static_cast<float *>(upload->data), N_ELEM, value);
+        ggml_backend_tensor_set_async(gpu.get(), c, upload->data, 0, ggml_nbytes(c));
+        ggml_backend_tensor_set_async(gpu.get(), a, upload->data, 0, ggml_nbytes(a));
+        ggml_backend_tensor_copy_async(gpu.get(), gpu.get(), a, b);
+        if (round % 2 == 0) {
+            ggml_backend_tensor_copy_async(cpu.get(), gpu.get(), other, c);
+            ggml_backend_event_record(event.get(), gpu.get());
+            ggml_backend_event_synchronize(event.get());
+            ggml_backend_tensor_get(c, out.data(), 0, ggml_nbytes(c));
+            ok = check(out, other_value, "CPU copy", round);
+        } else {
+            ggml_backend_synchronize(gpu.get());
+        }
+        ggml_backend_tensor_get(b, out.data(), 0, ggml_nbytes(b));
+        ok = check(out, value, "device copy after upload", round) && ok;
+    }
+    ggml_backend_synchronize(gpu.get());
+    printf("  device copy after upload: %s\n", ok ? "OK" : "FAIL");
+    return test_vulkan_cpu_copy(cpu.get(), gpu.get(), other, c) && ok;
+}
+
+// the queue waits of a synchronize that no event covers; a serialized submission was waited for when it was made
+static uint64_t uncovered_waits() {
+    return getenv("GGML_VK_SERIALIZE_SUBMISSIONS") ? 0 : 1;
+}
+
 static bool test_vulkan_transfer_after_record(ggml_backend_t backend, ggml_backend_event_t event, ggml_tensor * x,
         uint64_t (*queue_waits)(ggml_backend_t)) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
@@ -257,7 +335,7 @@ static bool test_vulkan_transfer_after_record(ggml_backend_t backend, ggml_backe
     float value = 0.0f;
     ggml_backend_tensor_get(x, &value, 0, sizeof(value));
     printf("  transfer after record and view: record covers transfer %d, queue waits %d, value %g\n", stale, (int) waits, value);
-    const bool ok = recorded && submitted && async && !stale && waits == 1 && value == *src;
+    const bool ok = recorded && submitted && async && !stale && waits == uncovered_waits() && value == *src;
     ggml_backend_buffer_free(pinned);
     return ok;
 }
@@ -305,7 +383,7 @@ static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
 
     ok = run_scale(cons, g.gf) && ok;
     ggml_backend_synchronize(cons);
-    ok = queue_waits(cons) == transfer_waits + 1 && ok; // no event covers this graph
+    ok = queue_waits(cons) == transfer_waits + uncovered_waits() && ok;
 
     const size_t n_handles = event_handles(event);
     ok = n_handles <= n_handles_max && ok;
@@ -318,6 +396,176 @@ static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
     ggml_backend_buffer_free(buf);
     ggml_backend_free(cons);
     ggml_backend_free(prod);
+
+    return ok;
+}
+
+// Products of ever more input rows. The rows are not contiguous, so each product copies them to scratch memory
+struct growing_products {
+    static constexpr int64_t width = 256, stride = 2 * width, max_rows = 1024;
+
+    graph_ctx                  g;
+    ggml_backend_buffer_t      buf = nullptr;
+    std::vector<ggml_tensor *> out;
+
+    explicit growing_products(ggml_backend_t backend) {
+        g.ctx = new_ctx(32);
+        g.gf  = ggml_new_graph(g.ctx);
+        ggml_tensor * w = ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, width, width);
+        ggml_tensor * x = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, stride, max_rows);
+        for (int64_t rows = 64; rows <= max_rows; rows *= 2) {
+            out.push_back(ggml_mul_mat(g.ctx, w, ggml_view_2d(g.ctx, x, width, rows, x->nb[1], 0)));
+            ggml_build_forward_expand(g.gf, out.back());
+        }
+        buf = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+
+        std::vector<float> values(stride * max_rows);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = float(int(i * 541 % 2003) - 1001) / 997.0f;
+        }
+        std::vector<uint8_t> blocks(ggml_nbytes(w));
+        ggml_quantize_chunk(w->type, values.data(), blocks.data(), 0, width, width, nullptr);
+        ggml_backend_tensor_set(w, blocks.data(), 0, blocks.size());
+        ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+    }
+
+    ~growing_products() { ggml_backend_buffer_free(buf); }
+
+    std::vector<std::vector<float>> read() const {
+        std::vector<std::vector<float>> values;
+        for (ggml_tensor * t : out) {
+            values.emplace_back(ggml_nelements(t));
+            ggml_backend_tensor_get(t, values.back().data(), 0, ggml_nbytes(t));
+        }
+        return values;
+    }
+};
+
+// Vulkan scratch buffers that grow while a graph is recorded: the device must not be drained for it, and the commands
+// recorded before keep the buffers they use
+static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto * queue_waits = (uint64_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_queue_wait_count");
+    if (!queue_waits) {
+        return true;
+    }
+
+    auto * logged_bytes = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_logged_bytes");
+    const bool logged = logged_bytes && getenv("GGML_VK_MEMORY_LOGGER");
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    bool ok = false;
+    {
+        const growing_products products(backend);
+        const uint64_t before = queue_waits(backend);
+        ok = run_scale(backend, products.g.gf);
+        const uint64_t waits = queue_waits(backend) - before;
+        const size_t pending = logged ? logged_bytes(backend) : 0;
+        ggml_backend_synchronize(backend);
+        if (logged) {
+            // the replaced buffers count until the commands that use them are done
+            const size_t settled = logged_bytes(backend);
+            printf("  logged memory: %zu bytes before the wait, %zu after it\n", pending, settled);
+            ok = ok && pending > settled && settled > 0;
+        }
+        const auto grown = products.read();
+
+        ok = run_scale(backend, products.g.gf) && ok;
+        ggml_backend_synchronize(backend);
+        const bool same = grown == products.read(); // no buffer grows the second time
+        printf("  scratch growth: %d queue waits while recording, results %s\n", (int) waits, same ? "equal" : "DIFFER");
+        ok = ok && waits == 0 && same;
+    }
+    ggml_backend_free(backend);
+
+    return ok;
+}
+
+// a long graph on a second backend of the device, which delays the work queued after it
+struct queued_adds {
+    graph_ctx             g;
+    ggml_backend_t        backend = nullptr;
+    ggml_backend_buffer_t buf     = nullptr;
+
+    explicit queued_adds(ggml_backend_dev_t dev) : backend(ggml_backend_dev_init(dev, nullptr)) {
+        g.ctx = new_ctx(N_ADDS + 8);
+        g.gf  = ggml_new_graph(g.ctx);
+        ggml_tensor * t = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, N_ELEM);
+        for (int i = 0; i < N_ADDS; ++i) {
+            t = ggml_add_inplace(g.ctx, t, t);
+        }
+        ggml_build_forward_expand(g.gf, t);
+        buf = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+    }
+
+    ~queued_adds() {
+        ggml_backend_buffer_free(buf);
+        ggml_backend_free(backend);
+    }
+};
+
+// y = 3*(2*x): the CPU computes 2*x into the device's host buffer type, the device computes y from a copy of it
+struct cpu_then_device {
+    ggml_backend_t       backends[2];
+    ggml_backend_sched_t sched;
+    ggml_context       * ctx = new_ctx(8);
+    ggml_cgraph        * gf  = ggml_new_graph(ctx);
+    ggml_tensor        * x   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_ELEM);
+    ggml_tensor        * h   = ggml_scale(ctx, x, 2.0f);
+    ggml_tensor        * y   = ggml_scale(ctx, h, 3.0f);
+
+    explicit cpu_then_device(ggml_backend_dev_t dev) :
+        backends { ggml_backend_dev_init(dev, nullptr), ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr) } {
+        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(dev);
+        ggml_backend_buffer_type_t bufts[2] = { ggml_backend_dev_buffer_type(dev), host ? host : ggml_backend_cpu_buffer_type() };
+        sched = ggml_backend_sched_new(backends, bufts, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+
+        ggml_set_input(x);
+        ggml_set_output(y);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_sched_set_tensor_backend(sched, x, backends[1]);
+        ggml_backend_sched_set_tensor_backend(sched, h, backends[1]);
+        ggml_backend_sched_set_tensor_backend(sched, y, backends[0]);
+    }
+
+    ~cpu_then_device() {
+        ggml_backend_sched_free(sched);
+        ggml_backend_free(backends[1]);
+        ggml_backend_free(backends[0]);
+        ggml_free(ctx);
+    }
+
+    bool start(float value, std::vector<float> & out) {
+        const std::vector<float> in(N_ELEM, value);
+        ggml_backend_tensor_set(x, in.data(), 0, ggml_nbytes(x));
+        const bool ok = ggml_backend_sched_graph_compute_async(sched, gf) == GGML_STATUS_SUCCESS;
+        ggml_backend_tensor_get_async(backends[0], y, out.data(), 0, ggml_nbytes(y));
+        return ok;
+    }
+};
+
+// the device can copy a result of the CPU from host memory long after the scheduler returned: the CPU part of the next
+// graph must not overwrite it before that
+static bool test_host_split_overwrite(ggml_backend_dev_t dev) {
+    const queued_adds busy(dev);
+    cpu_then_device   work(dev);
+    if (!ggml_backend_sched_alloc_graph(work.sched, work.gf)) {
+        fprintf(stderr, "  failed to allocate the split graph\n");
+        return false;
+    }
+
+    std::vector<float> first(N_ELEM), second(N_ELEM);
+    bool ok = true;
+    for (int round = 0; round < N_ROUNDS && ok; ++round) {
+        const float value = float(2 * round + 1);
+        ok = run_scale(busy.backend, busy.g.gf);
+        ok = work.start(value, first) && ok;
+        ok = work.start(value + 1.0f, second) && ok;
+        ggml_backend_sched_synchronize(work.sched);
+        ok = check(first,  6.0f * value,          "first graph",  round) && ok;
+        ok = check(second, 6.0f * (value + 1.0f), "second graph", round) && ok;
+    }
+    ggml_backend_synchronize(busy.backend);
+    printf("  CPU results read by a queued copy: %s\n", ok ? "kept" : "OVERWRITTEN");
 
     return ok;
 }
@@ -339,8 +587,11 @@ int main() {
 
         const bool ok_order     = test_device(dev);
         const bool ok_transfers = test_host_transfers(dev);
+        const bool ok_copies    = test_vulkan_copy_order(dev);
         const bool ok_own_work  = test_vulkan_own_work(dev);
-        const bool ok           = ok_order && ok_transfers && ok_own_work;
+        const bool ok_growth    = test_vulkan_scratch_growth(dev);
+        const bool ok_overwrite = test_host_split_overwrite(dev);
+        const bool ok           = ok_order && ok_transfers && ok_copies && ok_own_work && ok_growth && ok_overwrite;
         printf("%s: %s\n", ggml_backend_dev_name(dev), ok ? "OK" : "FAIL");
         n_tested++;
         n_failed += ok ? 0 : 1;
