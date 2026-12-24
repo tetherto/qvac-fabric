@@ -1194,7 +1194,7 @@ struct vk_op_spec_accept_push_constants {
     int32_t  mode, k1, nb, mask_token;
     uint32_t n_seq, n_sec;
     int32_t  n_tree;
-    uint32_t n_kv, n_mask_rows, lists, list_stride;
+    uint32_t n_kv, n_mask_rows, lists, list_stride, sliced, n_cells;
 };
 
 struct vk_op_ssm_conv_back_sx_push_constants {

@@ -2247,6 +2247,18 @@ struct mm_sk_q8_0 {
     }
 };
 
+// q4_0: the lane's 4 bytes of the block hold its low K values (low nibbles) and the values 16 further on (high nibbles)
+struct mm_sk_q4_0 {
+    static constant constexpr bool r32 = false;
+    static void load(device const char * row, int g, short c, thread half4 & lo, thread half4 & hi) {
+        device const uchar * blk = (device const uchar *) row + 18*g;
+        const half d = *((device const half *) blk);
+        const uint q = mmid_mm_q6_K::ld2x2(blk + 2 + 4*c);
+        lo = (half4(as_type<uchar4>(q & 0x0F0F0F0Fu)) - 8.0h)*d;
+        hi = (half4(as_type<uchar4>((q >> 4) & 0x0F0F0F0Fu)) - 8.0h)*d;
+    }
+};
+
 #define MM_SK_NSG 8
 
 constant short FC_mul_mm_sk_ns    [[function_constant(FC_MUL_MM_SK + 0)]]; // K slices (the grid's y)
@@ -2473,6 +2485,14 @@ template [[host_name("kernel_mul_mm_sk_q8_0_f1")]] kernel mul_mm_sk_t kernel_mul
 template [[host_name("kernel_mul_mm_sk_q8_0_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 2>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 3>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f1")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 1>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 2>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 3>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f1_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 1, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f2_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 2, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f3_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 3, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f4_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 4, 4>;
 template [[host_name("kernel_mul_mm_sk_q8_0_r32_f1")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 1>;
 template [[host_name("kernel_mul_mm_sk_q8_0_r32_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 2>;
 template [[host_name("kernel_mul_mm_sk_q8_0_r32_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 3>;
@@ -3850,6 +3870,8 @@ template [[host_name("kernel_moe_i8_dn_q5_K")]]   kernel kernel_moe_i8_t kernel_
 // the weight types of kernel_moe_sp: those of kernel_moe_i8 (MOE_I8_*), iq4_xs (which kernel_moe_i8 does not take) and q6_K
 #define MOE_I8_IQ4_XS 3
 #define MOE_SP_Q6_K 4
+// GGML_OP_MUL_MAT_ID_X: the extra expert's q8_0 rows in the file layout (34-byte blocks), lane r reading its row's blocks
+#define MOE_SP_Q8_0X 5
 
 // the bytes b0..b3 of q as the halves 1024 + b0 .. 1024 + b3, in order
 static inline half4 mmid_sp_bytes(uint q) {
@@ -3899,7 +3921,12 @@ static inline void moe_sp_tile(
     const int   npt  = KP;
     const int   pt   = part;
 
-    device const char * w0 = (GU && hf ? src0b : src0) + (uint64_t) ex*args.nb02 + (uint64_t) rg*32*args.nb01;
+    constexpr bool XQ = WT == MOE_SP_Q8_0X;
+
+    // q8_0 rows (XQ): the extra expert's own weights, no expert offset; lane r reads row r of the 32
+    device const char * w0 = XQ ?
+        (GU && hf ? src0b : src0) + (uint64_t) (rg*32 + tiisg)*args.xnb01 :
+        (GU && hf ? src0b : src0) + (uint64_t) ex*args.nb02 + (uint64_t) rg*32*args.nb01;
 
     // lane r reads its row's 8 bytes of chunk kc where the tile lane of (r % 8, kc) holds them, at row slot r / 8
     const short r  = tiisg;
@@ -3968,8 +3995,25 @@ static inline void moe_sp_tile(
     uint2 q2[4];
     uint2 qh[4];
     uint4 h = 0;
+    // XQ: the two blocks of a unit, quant bytes as words and the scales
+    uint xq[2][8];
+    half xd[2];
 
     auto load = [&](int u) {
+        if (XQ) {
+            FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
+                device const char * b = w0 + (uint64_t) (2*u + hh)*34;
+                xd[hh] = *((device const half *) b);
+                device const ushort * qs = (device const ushort *) (b + 2);
+                FOR_UNROLL (short i = 0; i < 8; ++i) {
+                    xq[hh][i] = uint(qs[2*i]) | (uint(qs[2*i + 1]) << 16);
+                }
+            }
+            FOR_UNROLL (short i = 0; i < NV; ++i) {
+                ra[i] = av ? pav[u*8 + i] : uint4(0);
+            }
+            return;
+        }
         device const char * tl = w0 + (uint64_t) (u/4)*TB;
         const short jp = u%4;
         FOR_UNROLL (short kc = 0; kc < 4; ++kc) {
@@ -4017,7 +4061,13 @@ static inline void moe_sp_tile(
 
         // the unit as two steps' values in registers, so the next unit's bytes load during both matmuls
         half4 v[2][8];
-        if (WT == MOE_SP_Q6_K) {
+        if (XQ) {
+            FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
+                FOR_UNROLL (short i = 0; i < 8; ++i) {
+                    v[hh][i] = half4(as_type<char4>(xq[hh][i]))*xd[hh];
+                }
+            }
+        } else if (WT == MOE_SP_Q6_K) {
             const float d  = (float) as_type<half2>(h.y).x;
             const char4 sc = as_type<char4>(h.x);
             const short sl = 4*(((2*jp)%4)/2);
@@ -4166,6 +4216,8 @@ kernel void kernel_moe_sp(
         device const char * src0,
         device const char * src0b,
         device       char * dst,
+        device const char * srcx,
+        device const char * srcxb,
         threadgroup  char * smem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -4185,7 +4237,17 @@ kernel void kernel_moe_sp(
     }
 
     // a tile of at most 8 pairs on 8-row matmuls (Splash's moe_live_rows): most tiles of 9-16-token steps
-    if (R > 8 && (int) tpe[1 + 3*tgpig.z + 2] <= 8) {
+    const bool r8 = R > 8 && (int) tpe[1 + 3*tgpig.z + 2] <= 8;
+    // GGML_OP_MUL_MAT_ID_X: the extra expert's tiles read its q8_0 rows
+    if ((int) tpe[1 + 3*tgpig.z] == args.x_id) {
+        if (r8) {
+            moe_sp_tile<GU, MOE_SP_Q8_0X, 8, KP>(args, htpe, hids, act, srcx, srcxb, dst, smem, lut, tgpig, tiisg, sgitg);
+        } else {
+            moe_sp_tile<GU, MOE_SP_Q8_0X, R, KP>(args, htpe, hids, act, srcx, srcxb, dst, smem, lut, tgpig, tiisg, sgitg);
+        }
+        return;
+    }
+    if (r8) {
         moe_sp_tile<GU, WT, 8, KP>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
     } else {
         moe_sp_tile<GU, WT, R, KP>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
@@ -4218,6 +4280,9 @@ kernel void kernel_moe_sp_ch(
         device const char * src0d,
         device       char * glu,
         device       char * dst,
+        device const char * srcxg,
+        device const char * srcxu,
+        device const char * srcxd,
         threadgroup  char * smem [[threadgroup(0)]],
         uint   tgid [[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -4249,6 +4314,14 @@ kernel void kernel_moe_sp_ch(
 
     auto down = [&](uint x, uint y) {
         const uint3 g = uint3(x, 0, y);
+        if ((int) tpe[1 + 3*y] == args.dn.x_id) {
+            if (R > 8 && (int) tpe[1 + 3*y + 2] <= 8) {
+                moe_sp_tile<false, MOE_SP_Q8_0X, 8, KP, true>(args.dn, htpe, hids, (device const half *) glu, srcxd, srcxd, dst, smem, lut, g, tiisg, sgitg);
+            } else {
+                moe_sp_tile<false, MOE_SP_Q8_0X, R, KP, true>(args.dn, htpe, hids, (device const half *) glu, srcxd, srcxd, dst, smem, lut, g, tiisg, sgitg);
+            }
+            return;
+        }
         if (R > 8 && (int) tpe[1 + 3*y + 2] <= 8) {
             moe_sp_tile<false, WD, 8, KP, true>(args.dn, htpe, hids, (device const half *) glu, src0d, src0d, dst, smem, lut, g, tiisg, sgitg);
         } else {
@@ -4259,7 +4332,14 @@ kernel void kernel_moe_sp_ch(
     if (tgid < ngu*live) {
         const uint y = tgid/ngu;
         const uint3 g = uint3(tgid % ngu, 0, y);
-        if (R > 8 && (int) tpe[1 + 3*y + 2] <= 8) {
+        const bool r8 = R > 8 && (int) tpe[1 + 3*y + 2] <= 8;
+        if ((int) tpe[1 + 3*y] == args.gu.x_id) {
+            if (r8) {
+                moe_sp_tile<true, MOE_SP_Q8_0X, 8, KP, true>(args.gu, htpe, hids, act, srcxg, srcxu, glu, smem, lut, g, tiisg, sgitg);
+            } else {
+                moe_sp_tile<true, MOE_SP_Q8_0X, R, KP, true>(args.gu, htpe, hids, act, srcxg, srcxu, glu, smem, lut, g, tiisg, sgitg);
+            }
+        } else if (r8) {
             moe_sp_tile<true, WG, 8, KP, true>(args.gu, htpe, hids, act, src0g, src0u, glu, smem, lut, g, tiisg, sgitg);
         } else {
             moe_sp_tile<true, WG, R, KP, true>(args.gu, htpe, hids, act, src0g, src0u, glu, smem, lut, g, tiisg, sgitg);

@@ -1064,6 +1064,80 @@ static int run_walk_cases() {
     return failures;
 }
 
+// the host tree (common_speculative_lattice_tree) and the SPEC_TREE op on the CPU read the same lattice the same way,
+// also where its scores are NaN or +-INF (the root's children all NaN, then scattered NaN and +-INF): same tokens,
+// parents and estimates. The op takes the host's default calibration, so this needs LLAMA_SPEC_TREE_CAL unset
+static bool check_lattice_tree_matches_op(bool bad) {
+    if (getenv("LLAMA_SPEC_TREE_CAL") != nullptr) {
+        printf("%s: LLAMA_SPEC_TREE_CAL is set, skipped\n", __func__);
+        return true;
+    }
+    static constexpr int32_t top_k   = 16;
+    static constexpr int32_t n_rows  = 6;
+    static constexpr int32_t n_nodes = 15;
+    static constexpr int64_t stride  = top_k + top_k * top_k + 3; // wider than the candidates and scores, as drafter rows
+    static const float cal[] = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
+
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> rows(stride * n_rows);
+    for (int32_t r = 0; r < n_rows; ++r) {
+        for (int64_t j = 0; j < stride; ++j) {
+            rows[r * stride + j] = j < top_k ? (float) (100 + r * top_k + j) : nd(rng);
+        }
+    }
+    if (bad) {
+        for (int32_t k = 0; k < top_k; ++k) {
+            rows[1 * stride + top_k + k] = NAN;
+        }
+        const float specials[] = { NAN, INFINITY, -INFINITY };
+        for (int32_t r = 2; r < n_rows; ++r) {
+            for (int32_t c = 0; c < 6; ++c) {
+                rows[r * stride + top_k + rng() % (top_k * top_k)] = specials[rng() % 3];
+            }
+        }
+    }
+
+    llama_tokens tokens;
+    std::vector<int32_t> parents;
+    std::vector<float> est;
+    common_speculative_lattice_tree(rows.data(), stride, n_rows, top_k, n_nodes, tokens, parents, &est);
+
+    ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * lattice = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, stride, n_rows, 1);
+    ggml_tensor * anchor  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_tensor * out     = ggml_spec_tree(ctx, lattice, anchor, top_k, n_nodes, cal, (int32_t) (sizeof(cal) / sizeof(cal[0])));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    const int32_t anchor_tok = 7;
+    ggml_backend_tensor_set(lattice, rows.data(), 0, ggml_nbytes(lattice));
+    ggml_backend_tensor_set(anchor, &anchor_tok, 0, sizeof(anchor_tok));
+    const bool computed = ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS;
+    std::vector<int32_t> o(ggml_nelements(out));
+    ggml_backend_tensor_get(out, o.data(), 0, ggml_nbytes(out));
+    const int64_t n_out = out->ne[0];
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(cpu);
+    ggml_free(ctx);
+
+    bool ok = computed && n_out == 1 + n_nodes && tokens.size() == (size_t) n_nodes && o[0] == anchor_tok;
+    for (int32_t i = 0; ok && i < n_nodes; ++i) {
+        float e;
+        memcpy(&e, &o[3 * n_out + 1 + i], sizeof(e));
+        ok = o[0 * n_out + 1 + i] == tokens[i] && o[1 * n_out + 1 + i] == parents[i] + 1 && std::isfinite(est[i]) &&
+             std::fabs(e - est[i]) <= 1e-6f * std::max(std::fabs(e), std::fabs(est[i])) + 1e-30f;
+        if (!ok) {
+            fprintf(stderr, "  node %d: host token %d parent %d est %g, op token %d parent %d est %g\n", i, tokens[i],
+                    parents[i], (double) est[i], o[0 * n_out + 1 + i], o[1 * n_out + 1 + i] - 1, (double) e);
+        }
+    }
+    printf("%s: %s scores: %zu nodes, %s\n", __func__, bad ? "non-finite" : "finite", tokens.size(), ok ? "match" : "differ");
+    return ok;
+}
+
 static int expect(bool ok, const char * failure) {
     if (!ok) {
         fprintf(stderr, "FAIL: %s\n", failure);
@@ -1088,6 +1162,8 @@ int main() {
     int failures = run_load_cases();
     failures += run_keep_cases();
     failures += run_walk_cases();
+    failures += expect(check_lattice_tree_matches_op(false), "the host lattice tree differs from the SPEC_TREE op");
+    failures += expect(check_lattice_tree_matches_op(true), "the host lattice tree differs from the SPEC_TREE op on non-finite scores");
     failures += expect(check_dspine_detected(), "a DSpine draft is not reported by llama_model_is_dspine");
     failures += expect(check_lattice(1, BLOCK_SIZE), "DSpine lattice of one block does not match the reference");
     failures += expect(check_lattice(MAX_BLOCKS, BLOCK_SIZE), "DSpine lattice of two blocks in one ubatch does not match the reference");

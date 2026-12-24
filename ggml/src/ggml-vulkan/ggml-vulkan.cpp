@@ -21460,6 +21460,7 @@ static void ggml_vk_spec_accept(ggml_backend_vk_context * ctx, vk_context & subc
         int32_t(tree->ne[1]),
         mask ? uint32_t(a->ne[0]) : 0u, mask ? uint32_t(a->ne[1]) : 0u,
         uint32_t(mask && lists), mask && lists ? uint32_t(lists->nb[1] / sizeof(int32_t)) : 0u,
+        uint32_t(mask && (lists || a->ne[3] > 1)), uint32_t(ggml_get_op_params_i32(dst, 4)),
     };
     // the shader does not read the sources a mode has no use for
     const vk_subbuffer out = ggml_vk_tensor_subbuffer(ctx, dst);
