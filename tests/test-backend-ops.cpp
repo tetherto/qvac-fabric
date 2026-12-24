@@ -31723,6 +31723,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));
         }
     }
+    // a last block of 384 rows is small enough to split K on 40 CUs
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk(8576, 2112, 2048, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(8576, 2112, 2048, GGML_TYPE_BF16, true));
     // the f16 rounding of a wide F32 B starts at 16 MiB and needs more than one M tile
     for (auto [m, n] : std::vector<std::pair<int64_t, int64_t>>{{256, 2048}, {256, 2047}, {257, 2048}, {128, 2048}}) {
         test_cases.emplace_back(new test_mul_mat_f32_weight_f16_b(m, n, 2048));
