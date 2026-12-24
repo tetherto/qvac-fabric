@@ -27520,6 +27520,103 @@ struct test_select_bits : public test_select_list {
     }
 };
 
+// A single mask reader keeps SELECT_LIST eligible without requiring an attention kernel.
+struct test_select_list_ties : public test_fuse_select_mask {
+    const int top, extras;
+    const bool signed_zero;
+    ggml_tensor * copy;
+    backend_dispatch_counter selections{"ggml_backend_vk_select_list_count"};
+
+    explicit test_select_list_ties(int top, int extras = 0, int zero_queries = 0) :
+        test_fuse_select_mask(zero_queries ? 64 : extras ? 1024 : 128, zero_queries ? zero_queries : extras ? 1 : 128),
+        top(top), extras(extras), signed_zero(zero_queries != 0) {}
+
+    std::string op_desc(ggml_tensor *) override {
+        if (signed_zero) { return "SELECT_LIST_SIGNED_ZERO"; }
+        return extras ? "SELECT_LIST_EXTRAS" : "SELECT_LIST_TIES";
+    }
+    std::string vars() override { return VARS_TO_STR4(pools, queries, top, extras); }
+    bool use_host_reference() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        reader = nullptr;
+        scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pools, queries);
+        mask_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells);
+        blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, pools);
+        picks = ggml_top_k(ctx, scores, top);
+        tail = extras ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, extras, queries) : nullptr;
+        out = ggml_top_k_mask(ctx, mask_base, picks, scores, blocks, tail);
+        add_sentinel(ctx);
+        copy = ggml_dup(ctx, out);
+        return copy;
+    }
+    void initialize_tensors(ggml_context *) override {
+        std::vector<int32_t> ids(cells);
+        std::iota(ids.begin(), ids.end(), 0);
+        ggml_backend_tensor_set(blocks, ids.data(), 0, ggml_nbytes(blocks));
+        if (signed_zero) {
+            std::vector<float> s(pools*queries, -1.f);
+            for (int q = 0; q < queries; ++q) {
+                s[q*pools] = -0.f;
+                s[q*pools + 1] = +0.f;
+            }
+            ggml_backend_tensor_set(scores, s.data(), 0, ggml_nbytes(scores));
+        } else if (extras) {
+            std::vector<float> dead(pools, -INFINITY);
+            ggml_backend_tensor_set(scores, dead.data(), 0, ggml_nbytes(scores));
+            ids.assign(extras, -1);
+            ids.back() = cells - 1;
+            ggml_backend_tensor_set(tail, ids.data(), 0, ggml_nbytes(tail));
+        } else {
+            ggml_backend_tensor_memset(scores, 0, 0, ggml_nbytes(scores));
+        }
+        ggml_backend_tensor_memset(mask_base, 0, 0, ggml_nbytes(mask_base));
+        for (auto * t : {out, copy}) { ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t)); }
+        for (auto * t : sentinels) { ggml_backend_tensor_memset(t, 0x3c, 0, ggml_nbytes(t)); }
+    }
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        if (vulkan) {
+            selections.sample(backend);
+            counter.sample(backend);
+        }
+        return selections.before;
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        bool lowest_ids = false;
+        if (vulkan) {
+            auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_select_list_supported");
+            if (!support || !selections.read) { return "missing Vulkan select-list test proc"; }
+            const bool available = support(backend);
+            const bool fused = available && top > 1 && extras <= 1024;
+            auto error = selections.check_delta(backend, fused);
+            if (!error.empty()) { return error; }
+            error = counter.check_delta(backend, 0);
+            if (!error.empty()) { return error; }
+            lowest_ids = fused || (signed_zero && available); // The K=1 tournament keeps pool 0 on equality.
+        }
+        for (auto * t : sentinels) {
+            const auto bytes = test_select_list::tensor_bytes(t);
+            if (!std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0x3c; })) { return "guard overwritten"; }
+        }
+        return check_rows<ggml_fp16_t>(copy, [&](int, const ggml_fp16_t * row) -> std::string {
+            if (extras) {
+                const bool dead = std::all_of(row, row + cells - 1, [](ggml_fp16_t v) { return v == ninf; });
+                return dead && row[cells-1] == 0 ? "" : "only the last extra should be visible";
+            }
+            int kept = 0;
+            for (int p = 0; p < pools; ++p) {
+                const bool selected = lowest_ids ? p < top : row[4*p] == 0;
+                if (signed_zero && selected && p > 1) { return "negative score beat zero"; }
+                kept += selected;
+                for (int j = 0; j < 4; ++j) {
+                    if (row[4*p+j] != (selected ? 0 : ninf)) { return "wrong tie mask"; }
+                }
+            }
+            return kept == top ? "" : "wrong number of tied pools";
+        });
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -29046,7 +29143,7 @@ struct test_mul_mat_float_wmma : public test_mul_mat_dense_n_chunk_bit_exact {
 // Neighbouring products of the same activations, which Vulkan runs in turns on every converted chunk, must equal the same
 // products of a view each, bit for bit. Shapes: the MoE router and the shared expert of Qwen4-35B-A3B.
 struct test_mul_mat_shared_b : public test_case {
-    static constexpr int64_t k = 2048;
+    const int64_t k;
     static constexpr int64_t chunk_cols = 2048;
     const int64_t n;
     const bool with_row;
@@ -29055,7 +29152,7 @@ struct test_mul_mat_shared_b : public test_case {
     bool has_counter = false;
     bool supported = false;
 
-    test_mul_mat_shared_b(int64_t n, bool with_row) : n(n), with_row(with_row) {}
+    test_mul_mat_shared_b(int64_t n, bool with_row, int64_t k = 2048) : k(k), n(n), with_row(with_row) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -29118,6 +29215,154 @@ struct test_mul_mat_shared_b : public test_case {
         reference = multiply(ctx, weights, x, false);
         ggml_set_name(reference, "reference");
         return reference;
+    }
+};
+
+struct test_mul_mat_shared_b_select : public test_mul_mat_shared_b {
+    const int branch;
+    ggml_tensor * outputs[2];
+
+    explicit test_mul_mat_shared_b_select(int branch) : test_mul_mat_shared_b(4096, false), branch(branch) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_B_SELECT"; }
+    std::string vars() override { return VARS_TO_STR1(branch); }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    bool expect_fusion() override { return false; }
+    int expected_fusion_delta() override { return 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        for (auto & out : outputs) {
+            out = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 256), x);
+        }
+        candidate = gf ? ggml_build_forward_select(gf, outputs, 2, branch) : outputs[branch];
+        reference = ggml_mul_mat(ctx, candidate->src[0], ggml_view_2d(ctx, x, k, n, x->nb[1], 0));
+        return reference;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        for (auto * out : outputs) { ggml_backend_tensor_memset(out, 0xff, 0, ggml_nbytes(out)); }
+    }
+    std::string check_outputs(ggml_backend_t) override {
+        const auto bytes = test_select_list::tensor_bytes(outputs[1-branch]);
+        return std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0xff; }) ? "" : "inactive branch written";
+    }
+};
+
+struct test_mul_mat_bf16_rows : public test_case {
+    static constexpr int k = 256, n = 4096, padding = 16;
+    ggml_tensor * x, * dense, * padded, * a, * b;
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_BF16_ROWS"; }
+    std::string vars() override { return VARS_TO_STR3(k, n, padding); }
+    bool use_host_reference() override { return true; }
+    bool run_whole_graph() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        dense = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, k, 1);
+        padded = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, k + padding, 1);
+        a = ggml_mul_mat(ctx, ggml_view_2d(ctx, padded, k, 1, padded->nb[1], 0), x);
+        b = ggml_mul_mat(ctx, dense, x);
+        if (gf) { ggml_build_forward_expand(gf, a); }
+        return b;
+    }
+    void initialize_tensors(ggml_context *) override {
+        init_tensor_uniform(x, 1.f, 1.f);
+        init_tensor_uniform(padded, 2.f, 2.f);
+        init_tensor_uniform(dense, 1.f, 1.f);
+    }
+    std::string check_outputs(ggml_backend_t) override {
+        for (auto * out : {a, b}) {
+            const auto values = tensor_to_float(out);
+            const float expected = out == a ? 2*k : k;
+            if (!std::all_of(values.begin(), values.end(), [=](float v) { return v == expected; })) {
+                return out == a ? "incorrect padded row" : "incorrect dense row";
+            }
+        }
+        return {};
+    }
+};
+
+struct test_mul_mat_shared_b_fwht : public test_case {
+    static constexpr int width = 256, n = 4096;
+    const bool first;
+    ggml_tensor * x, * weight, * transform, * reference;
+
+    explicit test_mul_mat_shared_b_fwht(bool first) : first(first) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_B_FWHT"; }
+    std::string vars() override { return VARS_TO_STR1(first); }
+    bool use_host_reference() override { return true; }
+    bool run_whole_graph() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n);
+        weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, width);
+        transform = ggml_mul_mat(ctx, weight, x);
+        ggml_mul_mat_set_hint(transform, GGML_HINT_SRC0_IS_HADAMARD);
+        auto * plain = ggml_mul_mat(ctx, weight, x);
+        if (gf) {
+            ggml_build_forward_expand(gf, first ? transform : plain);
+            ggml_build_forward_expand(gf, first ? plain : transform);
+        }
+        reference = ggml_mul_mat(ctx, weight, ggml_view_2d(ctx, x, width, n, x->nb[1], 0));
+        ggml_mul_mat_set_hint(reference, GGML_HINT_SRC0_IS_HADAMARD);
+        return reference;
+    }
+    void initialize_tensors(ggml_context *) override {
+        init_tensor_hadamard(weight);
+        std::vector<float> data(width*n, 0.f);
+        for (int i = 0; i < n; ++i) { data[i*width] = 65536.f; }
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        const auto values = tensor_to_float(transform);
+        if (backend_is_radv_gfx1151(backend) && !std::all_of(values.begin(), values.end(), [](float v) { return v == 4096.f; })) {
+            return "incorrect Hadamard product";
+        }
+        return values == tensor_to_float(reference) ? "" : "sharing changed the Hadamard product";
+    }
+};
+
+struct test_mul_mat_shared_b_rotate : public test_mul_mat_shared_b {
+    ggml_tensor * x, * matrix, * row;
+
+    test_mul_mat_shared_b_rotate() : test_mul_mat_shared_b(4096, true, 3072) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_B_ROTATE"; }
+    std::string vars() override { return VARS_TO_STR2(k, n); }
+    bool skip_backend(ggml_backend_t backend) override {
+        return !backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_shared_b_count");
+    }
+    bool expect_fusion() override { return false; }
+    int expected_fusion_delta() override { return getenv("GGML_VK_DENSE_N_CHUNK_WIDE") ? -1 : 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        matrix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 256);
+        row = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        candidate = multiply(ctx, {matrix, row}, x, true);
+        reference = multiply(ctx, {matrix, row}, x, false);
+        return reference;
+    }
+    void initialize_tensors(ggml_context *) override {
+        init_tensor_uniform(matrix, 1.f, 1.f);
+        init_tensor_uniform(row, 1.f, 1.f);
+        // The small term survives only when the two large terms cancel first.
+        std::vector<float> data(k*n, 0.f);
+        for (int64_t i = 0; i < n; ++i) {
+            data[i*k]        = 1.f;
+            data[i*k + 256]  = -1.f;
+            data[i*k + 2048] = std::ldexp(1.f, -25);
+        }
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
     }
 };
 
@@ -30481,6 +30726,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_select_bits(4352, 512, how));
     }
     test_cases.emplace_back(new test_select_list(4352, 2, test_fuse_select_mask::offset_view));
+    for (int top : {1, 2}) {
+        test_cases.emplace_back(new test_select_list_ties(top));
+    }
+    for (int extras : {1024, 1025}) {
+        test_cases.emplace_back(new test_select_list_ties(2, extras));
+    }
+    for (int queries : {1, 512}) {
+        test_cases.emplace_back(new test_select_list_ties(1, 0, queries));
+    }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
@@ -32540,6 +32794,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, n, 2048, type_a, true));
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));
         }
+    }
+    // a last block of 384 rows is small enough to split K on 40 CUs
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk(8576, 2112, 2048, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(8576, 2112, 2048, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_mul_mat_shared_b_rotate());
+    for (int branch : {0, 1}) {
+        test_cases.emplace_back(new test_mul_mat_shared_b_select(branch));
+    }
+    test_cases.emplace_back(new test_mul_mat_bf16_rows());
+    for (bool first : {false, true}) {
+        test_cases.emplace_back(new test_mul_mat_shared_b_fwht(first));
     }
     // 2048 columns stay whole; a ragged last chunk; whole chunks
     for (int64_t n : {2048, 4500, 8192}) {

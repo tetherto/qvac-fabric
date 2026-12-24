@@ -2355,6 +2355,25 @@ static void check_samplers_without_logits(const llama_model * model, llama_conte
     check_sample_without_logits(model, ctx, random, true, row, argmax);
 }
 
+static void check_llada_argmax(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_LLADA, false);
+    auto pair = get_model_and_ctx(gguf.get(), nullptr, seed, stdev, {});
+    auto * ctx = pair.second.get();
+    GGML_ASSERT(!llama_get_memory(ctx));
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(pair.first.get()));
+    const auto tokens = get_tokens(16, n_vocab, seed);
+    const auto logits = get_logits(pair.first.get(), ctx, tokens);
+
+    llama_set_output_argmax(ctx, true);
+    llama_set_output_logits(ctx, false);
+    decode_all_outputs(ctx, tokens);
+    GGML_ASSERT(!llama_get_logits(ctx));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const float * row = logits.data() + i*n_vocab;
+        GGML_ASSERT(llama_get_argmax_ith(ctx, i) == std::max_element(row, row + n_vocab) - row);
+    }
+}
+
 // llama_set_output_logits(ctx, false) keeps the arg-max of every row and takes the logits away, until it is set again
 static int test_output_logits_off(size_t seed, float stdev) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
@@ -2387,6 +2406,16 @@ static int test_output_logits_off(size_t seed, float stdev) {
     llama_set_output_logits(ctx, true);
     llama_memory_clear(llama_get_memory(ctx), true);
     GGML_ASSERT(get_logits(model, ctx, tokens) == logits);
+
+    llama_set_output_logits(ctx, false);
+    decode_all_outputs(ctx, tokens);
+    GGML_ASSERT(llama_get_logits(ctx) == nullptr);
+    llama_set_output_argmax(ctx, false);
+    decode_all_outputs(ctx, tokens);
+    const float * restored = llama_get_logits(ctx);
+    GGML_ASSERT(restored && std::equal(logits.begin(), logits.end(), restored));
+    GGML_ASSERT(llama_get_logits_ith(ctx, 0) == restored && llama_get_argmax_ith(ctx, 0) == -1);
+    check_llada_argmax(seed, stdev);
     return 0;
 }
 
@@ -3205,7 +3234,60 @@ static void mtp_synchronize(ggml_backend_t backend) {
     probe.pending = false;
 }
 
+static void test_qwen4_mtp_cpu() {
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 3);
+    gguf_set_val_u32(metadata.get(), "qwen4exp.nextn_predict_layers", 1);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.load_mtp = true;
+    tensor_data_params data = { 1234, 0.1f };
+    init_normal_pool(data.seed, data.stdev);
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &data, mp));
+    GGML_ASSERT(model);
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = cp.n_ubatch = 32;
+    cp.n_threads = cp.n_threads_batch = 2;
+    llama_context_ptr target(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(target);
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    cp.ctx_other = target.get();
+    llama_context_ptr draft(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.n_max = 1;
+    params.draft.p_min = 0.0f;
+    common_speculative_ptr spec(common_speculative_init(params, 1));
+    GGML_ASSERT(spec);
+    common_speculative_begin(spec.get(), 0, {});
+    common_batch batch(target.get());
+    llama_tokens prompt = { 1, 2, 3 };
+    for (llama_token token : prompt) {
+        batch.add(token, batch.size(), 0, true);
+    }
+    GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(common_speculative_process(spec.get(), batch));
+    llama_tokens result;
+    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+    dp.drafting = true;
+    dp.pos0 = batch.size();
+    dp.id_last = 4;
+    dp.prompt = &prompt;
+    dp.result = &result;
+    common_speculative_draft(spec.get());
+    GGML_ASSERT(result.size() == 1 && result[0] >= 0 && result[0] < llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
+}
+
 static int test_mtp_shared(bool cpu) {
+    if (cpu) {
+        test_qwen4_mtp_cpu();
+    }
     // A CPU helper with ACCEL classification exercises the same device gate as BLAS/Accelerate.
     static ggml_backend_device helper = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     helper.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; };
@@ -4832,6 +4914,88 @@ static bool compare_tree_append(ggml_backend_dev_t dev) {
     return ok;
 }
 
+static void upload_tree_round(llama_context * ctx, common_batch & batch, const tree_round & round, llama_pos pos) {
+    const int32_t stride = llama_tree_dev_n_out(ctx);
+    std::vector<int32_t> planes(6*stride, 0);
+    for (int32_t i = 0; i < batch.size(); ++i) {
+        planes[i] = planes[4*stride + i] = batch.tokens[i].id;
+        planes[stride + i] = planes[5*stride + i] = round.parents[i];
+        planes[2*stride + i] = tree_depth_of(round, i);
+    }
+    GGML_ASSERT(llama_tree_dev_upload(ctx, planes.data()));
+    const llama_token root = batch.tokens.front().id;
+    batch.clear();
+    for (size_t i = 0; i < round.parents.size(); ++i) {
+        batch.add(root, pos + (i > 0), 0, true);
+        batch.tokens.back().tree_parent = i == 0 ? -1 : 0;
+    }
+    llama_tree_dev_next(ctx, true);
+}
+
+static std::vector<float> run_tree_upload(llama_model * model, bool upload) {
+    const scoped_env_var deferred("LLAMA_GDN_DEFERRED", "1");
+    const scoped_env_var append("LLAMA_GDN_APPEND_ROWS", "12");
+    const scoped_env_var allow_growth("GGML_SCHED_DEBUG_REALLOC", "0");
+    auto ctx = tree_test_ctx(model, 7, 64);
+    GGML_ASSERT(tree_append_memory(ctx.get())->gdn_k == 12);
+    GGML_ASSERT(!upload || llama_set_tree_dev(ctx.get(), 7));
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const auto tokens = get_tokens(16, n_vocab, 1234);
+    std::vector<float> logits;
+    common_batch batch(ctx.get());
+    auto decode = [&]() {
+        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        const float * rows = llama_get_logits(ctx.get());
+        logits.insert(logits.end(), rows, rows + batch.size()*n_vocab);
+    };
+    llama_pos pos = 3;
+    for (llama_pos i = 0; i < pos; ++i) {
+        batch.add(tokens[i], i, 0, true);
+    }
+    decode();
+    const tree_round rounds[] = {
+        { { -1, 0, 0, 1, 2, 2, 3, 4 }, { true, false, true, false, true, false, false, false }, 3 },
+        { { -1, 0, 0, 2 },             { true, false, true, true }, 3 },
+    };
+    for (const auto & round : rounds) {
+        batch.clear();
+        add_tree_round(batch, round, tokens, pos, 0, 0);
+        if (upload) {
+            upload_tree_round(ctx.get(), batch, round, pos);
+        }
+        decode();
+        GGML_ASSERT(count_appended(*tree_append_memory(ctx.get())) == 1);
+        if (upload) {
+            std::vector<llama_pos> positions;
+            for (int32_t i = 0; i < batch.size(); ++i) {
+                positions.push_back(pos + tree_depth_of(round, i));
+            }
+            GGML_ASSERT(llama_memory_tree_fix(llama_get_memory(ctx.get()), 0, tokens.data(), positions.data(), round.parents.data(), batch.size()));
+        }
+        accept_tree_round(ctx.get(), round, pos, 0);
+        pos += round.n_keep;
+    }
+    batch.clear();
+    batch.add(tokens.back(), pos, 0, true);
+    decode();
+    return logits;
+}
+
+static void compare_tree_upload(ggml_backend_dev_t dev) {
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    mp.devices = devices;
+    mp.n_gpu_layers = 1; // device output, CPU recurrent records
+    tensor_data_params data = { 1234, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &data, mp));
+    GGML_ASSERT(model);
+    const auto host = run_tree_upload(model.get(), false);
+    const auto uploaded = run_tree_upload(model.get(), true);
+    GGML_ASSERT(nmse(host, uploaded) < 1e-10);
+    printf("appended device trees on %s matched host parents\n", ggml_backend_dev_name(dev));
+}
+
 static int test_tree_append() {
     init_normal_pool(1234, 0.1f);
     int n_fail = 0;
@@ -4839,6 +5003,9 @@ static int test_tree_append() {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
             n_fail += compare_tree_append(dev) ? 0 : 1;
+            if (llama_tree_dev_supported(dev)) {
+                compare_tree_upload(dev);
+            }
         }
     }
     return n_fail;

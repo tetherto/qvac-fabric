@@ -9833,9 +9833,9 @@ vk_context ggml_vk_get_transfer_ctx(ggml_backend_vk_context * ctx) {
     return result;
 }
 
-bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
+void ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     if (!ctx->device->async_use_transfer_queue || ctx->transfer_ctx.expired()) {
-        return false;
+        return;
     }
 
     vk_context cpy_ctx = ctx->transfer_ctx.lock();
@@ -9849,8 +9849,8 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     cpy_ctx->seqs.back().back().signal_semaphores.push_back(ctx->transfer_semaphore);
 
     ggml_vk_submit(cpy_ctx, {});
+    ggml_vk_note_submit(ctx);
     ctx->transfer_ctx.reset();
-    return true;
 }
 
 size_t ggml_vk_align_size(size_t width, size_t align) {
@@ -14652,10 +14652,12 @@ static int64_t ggml_vk_dense_row_block(const ggml_tensor * weight) {
     return weight->type == GGML_TYPE_BF16 && ggml_nbytes(weight) > dense_row_block_min_bytes ? dense_row_block_rows : weight->ne[1];
 }
 
-// One GEMM per block of weight rows. They share the converted B of src1 and split K as a GEMM of split_n columns would.
+// One GEMM per block of weight rows. They share the converted B of src1. A block keeps the row stride of the whole output,
+// which a split K cannot write, so only an undivided weight splits K, as a GEMM of split_n columns would.
 static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * src0,
                                        const ggml_tensor * src1, const ggml_tensor * dst, int64_t block, int64_t split_n,
                                        vk_buffer b = nullptr, uint64_t b_offset = 0) {
+    const bool divided = block < src0->ne[1];
     for (int64_t m0 = 0; m0 < src0->ne[1]; m0 += block) {
         ggml_tensor src0_block = *src0;
         ggml_tensor dst_block  = *dst;
@@ -14663,7 +14665,7 @@ static void ggml_vk_mul_mat_row_blocks(ggml_backend_vk_context * ctx, vk_context
         src0_block.view_offs += m0 * src0->nb[1];
         dst_block.view_offs  += m0 * dst->nb[0];
         src0_block.ne[1] = dst_block.ne[0] = std::min(block, src0->ne[1] - m0);
-        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, false, nullptr, 0, nullptr, b, nullptr, 0, b_offset,
+        ggml_vk_mul_mat_q_f16(ctx, subctx, &src0_block, src1, &dst_block, divided, nullptr, 0, nullptr, b, nullptr, 0, b_offset,
                               split_n);
     }
 }
@@ -14690,7 +14692,7 @@ static void ggml_vk_mul_mat_columns(ggml_backend_vk_context * ctx, vk_context & 
         ggml_vk_mul_mat_f16_columns(ctx, subctx, dst, &dst_chunk, src1_chunk, n0);
         return;
     }
-    if (dst->ne[0] > 1) {
+    if (dst->ne[0] != 1 || dst->src[0]->type != GGML_TYPE_F32) {
         ggml_vk_mul_mat_row_blocks(ctx, subctx, dst->src[0], src1_chunk, &dst_chunk, ggml_vk_dense_row_block(dst->src[0]), dst->ne[1]);
         return;
     }
@@ -14712,17 +14714,31 @@ static bool ggml_vk_shared_b_enabled() {
 }
 
 // A one-row F32 product, which reads its activations as they are
-static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
-    return dst->ne[0] == 1 && dst->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(dst) && ggml_is_contiguous(dst) &&
-           ggml_is_vector(dst->src[0]) && get_misalign_bytes(ctx, dst->src[0]) == 0 && get_misalign_bytes(ctx, dst->src[1]) == 0 &&
-           get_misalign_bytes(ctx, dst) == 0;
+static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, int64_t chunk) {
+    if (dst->ne[0] != 1 || dst->src[0]->type != GGML_TYPE_F32 || !ggml_is_matrix(dst) || !ggml_is_contiguous(dst) ||
+        !ggml_is_vector(dst->src[0]) || get_misalign_bytes(ctx, dst->src[0]) || get_misalign_bytes(ctx, dst->src[1]) ||
+        get_misalign_bytes(ctx, dst)) {
+        return false;
+    }
+    // The swapped F32 mat-vec rotates K once per row. Each chunk restarts at row zero.
+    const auto & dmmv = ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_SUBGROUP][GGML_TYPE_F32][0];
+    const uint64_t k = dst->src[1]->ne[0];
+    if (!ggml_vk_dmmv_k_rotate(ctx, dmmv, GGML_TYPE_F32, k, 1)) {
+        return true;
+    }
+    const uint64_t period = k / (dmmv_float_k_per_iter * ctx->device->subgroup_size);
+    return chunk % period == 0;
 }
 
 // The number of products from node_idx on that read the same activations and can take turns on each converted chunk of them
 static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
     constexpr int max_products = 8;
+    const auto active_product = [ctx](const ggml_tensor * node) {
+        return node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node) &&
+               !ggml_vk_can_use_fwht(ctx, node->src[1], node);
+    };
     const ggml_tensor * first = cgraph->nodes[node_idx];
-    if (first->op != GGML_OP_MUL_MAT || !ggml_vk_shared_b_enabled() || !ggml_vk_is_gfx1151(ctx->device)) {
+    if (!active_product(first) || !ggml_vk_shared_b_enabled() || !ggml_vk_is_gfx1151(ctx->device)) {
         return 0;
     }
     const int64_t chunk = ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx, true);
@@ -14738,8 +14754,8 @@ static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml
     int span = 1;
     while (span < max_products && node_idx + span < cgraph->n_nodes) {
         const ggml_tensor * next = cgraph->nodes[node_idx + span];
-        if (next->op != GGML_OP_MUL_MAT || next->src[1] != first->src[1] || ctx->skip_node[node_idx + span] || !writes_apart(next, span) ||
-            (!ggml_vk_shared_b_row(ctx, next) && ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx + span, true) != chunk)) {
+        if (!active_product(next) || next->src[1] != first->src[1] || ctx->skip_node[node_idx + span] || !writes_apart(next, span) ||
+            (!ggml_vk_shared_b_row(ctx, next, chunk) && ggml_vk_dense_n_chunk_cols_for(ctx, cgraph, node_idx + span, true) != chunk)) {
             break;
         }
         ++span;
@@ -25557,9 +25573,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     // event waits alone are no work to wait for: they stay recorded ahead of the next commands
     bool do_transfer = !ctx->compute_ctx.expired() && !ctx->compute_ctx_waits_only;
 
-    if (ggml_vk_submit_transfer_ctx(ctx)) {
-        ggml_vk_note_submit(ctx);
-    }
+    ggml_vk_submit_transfer_ctx(ctx);
 
     vk_context compute_ctx;
     vk_command_buffer* cmd_buf = nullptr;
@@ -27870,7 +27884,8 @@ static bool ggml_vk_can_fuse_select_mask(const ggml_cgraph * graph, int i) {
     return (out->flags & top_k->flags & GGML_TENSOR_FLAG_COMPUTE) &&
            out->src[1] == top_k && out->src[2] == score && score->type == GGML_TYPE_F32 &&
            top_k->type == GGML_TYPE_I32 && out->type == GGML_TYPE_F16 && out->src[0]->type == out->type &&
-           top_k->ne[0] > 0 && top_k->ne[0] <= score->ne[0] && ggml_is_contiguous(score) && ggml_is_contiguous(top_k) &&
+           // The single-winner tournament ties signed zeros, but both fused passes rank +0 first.
+           top_k->ne[0] > 1 && top_k->ne[0] <= score->ne[0] && ggml_is_contiguous(score) && ggml_is_contiguous(top_k) &&
            ggml_is_contiguous_rows(out->src[0]) && ggml_is_contiguous_rows(out) &&
            (!pools || (pools->type == GGML_TYPE_I32 && pools->ne[1] == score->ne[0] && ggml_is_contiguous(pools))) &&
            (!tail || (tail->type == GGML_TYPE_I32 && ggml_is_contiguous(tail)));
@@ -27937,7 +27952,9 @@ static vk_pipeline ggml_vk_select_list_route(ggml_backend_vk_context * ctx, cons
     }
     const ggml_tensor * out    = graph->nodes[i + 1];
     const ggml_tensor * blocks = out->src[3];
+    const ggml_tensor * extra  = out->src[4];
     if (!blocks || blocks->ne[0] != select_list_blk || out->ne[0] % select_list_word != 0 ||
+        (extra && extra->ne[0] > select_list_lanes) ||
         !ggml_vk_select_list_aligned(ctx, out) || !ggml_vk_select_list_aligned(ctx, out->src[0])) {
         return nullptr;
     }
@@ -35390,6 +35407,11 @@ static bool ggml_backend_vk_mmid_routed_takes(ggml_backend_t backend, ggml_type 
     return ggml_vk_mmid_routed_width(ctx->device, type, (uint64_t) n_experts, (uint64_t) slots);
 }
 
+static bool ggml_backend_vk_record_covers_all(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->record_covers_all;
+}
+
 static uint64_t ggml_backend_vk_queue_wait_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->queue_wait_count.load(std::memory_order_relaxed);
@@ -36247,6 +36269,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmid_routed_takes") == 0) {
         return (void *) ggml_backend_vk_mmid_routed_takes;
+    }
+    if (strcmp(name, "ggml_backend_vk_record_covers_all") == 0) {
+        return (void *) ggml_backend_vk_record_covers_all;
     }
     if (strcmp(name, "ggml_backend_vk_queue_wait_count") == 0) {
         return (void *) ggml_backend_vk_queue_wait_count;
