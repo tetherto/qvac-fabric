@@ -4790,7 +4790,7 @@ private:
         std::vector<server_slot *> tree_slots;
         std::vector<int32_t>       tree_seqs;
         const auto can_tree = [&](const server_slot & slot) {
-            return server_spec_can_tree(slot.use_spec_rejection(), slot.spec_draft, spec_rollback_limit);
+            return server_spec_can_tree(slot.use_spec_rejection(), slot.spec_draft, spec_rollback_limit, slot.spec_is_replay);
         };
         if (spec && spec_tree_tgt && spec_tree) {
             bool all_trees = true;
