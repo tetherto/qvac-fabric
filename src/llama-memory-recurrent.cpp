@@ -479,8 +479,8 @@ bool llama_memory_recurrent::tree_fix(llama_seq_id seq_id, const std::vector<lla
     // the parents of the tail cell's tree (rec_par, set_input_gdn_deferred), which tree_accept_check walks: the device's
     // in place of the placeholders' (every node a child of the root)
     const int32_t  tail_id = cells[seq_id].tail;
-    const uint32_t K       = n_rs_seq + 1;
-    if (!rec_tree[tail_id] || par.size() != rec_rows[tail_id] || par.size() > K) {
+    const uint32_t K       = gdn_k;
+    if (!rec_tree[tail_id] || par.size() != rec_last[tail_id] || par.size() > K) {
         LLAMA_LOG_ERROR("%s: the last ubatch of seq %d was not a tree of %zu tokens\n", __func__, seq_id, par.size());
         return false;
     }
