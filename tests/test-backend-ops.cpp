@@ -26988,14 +26988,15 @@ struct test_select_list : public test_fuse_select_mask {
 
 // A single mask reader keeps SELECT_LIST eligible without requiring an attention kernel.
 struct test_select_list_ties : public test_fuse_select_mask {
-    const int top;
+    const int top, extras;
     ggml_tensor * copy;
     backend_dispatch_counter selections{"ggml_backend_vk_select_list_count"};
 
-    explicit test_select_list_ties(int top) : test_fuse_select_mask(128, 128), top(top) {}
+    explicit test_select_list_ties(int top, int extras = 0) :
+        test_fuse_select_mask(extras ? 1024 : 128, extras ? 1 : 128), top(top), extras(extras) {}
 
-    std::string op_desc(ggml_tensor *) override { return "SELECT_LIST_TIES"; }
-    std::string vars() override { return VARS_TO_STR3(pools, queries, top); }
+    std::string op_desc(ggml_tensor *) override { return extras ? "SELECT_LIST_EXTRAS" : "SELECT_LIST_TIES"; }
+    std::string vars() override { return VARS_TO_STR4(pools, queries, top, extras); }
     bool use_host_reference() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -27004,7 +27005,8 @@ struct test_select_list_ties : public test_fuse_select_mask {
         mask_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells);
         blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, pools);
         picks = ggml_top_k(ctx, scores, top);
-        out = ggml_top_k_mask(ctx, mask_base, picks, scores, blocks, nullptr);
+        tail = extras ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, extras, queries) : nullptr;
+        out = ggml_top_k_mask(ctx, mask_base, picks, scores, blocks, tail);
         add_sentinel(ctx);
         copy = ggml_dup(ctx, out);
         return copy;
@@ -27013,7 +27015,15 @@ struct test_select_list_ties : public test_fuse_select_mask {
         std::vector<int32_t> ids(cells);
         std::iota(ids.begin(), ids.end(), 0);
         ggml_backend_tensor_set(blocks, ids.data(), 0, ggml_nbytes(blocks));
-        ggml_backend_tensor_memset(scores, 0, 0, ggml_nbytes(scores));
+        if (extras) {
+            std::vector<float> dead(pools, -INFINITY);
+            ggml_backend_tensor_set(scores, dead.data(), 0, ggml_nbytes(scores));
+            ids.assign(extras, -1);
+            ids.back() = cells - 1;
+            ggml_backend_tensor_set(tail, ids.data(), 0, ggml_nbytes(tail));
+        } else {
+            ggml_backend_tensor_memset(scores, 0, 0, ggml_nbytes(scores));
+        }
         ggml_backend_tensor_memset(mask_base, 0, 0, ggml_nbytes(mask_base));
         for (auto * t : {out, copy}) { ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t)); }
         for (auto * t : sentinels) { ggml_backend_tensor_memset(t, 0x3c, 0, ggml_nbytes(t)); }
@@ -27027,14 +27037,19 @@ struct test_select_list_ties : public test_fuse_select_mask {
         if (vulkan) {
             auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_select_list_supported");
             if (!support || !selections.read) { return "missing Vulkan select-list test proc"; }
-            fused = support(backend);
-            if (selections.read(backend) - selections.before != unsigned(fused)) { return "wrong select-list count"; }
+            fused = support(backend) && extras <= 1024;
+            auto error = selections.check_delta(backend, fused);
+            if (!error.empty()) { return error; }
         }
         for (auto * t : sentinels) {
             const auto bytes = test_select_list::tensor_bytes(t);
             if (!std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0x3c; })) { return "guard overwritten"; }
         }
         return check_rows<ggml_fp16_t>(copy, [&](int, const ggml_fp16_t * row) -> std::string {
+            if (extras) {
+                const bool dead = std::all_of(row, row + cells - 1, [](ggml_fp16_t v) { return v == ninf; });
+                return dead && row[cells-1] == 0 ? "" : "only the last extra should be visible";
+            }
             int kept = 0;
             for (int p = 0; p < pools; ++p) {
                 const bool selected = fused ? p < top : row[4*p] == 0;
@@ -30001,6 +30016,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_select_list(4352, 2, test_fuse_select_mask::offset_view));
     for (int top : {1, 2}) {
         test_cases.emplace_back(new test_select_list_ties(top));
+    }
+    for (int extras : {1024, 1025}) {
+        test_cases.emplace_back(new test_select_list_ties(2, extras));
     }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
