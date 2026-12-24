@@ -1,13 +1,15 @@
 enum class ple_pass { gate, inject };
-enum class ple_probe { valid, read_dot, read_concat, overwrite_value, overwrite_state };
+enum class ple_probe { valid, read_dot, read_concat, overwrite_value, overwrite_state, inject_rms };
 
 // The per-layer embedding block as Qwen4 builds it, with the conv history written back
 struct test_ple_block : test_vk_glue_fusion {
-    static constexpr int64_t columns = 2048, streams = 4, channels = columns * streams, taps = 4;
+    static constexpr int64_t columns = 2048, taps = 4;
     static constexpr int dilation = 3, history = (taps - 1) * dilation;
     const int64_t tokens, seqs;
     const ple_pass pass;
     const ple_probe probe;
+    const int64_t streams = probe == ple_probe::inject_rms ? 1 : 4;
+    const int64_t channels = columns * streams;
     std::vector<ggml_tensor *> outputs;
 
     static bool declines(ple_pass pass, ple_probe probe) {
@@ -24,11 +26,13 @@ struct test_ple_block : test_vk_glue_fusion {
     std::string op_desc(ggml_tensor *) override { return "PLE_BLOCK"; }
     std::string vars() override {
         static constexpr const char * passes[] = {"gate", "inject"};
-        static constexpr const char * probes[] = {"valid", "read_dot", "read_concat", "overwrite_value", "overwrite_state"};
+        static constexpr const char * probes[] = {"valid", "read_dot", "read_concat", "overwrite_value", "overwrite_state", "inject_rms"};
         return VARS_TO_STR2(tokens, seqs) + ",pass=" + passes[int(pass)] + ",probe=" + probes[int(probe)];
     }
     bool use_host_reference() override { return false; } // compare with the CPU as well as with the unfused graph
     double max_nmse_err() override { return 1e-6; }
+    // The unfused ADD can supply partial sums in a different reduction order.
+    double replay_max_nmse(ggml_tensor * t) override { return t->op == GGML_OP_RMS_NORM ? 1e-12 : 0.0; }
 
     ggml_tensor * scaled_norm(ggml_context * ctx, ggml_tensor * x, int64_t rows, int64_t streams) {
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, columns, streams);
@@ -89,6 +93,9 @@ struct test_ple_block : test_vk_glue_fusion {
         }
         ggml_tensor * conv = ggml_reshape_3d(ctx, build_conv(ctx, padded), columns, streams, rows);
         ggml_tensor * out = keep(ggml_add(ctx, hidden, ggml_add(ctx, gated, conv)));
+        if (probe == ple_probe::inject_rms) {
+            return keep(ggml_rms_norm(ctx, out, 1e-6f));
+        }
         if (probe == ple_probe::read_dot || probe == ple_probe::read_concat) {
             expand(out);
             out = keep(ggml_sqr(ctx, probe == ple_probe::read_dot ? dot : padded));
@@ -100,6 +107,7 @@ struct test_ple_block : test_vk_glue_fusion {
 };
 
 static void add_ple_block_tests(std::vector<std::unique_ptr<test_case>> & cases) {
+    cases.emplace_back(new test_ple_block(1, 1, ple_pass::inject, ple_probe::inject_rms));
     for (auto pass : { ple_pass::gate, ple_pass::inject }) {
         for (int64_t tokens : { 1, 2, 9, 24, 25, 520 }) {
             cases.emplace_back(new test_ple_block(tokens, 1, pass));
