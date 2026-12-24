@@ -9,15 +9,6 @@
 namespace {
 using namespace flash;
 
-
-void write_text(const fs::path & path, const std::string & text) {
-    std::ofstream file;
-    file.exceptions(std::ios::badbit | std::ios::failbit);
-    file.open(path);
-    file << text << '\n';
-    file.close();
-}
-
 void generate(const Request & r) {
     using Clock  = std::chrono::steady_clock;
     auto start   = Clock::now();
@@ -29,12 +20,7 @@ void generate(const Request & r) {
             throw std::runtime_error("Missing " + (r.models / name).string());
         }
     }
-    auto path = r.output.string();
-    for (auto suffix : { "", ".plan", ".abc", ".codes" }) {
-        if (fs::exists(path + suffix)) {
-            throw std::runtime_error("Output exists: " + path + suffix);
-        }
-    }
+    Outputs outputs(r.output, r.abc);
     backend_load();
     llama_log_set(
         [](ggml_log_level level, const char * text, void *) {
@@ -53,7 +39,7 @@ void generate(const Request & r) {
     auto         user = chat(r);
     Plan         plan(r, lm.generate_text(user, Stage::plan, r.seed));
     const double planned = elapsed();
-    write_text(path + ".plan", plan.prefix());
+    outputs.plan.write_text(plan.prefix());
     auto prefix = user + plan.prefix();
     if (r.abc) {
         prefix += "\n<abc>\n";
@@ -62,14 +48,14 @@ void generate(const Request & r) {
         if (score.empty()) {
             throw std::runtime_error("Empty ABC");
         }
-        write_text(path + ".abc", score);
+        outputs.abc->write_text(score);
         prefix += score + "\n</abc>";
     }
     const double composed = elapsed();
     audio.prepare(lm.encode(plan.description()), lm.encode(plan.words(r)));
     const double prepared = elapsed();
     std::cerr << "Generating music...\n";
-    Wave   wav(r.output);
+    Wave & wav = outputs.wave;
     double first   = 0;
     auto   publish = [&](const float * samples, size_t count) {
         wav.append(samples, count);
@@ -87,7 +73,7 @@ void generate(const Request & r) {
         }
         audio.push(code, publish);
     });
-    write_text(path + ".codes", trim(codes.str()));
+    outputs.codes.write_text(trim(codes.str()));
     audio.finish(publish);
     if (wav.peak == 0 || std::abs(wav.seconds() - double(total) / codes_per_second) > 1e-6) {
         throw std::runtime_error("Silent or incomplete output");

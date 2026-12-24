@@ -112,6 +112,38 @@ void check_stream(int length) {
     check(received == size_t(length) * frames_per_code * channels && t.codes.empty());
 }
 
+void check_output_claims() {
+    const fs::path path = "test-flash-claim.wav";
+    for (auto suffix : { ".abc", ".codes", ".plan", "" }) {
+        const auto occupied = path.string() + suffix;
+        {
+            OutputFile owner(occupied);
+            owner.write_text("original");
+            rejects([&] { Outputs other(path, true); });
+        }
+        std::ifstream file(occupied);
+        std::string content;
+        check(std::getline(file, content) && content == "original");
+        file.close();
+        fs::remove(occupied);
+        check(!fs::exists(path));
+    }
+    {
+        Outputs plain(path, false);
+        check(!plain.abc && !fs::exists(path.string() + ".abc"));
+    }
+    {
+        Outputs first(path, true);
+        rejects([&] { Outputs second(path, true); });
+        for (auto suffix : { ".abc", ".codes", ".plan" }) {
+            rejects([&] { OutputFile other(path.string() + suffix); });
+        }
+    }
+    for (auto suffix : { "", ".abc", ".codes", ".plan" }) {
+        check(!fs::exists(path.string() + suffix));
+    }
+}
+
 void check_wave() {
     fs::path path = "test-flash-output.wav";
     check(!fs::exists(path));
@@ -119,6 +151,8 @@ void check_wave() {
         Wave  wav(path);
         float block[4] = { 0, 1, -1, 1.25f };
         wav.append(block, 4);
+        check(fs::file_size(path) == 72);
+        rejects([&] { Wave other(path); });
         check(fs::file_size(path) == 72);
         wav.append(block, 4);
         check(wav.over_range == 2 && wav.peak == 1.25f);
@@ -139,6 +173,7 @@ int main() {
         check_devices();
         check_layout();
         check_plan();
+        check_output_claims();
         check_wave();
         for (int length : { 2, 256, 750, 767, 768, 769, 1280, 1281, 1500 }) {
             check_stream(length);
