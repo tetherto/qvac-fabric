@@ -17539,6 +17539,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    // K/V conversion can clear the reservation's barrier flag before attention writes the gated rows.
+    if (use_gate) {
+        ctx->gdn_f16b_need_sync = true;
+    }
     // this FA read the K/V copy and V^T in prealloc_x, after any barrier above cleared the flag
     if (use_dequant_kv || use_vt) {
         ctx->prealloc_x_need_sync = true;

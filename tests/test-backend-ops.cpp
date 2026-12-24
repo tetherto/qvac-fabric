@@ -24841,8 +24841,8 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
     uint64_t groups_before = 0;
     uint64_t groups_after  = 0;
 
-    test_fa_prep_fuse(int64_t kv, int64_t nb, bool list4)
-        : test_flash_attn_ext_qsa_prefill(kv, nb, 23, GGML_TYPE_F16, true, true, true, v_layout::cache, list4) {}
+    test_fa_prep_fuse(int64_t kv, int64_t nb, bool list4, ggml_type type = GGML_TYPE_F16)
+        : test_flash_attn_ext_qsa_prefill(kv, nb, 23, type, true, true, true, v_layout::cache, list4) {}
 
     std::string vars() override { return test_flash_attn_ext_qsa_prefill::vars() + (list4 ? "" : ",list4=0"); }
 
@@ -24861,6 +24861,12 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
         init_tensor_offset_pattern(out_node->src[0]->view_src, -0.5f, 1.0f/100);
         for (int i : {1, 2}) {
             ggml_tensor * cache = out_node->src[i]->view_src;
+            if (ggml_is_quantized(cache->type)) {
+                std::vector<uint8_t> data(ggml_nbytes(cache));
+                init_quantized_rows(cache->type, cache->ne[0], ggml_nrows(cache), cache->nb[1], data, 431 + i);
+                ggml_backend_tensor_set(cache, data.data(), 0, data.size());
+                continue;
+            }
             std::vector<ggml_fp16_t> data(ggml_nelements(cache));
             for (size_t j = 0; j < data.size(); ++j) {
                 data[j] = ggml_fp32_to_fp16((int((j * (2*i + 1)) % 257) - 128) / 128.0f);
@@ -24952,12 +24958,12 @@ struct test_fa_gate_f16 : public test_vk_glue_fusion {
     test_fa_prep_fuse attention;
     ggml_tensor * query_gate, * weight, * out, * other;
 
-    test_fa_gate_f16(int64_t kv, int64_t nb, reader readers, int hits) :
+    test_fa_gate_f16(int64_t kv, int64_t nb, reader readers, int hits, ggml_type type = GGML_TYPE_F16) :
         test_vk_glue_fusion("GGML_VK_ATTN_GATE_F16", "ggml_backend_vk_fa_gate_f16_count", hits), kv(kv), nb(nb), readers(readers),
-        attention(kv, nb, false) {}
+        attention(kv, nb, false, type) {}
 
     std::string op_desc(ggml_tensor *) override { return "FA_GATE_F16"; }
-    std::string vars() override { return VARS_TO_STR2(kv, nb) + ",readers=" + std::to_string(int(readers)); }
+    std::string vars() override { return VARS_TO_STR2(kv, nb) + ",readers=" + std::to_string(int(readers)) + ",kv_type=" + ggml_type_name(attention.type_KV); }
     double max_nmse_err() override { return attention.max_nmse_err(); }
     bool skip_backend(ggml_backend_t backend) override { return test_vk_glue_fusion::skip_backend(backend) || attention.skip_backend(backend); }
 
@@ -25012,6 +25018,8 @@ static void add_fa_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & case
     cases.emplace_back(new test(8192, 1033, test::attention_twice, 0));
     cases.emplace_back(new test(8192, 1033, test::product_twice, 0));
     cases.emplace_back(new test(8192, 1033, test::projection_last, 0));
+    // The K/V conversion barrier precedes the private gate store. Run with synchronization validation.
+    cases.emplace_back(new test(8192, 1033, test::projection_only, 1, GGML_TYPE_Q8_0));
 }
 
 // 512 pools + a 3-cell tail; {kv, nb}: the d16384 ubatch, a short ubatch whose last 8-token block is partial, and the
