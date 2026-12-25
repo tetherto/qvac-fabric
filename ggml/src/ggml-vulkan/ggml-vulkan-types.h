@@ -1018,6 +1018,8 @@ struct vk_device_struct {
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
 
     bool serialize_submissions {};
+    // Most work (estimated flops) one dispatch or submission may hold, 0 for no limit
+    uint64_t dispatch_flops_cap {};
 
     // GGML_VK_IRQ_KEEPER: keeps the CPU that takes the completion interrupts awake while the host waits
     vk_irq_keeper * irq_keeper {};
@@ -2013,6 +2015,10 @@ struct ggml_backend_vk_context {
 
     std::unordered_map<const ggml_cgraph *, vk_planned_flops> planned_flops;
     uint32_t last_submit_count {};
+#ifdef GGML_VULKAN_TEST_HOOKS
+    uint32_t split_dispatches {};
+    uint32_t split_chunks {};
+#endif
 
     // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};

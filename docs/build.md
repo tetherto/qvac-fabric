@@ -712,6 +712,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_DISABLE_OCP_FP4` | Set: do not use the OCP FP4 shader path |
 | `GGML_VK_DISABLE_SMALL_K_MATVEC` | Set: disable the small-K mat-vec on RADV GFX11 |
 | `GGML_VK_DISABLE_STREAM_K` | Set: disable stream-K scheduling |
+| `GGML_VK_DISPATCH_FLOPS_CAP` | Target FLOPs per submission and per FLASH_ATTN_EXT, MUL_MAT or CONV_2D compute dispatch. A single workgroup can exceed the target. Defaults to 10000000000 on Samsung GPUs and 0 elsewhere. Set to 0 to disable. Ignored on devices with cooperative matrices. |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` | Set: use VK_EXT_memory_priority where the device has it |
 | `GGML_VK_FA_BACK_SCALAR` | Set: force the scalar flash-attention path on devices with cooperative-matrix 2 |
 | `GGML_VK_FA_BC` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
