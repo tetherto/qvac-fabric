@@ -15,7 +15,7 @@ constexpr int capacity = depth + 2;
 // 40 * 256 * tokens * 511 FLOPs: 502,333,440 or 1,004,666,880. The wide case only just
 // clears 1 GFLOP to keep software Vulkan cheap. Both chains use the same graph node array.
 bool run_shape(ggml_backend_t vk, ggml_backend_sched_t sched, ggml_cgraph * graph,
-               count_fn count, int tokens, int repetitions) {
+               count_fn count, int tokens, int repetitions, bool capped = false) {
     if (sched) {
         ggml_backend_sched_reset(sched);
     }
@@ -71,7 +71,8 @@ bool run_shape(ggml_backend_t vk, ggml_backend_sched_t sched, ggml_cgraph * grap
 
         // With first/max node limits 16/100, the narrow chain splits after nodes 17, 34 (almost ready), 40.
         // On the wide chain, the 100/200/400/800 MFLOP ramp adds boundaries after 3, 10 and 25 instead of 17.
-        const uint32_t want = tokens == wide ? 5 : 3;
+        // At 30 MFLOP, two narrow products fit in each submission.
+        const uint32_t want = capped ? depth / 2 : (tokens == wide ? 5 : 3);
         const uint32_t got = count(vk);
         std::printf("%s tokens=%d run=%d: %" PRIu32 " submits (expected %" PRIu32 ")\n",
                     sched ? "scheduled" : "direct", tokens, rep + 1, got, want);
@@ -89,6 +90,55 @@ bool run_shape(ggml_backend_t vk, ggml_backend_sched_t sched, ggml_cgraph * grap
     return ok;
 }
 
+bool check_cap(ggml_backend_t vk, ggml_backend_reg_t reg, count_fn count) {
+    using stats_fn = void (*)(ggml_backend_t, uint32_t *, uint32_t *, size_t *);
+    const auto stats = reinterpret_cast<stats_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_test_split_stats"));
+    if (!stats) {
+        return false;
+    }
+
+    ggml_context_ptr ctx(ggml_init({ggml_graph_overhead_custom(capacity, false) + 9 * ggml_tensor_overhead(), nullptr, true}));
+    auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
+    auto * w = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 256, 512, 2);
+    auto * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 256, 512, 2);
+    ggml_build_forward_expand(graph, ggml_mul_mat(ctx.get(), w, x));
+
+    // On integer dot product devices the projection can fuse with SwiGLU. Only the product should split.
+    auto * gate = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 1024, 64);
+    auto * up = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 1024, 64);
+    auto * down = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_K, 1024, 256);
+    auto * proj = ggml_mul_mat(ctx.get(), down, ggml_swiglu_split(ctx.get(), gate, up));
+    auto * tail = ggml_scale(ctx.get(), proj, 0.5f);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), vk));
+    if (!buffer) {
+        return false;
+    }
+    ggml_backend_buffer_clear(buffer.get(), 0);
+    if (ggml_backend_graph_compute(vk, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    // 268 MFLOP needs at least nine jobs. Splitting only the two batches leaves 134 MFLOP each.
+    uint32_t dispatches, chunks;
+    size_t buffers;
+    stats(vk, &dispatches, &chunks, &buffers);
+    std::printf("batched matmul: dispatches=%u chunks=%u command_buffers=%zu\n", dispatches, chunks, buffers);
+    bool ok = dispatches == 1 && chunks >= 9 && buffers < chunks;
+
+    if (ggml_backend_supports_op(vk, proj) && ggml_backend_supports_op(vk, proj->src[1])) {
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, tail);
+        if (ggml_backend_graph_compute(vk, graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        const uint32_t previous = dispatches;
+        stats(vk, &dispatches, &chunks, &buffers);
+        std::printf("SwiGLU projection: split dispatches=%u (expected 1)\n", dispatches - previous);
+        ok = (dispatches - previous == 1) && ok;
+    }
+    return run_shape(vk, nullptr, graph, count, narrow, 1, true) && ok;
+}
+
 bool check(ggml_backend_t vk, ggml_backend_sched_t sched, count_fn count) {
     ggml_context_ptr ctx(ggml_init({ggml_graph_overhead_custom(capacity, false), nullptr, true}));
     auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
@@ -101,7 +151,7 @@ bool check(ggml_backend_t vk, ggml_backend_sched_t sched, count_fn count) {
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
     ggml_backend_load_all();
     auto * dev = ggml_backend_dev_by_name("Vulkan0");
     if (!dev) {
@@ -115,6 +165,9 @@ int main() {
     if (!vk || !cpu || !count) {
         std::fprintf(stderr, "Vulkan0, CPU and the Vulkan test submit counter are required\n");
         return 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--capped") == 0) {
+        return check_cap(vk.get(), reg, count) ? 0 : 1;
     }
     const bool direct = check(vk.get(), nullptr, count);
     ggml_backend_t backends[] = {vk.get(), cpu.get()};

@@ -825,6 +825,9 @@ if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
         if (GGML_BACKEND_DL)
             add_dependencies(test-vk-submit-sizing ggml-vulkan ggml-cpu)
         endif()
+        llama_test(test-vk-submit-sizing NAME test-vk-submit-cap LABEL vulkan ARGS --capped)
+        set_tests_properties(test-vk-submit-cap PROPERTIES SKIP_RETURN_CODE 77
+            ENVIRONMENT "GGML_VK_ALLOW_CPU_DEVICES=1;GGML_VK_DISABLE_COOPMAT=1;GGML_VK_DISABLE_COOPMAT2=1;GGML_VK_DISPATCH_FLOPS_CAP=30000000;GGML_VK_FIRST_NODES_PER_SUBMIT=16;GGML_VK_MAX_NODES_PER_SUBMIT=100")
         set_tests_properties(test-vk-submit-sizing PROPERTIES SKIP_RETURN_CODE 77
             ENVIRONMENT "GGML_VK_ALLOW_CPU_DEVICES=1;GGML_VK_FIRST_NODES_PER_SUBMIT=16;GGML_VK_MAX_NODES_PER_SUBMIT=100")
     endif()

@@ -2015,6 +2015,10 @@ struct ggml_backend_vk_context {
 
     std::unordered_map<const ggml_cgraph *, vk_planned_flops> planned_flops;
     uint32_t last_submit_count {};
+#ifdef GGML_VULKAN_TEST_HOOKS
+    uint32_t split_dispatches {};
+    uint32_t split_chunks {};
+#endif
 
     // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
@@ -2068,10 +2072,6 @@ struct ggml_backend_vk_context {
     std::vector<std::vector<vk::DescriptorBufferInfo>> descriptor_set_bindings;
     uint64_t descriptor_set_bindings_destroy_count {};
     uint32_t descriptor_set_idx {};
-    // Estimated flops of the node being recorded when its dispatches may be split, otherwise 0
-    uint64_t dispatch_flops {};
-    // The next dispatch may be split along any dimension, its shader does not read gl_NumWorkGroups
-    bool dispatch_split_any_dim {};
     uint32_t pipeline_descriptor_set_requirements {};
 
     vk_command_pool compute_cmd_pool;

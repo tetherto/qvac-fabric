@@ -9589,27 +9589,25 @@ static void ggml_vk_dispatch_rows_chunked(ggml_backend_vk_context* ctx,
 
 // Runs one dispatch as several short jobs, each submitted and waited for before the next one is recorded.
 void ggml_vk_dispatch_split(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline, vk::DescriptorSet descriptor_set,
-                            const void * push_constants, uint32_t push_constants_size, const std::array<uint32_t, 3> & groups) {
+                            const void * push_constants, uint32_t push_constants_size, const std::array<uint32_t, 3> & groups,
+                            vk_dispatch_work work) {
     std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
 
-    // A shader may use gl_NumWorkGroups of a lower dimension as a stride, so by default split only the highest one in use.
-    const bool any_dim = ctx->dispatch_split_any_dim;
-    ctx->dispatch_split_any_dim = false;
-    uint64_t parts = CEIL_DIV(ctx->dispatch_flops, ctx->device->dispatch_flops_cap);
+    // Round down so the largest chunk fits the estimate. A single workgroup cannot split further.
+    uint64_t parts = CEIL_DIV(work.flops, ctx->device->dispatch_flops_cap);
     std::array<uint32_t, 3> step = groups;
-    for (int d = 2; d >= 0 && parts > 1; --d) {
+    const int first_dim = work.split_x ? 0 : 1;
+    for (int d = 2; d >= first_dim && parts > 1; --d) {
         if (groups[d] <= 1) {
             continue;
         }
         const uint32_t n = (uint32_t) std::min<uint64_t>(parts, groups[d]);
-        step[d] = CEIL_DIV(groups[d], n);
-        parts = CEIL_DIV(parts, (uint64_t) n);
-        if (!any_dim) {
-            break;
-        }
+        step[d] = groups[d] / n;
+        parts = CEIL_DIV(parts, uint64_t(n));
     }
 
     const auto submit_and_wait = [&]() {
+        auto * cmd_buf = subctx->s->buffer;
         ggml_vk_ctx_end(subctx);
         for (auto & cpy : subctx->in_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
@@ -9622,9 +9620,14 @@ void ggml_vk_dispatch_split(ggml_backend_vk_context * ctx, vk_context & subctx, 
         ggml_vk_submit(subctx, ctx->device->fence);
         VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "dispatch_split waitForFences", ctx->device);
         ctx->device->device.resetFences({ ctx->device->fence });
+        cmd_buf->buf.reset();
+        cmd_buf->in_use = false;
         ggml_vk_ctx_begin(ctx->device, subctx);
     };
 
+#ifdef GGML_VULKAN_TEST_HOOKS
+    ++ctx->split_dispatches;
+#endif
     submit_and_wait();
     for (uint32_t z = 0; z < groups[2]; z += step[2]) {
         for (uint32_t y = 0; y < groups[1]; y += step[1]) {
@@ -9634,6 +9637,9 @@ void ggml_vk_dispatch_split(ggml_backend_vk_context * ctx, vk_context & subctx, 
                 buf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->pipeline);
                 buf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline->layout, 0, { descriptor_set }, {});
                 buf.dispatchBase(x, y, z, std::min(step[0], groups[0] - x), std::min(step[1], groups[1] - y), std::min(step[2], groups[2] - z));
+#ifdef GGML_VULKAN_TEST_HOOKS
+                ++ctx->split_chunks;
+#endif
                 submit_and_wait();
             }
         }
@@ -9897,12 +9903,15 @@ static void ggml_vk_dispatch_matmul(ggml_backend_vk_context * ctx, vk_context & 
                                     const vk_subbuffer & a, const vk_subbuffer & b, const vk_subbuffer & d,
                                     const vk_subbuffer & scratch, vk_mat_mat_push_constants pc,
                                     const vk_bf16_f16_slots * exp_slots, const std::array<uint32_t, 3> & elements) {
+    // Count only this tile and batch range, including when a fused GLU supplies B.
+    const uint32_t batches = pc.k_units_per_tile ? pc.num_batches : elements[2];
+    const vk_dispatch_work work { uint64_t(pc.M) * pc.N * (2ull * pc.K - 1) * batches };
     if (exp_slots == nullptr) {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, scratch }, pc, elements);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, scratch }, pc, elements, work);
         return;
     }
     pc.a_exp_slot = exp_slots->a_slot;
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, scratch, exp_slots->buf }, pc, elements);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, scratch, exp_slots->buf }, pc, elements, work);
 }
 
 void ggml_vk_matmul(
@@ -12359,6 +12368,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             fusion_flags, base_work_group_y,
             (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
         };
+        // Matvec uses gl_NumWorkGroups.x as the row stride when rows span Z.
+        const vk_dispatch_work work { ne01 * ne11 * (2 * ne00 - 1) * groups_y, groups_z == 1 };
         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
                                   {
                                     d_X,
@@ -12367,7 +12378,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
                                     d_F0,
                                     d_F1,
                                   },
-                                  pc, { groups_x, groups_y, groups_z });
+                                  pc, { groups_x, groups_y, groups_z }, work);
         base_work_group_y += groups_y;
     }
 
@@ -12474,7 +12485,7 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
             d_D,
             d_F0,
             d_F1,
-        }, pc, { 1, (uint32_t)ne01, workgroups_z });
+        }, pc, { 1, (uint32_t)ne01, workgroups_z }, { ggml_vk_get_node_flops(dst) });
 }
 
 static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -12568,7 +12579,7 @@ static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_con
             d_D,
             d_F0,
             d_F1,
-        }, pc, { (uint32_t)ne03, (uint32_t)ne01, (uint32_t)ne12 });
+        }, pc, { (uint32_t)ne03, (uint32_t)ne01, (uint32_t)ne12 }, { ggml_vk_get_node_flops(dst) });
 }
 
 static void ggml_vk_convrot_dispatch_flat(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline,
@@ -16722,10 +16733,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
-        ctx->dispatch_split_any_dim = true;
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf, bias_table_buf, bias_idx_buf, bias_sub_buf, bias_fold_buf},
-                                    pc, { dispatch_x, workgroups_y, workgroups_z });
+                                    pc, { dispatch_x, workgroups_y, workgroups_z }, { ggml_vk_get_node_flops(dst) });
 
         ggml_vk_sync_buffers(ctx, subctx);
         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
@@ -16738,10 +16748,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
             workgroups_x *= pipeline->wg_denoms[0];
         }
-        ctx->dispatch_split_any_dim = true;
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf, bias_table_buf, bias_idx_buf, bias_sub_buf, bias_fold_buf},
-                                    pc, { workgroups_x, workgroups_y, workgroups_z });
+                                    pc, { workgroups_x, workgroups_y, workgroups_z }, { ggml_vk_get_node_flops(dst) });
         if (use_mr_prep) {
             ctx->fa_prep_fuse_count.fetch_add(1, std::memory_order_relaxed);
         }
@@ -18364,7 +18373,8 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
                 return;
             }
         }
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements);
+        const vk_dispatch_work work { op == GGML_OP_CONV_2D ? ggml_vk_get_node_flops(dst) : 0 };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements, work);
     } else {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, dst_buf }, pc, elements);
     }
@@ -29361,12 +29371,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
     ctx->hc_residual = nullptr;
     const uint64_t graph_flops = ggml_vk_current_graph_flops(ctx, cgraph);
-    // small graphs gain nothing from splitting, each submit costs CPU time
-    uint64_t flops_per_submit = graph_flops < 1'000'000'000ULL ? 0 :
-        std::clamp(graph_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
-
     // Do not let short submissions queue up, the driver may count them as one long job
     const bool wait_each_submit = ctx->device->dispatch_flops_cap != 0 && graph_flops > ctx->device->dispatch_flops_cap;
+    // Small graphs only need a threshold when they exceed an explicit cap.
+    uint64_t flops_per_submit = graph_flops < 1'000'000'000ULL ? (wait_each_submit ? flops_cap : 0) :
+        std::clamp(graph_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
 
     auto const submit_after = [&](int start, int end) {
         if (wait_each_submit && !ctx->device->serialize_submissions) {
@@ -30022,12 +30031,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
-        const ggml_op node_op = cgraph->nodes[i]->op;
-        ctx->dispatch_split_any_dim = false;
-        ctx->dispatch_flops = node_op == GGML_OP_FLASH_ATTN_EXT || node_op == GGML_OP_MUL_MAT || node_op == GGML_OP_CONV_2D ?
-            ggml_vk_get_node_flops(cgraph->nodes[i]) : 0;
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
-        ctx->dispatch_flops = 0;
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -33754,6 +33758,14 @@ static bool ggml_backend_vk_test_count_experts(ggml_backend_t backend, const ggm
     return true;
 }
 
+static void ggml_backend_vk_test_split_stats(ggml_backend_t backend, uint32_t * dispatches, uint32_t * chunks, size_t * buffers) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    *dispatches = ctx->split_dispatches;
+    *chunks = ctx->split_chunks;
+    *buffers = ctx->compute_cmd_pool.cmd_buffers.size();
+}
+
 static uint32_t ggml_backend_vk_last_submit_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->last_submit_count;
@@ -34714,6 +34726,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_test_count_experts") == 0) {
         return (void *) ggml_backend_vk_test_count_experts;
+    }
+    if (strcmp(name, "ggml_backend_vk_test_split_stats") == 0) {
+        return (void *) ggml_backend_vk_test_split_stats;
     }
     if (strcmp(name, "ggml_backend_vk_last_submit_count") == 0) {
         return (void *) ggml_backend_vk_last_submit_count;

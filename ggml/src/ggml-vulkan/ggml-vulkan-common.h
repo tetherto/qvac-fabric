@@ -291,11 +291,20 @@ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t 
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+// Only the primary dispatch gets a FLOP estimate. Helper shaders can use gl_NumWorkGroups as a loop stride.
+struct vk_dispatch_work {
+    uint64_t flops = 0;
+    bool split_x = true;
+};
+
 void ggml_vk_dispatch_split(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline, vk::DescriptorSet descriptor_set,
-                            const void * push_constants, uint32_t push_constants_size, const std::array<uint32_t, 3> & groups);
+                            const void * push_constants, uint32_t push_constants_size, const std::array<uint32_t, 3> & groups,
+                            vk_dispatch_work work);
 
 template <typename T>
-inline void ggml_vk_dispatch_pipeline_bindings(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> descriptor_buffer_infos, const T &push_constants, std::array<uint32_t, 3> elements) {
+inline void ggml_vk_dispatch_pipeline_bindings(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline,
+                                               vk::ArrayProxy<const vk::DescriptorBufferInfo> descriptor_buffer_infos, const T &push_constants,
+                                               std::array<uint32_t, 3> elements, vk_dispatch_work work = {}) {
     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
     const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
     const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);
@@ -343,8 +352,9 @@ inline void ggml_vk_dispatch_pipeline_bindings(ggml_backend_vk_context* ctx, vk_
         bindings.assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
     }
 
-    if (ctx->device->dispatch_flops_cap != 0 && ctx->dispatch_flops > ctx->device->dispatch_flops_cap) {
-        ggml_vk_dispatch_split(ctx, subctx, pipeline, descriptor_set, push_constant_data(push_constants), push_constant_size(push_constants), { wg0, wg1, wg2 });
+    if (ctx->device->dispatch_flops_cap != 0 && work.flops > ctx->device->dispatch_flops_cap) {
+        ggml_vk_dispatch_split(ctx, subctx, pipeline, descriptor_set, push_constant_data(push_constants),
+                               push_constant_size(push_constants), { wg0, wg1, wg2 }, work);
         return;
     }
 
@@ -362,6 +372,8 @@ inline void ggml_vk_dispatch_pipeline_bindings(ggml_backend_vk_context* ctx, vk_
 }
 
 template <typename T>
-inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, std::initializer_list<vk::DescriptorBufferInfo> const& infos, const T &push_constants, std::array<uint32_t, 3> elements) {
-    ggml_vk_dispatch_pipeline_bindings(ctx, subctx, pipeline, {uint32_t(infos.size()), infos.begin()}, push_constants, elements);
+inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline,
+                                      std::initializer_list<vk::DescriptorBufferInfo> const& infos, const T &push_constants,
+                                      std::array<uint32_t, 3> elements, vk_dispatch_work work = {}) {
+    ggml_vk_dispatch_pipeline_bindings(ctx, subctx, pipeline, {uint32_t(infos.size()), infos.begin()}, push_constants, elements, work);
 }
