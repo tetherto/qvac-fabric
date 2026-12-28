@@ -49,7 +49,7 @@ class Flux2CoreMLIntegrationTest(unittest.TestCase):
                 [sys.executable, str(ROOT / "script/compare_flux_coreml_fixture.py"),
                  "--model", str(self.paths["SDCPP_TEST_FLUX2_COREML"]),
                  "--fixture", str(self.paths["SDCPP_TEST_FLUX2_FIXTURE"]),
-                 "--output", str(report)],
+                 "--unified", "--output", str(report)],
                 cwd=ROOT, capture_output=True, text=True, timeout=900,
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -83,30 +83,43 @@ class Flux2CoreMLIntegrationTest(unittest.TestCase):
             self.assertIn("could not be loaded", log)
 
     @unittest.skipUnless(os.environ.get("SDCPP_TEST_FLUX2_REFERENCE_IMAGE"),
-                         "set SDCPP_TEST_FLUX2_REFERENCE_IMAGE to test reference request validation")
-    def test_unsupported_reference_requests_fail_before_sampling(self):
+                         "set SDCPP_TEST_FLUX2_REFERENCE_IMAGE to test unified reference routing")
+    def test_unified_reference_routing(self):
         reference = Path(os.environ["SDCPP_TEST_FLUX2_REFERENCE_IMAGE"]).resolve()
         self.assertTrue(reference.is_file())
-        cases = (
-            (["--img-cfg-scale", "1.5"], "reference editing requires image CFG scale 1"),
-            (["--hires", "--hires-width", "1536"], "does not support changing resolution in the hires pass"),
-            (["--ref-image", str(reference)], "requires one reference image"),
-            (["--ref-image-args", "ref_index_mode=decrease"], "requires one reference image"),
-        )
         env = os.environ.copy()
-        env["SDCPP_FLUX2_COREML_MODEL"] = str(self.paths["SDCPP_TEST_FLUX2_COREML"])
         env["SD_COREML_LOAD_ON_DEMAND"] = "1"
-        for options, message in cases:
-            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+        supported = ((512, 1), (768, 1), (512, 2), (512, 3), (512, 4))
+        cases = [(size, count, [], True) for size, count in supported]
+        cases += [
+            (768, 2, [], False),
+            (1024, 1, [], False),
+            (512, 5, [], False),
+            (512, 1, ["--img-cfg-scale", "1.5"], False),
+            (512, 1, ["--hires", "--hires-width", "768"], False),
+            (512, 1, ["--ref-image-args", "resize_vae_to_target=true,ref_index_mode=decrease"], False),
+        ]
+        for size, count, options, use_coreml in cases:
+            with self.subTest(size=size, count=count, options=options), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "image.png"
-                command = self.command(output) + ["--ref-image", str(reference), *options]
+                command = self.command(output)
+                for flag in ("-W", "-H"):
+                    command[command.index(flag) + 1] = str(size)
+                command += ["--coreml-diffusion", str(self.paths["SDCPP_TEST_FLUX2_COREML"])]
+                if "--ref-image-args" not in options:
+                    command += ["--ref-image-args", "resize_vae_to_target=true"]
+                command += options
+                command += ["--ref-image", str(reference)] * count
                 completed = subprocess.run(command, cwd=ROOT, env=env,
-                                           capture_output=True, text=True, timeout=120)
+                                           capture_output=True, text=True, timeout=900)
                 log = completed.stdout + completed.stderr
-                self.assertNotEqual(completed.returncode, 0, log[-4000:])
-                self.assertIn(message, log)
-                self.assertNotIn("Using Core ML FLUX.2 denoiser", log)
-                self.assertFalse(output.exists())
+                self.assertEqual(completed.returncode, 0, log[-4000:])
+                if use_coreml:
+                    self.assertIn(f"coreml flux: loaded flux_{size}x{size}_ref{count} ", log)
+                    self.assertNotIn("selected the GGML fallback", log)
+                else:
+                    self.assertIn("selected the GGML fallback", log)
+                self.assertTrue(output.is_file() and output.stat().st_size > 0)
 
     def test_lora_requests_fail_before_application(self):
         for mode in ("immediately", "at_runtime", "auto"):

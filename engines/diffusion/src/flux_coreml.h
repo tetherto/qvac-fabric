@@ -7,6 +7,9 @@
 #include <string>
 #include <vector>
 
+// Keep in sync with UNIFIED_FUNCTIONS in export_flux2_klein_coreml.py.
+inline constexpr int FLUX_COREML_MAX_REFERENCES = 4;
+
 // Core ML sidecars use float32 I/O with shapes in reverse ggml dimension
 // order: ggml [W,H,C,N] is Core ML [N,C,H,W]. All arrays are contiguous.
 struct FluxCoreMLTensor {
@@ -15,7 +18,7 @@ struct FluxCoreMLTensor {
 };
 
 // A model, or a folder of chunk<k> models run in order. A multifunction model (iOS 18 / macOS 15) holds one
-// fixed-shape function per resolution; each prediction uses the function whose latent shape matches,
+// fixed-shape function per combination of output and packed reference shapes,
 // loading it on first use and releasing the one used before.
 struct FluxCoreMLModel;
 
@@ -23,7 +26,7 @@ using FluxCoreMLShape = std::array<int64_t, 4>;
 
 struct FluxCoreMLInputs {
     FluxCoreMLShape latent;
-    std::optional<FluxCoreMLShape> reference;
+    std::optional<FluxCoreMLShape> reference;  // [W,H,C,reference count]
 
     bool operator==(const FluxCoreMLInputs& other) const {
         return latent == other.latent && reference == other.reference;
