@@ -765,6 +765,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
         /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
@@ -786,6 +787,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.cnt      =*/ false,
         /*.gdn_c8   =*/ false,
         /*.gdn_scan =*/ false,
+        /*.im2col_ext =*/ false,
         /*.nth      =*/ 0,
     };
 
@@ -1532,8 +1534,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->props.use_shared_buffers = true;
                 }
 
-                // the REPACK buffer type holds Q8_0 MUL_MAT_ID weights in the tile layout of kernel_mul_mm_id_grp, which
-                // needs has_tensor_mmid. Repacked weights are copied at load instead of mapped from the file, so they are
+                // the REPACK buffer type holds MUL_MAT_ID weights (q8_0, q4_K, q5_K, q6_K, iq4_xs) in the tile layouts of
+                // kernel_mul_mm_id_grp, which needs has_tensor_mmid. Repacked weights are copied at load instead of mapped from the file, so they are
                 // the process's own memory (its footprint): iOS counts that against an app's memory limit, where pages
                 // mapped from the file do not count, so there the REPACK is opt-in
                 dev->props.use_repack = dev->props.has_tensor_mmid;
@@ -2116,6 +2118,20 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_fps_supported(op);
         case GGML_OP_SPEC_ACCEPT:
             return op->op_params[1] <= GGML_METAL_SPEC_ACCEPT_K1_MAX;
+        case GGML_OP_NGRAM_HASH:
+            return true;
+        case GGML_OP_TREE_WALK:
+            return ggml_nelements(op->src[0]) <= GGML_METAL_TREE_ROWS_MAX && (op->src[3] == NULL || ggml_nelements(op->src[3]) <= INT32_MAX);
+        case GGML_OP_TREE_MASK:
+            return ggml_nelements(op->src[1]) <= GGML_METAL_TREE_ROWS_MAX;
+        case GGML_OP_SPEC_TREE:
+            {
+                const int64_t K = op->op_params[0];
+                const int64_t N = op->op_params[1];
+                const int64_t R = op->src[0]->ne[1];
+                return K <= GGML_METAL_SPEC_TREE_K_MAX && N <= GGML_METAL_SPEC_TREE_NODES_MAX &&
+                       GGML_PAD(ggml_metal_spec_tree_smem(R, K, N), 16) <= GGML_METAL_SPEC_TREE_SMEM_MAX;
+            }
         case GGML_OP_NORM:
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_RMS_NORM:
@@ -2452,6 +2468,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
         case GGML_OP_TOP_K_ROWS:
             {
+                // ggml_top_k_rows_sel (an F32 score in src[0]): kernel_top_k_rows_sel, a threadgroup per row
+                if (op->src[0]->type == GGML_TYPE_F32) {
+                    return op->src[0]->ne[0] <= 1024*OP_TOP_K_ROWS_SEL_CHUNKS && ggml_get_op_params_i32(op, 2) <= 2048 && op->nb[0] == ggml_type_size(op->type) &&
+                        op->src[1] == op->src[0] && op->src[1]->nb[0] == sizeof(float) &&
+                        (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t))) &&
+                        (op->src[3] == NULL || (op->src[3]->type == GGML_TYPE_I32 && op->src[3]->nb[0] == sizeof(int32_t)));
+                }
                 // kernel_top_k_rows sorts the picks of a group in threadgroup memory
                 const int64_t n_group = ggml_get_op_params_i32(op, 1);
                 int64_t n_sort = 1;
@@ -2484,12 +2507,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_GDN_CONV_DEFERRED:
             {
                 const int64_t head_dim = ggml_get_op_params_i32(op, 2);
-                return has_simdgroup_reduction && op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
+                return has_simdgroup_reduction && !ggml_gdn_deferred_can_append(op) &&
+                    op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                     head_dim % 32 == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0;
             }
         case GGML_OP_GATED_DELTA_NET_DEFERRED:
             // the tree layout of rec_idx: a path of at most GDN_DEFERRED_K_MAX tokens
-            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0 && op->src[2]->ne[0] <= 128 &&
+            return has_simdgroup_reduction && !ggml_gdn_deferred_can_append(op) &&
+                op->src[2]->ne[0] % 32 == 0 && op->src[2]->ne[0] <= 128 &&
                 op->src[1]->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) &&
                 op->src[5]->nb[0] == sizeof(float) && op->src[6]->nb[1] % 16 == 0 &&
                 (op->src[7]->ne[0] - 2*ggml_get_op_params_i32(op, 2) == 3 || ggml_get_op_params_i32(op, 0) <= 16);
@@ -2537,6 +2562,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
+        case GGML_OP_MUL_MAT_ID_X:
+            // only fused (ggml_metal_op_mul_mat_id_x): not with GGML_METAL_FUSION_DISABLE
+            return ggml_metal_fusion_info_enabled(dev->finfo) && ggml_metal_op_moe_sp_x_supported(op);
         case GGML_OP_MUL_MAT_ID:
             if (ggml_is_tbq_or_pq(op->src[0]->type)) {
                 return false;

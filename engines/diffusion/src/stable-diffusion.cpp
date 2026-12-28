@@ -19,6 +19,7 @@
 #include "pipeline/diffusion_engine.h"
 #include "pipeline/generation.h"
 #include "pipeline/request.h"
+#include "runtime/dflow_pipeline.h"
 
 #define NONE_STR "NONE"
 
@@ -1278,6 +1279,10 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
     if (workload->image_gen_params != nullptr && workload->video_gen_params != nullptr) {
         LOG_ERROR("fit-params: set at most one complete generation request");
         return SD_FIT_ERROR;
+    }
+    if (DFlowNative::Pipeline::matches(*sd_ctx_params)) {
+        LOG_WARN("fit-params: DFlow native staged execution does not support graph measurement");
+        return SD_FIT_FAILURE;
     }
     bool coreml_fit = false;
     bool cpu_vae    = false;

@@ -12,6 +12,7 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <map>
@@ -48,10 +49,26 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// the tokens a block drafter reserves: one noise block per sequence, without a wrap of the 32-bit product
+inline uint32_t llama_block_reserve_tokens(uint32_t n_tokens, uint32_t n_seq_max, uint32_t block_size) {
+    return (uint32_t) std::min<uint64_t>(n_tokens, (uint64_t) n_seq_max * block_size);
+}
+
 struct llama_compute_state {
     ggml_backend_sched_t sched = nullptr;
     uint64_t generation = 0;
 };
+
+// verify batches: tree or chain drafts of up to 8 slots at the sizes n-auto picks there
+static constexpr uint32_t LLAMA_GRAPH_CACHE_TOKENS_DEFAULT = 64;
+
+// the largest ubatch, in tokens, that runs from the graph cache of a context (0: no graph cache)
+// env: LLAMA_GRAPH_CACHE_TOKENS
+uint32_t llama_graph_cache_tokens(const llama_model & model);
+
+// ubatches of up to this many tokens attend to a window that grows in wider steps, which rebuilds fewer cached graphs:
+// those of the graph cache on Strix Halo, where the wider window was measured, or with LLAMA_GRAPH_CACHE_TOKENS set
+uint32_t llama_wide_kv_pad_tokens(const llama_model & model);
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -117,6 +134,25 @@ struct llama_context {
 
     bool set_argmax_dev(bool value);
 
+    // a tree verify whose tree is on the device (llama_set_tree_dev): tree_dev, written by a draft context's graph (or
+    // llama_tree_dev_upload), and tree_last, the verify's copy of it that the host and the next drafter steps read
+    bool set_tree_dev(int32_t n_nodes);
+    ggml_tensor * get_tree_dev()  const { return tree_dev; }
+    ggml_tensor * get_tree_last() const { return tree_last; }
+
+    // a draft context's deferred draft batch writes the target's next tree there (llama_set_spec_tree)
+    ggml_tensor * spec_tree_dst_get() const {
+        llama_context * tgt = cparams.ctx_other;
+        // one sequence: the server verifies a device tree only when one slot generates
+        return spec_accept.shape.n_seq == 1 && spec_tree_cfg.n_nodes > 0 && tgt != nullptr && tgt->get_tree_dev() != nullptr &&
+            tgt->get_tree_dev_n_out() >= 1 + spec_tree_cfg.n_nodes ? tgt->get_tree_dev() : nullptr;
+    }
+    int32_t       get_tree_dev_n_out() const { return tree_dev_n_out; }
+
+    // a draft context: its deferred draft batches build the target's next tree (llama_set_spec_tree)
+    llama_spec_tree_cfg spec_tree_cfg;
+    void          set_tree_dev_next(bool value) { tree_dev_next = value; }
+
     // device-side acceptance of ctx_other's last batch for the next batches, see llama_spec_accept_set()
     bool spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
             int32_t k1, int32_t nb, llama_token mask_token);
@@ -169,6 +205,9 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_output_argmax(bool value);
+    void set_output_logits(bool value);
+    bool screens_argmax() const;
+    size_t head_screen_size(ggml_backend_t backend) const;
     bool set_draft_vocab(const int32_t * ranges, int32_t n_ranges);
     void set_causal_attn(bool value);
 
@@ -299,6 +338,8 @@ private:
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
     uint32_t output_reserve(int32_t n_outputs);
+    void prepare_argmax(uint32_t n_outputs_all);
+    void extract_argmax(const llm_graph_result * res, int64_t offset);
 
     void output_reorder();
 
@@ -327,6 +368,7 @@ private:
 
 public:
     uint32_t graph_max_nodes() const;
+    uint32_t n_tokens_reserve() const;
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -400,6 +442,8 @@ private:
 
     // the previous graphs are not reused after this
     void graph_res_prev_reset();
+    void reset_cohere_kv();
+    void prepare_cohere_kv(uint32_t frames);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -472,6 +516,8 @@ private:
     // the arg-max of each output's logits row (cparams.output_argmax), valid while output_argmax_ok
     std::vector<int32_t> output_argmax;
     bool                 output_argmax_ok = false;
+    // the last batch left its logits out (cparams.output_logits)
+    bool                 output_argmax_only = false;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
@@ -638,7 +684,7 @@ private:
     // which shares the compute buffers of the main one (one graph of the context runs at a time), so ubatches of
     // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
     // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
-    // Metal layers, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    // Metal or Strix Halo layers on desktops, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
     // the shape that selects an entry; its graph is reused only if res->can_reuse() agrees
     struct graph_cache_key {
         uint32_t n_tokens   = 0;
@@ -654,11 +700,8 @@ private:
         }
     };
 
-    // defaults: with Metal layers, ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
-    // sizes n-auto picks there), 16 shapes (the decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near
-    // a round's end)
-    static constexpr uint32_t graph_cache_tokens_metal = 64;
-    static constexpr uint32_t graph_cache_n_default    = 16;
+    // 16 shapes: the decode shapes at 8 requests (5 tree sizes, ragged or not, fewer slots near a round's end)
+    static constexpr uint32_t graph_cache_n_default = 16;
 
     struct graph_cache_entry {
         graph_cache_key        key;
@@ -697,6 +740,19 @@ private:
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
+    // tree verify from the device: I32 [n_out, 6] each, n_out = 1 + n_nodes, the layout of ggml_spec_tree
+    ggml_context_ptr        ctx_tree_dev;
+    ggml_backend_buffer_ptr buf_tree_dev;
+    ggml_tensor *           tree_dev       = nullptr;
+    ggml_tensor *           tree_last      = nullptr;
+    int32_t                 tree_dev_n_out = 0;
+    bool                    tree_dev_next  = false; // the next decode's tree comes from tree_dev
+    // tables the tree verify gathers on the device: the token and the per-layer token embeddings as the device reads them
+    std::vector<ggml_context_ptr>        ctx_tree_views;
+    std::vector<ggml_backend_buffer_ptr> buf_tree_views;
+    ggml_tensor *           tok_embd_tree  = nullptr;
+    ggml_tensor *           ple_embd_tree  = nullptr;
+
     // device buffer with the arg-max of a batch whose rows are all outputs (llama_set_argmax_dev), [n_batch]
     ggml_context_ptr        ctx_argmax_dev;
     ggml_backend_buffer_ptr buf_argmax_dev;
@@ -704,10 +760,13 @@ private:
     int32_t                 argmax_dev_rows = 0; // rows of the last batch it holds
 
     // the token embeddings as the device reads them, for the anchors a draft context takes from argmax_dev: the model's
-    // table itself, or a device buffer over the host memory of the table (no copy)
+    // table itself, a device buffer over the host memory of the table (no copy), or tok_embd_dev_copy()
     ggml_context_ptr        ctx_tok_embd_dev;
     ggml_backend_buffer_ptr buf_tok_embd_dev;
     ggml_tensor *           tok_embd_dev = nullptr;
+
+    // copies the model's table to an integrated GPU that cannot map it
+    void tok_embd_dev_copy(ggml_backend_dev_t dev);
 
     // device-side acceptance of ctx_other's last batch (llama_spec_accept_set), shape.n_seq == 0 when off
     llama_spec_accept_state spec_accept;
@@ -728,6 +787,9 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+
+    // reader side: this context recorded ctx_other's read event since its last synchronize
+    bool layer_inp_read_pending = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

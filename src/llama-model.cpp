@@ -3257,6 +3257,9 @@ void llama_model::print_info() const {
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
+    if (pimpl->dev_layer.empty()) {
+        return nullptr; // no tensors loaded
+    }
     return pimpl->dev_layer.at(il).dev;
 }
 
@@ -4522,6 +4525,11 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
         return nullptr;
     }
     return model->devices[i].dev;
+}
+
+bool llama_model_all_layers_on_devices(const struct llama_model * model) {
+    // n_gpu_layers counts the output layer as one more layer, as load_tensors assigns them
+    return !model->devices.empty() && model->n_gpu_layers() >= model->hparams.n_layer_all + 1;
 }
 
 void llama_model_set_attn_rot(struct llama_model * model, bool value) {

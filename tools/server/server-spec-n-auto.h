@@ -1,10 +1,73 @@
 #pragma once
 
 #include "server-common.h"
+#include "spec-draft-rate.h"
+#include "speculative.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
+
+// The helpers over a Slot read and write the slot's own members. Slot: server_slot, or the stand-in of a test.
+template<class Slot>
+void server_spec_reset_draft(Slot & slot) {
+    slot.spec_draft.clear();
+    slot.spec_draft_q.clear();
+    slot.spec_draft_parents.clear();
+    slot.spec_i_batch.clear();
+    slot.spec_tree_root = false;
+}
+
+template<class Slot>
+bool server_spec_can_tree(const Slot & slot, uint32_t rollback_limit) {
+    return !slot.use_spec_rejection() && !slot.spec_is_replay && slot.spec_draft.size() <= rollback_limit;
+}
+
+// A peer already drafted a tree. Keep one path, never verify siblings as consecutive tokens.
+inline void server_spec_keep_chain(llama_tokens & draft, std::vector<int32_t> & parents) {
+    if (parents.empty()) {
+        return;
+    }
+    int32_t parent = -1;
+    size_t n = 0;
+    for (size_t i = 0; i < parents.size(); ++i) {
+        if (parents[i] == parent) {
+            draft[n++] = draft[i];
+            parent = (int32_t) i;
+        }
+    }
+    draft.resize(n);
+    parents.clear();
+}
+
+// The slots that draft trees this step: every busy slot, or none, since their verify ubatch holds nothing but trees.
+template<class Slot>
+std::vector<Slot *> server_spec_tree_slots(std::vector<Slot> & slots, uint32_t rollback_limit, size_t max_trees) {
+    std::vector<Slot *> trees;
+    for (auto & slot : slots) {
+        if (!slot.is_processing()) {
+            continue;
+        }
+        if (!slot.can_draft_tree() || !server_spec_can_tree(slot, rollback_limit)) {
+            return {};
+        }
+        trees.push_back(&slot);
+    }
+    return trees.size() <= max_trees ? trees : std::vector<Slot *>();
+}
+
+// A lookup can exceed the rollback slots of one tree. The whole batch must then use chains.
+template<class Slot>
+void server_spec_chain_oversized(std::vector<Slot *> & trees, uint32_t rollback_limit) {
+    if (std::all_of(trees.begin(), trees.end(), [&](const Slot * slot) { return server_spec_can_tree(*slot, rollback_limit); })) {
+        return;
+    }
+    for (auto * slot : trees) {
+        server_spec_keep_chain(slot->spec_draft, slot->spec_draft_parents);
+    }
+    trees.clear();
+}
 
 // --spec-draft-n-auto
 //
@@ -12,13 +75,15 @@
 // E[len(k)] / T(n_gen * (k + 1) rows), from measured step times and per-position acceptance
 // once the verify batch is compute bound, more slots means each slot should draft less
 struct server_spec_n_auto {
+    bool model_only = false;
     int32_t n_seq      = 0;
     int32_t n_max      = 0;
     int32_t k_min      = 1; // shortest non-empty draft (--spec-draft-n-min), shorter ones come back empty
     int32_t n_rows_max = 0;
 
     // step times per batch row count: last t_window samples, the first one dropped (graph setup)
-    // the estimate is their minimum, since other server work only makes a step slower
+    // the row-count estimate (t_meas) is their minimum, since other server work only makes a step slower; the estimate
+    // per (generating slots, k) below (t_meas_gk) is their mean, see there
     static constexpr int32_t t_window = 4;
     std::vector<double>  t_samples; // [n_rows_max + 1][t_window]
     std::vector<int32_t> n_timed;   // [n_rows_max + 1]
@@ -46,6 +111,7 @@ struct server_spec_n_auto {
     static constexpr int64_t probe_every = 32;   // re-time a neighbor of the best k every this many steps
 
     void init(int32_t n_seq_, int32_t n_max_, int32_t n_min_) {
+        model_only = false;
         n_seq      = std::max(1, n_seq_);
         n_max      = std::max(0, n_max_);
         k_min      = std::max(1, n_min_);
@@ -60,6 +126,13 @@ struct server_spec_n_auto {
         n_hit        .assign(n_max, 0.0);
         n_reached_seq.assign((size_t) n_seq * n_max, 0.0);
         n_hit_seq    .assign((size_t) n_seq * n_max, 0.0);
+    }
+
+    // n_extra: draft nodes past the drafter's n_max (the server's prompt-lookup chain in tree steps)
+    void init(int32_t n_seq_, const common_speculative * spec, int32_t n_min_, int32_t n_extra = 0) {
+        const int32_t model_max = common_speculative_n_max_mixed_model(spec);
+        init(n_seq_, (model_max >= 0 ? model_max : common_speculative_n_max(spec, false)) + n_extra, n_min_);
+        model_only = model_max >= 0;
     }
 
     bool ready() const {
@@ -91,12 +164,15 @@ struct server_spec_n_auto {
         }
         const size_t  i = (size_t) (n_gen - 1) * (n_max + 1) + k;
         const int32_t n = std::min(n_timed_gk[i] - 1, t_window);
+        // the mean of the size's last samples. The minimum rated the size in use, timed every step, against neighbors
+        // timed only by probes: the minimum of more samples is lower, so the size in use looked cheap. One request on an
+        // M5 Ultra (Qwen4-35B-A3B + DFlash2, 12 prompts of 16K): it timed 6 nodes 0.45 ms above 5 where fixed sizes
+        // differ by 0.24, sized the trees at 5.6-6.6 nodes, 233.5 t/s (5 runs); the mean 236.3 (2 runs; fixed 7 nodes 238.9)
         double t = 0.0;
         for (int32_t s = 0; s < n; ++s) {
-            const double ts = t_samples_gk[i * t_window + s];
-            t = t > 0.0 ? std::min(t, ts) : ts;
+            t += t_samples_gk[i * t_window + s];
         }
-        return t;
+        return n > 0 ? t / n : 0.0;
     }
 
     // timed samples of k on n_gen slots (the first step of a shape is not timed)
@@ -143,16 +219,17 @@ struct server_spec_n_auto {
         return e;
     }
 
-    // seqs: the generating slots
-    int32_t pick(const std::vector<int32_t> & seqs) {
+    // seqs: the generating slots; k_max: the longest draft of the step (n_max can be larger, for tree steps)
+    int32_t pick(const std::vector<int32_t> & seqs, int32_t k_max = INT32_MAX) {
         const int32_t n_gen = std::min((int32_t) seqs.size(), n_seq);
         if (n_gen < 1) {
             return 0;
         }
+        const auto allowed_pick = [&](int32_t k) { return allowed(k) && k <= k_max; };
 
         // a k not yet timed on this many slots is tried (twice: the first step of a shape is not timed)
         for (int32_t k = 0; k <= n_max; ++k) {
-            if (allowed(k) && t_meas_gk(n_gen, k) <= 0.0) {
+            if (allowed_pick(k) && t_meas_gk(n_gen, k) <= 0.0) {
                 return k;
             }
         }
@@ -160,7 +237,7 @@ struct server_spec_n_auto {
         int32_t k_best = 0;
         double  r_best = -1.0;
         for (int32_t k = 0; k <= n_max; ++k) {
-            if (!allowed(k)) {
+            if (!allowed_pick(k)) {
                 continue;
             }
             const double r = len(seqs, k) / t_est_gk(n_gen, k);
@@ -172,7 +249,7 @@ struct server_spec_n_auto {
 
         // steps in the same row tiles cost about the same, do not flip between them on noise
         int32_t & k_prev = k_last[n_gen - 1];
-        if (k_prev >= 0 && k_prev != k_best && allowed(k_prev) && len(seqs, k_prev) / t_est_gk(n_gen, k_prev) >= r_keep * r_best) {
+        if (k_prev >= 0 && k_prev != k_best && allowed_pick(k_prev) && len(seqs, k_prev) / t_est_gk(n_gen, k_prev) >= r_keep * r_best) {
             k_best = k_prev;
         }
         if (k_best != k_prev) {
@@ -186,13 +263,18 @@ struct server_spec_n_auto {
         if (i % probe_every == probe_every - 1) {
             const int32_t dir = (i / probe_every) % 2 == 0 ? 1 : -1;
             for (int32_t k = k_best + dir; k >= 0 && k <= n_max; k += dir) {
-                if (allowed(k)) {
+                if (allowed_pick(k)) {
                     return k;
                 }
             }
         }
 
         return k_best;
+    }
+
+    // In a mixed step equal row totals can hide a copy in one slot and a short model draft in another.
+    bool planned_draft(const common_speculative * spec, llama_seq_id seq, int32_t k, int32_t n_draft, bool replay) const {
+        return !model_only || (!replay && n_draft == k && (k == 0 || common_speculative_drafted_by_model(spec, seq)));
     }
 
     // rows: the rows of a step that ran exactly the picked k on every generating slot, n_gen of them (0: unknown)
@@ -221,8 +303,8 @@ struct server_spec_n_auto {
         std::fill(n_hit_seq    .begin() + (size_t) seq * n_max, n_hit_seq    .begin() + (size_t) (seq + 1) * n_max, 0.0);
     }
 
-    void observe_verify(int32_t seq, int32_t n_draft, int32_t n_accepted) {
-        if (seq < 0 || seq >= n_seq) {
+    void observe_verify(int32_t seq, int32_t n_draft, int32_t n_accepted, const common_speculative * spec = nullptr) {
+        if (seq < 0 || seq >= n_seq || (model_only && !common_speculative_drafted_by_model(spec, seq))) {
             return;
         }
         double * reached = n_reached_seq.data() + (size_t) seq * n_max;
@@ -234,5 +316,61 @@ struct server_spec_n_auto {
             reached[i]   = p_decay_seq * reached[i]   + 1.0;
             hit[i]       = p_decay_seq * hit[i]       + a;
         }
+    }
+};
+
+struct server_spec_width {
+    server_spec_n_auto history;
+    // Each slot keeps its own calibration across steps with other active
+    // requests. The server can reserve more slots than it is currently using.
+    std::vector<std::optional<common_spec_draft_rate>> rates;
+
+    explicit server_spec_width(size_t n_slots = 1) : rates(n_slots) {}
+
+    common_spec_draft_rate * rate_for(int32_t seq) {
+        auto & rate = rates.at(seq);
+        return rate ? &*rate : nullptr;
+    }
+
+    // The rate policy sizes the drafts of all these slots.
+    bool all_rated(const std::vector<int32_t> & seqs) {
+        return !seqs.empty() && std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; });
+    }
+
+    // The nodes that the trees of a step keep in all, at most n_max: a prefix of values, the acceptance probabilities,
+    // largest first.
+    size_t tree_nodes(const std::vector<int32_t> & seqs, const std::vector<double> & values, size_t n_max) {
+        const size_t n = seqs.size() == 1 ? rate_for(seqs[0])->choose_nodes(values) :
+                                            common_spec_draft_rate::packed_rows(seqs.size(), values);
+        return std::min(n, n_max);
+    }
+
+    void begin_request(int32_t seq, const common_params_speculative_draft & draft,
+                       const common_params_sampling & sampling, bool eligible) {
+        auto & rate = rates.at(seq);
+        rate.reset();
+        if (!draft.n_auto_confidence || !eligible || sampling.temp > 0 || sampling.dynatemp_range > 0 || sampling.mirostat != 0) {
+            return;
+        }
+        const auto has = [&](common_sampler_type type) {
+            return std::find(sampling.samplers.begin(), sampling.samplers.end(), type) != sampling.samplers.end();
+        };
+        if (has(COMMON_SAMPLER_TYPE_TEMPERATURE) && !has(COMMON_SAMPLER_TYPE_ADAPTIVE_P) &&
+                !(sampling.xtc_probability > 0 && sampling.xtc_threshold <= 0.5f && has(COMMON_SAMPLER_TYPE_XTC))) {
+            rate.emplace(false);
+        }
+    }
+
+    // A rate-controlled proposal is priced after the lattice walk; history must not cap it beforehand.
+    // A packed verifier can handle independent widths. With mixed sampling
+    // modes or an equal-width verifier, choose a common model width up front.
+    server_spec_n_auto * before_draft(bool n_auto, const std::vector<int32_t> & seqs, bool packed = false) {
+        if (!n_auto) {
+            return nullptr;
+        }
+        if ((seqs.size() == 1 || packed) && all_rated(seqs)) {
+            return nullptr;
+        }
+        return &history;
     }
 };

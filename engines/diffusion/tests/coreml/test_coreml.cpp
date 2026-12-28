@@ -12,9 +12,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -23,6 +26,12 @@
 #include "src/coreml_tae.h"
 #include "src/coreml_unet.h"
 #include "src/flux_coreml.h"
+#include "src/model/diffusion/flux_coreml_runner.h"
+#ifdef GGML_USE_METAL
+#include "ggml-cpp.h"
+#include "ggml-metal.h"
+#include "src/dflow_coreml.h"
+#endif
 #include "src/qwen_image_coreml.h"
 #include "stable-diffusion.h"
 
@@ -85,6 +94,93 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     }
     return m;
 }
+
+#ifdef GGML_USE_METAL
+int64_t round_fusions(ggml_backend_t backend) {
+    auto dev = ggml_backend_get_device(backend);
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    auto get = (void* (*)(ggml_backend_dev_t))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get");
+    auto init = (void (*)(void*))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init");
+    auto stats = (int (*)(void*, const char**, uint64_t*, int))ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get");
+    auto info = get ? get(dev) : nullptr;
+    if (!info || !init || !stats)
+        return -1;
+    init(info);
+    const int n = stats(info, nullptr, nullptr, 0);
+    if (n <= 0)
+        return -1;
+    std::vector<const char*> labels(n);
+    std::vector<uint64_t> counts(n);
+    stats(info, labels.data(), counts.data(), n);
+    for (int i = 0; i < n; ++i)
+        if (std::strcmp(labels[i], "CPY+CPY") == 0)
+            return counts[i];
+    return -1;
+}
+
+void test_dflow_prefix(const std::string& dir) {
+    // Match the DFlow fixture in make_fixtures.py.
+    constexpr int chunk_rows = 8, width = 2304, prefix_layers = 6;
+    constexpr int min_rows = 5;
+    ggml_backend_ptr backend(ggml_backend_metal_init());
+    CHECK(backend != nullptr);
+    if (!backend)
+        return;
+    auto prefix = DFlowNative::load_prefix(dir + "/dflow", backend.get());
+    for (int rows : {chunk_rows, 2 * chunk_rows + 3, min_rows}) {
+        ggml_context_ptr ctx(ggml_init({ggml_graph_overhead() + 64 * ggml_tensor_overhead(), nullptr, true}));
+        auto x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, rows);
+        auto down = ggml_cast(ctx.get(), x, GGML_TYPE_BF16);
+        auto up = ggml_cast(ctx.get(), down, GGML_TYPE_F32);
+        const bool bf16 = ggml_backend_supports_op(backend.get(), down) && ggml_backend_supports_op(backend.get(), up);
+        auto y = bf16 ? up : x;
+        std::vector<ggml_tensor*> mlps;
+        for (int layer = 0; layer < prefix_layers; ++layer) {
+            y = ggml_dup(ctx.get(), ggml_scale(ctx.get(), y, 2.f));
+            mlps.push_back(y);
+            if (bf16)
+                y = ggml_cast(ctx.get(), ggml_cast(ctx.get(), y, GGML_TYPE_BF16), GGML_TYPE_F32);
+        }
+        y = ggml_scale(ctx.get(), y, 0.5f);
+        auto graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        CHECK(buffer != nullptr);
+        if (!buffer)
+            return;
+
+        std::vector<float> expected(ggml_nelements(x)), actual(expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = float(i % 3);  // All intermediate integers stay exactly representable in BF16.
+        ggml_backend_tensor_set(x, expected.data(), 0, ggml_nbytes(x));
+        const auto before = round_fusions(backend.get());
+        DFlowNative::compute_prefix(*prefix, backend.get(), graph, mlps);
+        if (bf16 && before >= 0 && !getenv("GGML_METAL_FUSION_DISABLE") && !getenv("GGML_METAL_FUSION_ROUND_BF16_DISABLE")) {
+            const auto fused = round_fusions(backend.get()) - before;
+            printf("  %d rows: %lld round fusions\n", rows, (long long)fused);
+            CHECK(fused == prefix_layers + 1);
+        }
+        ggml_backend_tensor_get(y, actual.data(), 0, ggml_nbytes(y));
+        for (float& v : expected) {
+            for (int layer = 0; layer < prefix_layers; ++layer)
+                v = 2.f * v + float(layer + 1);
+            v *= 0.5f;
+        }
+        CHECK(actual == expected);
+
+        // The additive fixture propagates infinity through the final chunk.
+        const float inf = std::numeric_limits<float>::infinity();
+        ggml_backend_tensor_set(x, &inf, ggml_nbytes(x) - sizeof(inf), sizeof(inf));
+        bool overflow = false;
+        try {
+            DFlowNative::compute_prefix(*prefix, backend.get(), graph, mlps);
+        } catch (const std::overflow_error&) {
+            overflow = true;
+        }
+        CHECK(overflow);
+    }
+}
+#endif
 
 void test_unet_variants(const std::string& dir) {
     const int64_t x_shape[4]   = {1, C, H, W};
@@ -374,6 +470,33 @@ void test_tae(const std::string& dir) {
     }
 }
 
+void test_flux_reference_input() {
+    std::vector<sd::Tensor<float>> refs = {
+        {{2, 1, 1}, {1, 2}}, {{2, 1, 1}, {3, 4}}, {{2, 1, 1}, {5, 6}}, {{2, 1, 1}, {7, 8}}};
+    DiffusionParams params;
+    params.ref_image_params.pass_to_dit = true;
+    params.ref_latents = &refs;
+    sd::Tensor<float> packed;
+    const sd::Tensor<float>* input = nullptr;
+    CHECK(flux_reference_input(params, packed, input));
+    CHECK(input == &packed);
+    CHECK(packed.shape() == std::vector<int64_t>({2, 1, 1, 4}));
+    CHECK(packed.values() == std::vector<float>({1, 2, 3, 4, 5, 6, 7, 8}));
+
+    refs.push_back(refs.front());
+    CHECK(!flux_reference_input(params, packed, input));
+    CHECK(input == nullptr);
+    refs.resize(2);
+    refs.back() = sd::Tensor<float>({1, 2, 1});
+    CHECK(!flux_reference_input(params, packed, input));
+    refs.resize(1);
+    CHECK(flux_reference_input(params, packed, input));
+    CHECK(input == &refs.front());
+    params.ref_image_params.ref_index_mode = Rope::RefIndexMode::DECREASE;
+    CHECK(!flux_reference_input(params, packed, input));
+    CHECK(input == nullptr);
+}
+
 // The FLUX.2 sidecar as one model and as two chunks passing an fp16 tensor: both compute
 // 0.5 * latent + sum(context * W) + 0.001 * timesteps (see make_fixtures.py).
 void test_flux(const std::string& dir) {
@@ -394,26 +517,33 @@ void test_flux(const std::string& dir) {
         }
     }
     // Runs one latent of width w through the model and returns the max abs error, or INFINITY if it fails.
-    auto run = [&](FluxCoreMLModel* model, const char* name, int64_t w, bool use_reference = false) {
+    auto run = [&](FluxCoreMLModel* model, const char* name, int64_t w, int count = 0) {
         auto latent = ramp(C * H * w, 1.0f, -0.5f);
         // ggml order (ne): latent [W, H, C, 1], timesteps [1, 1, 1, 1], context [D, T, 1, 1].
         const FluxCoreMLTensor x{latent.data(), {w, H, C, 1}};
         std::vector<float> out(latent.size(), NAN);
         std::string error;
-        if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error, use_reference ? &x : nullptr)) {
+        std::vector<float> refs;
+        float reference_bias = 0.0f;
+        for (int i = 1; i <= count; ++i) {
+            const float value = i * 0.125f;
+            refs.insert(refs.end(), latent.size(), value);
+            reference_bias += i * value;
+        }
+        const FluxCoreMLTensor reference{refs.data(), {w, H, C, count}};
+        if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error, count ? &reference : nullptr)) {
             fprintf(stderr, "  %s: %s\n", name, error.c_str());
             return INFINITY;
         }
-        const float scale = use_reference ? 1.5f : 0.5f;
-        float err         = 0.0f;
+        float err = 0.0f;
         for (size_t i = 0; i < out.size(); i++) {
-            const float e = std::fabs(out[i] - (scale * latent[i] + bias));
+            const float e = std::fabs(out[i] - (0.5f * latent[i] + bias + reference_bias));
             err           = std::isnan(e) ? INFINITY : std::max(err, e);
         }
         printf("  %s, latent %lldx%lld: max abs error %.2e\n", name, (long long)w, (long long)H, err);
         return err;
     };
-    for (const char* name : {"flux.mlpackage", "flux_chunks", "flux_multi"}) {
+    for (const char* name : {"flux.mlpackage", "flux_chunks", "flux_multi", "flux_unified.mlpackage"}) {
         std::string error;
         FluxCoreMLModel* model = flux_coreml_open((dir + "/" + name).c_str(), &error);
         CHECK(model != nullptr);
@@ -425,6 +555,12 @@ void test_flux(const std::string& dir) {
         const auto inputs = flux_coreml_inspect_inputs((dir + "/" + name).c_str());
         CHECK(inputs && *inputs == flux_coreml_input_shapes(model));
         CHECK(run(model, name, W) < 2e-3f);  // the chunks pass the hidden state in fp16
+        if (std::strcmp(name, "flux_unified.mlpackage") == 0) {
+            CHECK(inputs && inputs->size() == 5);
+            for (int count : {1, 4, 2, 3, 0})
+                CHECK(run(model, name, W, count) < 2e-3f);
+            CHECK(std::isinf(run(model, name, W, 5)));
+        }
         if (multi) {
             // The second size, then the first again: each switch reloads that size's function.
             CHECK(run(model, name, 2 * W) < 2e-3f);
@@ -440,7 +576,7 @@ void test_flux(const std::string& dir) {
     if (reference_model) {
         const auto inputs = flux_coreml_inspect_inputs((dir + "/flux_reference.mlpackage").c_str());
         CHECK(inputs && inputs->size() == 1 && inputs->front().reference.has_value());
-        CHECK(run(reference_model, "flux_reference", W, true) < 2e-3f);
+        CHECK(run(reference_model, "flux_reference", W, 1) < 2e-3f);
         CHECK(std::isinf(run(reference_model, "flux_reference without reference", W)));
         flux_coreml_close(reference_model);
     }
@@ -812,6 +948,9 @@ int main(int argc, char** argv) {
     sd_set_log_callback(log_cb, nullptr);
     const std::string dir = argv[1];
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+#ifdef GGML_USE_METAL
+        {"dflow prefix", [&] { test_dflow_prefix(dir); }},
+#endif
         {"unet variants", [&] { test_unet_variants(dir); }},
         {"unet shape rejection", [&] { test_unet_shape_rejection(dir); }},
         {"prediction metadata", [&] { test_prediction_metadata(dir); }},
@@ -819,6 +958,7 @@ int main(int argc, char** argv) {
         {"vector conditioning (SDXL)", [&] { test_unet_vector_conditioning(dir); }},
         {"chunks", [&] { test_unet_chunks(dir); }},
         {"tae", [&] { test_tae(dir); }},
+        {"flux reference packing", test_flux_reference_input},
         {"flux", [&] { test_flux(dir); }},
         {"qwen image 2.1", [&] { test_qwen(dir); }},
         {"qwen image 2.1 prefix", [&] { test_qwen_joint(dir); }},
