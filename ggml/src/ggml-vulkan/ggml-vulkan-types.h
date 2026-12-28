@@ -477,6 +477,8 @@ static constexpr uint32_t vk_spec_accept_wg_size = 64;
 static constexpr int32_t vk_spec_accept_max_path = 64;
 static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
 static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
+// Outgrown scratch buffers may add this much to the peak of a graph. Past it the device is drained and they are freed.
+static constexpr size_t max_replaced_scratch = 128 * 1024 * 1024;
 // columns of a row that an invocation of the split argmax scans, see argmax.comp
 static constexpr uint32_t argmax_split_cols_per_invocation = 8;
 // RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Up to
@@ -2094,6 +2096,8 @@ struct ggml_backend_vk_context {
     // SELECT_BITS writes one bit per cell to key_list for this mask, and nothing to the mask itself.
     const ggml_tensor * key_bits_mask = nullptr;
     bool key_list_need_sync = false;
+    size_t replaced_scratch = 0; // bytes of outgrown scratch buffers that the recorded commands keep
+    size_t replaced_scratch_max = max_replaced_scratch;
     // Optional, private inter-layer activation buffer for wide HC prefill.
     vk_buffer hc_residual_buffer;
     size_t hc_residual_bytes = 0;

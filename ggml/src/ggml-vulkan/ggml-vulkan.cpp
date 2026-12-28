@@ -13802,6 +13802,7 @@ static void ggml_vk_drain(ggml_backend_vk_context * ctx, vk_context & subctx) {
     for (auto & context : ctx->gc.contexts) {
         context->keep_alive.clear();
     }
+    ctx->replaced_scratch = 0;
     ggml_vk_ctx_begin(ctx->device, subctx);
     ctx->compute_ctx = subctx;
 }
@@ -25485,10 +25486,15 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
 }
 
 // Replaces a scratch buffer with a larger one. The commands recorded so far may still use the old one, so their context
-// keeps it; the device is drained only if it has no room for both
+// keeps it; the device is drained only if it has no room for both, or if the kept buffers would exceed their limit
 static void ggml_vk_replace_buffer(ggml_backend_vk_context * ctx, vk_context & subctx, vk_buffer & buf, size_t size) {
     if (buf && subctx) {
-        subctx->keep_alive.push_back(buf);
+        if (ctx->replaced_scratch + buf->size > ctx->replaced_scratch_max) {
+            ggml_vk_drain(ctx, subctx);
+        } else {
+            ctx->replaced_scratch += buf->size;
+            subctx->keep_alive.push_back(buf);
+        }
     }
     ggml_vk_destroy_buffer(buf);
     try {
@@ -26651,6 +26657,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->tensor_ctxs.clear();
     ctx->gc.contexts.clear();
+    ctx->replaced_scratch = 0;
     ctx->pipeline_descriptor_set_requirements = 0;
     ctx->descriptor_set_idx = 0;
 }
@@ -37427,6 +37434,12 @@ static bool ggml_backend_vk_select_bits_supported(ggml_backend_t backend) {
     return !ctx->device->disable_fusion && ctx->device->pipeline_select_bits[0] != nullptr;
 }
 
+// the bytes of outgrown scratch buffers a graph may keep; returns the previous limit
+static size_t ggml_backend_vk_set_replaced_scratch_max(ggml_backend_t backend, size_t bytes) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return std::exchange(static_cast<ggml_backend_vk_context *>(backend->context)->replaced_scratch_max, bytes);
+}
+
 static bool ggml_backend_vk_set_select_bits(ggml_backend_t backend, bool enabled) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return std::exchange(((ggml_backend_vk_context *) backend->context)->select_bits_enabled, enabled);
@@ -38200,6 +38213,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_select_bits_supported") == 0) {
         return (void *) ggml_backend_vk_select_bits_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_replaced_scratch_max") == 0) {
+        return (void *) ggml_backend_vk_set_replaced_scratch_max;
     }
     if (strcmp(name, "ggml_backend_vk_set_select_bits") == 0) {
         return (void *) ggml_backend_vk_set_select_bits;
