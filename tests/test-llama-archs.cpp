@@ -4862,6 +4862,9 @@ static int test_layer_inp_read_event() {
 // of different sizes and of the same size (the equal split takes a tree a ubatch either way): the accepted paths of both
 // sequences are kept, and the next tokens' logits match a context that decoded the accepted paths as plain tokens
 static int test_tree_verify_streams() {
+    // without the deferred gated delta net commit qwen4exp rolls back by replay, which verifies chains only
+    scoped_env_var deferred("LLAMA_GDN_DEFERRED", "1");
+
     const size_t seed = 1234;
     init_normal_pool(seed, 0.1f);
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -5014,6 +5017,9 @@ static int test_tree_verify_streams() {
 // tree's records with those of the tree it never committed: accepting the verified tree still works, and the next token's
 // logits match a context that decoded the accepted path as plain tokens
 static int test_tree_verify_failed_prepare() {
+    // without the deferred gated delta net commit qwen4exp rolls back by replay, which verifies chains only
+    scoped_env_var deferred("LLAMA_GDN_DEFERRED", "1");
+
     const size_t seed = 1234;
     init_normal_pool(seed, 0.1f);
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
