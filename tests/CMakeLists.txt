@@ -778,7 +778,7 @@ if (GGML_VULKAN)
         ARGS -b Vulkan0 -o ROW_PADDING,ATTN_GATE_F16,FA_GATE_F16,GDN_OUT_F16B,HC_RESIDUAL,HC_PRE_F16,SELECT_BITS)
     set_tests_properties(test-vk-f16-rows PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # producer waves on the 40-CU Radeon 8060S its canary counts are written for; other devices skip. The route
-    # bounds run in main, the 120-shape sweep (about 11 minutes) under its own label.
+    # bounds run in main, the 120-shape sweep (about 40 seconds) under its own label.
     set(vk_cases_skip_marker VK_CASES_SKIPPED)
     foreach(sweep IN ITEMS bounds full)
         set(name test-vulkan-q8-wmma)
