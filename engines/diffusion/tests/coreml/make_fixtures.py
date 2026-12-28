@@ -137,7 +137,8 @@ def flux_reference(count=1):
 
     @mb.program(input_specs=[mb.TensorSpec(s, types.fp32) for s in shapes], opset_version=ct.target.iOS17)
     def prog(latent, timesteps, context, reference_latent):
-        refs = mb.reduce_sum(x=reference_latent, axes=[0], keep_dims=True)
+        indices = np.arange(1, count + 1, dtype=np.float32).reshape(count, 1, 1, 1)
+        refs = mb.reduce_sum(x=mb.mul(x=reference_latent, y=indices), axes=[0], keep_dims=True)
         return flux_body(latent, timesteps, context, refs)
 
     return ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,

@@ -23,6 +23,7 @@
 // One fixed-shape denoiser. A multifunction model has one per input shape, all sharing the same weights.
 struct FluxFunction {
     std::string name;
+    bool gpu_fallback = false;
     std::vector<bool> gpu_stages;
     NSArray<NSNumber*>* __strong latent    = nil;
     NSArray<NSNumber*>* __strong reference = nil;
@@ -35,6 +36,7 @@ struct FluxCoreMLModel {
     std::vector<NSURL*> urls;
     MLComputeUnits compute_units;
     bool automatic_compute_units;
+    bool stream_chunks = false;
     std::vector<FluxFunction> functions;
     std::mutex prediction_mutex;
 };
@@ -212,10 +214,11 @@ namespace flux_coreml_detail {
     static MLComputeUnits function_compute_units(const FluxCoreMLModel& model, const FluxFunction& f) {
         if (!model.automatic_compute_units)
             return model.compute_units;
+        if (f.gpu_fallback)
+            return MLComputeUnitsCPUAndGPU;
         const FluxInputShapes shapes = f.name.empty() ? single_function_input_shapes(model.urls)
                                                       : FluxInputShapes{f.latent, f.reference};
-        // At 1024x1024 the stock denoiser can fail on the Neural Engine. A 768x768 reference also
-        // adds enough latent tokens for the GPU to be a better default.
+        // Use the GPU for 1024x1024 output, one 768x768 reference or at least three 512x512 references.
         if (has_at_least_tokens(shapes.latent, 64 * 64) || has_at_least_tokens(shapes.reference, 48 * 48))
             return MLComputeUnitsCPUAndGPU;
         return model.compute_units;
@@ -244,8 +247,7 @@ namespace flux_coreml_detail {
         }
     }
 
-    // Loads f's chunks and releases the other functions', so one resolution's Core ML programs are
-    // resident at a time (iOS counts them against the app's memory limit).
+    // Keep only the selected output shape and reference count resident.
     bool load_function(FluxCoreMLModel* model, FluxFunction& f, std::string* error) {
         MLComputeUnits units = model->compute_units;
 #if TARGET_OS_OSX
@@ -267,6 +269,7 @@ namespace flux_coreml_detail {
             units = MLComputeUnitsCPUAndGPU;
             config.computeUnits = units;
             stages = load_stages(*model, config, error);
+            f.gpu_fallback = stages != nil;
         }
 #endif
         if (!stages)
@@ -329,8 +332,7 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
             }
             result->urls.push_back(url);
         }
-        // A multifunction model (export_flux2_klein_coreml.py --sizes or --unified) has one function per input shape in
-        // every chunk. Each is checked from its description here and loaded when a latent of its size arrives.
+        // Check every chunk's functions now. Load the matching output shape and reference count on demand.
         std::vector<std::map<std::string, MLModelDescription*>> listed(result->urls.size());
         for (size_t i = 0; i < result->urls.size(); ++i) {
             for (const sd_coreml::ModelFunction& f : sd_coreml::list_functions(result->urls[i]))
@@ -348,6 +350,11 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
             f.name      = name;
             f.latent    = flux_coreml_detail::input_shape(stages, @"latent");
             f.reference = flux_coreml_detail::input_shape(stages, @"reference_latent", /*external_only=*/true);
+#if TARGET_OS_IOS
+            // Reference-capable bundles need room for VAE decoding. Keep generation-only --sizes exports cached.
+            if (f.reference && result->urls.size() > 1 && result->compute_units == MLComputeUnitsCPUAndNeuralEngine)
+                result->stream_chunks = true;
+#endif
             result->functions.push_back(f);
         }
         if (result->functions.empty()) {
@@ -447,21 +454,15 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
             return false;
         }
         MLModelConfiguration* streaming = nil;
-#if TARGET_OS_IOS
-        // Resident ANE programs can exhaust memory during denoising or leave too little for VAE decoding.
-        if (!function->name.empty() && model->urls.size() > 1 &&
-            model->compute_units == MLComputeUnitsCPUAndNeuralEngine) {
-            for (FluxFunction& other : model->functions)
-                other.stages = nil;
+        std::chrono::duration<double> load_time{};
+        if (model->stream_chunks) {
             streaming = sd_coreml::model_config(model->compute_units, function->name, "coreml flux");
             if (!streaming) {
                 *error = "multifunction models need iOS 18";
                 return false;
             }
             function->gpu_stages.resize(model->urls.size());
-            LOG_VERBOSE("coreml flux: running %s one chunk at a time", function->name.c_str());
         }
-#endif
         if (!streaming && !function->stages && !flux_coreml_detail::load_function(model, *function, error))
             return false;
         NSMutableDictionary<NSString*, MLFeatureValue*>* values = [NSMutableDictionary dictionary];
@@ -470,6 +471,7 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
             MLModel* stage = nil;
             if (streaming) {
                 streaming.computeUnits = function->gpu_stages[i] ? MLComputeUnitsCPUAndGPU : model->compute_units;
+                const auto start = std::chrono::steady_clock::now();
                 stage = flux_coreml_detail::load_stage(model->urls[i], streaming, error);
                 if (!stage && model->automatic_compute_units && !function->gpu_stages[i]) {
                     LOG_WARN("coreml flux: cannot load %s chunk %zu with cpu_ne (%s), retrying with cpu_gpu",
@@ -479,6 +481,7 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
                     stage = flux_coreml_detail::load_stage(model->urls[i], streaming, error);
                     function->gpu_stages[i] = stage != nil;
                 }
+                load_time += std::chrono::steady_clock::now() - start;
             } else {
                 stage = function->stages[i];
             }
@@ -549,6 +552,8 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
                 values[name] = [result featureValueForName:name];
             }
         }
+        if (streaming)
+            LOG_VERBOSE("coreml flux: loaded %s one chunk at a time in %.3f s total", function->name.c_str(), load_time.count());
         MLMultiArray* array = [result featureValueForName:@"output"].multiArrayValue;
         if (!array || !flux_coreml_detail::matches_shape(array.shape, latent.ne)) {
             *error = "Core ML output must match the latent shape";

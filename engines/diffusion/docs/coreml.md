@@ -331,7 +331,9 @@ Keep `--coreml-diffusion klein4b_mf` for all operations. Pass `--init-img` for S
 
 Each reference must encode to the output latent size. To resize different aspect ratios to the target, use `--ref-image-args resize_vae_to_target=true`. Keep image CFG at 1. Unsupported shapes, decreasing reference positions, image guidance that needs an unconditioned pass, and changes in hires resolution during editing select GGML. Existing `--reference` exports accept one reference. Use `--unified` without `--reference` or `--sizes`.
 
-On iOS 18 or later, a chunked multifunction denoiser using CPU + Neural Engine loads and releases one chunk at a time on each prediction. This leaves memory for VAE decoding and adds some load time per step. With automatic compute selection, a chunk that fails to load retries on CPU + GPU. The runtime remembers successful retries for that function and chunk for the lifetime of the model. Setting `SD_COREML_COMPUTE_UNITS` explicitly disables this retry.
+On iOS 18 or later, a chunked multifunction denoiser with reference inputs uses one chunk at a time on CPU + Neural Engine. This applies to all functions in the unified bundle, including generation, to leave memory for VAE decoding. Verbose logs show the total chunk load time for each prediction. Generation-only `--sizes` exports keep the selected function's chunks resident between steps.
+
+With automatic compute selection, iOS retries a failed streamed chunk on CPU + GPU. macOS retries the whole function. Successful retries are remembered across function switches while the denoiser is open. On-demand loading closes the denoiser after generation, so the next generation starts with a fresh compute selection. Setting `SD_COREML_COMPUTE_UNITS` explicitly disables retries.
 
 On an iPhone 16, replaying one captured denoiser input per edit three times gave the following timings. The first call includes device compilation and loading. The warm time averages the next two calls. The app peaked at 1,675 MiB across all eight functions in one session. This measures denoiser replay only. CPU + Neural Engine permits CPU execution and does not establish hardware utilization.
 
@@ -408,7 +410,7 @@ For other models, `convert_unet.py` warns when a size differs from the one in th
 
 Flexible shapes do not work on the ANE. With `EnumeratedShapes` or `RangeDim` inputs, the traced UNet keeps runtime reshapes the ANE cannot run, and CoreML places the whole graph on the CPU (about 12x slower). A multifunction model built with the iOS 18 op set fails to load with ANE compute units, so the script defaults to the iOS 17 op set, which runs at the same speed.
 
-Known issue: loading several functions of a multifunction model in one process has shown a higher peak memory footprint (2.0 GB against 1.2 GB on iPhone 16). Prefer a single-size export until this is understood.
+For the UNet, loading several functions in one process raised peak memory on iPhone 16 from 1.2 GB to 2.0 GB. Prefer a single-size UNet export on memory-constrained devices. The [unified FLUX.2 denoiser](#unified-generation-and-reference-editing) manages its chunks separately.
 
 ### Tests
 

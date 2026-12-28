@@ -7,6 +7,9 @@
 #include <string>
 #include <vector>
 
+// Keep in sync with UNIFIED_FUNCTIONS in export_flux2_klein_coreml.py.
+inline constexpr int FLUX_COREML_MAX_REFERENCES = 4;
+
 // Core ML sidecars use float32 I/O with shapes in reverse ggml dimension
 // order: ggml [W,H,C,N] is Core ML [N,C,H,W]. All arrays are contiguous.
 struct FluxCoreMLTensor {

@@ -20,11 +20,12 @@ import sys
 import time
 from pathlib import Path
 
-from compare_flux_coreml_fixture import error_metrics, validate_capture
+from compare_flux_coreml_fixture import error_metrics, function_name, validate_capture
 
 
 EXPECTED_CHANNELS = 128
 EXPECTED_CONTEXT_WIDTH = 7680
+REF_INDEX_SCALE = 10  # Match FLUX.2 config.ref_index_scale in model/diffusion/flux.hpp.
 DOUBLE_BLOCKS = 5
 TOTAL_BLOCKS = 25  # 5 double-stream blocks, then 20 single-stream blocks
 # Cut before these of the 25 blocks. An M2 Neural Engine runs a program of at
@@ -60,7 +61,7 @@ def position_ids(height, width, text_tokens, torch, device, references=0):
     image[0, :, :, 2] = torch.arange(width, dtype=torch.float32, device=device)[None, :]
     if references:
         image = image.repeat(1 + references, 1, 1, 1)
-        image[:, :, :, 0] = 10 * torch.arange(1 + references, device=device)[:, None, None]
+        image[:, :, :, 0] = REF_INDEX_SCALE * torch.arange(1 + references, device=device)[:, None, None]
     return image.reshape(1, -1, 4), text
 
 
@@ -554,10 +555,6 @@ UNIFIED_FUNCTIONS = (
 )
 
 
-def function_name(width, height, references=0):
-    return f"flux_{width}x{height}" + (f"_ref{references}" if references else "")
-
-
 def save_multifunction(parts, out, ct):
     """Merges single-function packages {name: path} into one multifunction package that stores shared weights once.
 
@@ -635,7 +632,7 @@ def export_chunk(args, parser, rescale, latent_shape, timestep_shape, context_sh
     args.output.mkdir(parents=True, exist_ok=True)
     target = ct.target.macOS14  # iOS 17 op set: iOS 18 op set models have failed to load on the Neural Engine
     parts = {}
-    # Every size is converted before any is palettized, so the PyTorch model is freed before k-means runs.
+    # Convert all functions first so the PyTorch model is freed before k-means runs.
     for width, height, references in functions:
         variant = function_name(width, height, references if args.unified else 0)
         in_names, out_names = chunk_io(lo, hi, references)
@@ -683,9 +680,8 @@ def export_chunk(args, parser, rescale, latent_shape, timestep_shape, context_sh
     del model, fixture
     gc.collect()
     if args.palette_bits:
-        # k-means gives the same palettes for the same weights, so every size's copy is identical and the
-        # multifunction merge stores it once. coremltools' k-means worker pool cannot be started twice in one
-        # process, so each size is palettized in its own.
+        # Identical weights get identical palettes and are stored once after merging.
+        # Use a process per function because the k-means worker pool cannot restart.
         for name, package in parts.items():
             started = time.perf_counter()
             subprocess.run([sys.executable, "-c", PALETTIZE, str(package), str(args.palette_bits),
@@ -699,7 +695,7 @@ def export_chunk(args, parser, rescale, latent_shape, timestep_shape, context_sh
         largest = max(package_bytes(p) for p in parts.values())
         if package_bytes(package) > 1.1 * largest:
             print(f"warning: the merged chunk is {package_bytes(package) / 1e9:.2f} GB against {largest / 1e9:.2f} GB "
-                  "for one size; its weights are not all shared", flush=True)
+                  "for one function; its weights are not all shared", flush=True)
         for part in parts.values():
             shutil.rmtree(part)
     ct.utils.compile_model(str(package), str(final))

@@ -11,6 +11,19 @@ TYPE_BYTES = {"f32": 4, "f16": 2, "bf16": 2, "i32": 4}
 REQUIRED = ("latent", "timesteps", "context", "output")
 
 
+def function_name(width, height, references=0):
+    return f"flux_{width}x{height}" + (f"_ref{references}" if references else "")
+
+
+def check_reference_input(program, function):
+    # Only the first chunk consumes the external reference tensor.
+    name = function or "main"
+    if program is None or name not in program.functions:
+        raise ValueError(f"missing function {name} for reference_latent; use --unified for a unified sidecar")
+    if not any(item.name == "reference_latent" for item in program.functions[name].inputs):
+        raise ValueError(f"function {name} does not accept reference_latent")
+
+
 def validate_capture(directory):
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("format") != 1:
@@ -93,9 +106,8 @@ def main():
     function = None
     if args.unified:
         width, height = tensors["latent"]["ne"][:2]
-        function = f"flux_{width * 16}x{height * 16}"
-        if "reference_latent" in tensors:
-            function += f"_ref{tensors['reference_latent']['ne'][3]}"
+        count = tensors["reference_latent"]["ne"][3] if "reference_latent" in tensors else 0
+        function = function_name(width * 16, height * 16, count)
     inputs = {}
     for name in names:
         if name not in tensors:
@@ -112,6 +124,12 @@ def main():
         paths = sorted(args.model.glob("chunk*.mlmodelc"), key=lambda p: int(p.stem[5:]))
         if not paths:
             parser.error(f"{args.model} holds no chunk<k>.mlmodelc")
+    if "reference_latent" in tensors:
+        structure = ct.models.compute_plan.MLModelStructure.load_from_path(str(paths[0].resolve()))
+        try:
+            check_reference_input(structure.program, function)
+        except ValueError as exc:
+            parser.error(str(exc))
     # Each chunk takes the engine inputs and earlier chunks' outputs it needs; Core ML ignores the rest.
     prediction = dict(inputs)
     for path in paths:

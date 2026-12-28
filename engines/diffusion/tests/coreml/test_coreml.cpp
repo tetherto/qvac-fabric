@@ -23,6 +23,7 @@
 #include "src/coreml_tae.h"
 #include "src/coreml_unet.h"
 #include "src/flux_coreml.h"
+#include "src/model/diffusion/flux_coreml_runner.h"
 #include "src/qwen_image_coreml.h"
 #include "stable-diffusion.h"
 
@@ -374,6 +375,33 @@ void test_tae(const std::string& dir) {
     }
 }
 
+void test_flux_reference_input() {
+    std::vector<sd::Tensor<float>> refs = {
+        {{2, 1, 1}, {1, 2}}, {{2, 1, 1}, {3, 4}}, {{2, 1, 1}, {5, 6}}, {{2, 1, 1}, {7, 8}}};
+    DiffusionParams params;
+    params.ref_image_params.pass_to_dit = true;
+    params.ref_latents = &refs;
+    sd::Tensor<float> packed;
+    const sd::Tensor<float>* input = nullptr;
+    CHECK(flux_reference_input(params, packed, input));
+    CHECK(input == &packed);
+    CHECK(packed.shape() == std::vector<int64_t>({2, 1, 1, 4}));
+    CHECK(packed.values() == std::vector<float>({1, 2, 3, 4, 5, 6, 7, 8}));
+
+    refs.push_back(refs.front());
+    CHECK(!flux_reference_input(params, packed, input));
+    CHECK(input == nullptr);
+    refs.resize(2);
+    refs.back() = sd::Tensor<float>({1, 2, 1});
+    CHECK(!flux_reference_input(params, packed, input));
+    refs.resize(1);
+    CHECK(flux_reference_input(params, packed, input));
+    CHECK(input == &refs.front());
+    params.ref_image_params.ref_index_mode = Rope::RefIndexMode::DECREASE;
+    CHECK(!flux_reference_input(params, packed, input));
+    CHECK(input == nullptr);
+}
+
 // The FLUX.2 sidecar as one model and as two chunks passing an fp16 tensor: both compute
 // 0.5 * latent + sum(context * W) + 0.001 * timesteps (see make_fixtures.py).
 void test_flux(const std::string& dir) {
@@ -401,17 +429,20 @@ void test_flux(const std::string& dir) {
         std::vector<float> out(latent.size(), NAN);
         std::string error;
         std::vector<float> refs;
-        for (int i = 0; i < count; ++i)
-            refs.insert(refs.end(), latent.begin(), latent.end());
+        float reference_bias = 0.0f;
+        for (int i = 1; i <= count; ++i) {
+            const float value = i * 0.125f;
+            refs.insert(refs.end(), latent.size(), value);
+            reference_bias += i * value;
+        }
         const FluxCoreMLTensor reference{refs.data(), {w, H, C, count}};
         if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error, count ? &reference : nullptr)) {
             fprintf(stderr, "  %s: %s\n", name, error.c_str());
             return INFINITY;
         }
-        const float scale = 0.5f + count;
-        float err         = 0.0f;
+        float err = 0.0f;
         for (size_t i = 0; i < out.size(); i++) {
-            const float e = std::fabs(out[i] - (scale * latent[i] + bias));
+            const float e = std::fabs(out[i] - (0.5f * latent[i] + bias + reference_bias));
             err           = std::isnan(e) ? INFINITY : std::max(err, e);
         }
         printf("  %s, latent %lldx%lld: max abs error %.2e\n", name, (long long)w, (long long)H, err);
@@ -829,6 +860,7 @@ int main(int argc, char** argv) {
         {"vector conditioning (SDXL)", [&] { test_unet_vector_conditioning(dir); }},
         {"chunks", [&] { test_unet_chunks(dir); }},
         {"tae", [&] { test_tae(dir); }},
+        {"flux reference packing", test_flux_reference_input},
         {"flux", [&] { test_flux(dir); }},
         {"qwen image 2.1", [&] { test_qwen(dir); }},
         {"qwen image 2.1 prefix", [&] { test_qwen_joint(dir); }},

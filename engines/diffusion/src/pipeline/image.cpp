@@ -63,7 +63,7 @@ namespace sd::pipeline {
                 latent_shape(request.hires.target_width, request.hires.target_height), std::nullopt};
         }
         if (has_reference) {
-            compatible = params.ref_images_count <= 4 && params.ref_images &&
+            compatible = params.ref_images_count <= FLUX_COREML_MAX_REFERENCES && params.ref_images &&
                          ref_params.ref_index_mode != Rope::RefIndexMode::DECREASE && !request.use_img_uncond &&
                          (!hires_inputs || hires_inputs->latent == inputs.latent);
             for (int i = 0; compatible && i < params.ref_images_count; ++i) {

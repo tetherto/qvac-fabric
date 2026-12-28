@@ -12,9 +12,7 @@
 
 #include "model/diffusion/flux.hpp"
 #include "model/integrations/flux.hpp"
-#ifdef SD_USE_COREML
 #include "flux_coreml.h"
-#endif
 
 inline bool flux_reference_input(const DiffusionParams& params, sd::Tensor<float>& packed, const sd::Tensor<float>*& input) {
     input = nullptr;
@@ -23,7 +21,7 @@ inline bool flux_reference_input(const DiffusionParams& params, sd::Tensor<float
 
     const auto& refs = *params.ref_latents;
     const auto& first = refs.front();
-    if (refs.size() > 4 || params.ref_image_params.ref_index_mode == Rope::RefIndexMode::DECREASE ||
+    if (refs.size() > FLUX_COREML_MAX_REFERENCES || params.ref_image_params.ref_index_mode == Rope::RefIndexMode::DECREASE ||
         first.empty() || first.dim() < 3 || first.dim() > 4 || (first.dim() == 4 && first.shape()[3] != 1))
         return false;
     if (refs.size() == 1) {
