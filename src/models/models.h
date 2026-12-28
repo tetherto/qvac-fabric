@@ -1747,6 +1747,12 @@ struct llama_model_dflash : public llama_model_base {
     static ggml_tensor * get_tok_rows(const llm_graph_context & g, const llama_model & model, ggml_tensor * ids);
     static std::pair<ggml_tensor *, ggml_tensor *> get_lm_head(const llm_graph_context & g, const llama_model & model);
 
+    // the head's mat-mul behind DFlash2 draft logits, bare or under a positive logit scale, which keeps the order; else null
+    static ggml_tensor * dflash2_head_mul_mat(ggml_tensor * logits, float logit_scale);
+
+    // LLAMA_DFLASH2_SHORTLIST: 32 asks for the shortlist, any other value turns it off, unset leaves it to the device
+    static bool dflash2_shortlist_wanted(const char * option, bool has_kernel);
+
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
     static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side);
 
@@ -1861,6 +1867,7 @@ struct llama_model_cohere_asr_v2 : public llama_model_base {
     template <bool is_enc>
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+        std::pair<ggml_tensor *, ggml_tensor *> project_audio(ggml_tensor * audio, int il) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
@@ -3041,12 +3048,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // out_ids: QSA attention for these rows only, null for every token
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor * out_ids,
                             int   il);
 
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
@@ -3057,22 +3066,48 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
                     ggml_tensor * sel_rows,
-                        int64_t   n_sel,
+                        int64_t   n_visible,
                           float   kq_scale,
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
+        // the rows a QSA last layer attends for, see llm_graph_input_kpool::attn_rows
+        ggml_tensor * build_inp_attn_rows(llm_graph_input_kpool * inp_kpool);
+
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
         // and each token's mask over its group's list [n_res, n_groups*n_group], the last group padded with -inf rows
+        // the query side of a QSA layer: every token, or the rows of out_ids
+        struct qsa_query {
+            ggml_tensor * cur;          // [n_embd, n_q]
+            ggml_tensor * pos;          // their positions
+            ggml_tensor * pool_mask;    // [n_pool, n_q]
+            ggml_tensor * tail_idxs;    // [kpool - 1, n_q]
+            ggml_tensor * dense_top_k;  // [n_top_pool, n_q] a dense step's picks
+        };
+
+        qsa_query build_qsa_query(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor * out_ids);
+
+        // cur: the block input of every token, for the indexer keys; qry: the rows that query
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
-                    ggml_tensor * inp_pos,
+              const qsa_query & qry,
                     ggml_tensor ** sel_rows,
+                            int   il);
+
+        ggml_tensor * build_qsa_mask(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * top_k,
+                    ggml_tensor * score,
+                    ggml_tensor * tail_idxs,
                             int   il);
 
         // constants every QSA layer reads, filled once per graph: the indexer head weights and the base of the mask

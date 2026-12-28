@@ -202,9 +202,7 @@ multiarrays named `latent`, `timesteps`, and `context`. It may additionally
 accept `pooled` and `guidance` when present. Its output must be named
 `output` and match the latent shape. In a folder of chunks, any chunk may take
 these inputs, and every other input must be an earlier chunk's output. Core ML dimensions reverse GGML's `ne`
-order; for example, GGML `[W,H,C,N]` maps to Core ML `[N,C,H,W]`. The runtime
-supports text-to-image without reference latents, skipped layers, or LoRA.
-Invalid sidecars and unsupported inputs fail instead of falling back to GGML.
+order; for example, GGML `[W,H,C,N]` maps to Core ML `[N,C,H,W]`. FLUX.2 Klein packs reference latents in request order as `reference_latent` with shape `[count,128,H,W]`. Capture a GGML edit with `SDCPP_FLUX_CAPTURE_DIR` and pass `--unified` to `compare_flux_coreml_fixture.py` to replay the corresponding function in every chunk. See [unified exports](coreml.md#unified-generation-and-reference-editing) for the supported shapes and GGML fallback. Invalid sidecars still fail to load.
 When Core ML is selected, the engine does not allocate or load GGML diffusion
 weights, avoiding a second denoiser copy in memory.
 

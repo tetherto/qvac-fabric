@@ -1,0 +1,293 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+// Few-column Q8_0 mat-mul on f16 16x16x16 WMMA in wave32, after mul_mat_vecq_wmma.comp but with f16 activations.
+// A = activations read as F32 and rounded to f16, B = weights dequantized to f16 as in the dense Q8_0 tile (q * d), f32 accumulators.
+// Operands are built in RADV's GFX11 layout: lane l holds row / column l % 16, element i = K i.
+// Up to 48 columns run as 16-column activation tiles that share each weight fragment.
+// GEMM_K_ORDER: one wave per part of K, cut and added as the dense tile and its split_k reduce do, which gives the dense tile's bits.
+
+const uint WAVE = 32;
+const uint TILE = 16;
+
+#ifdef GEMM_K_ORDER
+layout(binding = 1) readonly buffer B { vec4 data_b_v4[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(push_constant) uniform parameter { uint M, N, K, stride_b, stride_d; } p;
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(constant_id = 1) const uint TILES = 2;
+#define D_TYPE float
+#define DIM_M p.M
+#define DIM_N p.N
+#define DIM_K p.K
+#define STRIDE_B p.stride_b
+#define STRIDE_D p.stride_d
+void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+    a_offset = b_offset = d_offset = 0;
+}
+#else
+#define USE_SUBGROUP_ADD_NO_SHMEM 1
+#include "mul_mat_vec_base.glsl"
+const uint TILES = (NUM_COLS + TILE - 1) / TILE;
+#define DIM_M p.stride_d
+#define DIM_N NUM_COLS
+#define DIM_K p.ncols
+#define STRIDE_B p.batch_stride_b
+#define STRIDE_D p.batch_stride_d
+#endif
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A_U32 { uint data_a_u32[]; };
+
+const uint MAX_TILES = 3;
+const uint UNIT = 64;                          // K values per step: two Q8_0 blocks, one per half-wave
+const uint UNIT_BLOCKS = 2;
+const uint UNIT_WORDS = 17;                    // their 68 bytes, dword aligned for a K that is a multiple of 64
+const uint UNIT_FRAGS = UNIT / TILE;
+const uint HALF_VALUES = UNIT / 2;
+const uint HALF_WORDS = HALF_VALUES / 2;       // f16 pairs
+const uint RAW_WORDS = HALF_VALUES / 4 + 1;    // one block with its scale, from dword 0 or 8 of the unit
+const uint NWAVES = BLOCK_SIZE / WAVE;
+const uint SPLIT_K_ALIGN = 256;
+const uint CM_ELEMS = 8;
+
+shared float red_sh[NWAVES * TILES * CM_ELEMS * WAVE];
+
+#define ACT_FRAG coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA>
+#define WGT_FRAG coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB>
+#define ACC_FRAG coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+
+struct RawWeights { uint words[RAW_WORDS]; };
+struct Halves { uint own[HALF_WORDS]; uint other[HALF_WORDS]; }; // f16 pairs of a unit: decoded by this half-wave and by the other
+struct Sums { float e[CM_ELEMS]; };
+
+uint lane_id;
+uint lane_row;  // weight row of the lane and activation column it loads
+uint lane_half; // half of a unit the lane decodes; its accumulator columns are lane_half + 2e
+uint row_word;  // first dword of the weight row of the lane
+uint col_b4[MAX_TILES]; // first vec4 of the activation column of the lane in each tile
+WGT_FRAG frag_wgt[UNIT_FRAGS];
+ACC_FRAG acc[MAX_TILES];
+
+void fetch_weights(const uint u, out RawWeights raw) {
+    const uint first = row_word + u * UNIT_WORDS + lane_half * (RAW_WORDS - 1);
+    [[unroll]] for (uint i = 0; i < RAW_WORDS; ++i) {
+        raw.words[i] = data_a_u32[first + i];
+    }
+}
+
+// the first block starts with its scale, the second one has it in the high half of the shared dword
+uint payload_word(const RawWeights raw, const uint i) {
+    return lane_half == 0 ? (raw.words[i] >> 16) | (raw.words[i + 1] << 16) : raw.words[i + 1];
+}
+
+// the dense Q8_0 tile's element: the 0x64 high byte makes 1024 + (q ^ 0x80), minus 1152 gives q
+f16vec2 signed_pair(const u8vec2 q) {
+    const uint8_t hi = uint8_t(0x64);
+    return unpackFloat2x16(pack32(u8vec4(q.x, hi, q.y, hi))) - float16_t(1152.0);
+}
+
+void dequant_weights(const RawWeights raw, out uint own[HALF_WORDS]) {
+    const float16_t d = uint16BitsToFloat16(uint16_t(lane_half == 0 ? raw.words[0] : raw.words[0] >> 16));
+    [[unroll]] for (uint i = 0; i < HALF_WORDS / 2; ++i) {
+        const u8vec4 q = unpack8(payload_word(raw, i) ^ 0x80808080u);
+        own[2 * i] = packFloat2x16(signed_pair(q.xy) * d);
+        own[2 * i + 1] = packFloat2x16(signed_pair(q.zw) * d);
+    }
+}
+
+void load_tile_activations(const uint u, const uint t, out uint own[HALF_WORDS]) {
+    const uint first = col_b4[t] + (u * UNIT + HALF_VALUES * lane_half) / 4;
+    [[unroll]] for (uint j = 0; j < HALF_VALUES / 4; ++j) {
+        const f16vec4 h = f16vec4(data_b_v4[first + j]);
+        own[2 * j] = packFloat2x16(h.xy);
+        own[2 * j + 1] = packFloat2x16(h.zw);
+    }
+}
+
+void swap_halves(inout Halves v) {
+    [[unroll]] for (uint i = 0; i < HALF_WORDS; ++i) {
+        v.other[i] = subgroupShuffleXor(v.own[i], TILE);
+    }
+}
+
+// both half-waves hold every fragment of the unit: f16 pair i of fragment f, from the half that decoded it
+f16vec2 unit_pair(const Halves v, const uint f, const uint i) {
+    const uint w = f % (UNIT_FRAGS / 2) * (TILE / 2) + i;
+    const bool mine = lane_half == f / (UNIT_FRAGS / 2);
+    return unpackFloat2x16(mine ? v.own[w] : v.other[w]);
+}
+
+void build_weights(const RawWeights raw) {
+    Halves v;
+    dequant_weights(raw, v.own);
+    swap_halves(v);
+    [[unroll]] for (uint f = 0; f < UNIT_FRAGS; ++f) {
+        [[unroll]] for (uint i = 0; i < TILE / 2; ++i) {
+            const f16vec2 pair = unit_pair(v, f, i);
+            frag_wgt[f][2 * i] = pair.x;
+            frag_wgt[f][2 * i + 1] = pair.y;
+        }
+    }
+}
+
+void load_activations(const uint u, out Halves act[MAX_TILES]) {
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        if (t < TILES) {
+            load_tile_activations(u, t, act[t].own);
+        }
+    }
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        if (t < TILES) {
+            swap_halves(act[t]);
+        }
+    }
+}
+
+void accumulate_tile(const uint t, const Halves act) {
+    [[unroll]] for (uint f = 0; f < UNIT_FRAGS; ++f) {
+        ACT_FRAG a;
+        [[unroll]] for (uint i = 0; i < TILE / 2; ++i) {
+            const f16vec2 pair = unit_pair(act, f, i);
+            a[2 * i] = pair.x;
+            a[2 * i + 1] = pair.y;
+        }
+        acc[t] = coopMatMulAdd(a, frag_wgt[f], acc[t]);
+    }
+}
+
+void accumulate_unit(const RawWeights raw, const Halves act[MAX_TILES]) {
+    build_weights(raw);
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        if (t < TILES) {
+            accumulate_tile(t, act[t]);
+        }
+    }
+}
+
+// first unit, end and step of the units of this wave
+uvec3 wave_units(const uint units) {
+#ifdef GEMM_K_ORDER
+    const uint part = (DIM_K + NWAVES - 1) / NWAVES;
+    const uint part_units = (part + SPLIT_K_ALIGN - 1) / SPLIT_K_ALIGN * (SPLIT_K_ALIGN / UNIT);
+    const uint first = gl_SubgroupID * part_units;
+    return uvec3(first, min(first + part_units, units), 1);
+#else
+    return uvec3(gl_SubgroupID, units, NWAVES);
+#endif
+}
+
+void accumulate_units() {
+    const uint units = DIM_K / UNIT;
+    const uvec3 range = wave_units(units);
+    RawWeights next;
+    fetch_weights(min(range.x, units - 1), next);
+    for (uint u = range.x; u < range.y; u += range.z) {
+        const RawWeights raw = next;
+        Halves act[MAX_TILES];
+        load_activations(u, act);
+        // the next unit's weights are on their way during this unit's products
+        fetch_weights(min(u + range.z, units - 1), next);
+        accumulate_unit(raw, act);
+    }
+}
+
+void zero_accumulators() {
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        acc[t] = ACC_FRAG(0.0);
+    }
+}
+
+void read_accumulator(const uint t, out Sums sums) {
+    [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+        sums.e[e] = acc[t][e];
+    }
+}
+
+uint red_index(const uint wave, const uint t, const uint e) {
+    return ((wave * TILES + t) * CM_ELEMS + e) * WAVE + lane_id;
+}
+
+void share_sums(const uint t, const Sums sums) {
+    [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+        red_sh[red_index(gl_SubgroupID, t, e)] = sums.e[e];
+    }
+}
+
+// in wave order, as the reduce pass of the dense tile adds the parts of K
+void add_shared_sums(const uint t, inout Sums sums) {
+    for (uint w = 1; w < NWAVES; ++w) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            sums.e[e] += red_sh[red_index(w, t, e)];
+        }
+    }
+}
+
+void store_sums(const uint row, const uint t, const uint d_offset, const Sums sums) {
+    if (row >= DIM_M) {
+        return;
+    }
+    [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+        const uint col = t * TILE + lane_half + 2 * e;
+        if (col < DIM_N) {
+            data_d[col * STRIDE_D + d_offset + row] = D_TYPE(sums.e[e]);
+        }
+    }
+}
+
+// waves 1.. hand their sums to wave 0 through shared memory
+void share_tile(const uint t) {
+    if (gl_SubgroupID > 0) {
+        Sums sums;
+        read_accumulator(t, sums);
+        share_sums(t, sums);
+    }
+}
+
+void finish_tile(const uint row, const uint t, const uint d_offset) {
+    if (gl_SubgroupID == 0) {
+        Sums sums;
+        read_accumulator(t, sums);
+        add_shared_sums(t, sums);
+        store_sums(row, t, d_offset, sums);
+    }
+}
+
+void main() {
+    lane_id = gl_SubgroupInvocationID;
+    lane_row = lane_id % TILE;
+    lane_half = lane_id / TILE;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+    // columns past the last one load it again; their accumulator columns are never stored
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        col_b4[t] = (b_offset + min(t * TILE + lane_row, DIM_N - 1) * STRIDE_B) / 4;
+    }
+    const uint row = TILE * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + lane_row;
+    row_word = (min(row, DIM_M - 1) * (DIM_K / UNIT) + a_offset / UNIT_BLOCKS) * UNIT_WORDS;
+
+    zero_accumulators();
+    accumulate_units();
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        if (t < TILES) {
+            share_tile(t);
+        }
+    }
+    barrier();
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        if (t < TILES) {
+            finish_tile(row, t, d_offset);
+        }
+    }
+}

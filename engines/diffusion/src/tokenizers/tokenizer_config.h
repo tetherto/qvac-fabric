@@ -21,6 +21,7 @@ public:
     TokenizerConfig() = default;
     explicit TokenizerConfig(const char* config);
     bool has(Slot slot) const;
+    const std::string& path(Slot slot) const;
     std::shared_ptr<Tokenizer> create(Slot slot, int64_t embedding_rows, int padding_id, bool pad_left = false, bool clip = false) const;
     void validate_usage() const;
 };

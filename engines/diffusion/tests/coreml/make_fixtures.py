@@ -132,12 +132,14 @@ def flux():
                       minimum_deployment_target=ct.target.iOS17)
 
 
-def flux_reference():
-    shapes = [*FLUX_SPECS.values(), FLUX_SPECS["latent"]]
+def flux_reference(count=1):
+    shapes = [*FLUX_SPECS.values(), (count, C, H, W)]
 
     @mb.program(input_specs=[mb.TensorSpec(s, types.fp32) for s in shapes], opset_version=ct.target.iOS17)
     def prog(latent, timesteps, context, reference_latent):
-        return flux_body(latent, timesteps, context, reference_latent)
+        indices = np.arange(1, count + 1, dtype=np.float32).reshape(count, 1, 1, 1)
+        refs = mb.reduce_sum(x=mb.mul(x=reference_latent, y=indices), axes=[0], keep_dims=True)
+        return flux_body(latent, timesteps, context, refs)
 
     return ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
                       minimum_deployment_target=ct.target.iOS17)
@@ -307,9 +309,25 @@ def save_multifunction(functions, path):
         ct.utils.save_multifunction(desc, str(path))
 
 
+def dflow_prefix(out):
+    """Six token-wise additions for the segmented Metal/Core ML graph test."""
+    out.mkdir(parents=True, exist_ok=True)
+    for i in range(6):
+        @mb.program(input_specs=[mb.TensorSpec((1, 8, 2304), types.fp32)], opset_version=ct.target.iOS17)
+        def prog(x):
+            return mb.add(x=x, y=float(i + 1), name="y")
+
+        model = ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
+                           minimum_deployment_target=ct.target.iOS17)
+        target = out / f"prefix_layers.{i}.mlmodelc"
+        shutil.copytree(model.get_compiled_model_path(), target, dirs_exist_ok=True)
+
+
 def main():
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        dflow_prefix(out / "dflow")
     fixtures = {
         "unet_b1.mlpackage": unet(1),
         "unet_b1_fp16.mlpackage": unet(1, dtype=types.fp16),
@@ -325,6 +343,10 @@ def main():
         fixtures[f"unet_chunks/unet_chunk{i + 1}.mlpackage"] = model
     fixtures["flux.mlpackage"] = flux()
     fixtures["flux_reference.mlpackage"] = flux_reference()
+    fixtures["flux_unified.mlpackage"] = {
+        "flux_128x128": flux(),
+        **{f"flux_128x128_ref{n}": flux_reference(n) for n in range(1, 5)},
+    }
     sizes = {"flux_128x128": (H, W), "flux_256x128": (H, 2 * W)}
     multi = [flux_chunks(h, w) for h, w in sizes.values()]
     for i, model in enumerate(multi[0]):

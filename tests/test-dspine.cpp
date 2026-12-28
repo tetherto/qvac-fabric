@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -41,6 +42,10 @@ static constexpr float    RMS_EPS      = 0.05f;
 static constexpr int64_t  MASK_ID      = N_VOCAB - 1;
 static constexpr float    WEIGHT_AMP   = 0.5f;
 static constexpr double   REL_TOL      = 1e-4;
+// CUDA runs F32 mat-muls as TF32 and Vulkan at reduced precision too: the draft on such a GPU is 1.5e-3 (Vulkan) to
+// 4.4e-3 (CUDA) off the host reference on GB10, with an F32 head as with a Q8_0 one. Wrongly gathered head rows are off
+// by O(1)
+static constexpr double   GPU_REL_TOL  = 1e-2;
 static constexpr size_t   DATA_BYTES   = 1024 * 1024;
 static constexpr int32_t  ANCHORS[]    = { 5, 17 };
 static constexpr int32_t  MAX_BLOCKS   = 2;
@@ -527,8 +532,11 @@ static double refined_score(const host_draft & d, const host_row_state & s, int6
     return dot(row_of(d.head, cand, N_EMBD), output_norm(d, refined));
 }
 
+// REL_TOL, or GPU_REL_TOL while check_gpu_q8_0_head checks a draft on a GPU other than Metal
+static double g_rel_tol = REL_TOL;
+
 static bool close(double value, double expected) {
-    return std::fabs(value - expected) <= REL_TOL * std::max(1.0, std::fabs(expected));
+    return std::fabs(value - expected) <= g_rel_tol * std::max(1.0, std::fabs(expected));
 }
 
 static std::vector<int64_t> row_candidates(const float * row) {
@@ -628,9 +636,12 @@ static llama_context_params block_context_params(int32_t n_ubatch, llama_context
     return cparams;
 }
 
+// the layers offloaded by load_model: 0, except in check_gpu_q8_0_head
+static int32_t g_n_gpu_layers = 0;
+
 static llama_model * load_model(const char * path, bool use_extra_bufts) {
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
+    mparams.n_gpu_layers = g_n_gpu_layers;
     mparams.use_extra_bufts = use_extra_bufts;
     mparams.no_host = true; // a GPU backend's host buffer would otherwise come before the CPU repack buffer
     return llama_model_load_from_file(path, mparams);
@@ -742,6 +753,35 @@ static bool check_quantized_head(bool use_extra_bufts) {
     return opened && decode_and_check(s, 1, BLOCK_SIZE, false);
 }
 
+// a Q8_0 head on the GPU: Metal puts it in its REPACK buffer as r32 tiles (main lowers GGML_METAL_R32_HEAD_MIN to this
+// head's 64 rows) and gathers its rows itself, so the draft must start and match the reference; another repacked head
+// must stop the draft context, a plain one work
+static bool check_gpu_q8_0_head() {
+    if (!write_models(N_VOCAB, GGML_TYPE_Q8_0, GGML_TYPE_F32)) {
+        return false;
+    }
+    g_n_gpu_layers = 99;
+    bool ok = false;
+    {
+        dspine_setup s;
+        const bool opened   = open_setup(s, true, true, MAX_BLOCKS * BLOCK_SIZE);
+        const bool repacked = s.target && s.target->has_backend_layout(s.target->output);
+        const std::string buf = s.target && s.target->output->buffer ? ggml_backend_buffer_name(s.target->output->buffer) : "";
+        const bool tiles    = repacked && buf.find("MTL") != std::string::npos && buf.find("REPACK") != std::string::npos;
+        printf("%s: head buffer %s, repacked %d, opened %d\n", __func__, buf.c_str(), repacked, opened);
+        if (repacked && !tiles) {
+            ok = !opened && s.ctx_tgt != nullptr;
+        } else {
+            const bool reduced = !buf.empty() && buf.find("CPU") == std::string::npos && buf.find("MTL") == std::string::npos;
+            g_rel_tol = reduced ? GPU_REL_TOL : REL_TOL;
+            ok = opened && decode_and_check(s, MAX_BLOCKS, BLOCK_SIZE, false);
+            g_rel_tol = REL_TOL;
+        }
+    }
+    g_n_gpu_layers = 0;
+    return ok;
+}
+
 static bool quantized_draft_lattice(bool draft_extra_bufts, std::vector<float> & lattice, bool & repacked) {
     dspine_setup s;
     if (!open_setup(s, true, draft_extra_bufts, MAX_BLOCKS * BLOCK_SIZE)) {
@@ -799,9 +839,10 @@ static bool check_spec_ubatch() {
     params.draft.ctx_dft = s.ctx_dft;
     params.draft.n_max = BLOCK_SIZE - 1;
     const bool rejected_two = spec_init_rejects(params, MAX_BLOCKS);
-    const bool rejected_one = spec_init_rejects(params, 1);
-    printf("%s: two sequences rejected %d, one sequence rejected %d\n", __func__, rejected_two, rejected_one);
-    return rejected_two && !rejected_one;
+    common_speculative_ptr one(common_speculative_init(params, 1));
+    printf("%s: two sequences rejected %d, single DSpine reported as DFlash2 %d\n", __func__, rejected_two,
+           common_speculative_has_dflash2(one.get()));
+    return rejected_two && one && !common_speculative_has_dflash2(one.get());
 }
 
 // --spec-draft-n-short needs a lattice drafter: the DSpine draft takes it, a config without one rejects it
@@ -1031,6 +1072,80 @@ static int run_walk_cases() {
     return failures;
 }
 
+// the host tree (common_speculative_lattice_tree) and the SPEC_TREE op on the CPU read the same lattice the same way,
+// also where its scores are NaN or +-INF (the root's children all NaN, then scattered NaN and +-INF): same tokens,
+// parents and estimates. The op takes the host's default calibration, so this needs LLAMA_SPEC_TREE_CAL unset
+static bool check_lattice_tree_matches_op(bool bad) {
+    if (getenv("LLAMA_SPEC_TREE_CAL") != nullptr) {
+        printf("%s: LLAMA_SPEC_TREE_CAL is set, skipped\n", __func__);
+        return true;
+    }
+    static constexpr int32_t top_k   = 16;
+    static constexpr int32_t n_rows  = 6;
+    static constexpr int32_t n_nodes = 15;
+    static constexpr int64_t stride  = top_k + top_k * top_k + 3; // wider than the candidates and scores, as drafter rows
+    static const float cal[] = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
+
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> rows(stride * n_rows);
+    for (int32_t r = 0; r < n_rows; ++r) {
+        for (int64_t j = 0; j < stride; ++j) {
+            rows[r * stride + j] = j < top_k ? (float) (100 + r * top_k + j) : nd(rng);
+        }
+    }
+    if (bad) {
+        for (int32_t k = 0; k < top_k; ++k) {
+            rows[1 * stride + top_k + k] = NAN;
+        }
+        const float specials[] = { NAN, INFINITY, -INFINITY };
+        for (int32_t r = 2; r < n_rows; ++r) {
+            for (int32_t c = 0; c < 6; ++c) {
+                rows[r * stride + top_k + rng() % (top_k * top_k)] = specials[rng() % 3];
+            }
+        }
+    }
+
+    llama_tokens tokens;
+    std::vector<int32_t> parents;
+    std::vector<float> est;
+    common_speculative_lattice_tree(rows.data(), stride, n_rows, top_k, n_nodes, tokens, parents, &est);
+
+    ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * lattice = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, stride, n_rows, 1);
+    ggml_tensor * anchor  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_tensor * out     = ggml_spec_tree(ctx, lattice, anchor, top_k, n_nodes, cal, (int32_t) (sizeof(cal) / sizeof(cal[0])));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    const int32_t anchor_tok = 7;
+    ggml_backend_tensor_set(lattice, rows.data(), 0, ggml_nbytes(lattice));
+    ggml_backend_tensor_set(anchor, &anchor_tok, 0, sizeof(anchor_tok));
+    const bool computed = ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS;
+    std::vector<int32_t> o(ggml_nelements(out));
+    ggml_backend_tensor_get(out, o.data(), 0, ggml_nbytes(out));
+    const int64_t n_out = out->ne[0];
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(cpu);
+    ggml_free(ctx);
+
+    bool ok = computed && n_out == 1 + n_nodes && tokens.size() == (size_t) n_nodes && o[0] == anchor_tok;
+    for (int32_t i = 0; ok && i < n_nodes; ++i) {
+        float e;
+        memcpy(&e, &o[3 * n_out + 1 + i], sizeof(e));
+        ok = o[0 * n_out + 1 + i] == tokens[i] && o[1 * n_out + 1 + i] == parents[i] + 1 && std::isfinite(est[i]) &&
+             std::fabs(e - est[i]) <= 1e-6f * std::max(std::fabs(e), std::fabs(est[i])) + 1e-30f;
+        if (!ok) {
+            fprintf(stderr, "  node %d: host token %d parent %d est %g, op token %d parent %d est %g\n", i, tokens[i],
+                    parents[i], (double) est[i], o[0 * n_out + 1 + i], o[1 * n_out + 1 + i] - 1, (double) e);
+        }
+    }
+    printf("%s: %s scores: %zu nodes, %s\n", __func__, bad ? "non-finite" : "finite", tokens.size(), ok ? "match" : "differ");
+    return ok;
+}
+
 static int expect(bool ok, const char * failure) {
     if (!ok) {
         fprintf(stderr, "FAIL: %s\n", failure);
@@ -1039,6 +1154,15 @@ static int expect(bool ok, const char * failure) {
 }
 
 int main() {
+    // the test head of 64 rows counts as a Metal r32 LM head (check_gpu_q8_0_head), read once by the backend
+    if (getenv("GGML_METAL_R32_HEAD_MIN") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("GGML_METAL_R32_HEAD_MIN", "64");
+#else
+        setenv("GGML_METAL_R32_HEAD_MIN", "64", 0);
+#endif
+    }
+
     llama_backend_init();
 
     printf("%s: CPU repacks Q4_0 %d (features: %s)\n", __func__, cpu_repacks_q4_0(), joined(cpu_features()).c_str());
@@ -1046,6 +1170,8 @@ int main() {
     int failures = run_load_cases();
     failures += run_keep_cases();
     failures += run_walk_cases();
+    failures += expect(check_lattice_tree_matches_op(false), "the host lattice tree differs from the SPEC_TREE op");
+    failures += expect(check_lattice_tree_matches_op(true), "the host lattice tree differs from the SPEC_TREE op on non-finite scores");
     failures += expect(check_dspine_detected(), "a DSpine draft is not reported by llama_model_is_dspine");
     failures += expect(check_lattice(1, BLOCK_SIZE), "DSpine lattice of one block does not match the reference");
     failures += expect(check_lattice(MAX_BLOCKS, BLOCK_SIZE), "DSpine lattice of two blocks in one ubatch does not match the reference");
@@ -1056,6 +1182,7 @@ int main() {
     failures += expect(check_quantized_head(false) && check_quantized_head(true),
             "a quantized target head gave wrong scores, or a repacked one did not stop the draft context");
     failures += expect(check_quantized_draft(), "a repacked quantized DSpine bridge gave another lattice than the plain one");
+    failures += expect(check_gpu_q8_0_head(), "a Q8_0 head on the GPU gave wrong scores, or a head the GPU cannot gather did not stop the draft context");
 
     std::remove(DRAFT_PATH);
     std::remove(TARGET_PATH);

@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -15,6 +16,15 @@
 
 static inline bool llama_qsa_lists_shape(uint32_t n_tokens, uint32_t n_seqs_unq) {
     return n_tokens <= LLAMA_QSA_LISTS_SEQ_TOKENS*n_seqs_unq && n_tokens <= LLAMA_QSA_LISTS_MAX_TOKENS;
+}
+
+// QSA: the most cells a token attends to when it sees all of its n_pool pools of kpool cells and a tail, for a mask of
+// n_kv cells. In steps of 64 pools, which keep the cached graphs valid. A sequence that fills over half of the mask
+// keeps the n_sel cells of the indexer's budget
+static inline uint32_t llama_qsa_visible_cells(uint32_t n_pool, uint32_t kpool, uint32_t n_sel, uint32_t n_kv) {
+    constexpr uint32_t pool_step = 64;
+    const uint32_t n_cells = kpool*GGML_PAD(n_pool, pool_step) + kpool - 1;
+    return 2*n_cells <= n_kv ? std::min(n_sel, n_cells) : n_sel;
 }
 
 struct llama_cparams {
@@ -31,6 +41,7 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
     bool     output_argmax      = false; // also output the arg-max of every logits row (llama_get_argmax_ith)
+    bool     output_logits      = true;  // false: a batch with arg-max outputs may leave its logits out (llama_set_output_logits)
 
     std::vector<int32_t> draft_vocab; // [begin, end) token id pairs a DFlash2 drafter may propose, empty = all
 
@@ -54,12 +65,21 @@ struct llama_cparams {
     bool auto_fa;
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;
+    bool fused_lid_rows;     // score the k-pool in place through its row list (ggml_lightning_indexer_rows), small graphs only
+    bool auto_flidr;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool qsa_output_rows;   // a QSA last layer attends for the output rows only
+    bool fused_top_k_sel;    // per-token cell lists that select their picks (ggml_top_k_rows_sel): no top_k pass
+    bool auto_ftks;
+    bool fused_moe_x;        // a shared expert of its own type run by the routed experts' pass (ggml_mul_mat_id_x)
+    bool auto_fmx;
+    int32_t moe_x_min;       // with fused_moe_x: the ubatch tokens the devices run ggml_mul_mat_id_x for (empty
+    int32_t moe_x_max;       // until resolved)
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of kv_rows_grp_n tokens for prompt-size
                              // ubatches, else those take the dense mask (Metal's vec kernel is compute-bound there)
