@@ -3661,9 +3661,9 @@ static bool ggml_vk_rms_norm_uses_subgroups(const vk_device & device) {
            device->subgroup_arithmetic && device->subgroup_require_full_support;
 }
 
-// The PLE passes repeat the summation order of the passes they replace, which run in waves of 64 there
+// The PLE passes repeat the summation order of the passes they replace, which run in waves of 64 there. Measured on Strix Halo only
 static bool ggml_vk_ple_fits(const vk_device & device) {
-    return ggml_vk_is_radv_rdna3(device) && device->subgroup_size == ple_gate_wave && device->subgroup_size_control &&
+    return ggml_vk_is_gfx1151(device) && device->subgroup_size == ple_gate_wave && device->subgroup_size_control &&
            device->subgroup_shuffle && ggml_vk_rms_norm_uses_subgroups(device);
 }
 
@@ -7283,7 +7283,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 sizeof(vk_ple_gate_push_constants), {1, 1, 1}, {uint32_t(ple_gate_columns) / ple_gate_wave}, 1,
                                 true, true, ple_gate_wave);
         ggml_vk_create_pipeline(device, device->pipeline_ple_inject, "ple_inject", ple_inject_len, ple_inject_data, "main", 6,
-                                sizeof(vk_ple_inject_push_constants), {4 * ple_gate_wave, ple_inject_dilation * ple_inject_steps, 1},
+                                sizeof(vk_ple_inject_push_constants), {4 * ple_inject_lanes, ple_inject_dilation * ple_inject_steps, 1},
                                 {ple_inject_dilation, ple_inject_steps}, 1);
     }
     // Intel Windows driver in range [32.0.101.8509, 32.0.101.8860) will crash when using fwht kernels so we gate that here
@@ -36525,6 +36525,12 @@ static uint64_t ggml_backend_vk_ple_tap_count(ggml_backend_t backend) {
     return static_cast<ggml_backend_vk_context *>(backend->context)->ple_tap_count.load(std::memory_order_relaxed);
 }
 
+static bool ggml_backend_vk_ple_block_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & device = static_cast<const ggml_backend_vk_context *>(backend->context)->device;
+    return ggml_vk_glue_fusions_enabled(device) && device->pipeline_ple_gate && device->pipeline_ple_inject;
+}
+
 static uint64_t ggml_backend_vk_ple_gate_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->ple_gate_count.load(std::memory_order_relaxed);
@@ -37724,6 +37730,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_ple_tap_count") == 0) {
         return (void *) ggml_backend_vk_ple_tap_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_ple_block_supported") == 0) {
+        return (void *) ggml_backend_vk_ple_block_supported;
     }
     if (strcmp(name, "ggml_backend_vk_ple_gate_count") == 0) {
         return (void *) ggml_backend_vk_ple_gate_count;

@@ -104,6 +104,13 @@ struct test_ple_block : test_vk_glue_fusion {
     }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_ple_block_supported");
+        supported = has && has(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
 };
 
 static void add_ple_block_tests(std::vector<std::unique_ptr<test_case>> & cases) {
