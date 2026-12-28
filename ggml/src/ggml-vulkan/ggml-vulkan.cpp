@@ -19680,6 +19680,38 @@ void ggml_vk_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
     });
 }
 
+static bool ggml_vk_is_mobile_gpu(const vk_device & device) {
+    switch (device->vendor_id) {
+        case VK_VENDOR_ID_QUALCOMM:
+        case VK_VENDOR_ID_ARM:
+        case VK_VENDOR_ID_SAMSUNG:
+        case VK_VENDOR_ID_IMGTEC:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Every invocation of the out_prod shaders loops over all rows of src0. For the output matrix
+// (one row per vocabulary entry) and a type that is slow to dequantize, a dispatch outlasts the
+// GPU watchdog of mobile drivers and the device is lost, so leave those ops to the CPU.
+static bool ggml_vk_out_prod_too_long(const vk_device & device, const ggml_tensor * src0) {
+    constexpr int64_t max_rows = 8192; // 32002 rows of Q6_K already lose an Adreno 830
+    if (src0->ne[1] <= max_rows || !ggml_vk_is_mobile_gpu(device)) {
+        return false;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TQ2_0:
+            return false;
+        default:
+            return true;
+    }
+}
+
 static bool ggml_vk_out_prod_mm_enabled(const vk_device & device) {
     enum GGML_VK_OUT_PROD_MM_MODE {
         GGML_VK_OUT_PROD_MM_MODE_OFF,
@@ -19704,15 +19736,7 @@ static bool ggml_vk_out_prod_mm_enabled(const vk_device & device) {
         return false;
     }
 
-    switch (device->vendor_id) {
-        case VK_VENDOR_ID_QUALCOMM:
-        case VK_VENDOR_ID_ARM:
-        case VK_VENDOR_ID_SAMSUNG:
-        case VK_VENDOR_ID_IMGTEC:
-            return false;
-        default:
-            return true;
-    }
+    return !ggml_vk_is_mobile_gpu(device);
 }
 
 // the dequant tile, plus 8 KiB for the largest LUT (iq2s_grid)
@@ -34372,6 +34396,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_OUT_PROD: {
             const ggml_tensor * a = op->src[0];
             if (op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 || device->pipeline_out_prod[a->type] == nullptr) {
+                return false;
+            }
+            if (ggml_vk_out_prod_too_long(device, a)) {
                 return false;
             }
             // src0 strides must be whole elements or quantization blocks
