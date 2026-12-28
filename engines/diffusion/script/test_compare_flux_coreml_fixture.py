@@ -3,16 +3,31 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 try:
     import numpy as np
 except ImportError:
     np = None
 
-from compare_flux_coreml_fixture import error_metrics, validate_capture
+from compare_flux_coreml_fixture import check_reference_input, error_metrics, function_name, validate_capture
 
 
 class FluxCaptureTest(unittest.TestCase):
+    def test_reference_must_be_an_input_of_the_selected_function(self):
+        edit = function_name(512, 512, 2)
+        generation = function_name(512, 512)
+        program = SimpleNamespace(functions={
+            generation: SimpleNamespace(inputs=[SimpleNamespace(name="latent")]),
+            edit: SimpleNamespace(inputs=[SimpleNamespace(name="reference_latent")]),
+        })
+        check_reference_input(program, edit)
+        with self.assertRaisesRegex(ValueError, "does not accept reference_latent"):
+            check_reference_input(program, generation)
+        with self.assertRaisesRegex(ValueError, "--unified"):
+            check_reference_input(program, None)
+        check_reference_input(SimpleNamespace(functions={"main": program.functions[edit]}), None)
+
     def test_complete_fixture_and_truncated_tensor(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
