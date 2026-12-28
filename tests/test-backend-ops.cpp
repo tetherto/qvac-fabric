@@ -27703,6 +27703,87 @@ struct test_select_bits : public test_select_list {
     }
 };
 
+// The attention that reads the bits also stores its gated output as f16 rows. The gate is written right before it, so a
+// barrier falls between the binding of the bits and their read, and the next selection must still wait for that read.
+struct test_select_bits_gated : public test_select_bits {
+    static constexpr int64_t heads = kv_heads * gqa, width = head * heads;
+    test_select_bits next;
+    ggml_tensor * query_gate, * weight, * projected;
+    backend_dispatch_counter gates{"ggml_backend_vk_fa_gate_f16_count"};
+
+    test_select_bits_gated(int pools, int queries) : test_select_bits(pools, queries), next(pools, queries, bits_read, cutoff_tie) {}
+
+    std::string vars() override { return test_select_bits::vars() + ",gated=1"; }
+    bool skip_backend(ggml_backend_t backend) override {
+        const bool skip = test_select_bits::skip_backend(backend) || next.skip_backend(backend);
+        const auto gate = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_attn_gate_f16_supported");
+        return skip || !gate || !gate(backend);
+    }
+
+    ggml_tensor * build_gate(ggml_context * ctx) {
+        const size_t head_bytes = head * sizeof(float);
+        query_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * width, queries);
+        ggml_tensor * base = ggml_scale(ctx, ggml_scale(ctx, query_gate, 2.0f), 0.5f);
+        if (gf) { ggml_build_forward_expand(gf, base); }
+        return ggml_view_3d(ctx, base, head, heads, queries, 2 * head_bytes, base->nb[1], head_bytes);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        next.mode = mode;
+        ggml_tensor * mask = test_fuse_select_mask::build_graph(ctx);
+        ggml_tensor * next_mask = next.test_fuse_select_mask::build_graph(ctx);
+        if (gf) {
+            ggml_build_forward_expand(gf, next.mask_base);
+            ggml_build_forward_expand(gf, mask);
+        }
+        ggml_tensor * gate = build_gate(ctx);
+        ggml_tensor * attention = build_attention(ctx, mask);
+        ggml_tensor * next_attention = next.build_attention(ctx, next_mask);
+        if (gf) {
+            ggml_build_forward_expand(gf, attention);
+            ggml_build_forward_expand(gf, next_attention);
+        }
+        ggml_tensor * gated = ggml_mul(ctx, ggml_reshape_3d(ctx, attention, head, heads, queries), ggml_sigmoid(ctx, gate));
+        weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, 2048);
+        projected = ggml_mul_mat(ctx, weight, ggml_reshape_2d(ctx, gated, width, queries));
+        return ggml_scale(ctx, projected, 0.5f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_select_bits::initialize_tensors(ctx);
+        next.initialize_tensors(ctx);
+        for (auto * t : {query_gate, weight}) { init_tensor_uniform(t); }
+    }
+
+    ggml_status compute_gated(ggml_backend_t backend, bool bits) {
+        next.poison();
+        ggml_backend_tensor_memset(projected, 0xff, 0, ggml_nbytes(projected));
+        gates.sample(backend);
+        return compute_with(backend, bits);
+    }
+    ggml_status compute_test_graph(ggml_backend_t backend) override { return compute_gated(backend, true); }
+
+    std::string check_routes(ggml_backend_t backend, bool bits) {
+        const uint64_t n_read = read.read(backend) - read.before, n_gates = gates.read(backend) - gates.before;
+        return n_read == (bits ? 2 : 0) && n_gates == 1 ? "" :
+               "bits read " + std::to_string(n_read) + ", gated attentions " + std::to_string(n_gates);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        const auto fusions = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
+        if (!read.read || !gates.read || !fusions) { return "missing Vulkan select-bits test proc"; }
+        if (!fusions(backend)) { return {}; }
+        std::string error = check_routes(backend, true);
+        if (!error.empty()) { return error; }
+        const auto first = tensor_bytes(projected), second = tensor_bytes(next.attn);
+        if (compute_gated(backend, false) != GGML_STATUS_SUCCESS) { return "replay failed"; }
+        error = check_routes(backend, false);
+        if (!error.empty()) { return "replay: " + error; }
+        if (tensor_bytes(projected) != first) { return "the replay changed the gated attention"; }
+        return tensor_bytes(next.attn) == second ? "" : "the replay changed the next attention";
+    }
+};
+
 // Two selections run before their attentions. One list is kept at a time, so the first attention must not read the second's.
 struct test_select_list_pair : public test_select_list {
     test_select_list second;
@@ -30977,6 +31058,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_select_bits(pools, 512));
     }
     test_cases.emplace_back(new test_select_bits(4352, 1033));
+    test_cases.emplace_back(new test_select_bits_gated(4352, 1033));
     test_cases.emplace_back(new test_select_bits(4352, 512, test_select_bits::bits_read, test_fuse_select_mask::cutoff_tie));
     for (auto how : {test_select_bits::bits_expanded, test_select_bits::nonzero_base, test_select_bits::mask_read_twice,
                      test_select_bits::reshape_read_twice, test_select_bits::view_read_twice, test_select_bits::reshape_output,
