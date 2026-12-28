@@ -748,7 +748,7 @@ if (GGML_VULKAN)
              -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vk-env-table.cmake)
     set_tests_properties(test-vk-env-table-red PROPERTIES PASS_REGULAR_EXPRESSION "GGML_VK_UNLISTED_SWITCH")
     llama_test(test-backend-ops NAME test-vk-glue-fusions LABEL main
-        ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP)
+        ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP,PLE_BLOCK)
     set_tests_properties(test-vk-glue-fusions PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
@@ -772,9 +772,10 @@ if (GGML_VULKAN)
         ARGS -b Vulkan0 -o MUL_MAT_WMMA_WIDE,MUL_MAT_WMMA_WIDE_F16)
     set_tests_properties(test-vk-relaxed-numerics-no-mmvq PROPERTIES ENVIRONMENT "GGML_VK_RELAXED_NUMERICS=1;GGML_VK_DISABLE_MMVQ=1"
         SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
-    # activations and layer states kept as 16-bit rows: routes of RADV GFX11.5, which the unfiltered run leaves out
+    # activations and layer states kept as 16-bit rows, which the unfiltered run leaves out, and masks kept as bits: routes of
+    # RADV GFX11.5
     llama_test(test-backend-ops NAME test-vk-f16-rows LABEL vulkan-strix
-        ARGS -b Vulkan0 -o ROW_PADDING,ATTN_GATE_F16,FA_GATE_F16,HC_RESIDUAL,HC_PRE_F16)
+        ARGS -b Vulkan0 -o ROW_PADDING,ATTN_GATE_F16,FA_GATE_F16,GDN_OUT_F16B,HC_RESIDUAL,HC_PRE_F16,SELECT_BITS)
     set_tests_properties(test-vk-f16-rows PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # producer waves on the 40-CU Radeon 8060S its canary counts are written for; other devices skip. The route
     # bounds run in main, the 120-shape sweep (about 11 minutes) under its own label.
@@ -1139,9 +1140,10 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-gdn-deferred.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-events.cpp LABEL "main behavior backend" LINK ggml)
     if (GGML_VULKAN)
-        # uploads on the dedicated transfer queue, also with serialized submissions
-        llama_test(test-backend-events NAME test-vk-events-transfer-queue LABEL vulkan-strix)
+        # uploads on the dedicated transfer queue
+        llama_test(test-backend-events NAME test-vk-events-transfer-queue LABEL main)
         set_tests_properties(test-vk-events-transfer-queue PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1")
+        # the serialized diagnostic mode hangs on llvmpipe, one of the devices that run main
         llama_test(test-backend-events NAME test-vk-events-serialized LABEL vulkan-strix)
         set_tests_properties(test-vk-events-serialized PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1;GGML_VK_SERIALIZE_SUBMISSIONS=1")
     endif()

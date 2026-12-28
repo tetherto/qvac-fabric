@@ -20528,7 +20528,6 @@ struct test_hc_norm_f16 : public test_hc_producer_q8 {
     }
 };
 
-// Flat context allocation keeps both physically aliased leaves and poison in omitted stores inspectable.
 // GGML_VK_HC_PRE_F16: the GEMMs that read the f16 rows a DSV4_HC_PRE stored beside its output compute the bytes they compute
 // when each of them converts that output itself.
 struct test_hc_pre_f16 : public test_vk_glue_fusion {
@@ -20807,6 +20806,7 @@ static void add_attn_gate_f16_cases(std::vector<std::unique_ptr<test_case>> & ca
     cases.emplace_back(new test_attn_gate_f16_pair());
 }
 
+// Flat context allocation keeps both physically aliased leaves and poison in omitted stores inspectable.
 struct test_hc_defer : public test_moe_hc_combine {
     enum feature { defer, shared_gate };
     enum variant { plain, extra_residual_reader, residual_output, residual_plus4, intervening_write, gated_reader,

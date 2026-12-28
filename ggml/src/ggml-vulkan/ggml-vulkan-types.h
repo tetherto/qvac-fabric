@@ -2107,7 +2107,7 @@ struct ggml_backend_vk_context {
     bool hc_producer_need_sync = false;
     vk_buffer gdn_f16b_buf;
     size_t gdn_f16b_bytes = 0;
-    uint32_t gdn_f16b_padding = 0; // extra half elements between rows of the private B matrix
+    uint32_t gdn_f16b_padding = 0; // extra half elements between rows of the private B matrix or the gated attention rows
     const ggml_tensor * gdn_f16b_consumer = nullptr;
     bool gdn_f16b_need_sync = false;
     // The f16 rows a DSV4_HC_PRE kernel stored beside its F32 output, for the GEMMs that would each convert that output.
