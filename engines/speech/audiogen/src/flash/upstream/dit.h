@@ -74,6 +74,7 @@ struct Dit {
 
     double seconds_backbone;  // time spent in backbone evaluations since load
     int    evaluations;
+    bool   resident_condition = false;
 };
 
 // Pack each refiner matrix once in the native attention kernel layout.
@@ -515,6 +516,20 @@ static std::vector<float> dit_encode_text(Dit *               m,
     return rows;
 }
 
+static void dit_retain_input(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_tensor * input) {
+    ggml_set_output(input);
+    ggml_backend_sched_set_tensor_backend(sched, input, backend);
+}
+
+static void dit_retain_condition(Dit * m) {
+    if (m->resident_condition) {
+        for (auto * fixed_input : { m->in_source, m->in_mask, m->in_marks, m->in_codes, m->in_prompt, m->in_lyric,
+                                    m->in_positions, m->in_reverse }) {
+            dit_retain_input(m->sched, m->backends.backend, fixed_input);
+        }
+    }
+}
+
 // Build the backbone graph for `prompt` + `lyric` text tokens and `audio` frames.
 static void dit_build(Dit * m, int prompt, int lyric, int audio) {
     if (m->graph_ctx) {
@@ -545,6 +560,10 @@ static void dit_build(Dit * m, int prompt, int lyric, int audio) {
     m->in_time      = input(GGML_TYPE_F32, m->t0_w->ne[0], 1);
     m->in_positions = input(GGML_TYPE_I32, total, 0);
     m->in_reverse   = input(GGML_TYPE_I32, total, 0);
+
+    auto * reg            = ggml_backend_dev_backend_reg(ggml_backend_get_device(m->backends.backend));
+    m->resident_condition = std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    dit_retain_condition(m);
 
     // Audio tokens: one projection of [noisy latent, source latent, mask, time mark] per
     // frame, plus the frame's music token.
@@ -592,13 +611,38 @@ struct DitCondition {
     std::vector<float>   source;         // [frames, 128]
     std::vector<int32_t> mask, marks, codes;
     int                  frames;
+    bool                 uploaded = false;
 };
 
+static void dit_upload_condition(Dit * m, DitCondition & c, int total) {
+    if (c.uploaded) {
+        return;
+    }
+    std::vector<int32_t> positions(total), reverse(total);
+    for (int i = 0; i < total; i++) {
+        positions[i] = i;
+        reverse[i]   = total - 1 - i;
+    }
+    auto set = [](struct ggml_tensor * tensor, const void * data) {
+        ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
+    };
+    set(m->in_source, c.source.data());
+    set(m->in_mask, c.mask.data());
+    set(m->in_marks, c.marks.data());
+    set(m->in_codes, c.codes.data());
+    set(m->in_prompt, c.prompt.data());
+    set(m->in_lyric, c.lyric.data());
+    set(m->in_positions, positions.data());
+    set(m->in_reverse, reverse.data());
+    c.uploaded = m->resident_condition;
+}
+
 // One backbone evaluation: `value` [frames, 128] at ODE time `time` -> velocity [frames, 128].
-static void dit_velocity(Dit * m, const DitCondition & c, const float * value, float time, float * velocity) {
+static void dit_velocity(Dit * m, DitCondition & c, const float * value, float time, float * velocity) {
     const int prompt = (int) (c.prompt.size() / m->prompt.hidden), lyric = (int) (c.lyric.size() / m->lyric.hidden);
     if (m->graph_audio != c.frames || m->graph_prompt != prompt || m->graph_lyric != lyric) {
         dit_build(m, prompt, lyric, c.frames);
+        c.uploaded = false;
     }
     auto started = std::chrono::steady_clock::now();
 
@@ -610,26 +654,9 @@ static void dit_velocity(Dit * m, const DitCondition & c, const float * value, f
         wave[i]               = cosf(time * frequency);
         wave[half + i]        = sinf(time * frequency);
     }
-    const int            total = prompt + lyric + 2 + c.frames;
-    std::vector<int32_t> positions(total), reverse(total);
-    for (int i = 0; i < total; i++) {
-        positions[i] = i;
-        reverse[i]   = total - 1 - i;
-    }
-    // The allocator may reuse an input's memory after its last reader, so all are set again.
-    auto set = [](struct ggml_tensor * tensor, const void * data) {
-        ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
-    };
-    set(m->in_value, value);
-    set(m->in_source, c.source.data());
-    set(m->in_mask, c.mask.data());
-    set(m->in_marks, c.marks.data());
-    set(m->in_codes, c.codes.data());
-    set(m->in_prompt, c.prompt.data());
-    set(m->in_lyric, c.lyric.data());
-    set(m->in_time, wave.data());
-    set(m->in_positions, positions.data());
-    set(m->in_reverse, reverse.data());
+    dit_upload_condition(m, c, prompt + lyric + 2 + c.frames);
+    ggml_backend_tensor_set(m->in_value, value, 0, ggml_nbytes(m->in_value));
+    ggml_backend_tensor_set(m->in_time, wave.data(), 0, ggml_nbytes(m->in_time));
     if (ggml_backend_sched_graph_compute(m->sched, m->graph) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "[Flash] GGML graph execution failed\n");
         exit(1);

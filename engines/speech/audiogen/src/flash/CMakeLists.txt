@@ -16,6 +16,12 @@ if(AUDIOGEN_BUILD_TESTS)
     target_link_libraries(test-ace-music-loop PRIVATE llama ggml)
     audiogen_register_test(test-ace-music-loop LABEL "integration")
     set_tests_properties(test-ace-music-loop PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(test-ace-music-conditioning ../../test/test_ace_music_conditioning.cpp)
+    target_compile_features(test-ace-music-conditioning PRIVATE cxx_std_17)
+    target_link_libraries(test-ace-music-conditioning PRIVATE ggml)
+    target_include_directories(test-ace-music-conditioning PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    audiogen_register_test(test-ace-music-conditioning)
+
     add_test(NAME ace-music-help COMMAND ace-music-cli --help)
     add_test(NAME ace-music-invalid-duration COMMAND ${CMAKE_COMMAND}
         -DCLI=$<TARGET_FILE:ace-music-cli> -P ${CMAKE_CURRENT_SOURCE_DIR}/../../test/flash_duration.cmake)
