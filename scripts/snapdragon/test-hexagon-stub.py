@@ -215,9 +215,10 @@ def suite_archs(bin_dir: Path, arch_filter: Optional[str], verbose: bool) -> Tup
 
     arch_regex = "^(" + "|".join(re.escape(a) for a in archs_to_check) + ")$"
     # LLAMA_RS_RAGGED=0: the ragged ubatch check asks for SSM_CONV_RAGGED, which HTP0 rejects, and then uses the same graph
+    # LLAMA_TOP_K_SEL=0: same for the check of ggml_top_k_rows_sel, the graph then keeps top_k
     rc, out = run_cmd(
         [arch_bin, "-b", "HTP0", "-a", arch_regex, "-v", "5"],
-        env_overrides={"GGML_HEXAGON_VERBOSE": "1", "LLAMA_RS_RAGGED": "0"},
+        env_overrides={"GGML_HEXAGON_VERBOSE": "1", "LLAMA_RS_RAGGED": "0", "LLAMA_TOP_K_SEL": "0"},
         timeout=300,
     )
     err = check_no_crash(rc, out, allow_rc1=True)
