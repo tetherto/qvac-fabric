@@ -342,6 +342,7 @@ llama_test(test-llama-archs NAME test-tree-verify-failed-prepare ARGS --tree-ver
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
+llama_test(test-llama-archs NAME test-fit-head-screen ARGS --fit-head-screen)
 llama_test(test-llama-archs NAME test-cohere-cross-attention-reuse ARGS --cohere-cross-attention-reuse)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
 llama_test(test-llama-archs NAME test-graph-cache-kv-pad ARGS --graph-cache-kv-pad)

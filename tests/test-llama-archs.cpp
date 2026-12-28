@@ -5912,6 +5912,66 @@ static int test_fit_mapped_ranges() {
     return ok ? 0 : 1;
 }
 
+// zero weights, except that a zero RoPE factor would make every position NaN
+static void set_tensor_zero(ggml_tensor * tensor, void *) {
+    if (strcmp(tensor->name, "rope_freqs.weight") == 0) {
+        const std::vector<float> ones(ggml_nelements(tensor), 1.0f);
+        ggml_backend_tensor_set(tensor, ones.data(), 0, ggml_nbytes(tensor));
+        return;
+    }
+    const std::vector<uint8_t> data(ggml_nbytes(tensor));
+    ggml_backend_tensor_set(tensor, data.data(), 0, data.size());
+}
+
+// two small layers under a Q6_K head wide enough for a backend that screens its arg-max
+static llama_model_ptr get_wide_head_model(bool no_alloc) {
+    auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    gguf_set_val_str(metadata.get(), "tokenizer.ggml.model",   "no_vocab"); // the head has llama.vocab_size rows
+    gguf_set_val_u32(metadata.get(), "llama.vocab_size",       1 << 15);
+    gguf_set_val_u32(metadata.get(), "llama.embedding_length", 2048);
+    for (const char * name : { "token_embd.weight", "output.weight" }) {
+        ggml_tensor t = {};
+        t.type = GGML_TYPE_Q6_K;
+        ggml_set_name(&t, name);
+        gguf_add_tensor(metadata.get(), &t);
+    }
+    auto params = llama_model_default_params();
+    params.no_alloc = no_alloc;
+    return llama_model_ptr(llama_model_init_from_user(metadata.get(), set_tensor_zero, nullptr, params));
+}
+
+static size_t get_context_bytes(const llama_context * ctx) {
+    size_t bytes = 0;
+    for (const auto & entry : llama_get_memory_breakdown(ctx)) {
+        bytes += entry.second.context;
+    }
+    return bytes;
+}
+
+// a measured context counts the buffer that screens the arg-max of the head, which an allocated one takes at its first
+// batch without logits
+static int test_fit_head_screen() {
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx   = 64;
+    cparams.n_batch = cparams.n_ubatch = 16;
+    llama_model_ptr   probe_model = get_wide_head_model(true), model = get_wide_head_model(false);
+    llama_context_ptr probe(llama_init_from_model(probe_model.get(), cparams)), ctx(llama_init_from_model(model.get(), cparams));
+    GGML_ASSERT(probe && ctx);
+
+    const bool   screens  = llama_screens_argmax(ctx.get()) && !getenv("GGML_VK_HEAD_SCREEN");
+    const size_t measured = get_context_bytes(probe.get()), plain = get_context_bytes(ctx.get());
+    GGML_ASSERT(screens ? measured > plain : measured == plain);
+
+    llama_set_output_argmax(ctx.get(), true);
+    GGML_ASSERT(get_context_bytes(ctx.get()) == measured);
+    llama_set_output_logits(ctx.get(), false);
+    decode_all_outputs(ctx.get(), { 1, 2, 3 });
+    llama_set_output_argmax(ctx.get(), false); // from here on only a buffer that the backend holds counts
+    GGML_ASSERT(get_context_bytes(ctx.get()) == measured);
+    printf("fit head screen test passed: %zu bytes counted\n", measured - plain);
+    return 0;
+}
+
 // a target and a DFlash draft that borrows its token_embd, so that the draft cannot create its context alone
 struct borrowing_pair {
     size_t   draft_bytes    = 0; // the drafter's own weights
@@ -7526,6 +7586,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--fit-mapped-ranges") == 0) {
         return test_fit_mapped_ranges();
+    }
+    if (argc == 2 && strcmp(argv[1], "--fit-head-screen") == 0) {
+        return test_fit_head_screen();
     }
     if (argc == 2 && strcmp(argv[1], "--graph-cache-kv-pad") == 0) {
         return test_graph_cache_kv_pad();

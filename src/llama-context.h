@@ -208,6 +208,7 @@ struct llama_context {
     void set_output_argmax(bool value);
     void set_output_logits(bool value);
     bool screens_argmax() const;
+    size_t head_screen_size(ggml_backend_t backend) const;
     bool set_draft_vocab(const int32_t * ranges, int32_t n_ranges);
     void set_causal_attn(bool value);
 
