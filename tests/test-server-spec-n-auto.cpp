@@ -526,9 +526,11 @@ static bool check_root_after_reset() {
     slot.spec_draft_q   = { { { 7, 1.0f, 0.8f }, { 8, 0.0f, 0.2f } } };
     slot.spec_i_batch   = { 0, 1 };
     slot.spec_tree_root = true;
+    slot.spec_draft_parents = { -1 };
     server_spec_reset_draft(slot);
     // A greedy request with one token left verifies only its root, without asking for a new draft.
-    return slot.spec_draft.empty() && slot.spec_draft_q.empty() && slot.spec_i_batch.empty() && !slot.spec_tree_root;
+    return slot.spec_draft.empty() && slot.spec_draft_q.empty() && slot.spec_draft_parents.empty() && slot.spec_i_batch.empty() &&
+           !slot.spec_tree_root;
 }
 
 static bool check_tree_replay() {

@@ -14,6 +14,7 @@ template<class Slot>
 void server_spec_reset_draft(Slot & slot) {
     slot.spec_draft.clear();
     slot.spec_draft_q.clear();
+    slot.spec_draft_parents.clear();
     slot.spec_i_batch.clear();
     slot.spec_tree_root = false;
 }
