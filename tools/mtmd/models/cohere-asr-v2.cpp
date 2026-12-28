@@ -151,7 +151,11 @@ ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
 
         // ffn 2, half step
         x = build_norm(cur, layer.ff_norm_1_w, nullptr, NORM_TYPE_RMS, eps, il);
-        x = build_ffn(x, layer.ff_up_1_w, layer.ff_up_1_b, layer.ff_gate_1_w, layer.ff_gate_1_b, layer.ff_down_1_w, layer.ff_down_1_b, FFN_SILU, il);
+        // The second FFNs follow all first FFNs in the sidecar cache.
+        offloaded = mtmd_coreml_ffn_build(coreml_ffn, ctx0, gf, x,
+            layer.ff_up_1_w, layer.ff_up_1_b, layer.ff_down_1_w, layer.ff_down_1_b, il + n_layer, layer.ff_gate_1_w, layer.ff_gate_1_b);
+        x = offloaded ? offloaded :
+            build_ffn(x, layer.ff_up_1_w, layer.ff_up_1_b, layer.ff_gate_1_w, layer.ff_gate_1_b, layer.ff_down_1_w, layer.ff_down_1_b, FFN_SILU, il);
         cur = ggml_add(ctx0, cur, ggml_scale(ctx0, x, 0.5f));
         cb(cur, "layer_out", il);
 

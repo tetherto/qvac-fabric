@@ -8,7 +8,10 @@
 #import <Metal/Metal.h>
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 
@@ -225,7 +228,12 @@ bool supported_projection(const ggml_tensor * weights, const ggml_tensor * bias,
         ggml_backend_metal_tensor_is_shared(weights);
 }
 
-void validate_layers(const mtmd_model & model, bool cohere, int split, int down_split, int first_layer) {
+bool full_cohere_ffn(const encoder_shape & shape) {
+    const char * value = std::getenv("MTMD_COHERE_COREML_FULL");
+    return shape.gated && value && std::strcmp(value, "1") == 0;
+}
+
+void validate_layers(const mtmd_model & model, bool cohere, int split, int down_split, int first_layer, bool both) {
     const auto & hp = model.hparams;
     for (size_t i = first_layer; i < model.layers.size(); ++i) {
         const auto & layer = model.layers[i];
@@ -235,6 +243,12 @@ void validate_layers(const mtmd_model & model, bool cohere, int split, int down_
         if (cohere) {
             require(supported_projection(layer.ff_gate_w, layer.ff_gate_b, hp.n_embd, hp.n_ff, split),
                     "Core ML SwiGLU requires a dense biased gate projection with shared Metal storage");
+            if (both) {
+                require(supported_projection(layer.ff_up_1_w, layer.ff_up_1_b, hp.n_embd, hp.n_ff, split) &&
+                        supported_projection(layer.ff_gate_1_w, layer.ff_gate_1_b, hp.n_embd, hp.n_ff, split) &&
+                        supported_projection(layer.ff_down_1_w, layer.ff_down_1_b, hp.n_ff, hp.n_embd, down_split),
+                        "Core ML needs shared biased projections for the second Cohere FFN");
+            }
         } else {
             require(!layer.ff_gate_w && !layer.has_deepstack(), "Core ML FFN requires a GELU vision encoder without deepstack");
         }
@@ -250,7 +264,8 @@ size_t mtmd_coreml_ffn_resident_bytes(const mtmd_model & model) {
     }
     const size_t projections = shape->gated ? 3 : 2;
     const size_t per_channel = projections * shape->hidden + (projections - 1);
-    return per_channel * sizeof(uint16_t) * shape->coreml_channels * (model.layers.size() - shape->first_layer);
+    const size_t programs = full_cohere_ffn(*shape) ? 2 * model.layers.size() : model.layers.size() - shape->first_layer;
+    return per_channel * sizeof(uint16_t) * shape->coreml_channels * programs;
 }
 
 mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t backend, const std::string & mmproj_path,
@@ -274,8 +289,9 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
             state->metal_channels = hp.n_ff - tmpl.channels;
             state->rows = shape->rows;
             state->min_rows = shape->min_rows;
-            state->first_layer = shape->first_layer;
-            validate_layers(model, cohere, hp.n_embd, state->metal_channels, cohere ? state->first_layer : 0);
+            const bool both = full_cohere_ffn(*shape);
+            state->first_layer = both ? 0 : shape->first_layer;
+            validate_layers(model, cohere, hp.n_embd, state->metal_channels, cohere ? state->first_layer : 0, both);
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             require(device, "no Metal device");
             state->ready = [device newSharedEvent];
@@ -285,19 +301,24 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
             MLModelConfiguration * configuration = [[MLModelConfiguration alloc] init];
             configuration.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
             double exported_total = 0, compiled_total = 0;
-            state->layers.resize(model.layers.size());
-            for (size_t i = state->first_layer; i < model.layers.size(); ++i) {
+            const size_t count = model.layers.size();
+            state->layers.resize(both ? 2 * count : count);
+            std::mutex timing_mutex;
+            auto load_layer = [&](size_t i) {
                 @autoreleasepool {
                     auto layer = std::make_unique<ffn_layer>();
                     layer->owner = state.get();
                     otf_layer weights;
                     double exported = 0, compiled = 0;
                     NSURL * url = otf_compiled(tmpl, cache, int(i), state->metal_channels, [&]() -> const otf_layer & {
-                        weights.read(mmproj_path, int(i), cohere ? "a.blk." : "v.blk.", cohere, cohere);
+                        weights.read(mmproj_path, int(i % count), cohere ? "a.blk." : "v.blk.", cohere, cohere, i >= count ? "_1" : "");
                         return weights;
                     }, exported, compiled);
-                    exported_total += exported;
-                    compiled_total += compiled;
+                    {
+                        std::lock_guard<std::mutex> lock(timing_mutex);
+                        exported_total += exported;
+                        compiled_total += compiled;
+                    }
                     NSError * failure = nil;
                     layer->model = [MLModel modelWithContentsOfURL:url configuration:configuration error:&failure];
                     require(layer->model, failure_message(failure, "Core ML FFN load failed"));
@@ -309,7 +330,21 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
                         failure_message(failure, "Core ML FFN warm-up failed"));
                     state->layers[i] = std::move(layer);
                 }
+            };
+            std::atomic<size_t> next{size_t(state->first_layer)};
+            auto load_layers = [&]() {
+                for (size_t i = next++; i < state->layers.size(); i = next++) {
+                    load_layer(i);
+                }
+            };
+            std::vector<std::future<void>> workers;
+            if (both) {
+                for (int i = 0; i < 3; ++i) {
+                    workers.push_back(std::async(std::launch::async, load_layers));
+                }
             }
+            load_layers();
+            for (auto & worker : workers) { worker.get(); }
             {
                 std::lock_guard<std::mutex> lock(registry_mutex);
                 ggml_backend_metal_set_custom_serial(coreml_op_cpu, execute);
@@ -317,7 +352,7 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
                 state->registered = true;
             }
             LOG_INF("%s: Core ML FFN: %s layers %d-%zu, %d Metal channels; export %.1f s, compile %.1f s; cache %s\n", __func__,
-                cohere ? "Cohere audio" : "vision", state->first_layer, model.layers.size() - 1, state->metal_channels,
+                both ? "Cohere audio (both FFNs)" : cohere ? "Cohere audio" : "vision", state->first_layer, model.layers.size() - 1, state->metal_channels,
                 exported_total, compiled_total, cache.c_str());
             return state.release();
         } catch (const std::exception & e) {

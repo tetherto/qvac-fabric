@@ -87,6 +87,12 @@ Engine. The sidecar uses FP16 weights and works with transcription and forced
 alignment. Slices below 96 encoder frames use the regular graph. The decoder
 continues to use its configured llama backend.
 
+For longer sessions, set `MTMD_COHERE_COREML_FULL=1` before loading the encoder
+to split both feed-forward blocks in all 48 layers. This experimental mode
+requires the same Core ML cache option. It reuses the original 36 programs
+and adds 60, increasing the compiled cache from about 541 MiB to 1.4 GiB.
+Expect higher startup and memory costs. FP16 rounding can change the output.
+
 Native callers can use `mtmd_cohere_run_file_with_coreml` with a cache path or
 set `mtmd_context_params.coreml_ffn_cache` when they manage their own MTMD
 context. A null path keeps the default inference path.
