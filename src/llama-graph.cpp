@@ -1642,6 +1642,7 @@ void llm_graph_result::reset() {
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
     t_argmax      = nullptr;
+    argmax_only   = false;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -4526,7 +4527,7 @@ void llm_graph_context::build_tree_rec_idx(llm_graph_input_rs * inp) const {
     }
     // the parents within the seq at 3 + K .. (see llama_memory_recurrent::set_input_gdn_deferred): a row's parent row,
     // -1 at the root; the entries past the tree keep the host's
-    const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t K = inp->mctx->get_gdn_k();
     GGML_ASSERT(ubatch.n_seqs == 1 && !ubatch.is_ragged() && inp->rec_idx->ne[0] == 3 + 2*K && n_tokens <= K);
     inp->rec_idx_host = inp->rec_idx;
     inp->rec_idx = ggml_tree_walk(ctx0, build_tree_plane(1), nullptr, nullptr, inp->rec_idx_host, nullptr,
@@ -5129,6 +5130,12 @@ void llm_graph_context::build_argmax() const {
     if (!cparams.output_argmax || res->t_logits == nullptr || res->t_logits->type != GGML_TYPE_F32 ||
             ggml_n_dims(res->t_logits) > 2 || n_outputs == 0) {
         return;
+    }
+
+    // the logits stay an output of the graph, so that its memory plan does not depend on who reads them
+    res->argmax_only = !cparams.output_logits && samplers.empty();
+    if (res->argmax_only && res->t_logits->op == GGML_OP_MUL_MAT) {
+        ggml_mul_mat_set_hint(res->t_logits, GGML_HINT_ARGMAX_ONLY);
     }
 
     ggml_tensor * cur = ggml_argmax(ctx0, res->t_logits);

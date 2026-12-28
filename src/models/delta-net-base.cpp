@@ -110,6 +110,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_deferred(
             mctx_cur->get_gdn_k(), n_norm, head_dim, eps)
         : ggml_gdn_conv_deferred(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
             mctx_cur->get_gdn_k(), n_norm, head_dim, eps);
+    ggml_gdn_deferred_set_append(out, mctx_cur->get_gdn_append());
     cb(out, "conv_deferred", il);
 
     // cells that only receive a copy of another cell's state also need its history.
@@ -271,6 +272,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor * gdn_out = ubatch.is_ragged()
             ? ggml_gated_delta_net_deferred_ragged(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K)
             : ggml_gated_delta_net_deferred(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K);
+        ggml_gdn_deferred_set_append(gdn_out, mctx_cur->get_gdn_append());
         cb(gdn_out, "gdn_deferred_out", il);
 
         ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,

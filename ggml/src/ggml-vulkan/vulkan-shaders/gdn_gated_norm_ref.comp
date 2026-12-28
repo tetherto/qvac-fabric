@@ -39,6 +39,13 @@ layout(binding = 7) writeonly buffer StateOutBuf { vec4 data_state_out[]; };
 layout(binding = 8) readonly buffer ZBuf     { vec4  data_z[]; };
 layout(binding = 9) readonly buffer GammaBuf { float data_gamma[]; };
 
+#if GDN_DEFERRED
+// ggml_gated_delta_net_deferred: raw gates, and the state K tokens before the end is the only one stored
+layout(binding = 10) readonly buffer DtBuf   { float data_dt[]; };
+layout(binding = 11) readonly buffer ABuf    { float data_a[]; };
+#include "gdn_gates.glsl"
+#endif
+
 // Q/K/V/raw each occupy two four-token slots. Z needs a third: the epilogue of
 // w can still be reading its Z when another wave commits w+2. Total: 22624 B, plus 2048 B for the f16 store stage.
 shared vec4 q_tile[2][4][32], k_tile[2][4][32], v_tile[2][4][32];
@@ -67,6 +74,22 @@ Window load_window(uint w, uint wave, uvec4 base) {
     return Window(data_v[base.y + token * (sv2 >> 2)], data_z[base.z + token * (z2 >> 2)], data_beta[gb]);
 }
 
+float decay_of(float gate) {
+#if GDN_DEFERRED
+    return exp(gdn_log_decay(gate, data_dt[gl_WorkGroupID.x], data_a[gl_WorkGroupID.x]));
+#else
+    return exp(gate);
+#endif
+}
+
+float beta_of(float gate) {
+#if GDN_DEFERRED
+    return gdn_beta(gate);
+#else
+    return gate;
+#endif
+}
+
 void commit_window(Window r, uint slot, uint zslot, uint wave, uint lane) {
     const uint t = wave & 3u;
     if (wave < 4u) {
@@ -78,13 +101,13 @@ void commit_window(Window r, uint slot, uint zslot, uint wave, uint lane) {
         const float kq = subgroupClusteredAdd(dot(r.a, r.b), 32u);
         if (lane == 0u) {
             kq_tile[slot][t] = kq;
-            decay_tile[slot][t] = exp(r.gate);
+            decay_tile[slot][t] = decay_of(r.gate);
         }
     } else {
         v_tile[slot][t][lane] = r.a;
         z_tile[zslot][t][lane] = r.b;
         if (lane == 0u) {
-            beta_tile[slot][t] = r.gate;
+            beta_tile[slot][t] = beta_of(r.gate);
         }
     }
 }
@@ -182,8 +205,13 @@ void main() {
             EACH_VEC(UPDATE)
 #undef UPDATE
             const uint snapshot = n_tokens - 1u - (start + t);
+#if GDN_DEFERRED
+            if (snapshot == K) {
+                const uint dst = state_base + (state_off >> 2);
+#else
             if (snapshot < K) {
                 const uint dst = state_base + ((state_off + snapshot * state_slot_stride) >> 2);
+#endif
 #define SNAPSHOT(i) data_state_out[dst + i] = s0[i]; data_state_out[dst + pair_stride + i] = s1[i];
                 EACH_VEC(SNAPSHOT)
 #undef SNAPSHOT

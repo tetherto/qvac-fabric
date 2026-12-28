@@ -1,0 +1,30 @@
+#version 450
+
+#include "head_screen.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly  buffer State { uint state[]; };
+layout(binding = 1, std430) writeonly buffer Dst   { int dst[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+shared uvec2 best[HEAD_GROUPS];
+
+// The best row of one input over the workgroups of head_screen_exact.glsl
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint col  = gl_WorkGroupID.x;
+    const uint slot = HEAD_BEST + (lane * HEAD_COLS + col) * 2;
+    best[lane] = uvec2(state[slot], state[slot + 1]);
+    barrier();
+    [[unroll]] for (uint s = HEAD_GROUPS / 2; s > 0; s >>= 1) {
+        if (lane < s) {
+            const uvec2 a = best[lane], b = best[lane + s];
+            best[lane] = b.x > a.x || (b.x == a.x && b.y > a.y) ? b : a;
+        }
+        barrier();
+    }
+    if (lane == 0) {
+        dst[col] = int(best[0].y);
+    }
+}

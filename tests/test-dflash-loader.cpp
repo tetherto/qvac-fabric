@@ -1,5 +1,6 @@
 #include "arg.h"
 #include "ggml-backend.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
@@ -7,6 +8,7 @@
 #include "llama-context.h"
 #include "llama-model.h"
 #include "llama-ext.h"
+#include "../src/models/models.h"
 #include "spec-draft-rate.h"
 #include "speculative.h"
 
@@ -18,7 +20,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -106,6 +110,7 @@ enum class case_type {
     sliding_window,
     full_attention_window,
     full_attention_injection,
+    deferred_draft,
 };
 
 static bool is_injection_case(case_type kind) {
@@ -131,6 +136,13 @@ static void fill_width_selector(const char * name, float * data) {
         data[4 * 20] = -1.0f;
         data[4 * 21] = 1.0f;
     }
+}
+
+// weights that make a draft depend on its anchor, its positions and every injected row
+static void fill_mixing_weights(float * data, int64_t n, size_t seed) {
+    std::mt19937 rng((uint32_t) seed);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::generate_n(data, n, [&] { return dist(rng); });
 }
 
 static bool in_ranges(int64_t id, const int32_t * ranges, int32_t n_ranges) {
@@ -209,8 +221,10 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
     if (kind == case_type::dspark) {
         tensors.insert(tensors.end(), std::begin(DSPARK_TENSORS), std::end(DSPARK_TENSORS));
     }
-    if (tensor_backed) {
+    if (tensor_backed && kind != case_type::deferred_draft) { // that draft borrows the target's table
         tensors.push_back({ "token_embd.weight", { N_EMBD, N_VOCAB, 0 } });
+    }
+    if (tensor_backed) {
         tensors.push_back({ "output.weight", { N_EMBD, N_VOCAB, 0 } });
     }
     set_io_widths(tensors, n_target_layers, kind == case_type::reduced_head ? N_REDUCED_HEAD : N_VOCAB);
@@ -240,7 +254,7 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
     gguf_set_val_f32(gguf, "dflash.attention.layer_norm_rms_epsilon", RMS_NORM_EPS);
     gguf_set_val_u32(gguf, "dflash.vocab_size", N_VOCAB);
     gguf_set_val_str(gguf, "tokenizer.ggml.model", "no_vocab");
-    const bool with_prompt = is_injection_case(kind) || is_width_case(kind);
+    const bool with_prompt = is_injection_case(kind) || is_width_case(kind) || kind == case_type::deferred_draft;
     if (with_prompt) {
         add_injection_test_vocab(gguf);
     }
@@ -256,8 +270,8 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
         gguf_set_val_u32(gguf, "dflash.attention.sliding_window", N_SWA);
         gguf_set_arr_data(gguf, "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, &is_swa, 1);
     }
-    if (is_width_case(kind)) {
-        gguf_set_val_bool(gguf, "dflash.attention.causal", kind == case_type::causal_width);
+    if (is_width_case(kind) || kind == case_type::deferred_draft) {
+        gguf_set_val_bool(gguf, "dflash.attention.causal", kind != case_type::noncausal_width);
     }
     if (kind != case_type::legacy && kind != case_type::dspark) {
         gguf_set_val_u32(gguf, "dflash.conv_kernel_size", 2);
@@ -284,6 +298,8 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
                 }
             } else if (std::strcmp(ti.name, "output_norm.weight") == 0 || std::strcmp(ti.name, "enc.output_norm.weight") == 0) {
                 std::fill_n(data, N_EMBD, 1.0f);
+            } else if (kind == case_type::deferred_draft) {
+                fill_mixing_weights(data, ggml_nelements(t), tensors.size() + (size_t) (&ti - tensors.data()));
             } else if (std::strcmp(ti.name, "fc.weight") == 0) {
                 fill_identity_fc(data, ti.ne[0]);
             } else if (is_width_case(kind)) {
@@ -562,6 +578,25 @@ static bool check_shortlist_falls_back() {
     return ok;
 }
 
+// the shortlist finds the head's mat-mul bare and under a positive logit scale, not under a transform that changes the order
+static bool check_shortlist_head() {
+    const ggml_init_params params = { 16*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * mul  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, N_VOCAB), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, N_BLOCK));
+    ggml_tensor * capped = ggml_scale(ctx, ggml_tanh(ctx, mul), 2.0f);
+    const auto head = llama_model_dflash::dflash2_head_mul_mat;
+    const bool ok = head(mul, 0.0f) == mul && head(ggml_scale(ctx, mul, 0.5f), 0.5f) == mul &&
+                    head(ggml_scale(ctx, mul, -0.5f), -0.5f) == nullptr && head(capped, 2.0f) == nullptr;
+    ggml_free(ctx);
+    return ok;
+}
+
+// without the switch the shortlist follows the device's kernel, and the switch wins over it
+static bool check_shortlist_default() {
+    const auto wanted = llama_model_dflash::dflash2_shortlist_wanted;
+    return wanted(nullptr, true) && !wanted(nullptr, false) && wanted("32", false) && !wanted("0", true) && !wanted("16", true);
+}
+
 // a DFlash2 drafter with a draft vocabulary proposes only ids in the ranges and still returns full-width logits
 static bool check_draft_vocab_graph() {
     return run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_decodes);
@@ -710,7 +745,9 @@ static bool check_fused_encoder() {
 
 // The first layer captures a different one-hot input vector for each test token.
 static void fill_injection_target(ggml_tensor * t, void *) {
-    std::vector<float> data(ggml_nelements(t), 0.0f);
+    // a zero rope factor would make every position NaN
+    const float value = std::strcmp(t->name, "rope_freqs.weight") == 0 ? 1.0f : 0.0f;
+    std::vector<float> data(ggml_nelements(t), value);
     if (std::strcmp(t->name, "token_embd.weight") == 0) {
         for (int64_t id = 0; id < N_VOCAB; ++id) {
             data[id * N_EMBD + id % N_EMBD] = 1.0f;
@@ -719,7 +756,23 @@ static void fill_injection_target(ggml_tensor * t, void *) {
     ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
 }
 
-static llama_model_ptr make_injection_target(llama_model_params mparams) {
+// The same embeddings, and logits whose arg-max after a token below N_EMBD - 1 is the next id.
+static void fill_counting_target(ggml_tensor * t, void * user_data) {
+    fill_injection_target(t, user_data);
+    std::vector<float> data(ggml_nelements(t), 0.0f);
+    if (std::strcmp(t->name, "output_norm.weight") == 0) {
+        std::fill(data.begin(), data.end(), 1.0f);
+    } else if (std::strcmp(t->name, "output.weight") == 0) {
+        for (int64_t id = 1; id < N_EMBD; ++id) {
+            data[id * N_EMBD + id - 1] = 1.0f;
+        }
+    } else {
+        return;
+    }
+    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+}
+
+static llama_model_ptr make_injection_target(llama_model_params mparams, llama_model_set_tensor_data_t fill = fill_injection_target) {
     gguf_context * gguf = gguf_init_empty();
     gguf_set_val_str(gguf, "general.architecture", "llama");
     gguf_set_val_str(gguf, "tokenizer.ggml.model", "no_vocab");
@@ -730,7 +783,7 @@ static llama_model_ptr make_injection_target(llama_model_params mparams) {
     gguf_set_val_u32(gguf, "llama.feed_forward_length", N_FF);
     gguf_set_val_u32(gguf, "llama.attention.head_count", 2);
     gguf_set_val_f32(gguf, "llama.attention.layer_norm_rms_epsilon", RMS_NORM_EPS);
-    llama_model_ptr model(llama_model_init_from_user(gguf, fill_injection_target, nullptr, mparams));
+    llama_model_ptr model(llama_model_init_from_user(gguf, fill, nullptr, mparams));
     gguf_free(gguf);
     return model;
 }
@@ -1279,6 +1332,253 @@ static bool check_seq_rm_probe(case_type kind, bool unified) {
     return ok;
 }
 
+// a verified chain of one sequence: its root, then drafts that continue the count while they are right
+struct verified_chain {
+    llama_tokens tokens;
+    int32_t      n_path; // the root and the accepted drafts
+};
+
+static const std::vector<verified_chain> VERIFIED_CHAINS = {
+    { { 5, 6, 7, 9 }, 3 },
+    { { 10, 12 },     1 },
+};
+static constexpr llama_pos N_CHAIN_PROMPT = 4;
+
+struct tree_draft {
+    llama_tokens         tokens;
+    std::vector<int32_t> parents;
+    std::vector<float>   est;
+    std::vector<float>   lattice; // the rows of the sequence's block
+};
+
+struct chain_verify {
+    common_batch                                 batch;
+    std::vector<int32_t>                         tree;
+    std::vector<common_speculative_deferred_seq> seqs;
+};
+
+static chain_verify make_chain_verify(llama_context * target) {
+    chain_verify res = { common_batch(target), {}, {} };
+    for (size_t s = 0; s < VERIFIED_CHAINS.size(); ++s) {
+        const auto & tokens = VERIFIED_CHAINS[s].tokens;
+        const int32_t root = res.batch.size();
+        res.seqs.push_back({ (llama_seq_id) s, root, (int32_t) tokens.size(), N_CHAIN_PROMPT });
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            res.batch.add(tokens[i], N_CHAIN_PROMPT + (llama_pos) i, (llama_seq_id) s, true);
+            res.tree.insert(res.tree.end(), { tokens[i], i == 0 ? -1 : root + (int32_t) i - 1 });
+        }
+    }
+    return res;
+}
+
+static void process_chain_prompts(llama_context * target, common_speculative * spec) {
+    common_batch batch(target);
+    for (size_t s = 0; s < VERIFIED_CHAINS.size(); ++s) {
+        for (llama_pos pos = 0; pos < N_CHAIN_PROMPT; ++pos) {
+            batch.add(VERIFIED_CHAINS[s].tokens[0] - N_CHAIN_PROMPT + pos, pos, (llama_seq_id) s, false);
+        }
+    }
+    GGML_ASSERT(llama_process(target, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(common_speculative_process(spec, batch));
+}
+
+static void process_accepted_paths(llama_context * target, common_speculative * spec, const chain_verify & verify) {
+    common_batch paths(target);
+    std::vector<int32_t> rows;
+    for (size_t s = 0; s < VERIFIED_CHAINS.size(); ++s) {
+        for (int32_t i = 0; i < VERIFIED_CHAINS[s].n_path; ++i) {
+            paths.add(VERIFIED_CHAINS[s].tokens[i], N_CHAIN_PROMPT + i, (llama_seq_id) s, false);
+            rows.push_back(verify.seqs[s].root + i);
+        }
+    }
+    GGML_ASSERT(common_speculative_process_rows(spec, paths, rows));
+}
+
+static bool predicts_next_ids(llama_context * target, const chain_verify & verify) {
+    bool ok = true;
+    for (int32_t i = 0; i < verify.batch.size(); ++i) {
+        const llama_token next = verify.tree[2 * i] + 1;
+        const llama_token id   = llama_get_argmax_ith(target, i);
+        if (id != next) {
+            printf("  the arg-max of verified row %d is %d, not %d\n", i, id, next);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+static std::vector<tree_draft> draft_after_paths(llama_context * draft, common_speculative * spec) {
+    std::vector<tree_draft> res(VERIFIED_CHAINS.size());
+    for (size_t s = 0; s < res.size(); ++s) {
+        const auto & chain = VERIFIED_CHAINS[s];
+        const llama_pos pos = N_CHAIN_PROMPT + chain.n_path;
+        llama_memory_seq_rm(llama_get_memory(draft), (llama_seq_id) s, pos, -1);
+
+        auto & dp = common_speculative_get_draft_params(spec, (llama_seq_id) s);
+        dp.drafting       = true;
+        dp.pos0           = pos;
+        dp.id_last        = chain.tokens[chain.n_path - 1] + 1;
+        dp.prompt         = &chain.tokens; // nothing in it repeats, so the lookup drafter leaves the step to the model
+        dp.result         = &res[s].tokens;
+        dp.result_parents = &res[s].parents;
+        dp.result_est     = &res[s].est;
+    }
+    common_speculative_draft(spec);
+
+    const float * lattice = llama_get_embeddings_nextn(draft);
+    GGML_ASSERT(lattice);
+    for (auto & seq : res) {
+        seq.lattice.assign(lattice, lattice + N_BLOCK * N_EMBD);
+        lattice += N_BLOCK * N_EMBD;
+    }
+    return res;
+}
+
+// Track the actual releases of these two buffers without counting a mapping of model data as an allocation.
+static size_t track_acceptance_buffer(ggml_backend_buffer_t buffer) {
+    static std::map<ggml_backend_buffer_t, decltype(buffer->iface.free_buffer)> tracked;
+    static size_t bytes = 0;
+    if (buffer) {
+        bytes += ggml_backend_buffer_get_size(buffer);
+        tracked.emplace(buffer, buffer->iface.free_buffer);
+        buffer->iface.free_buffer = [](ggml_backend_buffer_t buf) {
+            bytes -= ggml_backend_buffer_get_size(buf);
+            auto release = tracked.at(buf);
+            tracked.erase(buf);
+            if (release) {
+                release(buf);
+            }
+        };
+    }
+    return bytes;
+}
+
+static bool check_acceptance_memory(llama_context * ctx, llama_model * model) {
+    auto * buft = ggml_backend_dev_buffer_type(model->dev_output());
+    const auto context_bytes = [&]() { return llama_get_memory_breakdown(ctx)[buft].context; };
+    const size_t before = context_bytes();
+    GGML_ASSERT(track_acceptance_buffer(nullptr) == 0);
+    if (!llama_set_argmax_dev(ctx, true)) {
+        GGML_ASSERT(!common_model_is_radv_gfx1151(model));
+        return false;
+    }
+    auto * table = ctx->get_tok_embd_dev();
+    GGML_ASSERT(table);
+    const bool copy = table->data != model->tok_embd->data;
+    GGML_ASSERT(copy || !common_model_is_radv_gfx1151(model));
+    track_acceptance_buffer(ctx->get_argmax_dev()->buffer);
+    if (copy) {
+        track_acceptance_buffer(table->buffer);
+    }
+    const size_t allocated = track_acceptance_buffer(nullptr);
+    const size_t reported = context_bytes() - before;
+    GGML_ASSERT(llama_set_argmax_dev(ctx, false));
+    const size_t retained = track_acceptance_buffer(nullptr);
+    fprintf(stderr, "device acceptance (%s): allocated %zu, reported %zu, retained %zu bytes\n",
+            copy ? "copy" : "alias", allocated, reported, retained);
+    GGML_ASSERT(!ctx->get_tok_embd_dev() && !ctx->get_argmax_dev() && retained == 0);
+    GGML_ASSERT(reported == allocated && context_bytes() == before);
+    return true;
+}
+
+// the trees drafted after the accepted paths of VERIFIED_CHAINS, empty when the device cannot take the acceptance
+static std::vector<tree_draft> draft_chains(llama_model * target_model, llama_model * draft_model, bool on_device) {
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 4 * N_EMBD;
+    cp.n_batch = cp.n_ubatch = N_EMBD;
+    cp.n_seq_max = (uint32_t) VERIFIED_CHAINS.size();
+    cp.kv_unified = true;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr target(llama_init_from_model(target_model, cp));
+    GGML_ASSERT(target);
+    cp.ctx_other = target.get();
+    llama_context_ptr draft(llama_init_from_model(draft_model, cp));
+    GGML_ASSERT(draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.n_max = N_BLOCK - 1;
+    params.draft.p_min = 0.0f;
+    common_speculative_ptr spec(common_speculative_init(params, cp.n_seq_max));
+    GGML_ASSERT(spec && common_speculative_can_defer(spec.get()));
+
+    llama_set_output_argmax(target.get(), true);
+    if (on_device && !check_acceptance_memory(target.get(), target_model)) {
+        return {};
+    }
+    GGML_ASSERT(!on_device || llama_set_argmax_dev(target.get(), true));
+    process_chain_prompts(target.get(), spec.get());
+
+    chain_verify verify = make_chain_verify(target.get());
+    GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, verify.batch.get()) == 0);
+    if (on_device) {
+        GGML_ASSERT(llama_argmax_dev_rows(target.get()) == verify.batch.size());
+        GGML_ASSERT(common_speculative_draft_deferred(spec.get(), verify.seqs, verify.tree, params.draft.n_max));
+    } else {
+        process_accepted_paths(target.get(), spec.get(), verify);
+    }
+    llama_synchronize(target.get());
+    GGML_ASSERT(predicts_next_ids(target.get(), verify));
+    return draft_after_paths(draft.get(), spec.get());
+}
+
+static float max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    float res = a.size() == b.size() ? 0.0f : INFINITY;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        res = std::max(res, std::fabs(a[i] - b[i]));
+    }
+    return res;
+}
+
+static bool same_draft(const tree_draft & a, const tree_draft & b) {
+    const bool same_tree = !a.tokens.empty() && a.tokens == b.tokens && a.parents == b.parents;
+    const bool ok = same_tree && values_match(a.est, b.est) && values_match(a.lattice, b.lattice);
+    if (!ok) {
+        printf("  drafts of %zu and %zu tokens: tree %s, estimates differ by %g, lattice by %g\n", a.tokens.size(), b.tokens.size(),
+               same_tree ? "same" : "differs", max_diff(a.est, b.est), max_diff(a.lattice, b.lattice));
+    }
+    return ok;
+}
+
+static bool same_drafts(const std::vector<tree_draft> & a, const std::vector<tree_draft> & b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), same_draft);
+}
+
+// the drafts queued behind a verify, from the paths the device accepts, are those drafted after the host accepts them
+static bool check_deferred_draft(ggml_backend_dev_t dev) {
+    if (!write_model(case_type::deferred_draft, true)) {
+        return false;
+    }
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    mp.devices = devices;
+    mp.n_gpu_layers = 99;
+    auto target = make_injection_target(mp, fill_counting_target);
+    llama_model_ptr draft(llama_model_load_from_file(PATH, mp));
+    if (!target || !draft) {
+        return false;
+    }
+    const auto deferred = draft_chains(target.get(), draft.get(), true);
+    const bool skipped = deferred.empty();
+    const bool ok = skipped || same_drafts(deferred, draft_chains(target.get(), draft.get(), false));
+    printf("DFlash2 deferred draft on %s: %s\n", ggml_backend_dev_name(dev), skipped ? "skipped (not supported)" : ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_deferred_drafts() {
+    bool ok = true;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            ok = check_deferred_draft(dev) && ok;
+        }
+    }
+    return ok;
+}
+
 static constexpr uint32_t N_WIDE_UBATCH = 64;
 
 static size_t draft_compute_bytes(uint32_t n_ubatch_draft) {
@@ -1517,6 +1817,14 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "FAIL: DFlash2 shortlist switch set for a drafter that does not fit the kernel: the graph used the shortlist\n");
         ++failures;
     }
+    if (!check_shortlist_default()) {
+        fprintf(stderr, "FAIL: DFlash2 shortlist: the default does not follow the device's kernel, or the switch does not win over it\n");
+        ++failures;
+    }
+    if (!check_shortlist_head()) {
+        fprintf(stderr, "FAIL: DFlash2 shortlist: the head's mat-mul was not found under a logit scale, or was taken under another transform\n");
+        ++failures;
+    }
     if (!check_quantized_head_draft_vocab()) {
         fprintf(stderr, "FAIL: DFlash2 draft vocabulary with a Q4_0 head: the logits are wrong, or the ranges were kept for a repacked head\n");
         ++failures;
@@ -1578,6 +1886,10 @@ int main(int argc, char ** argv) {
     }
     if (!check_draft_reserve_clamp()) {
         fprintf(stderr, "FAIL: the DFlash2 draft reserve grows with the draft ubatch\n");
+        ++failures;
+    }
+    if (!check_deferred_drafts()) {
+        fprintf(stderr, "FAIL: a DFlash2 draft queued behind the verify differs from the draft after a host accept\n");
         ++failures;
     }
     if (!check_seq_rm_probes()) {

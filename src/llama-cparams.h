@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -15,6 +16,15 @@
 
 static inline bool llama_qsa_lists_shape(uint32_t n_tokens, uint32_t n_seqs_unq) {
     return n_tokens <= LLAMA_QSA_LISTS_SEQ_TOKENS*n_seqs_unq && n_tokens <= LLAMA_QSA_LISTS_MAX_TOKENS;
+}
+
+// QSA: the most cells a token attends to when it sees all of its n_pool pools of kpool cells and a tail, for a mask of
+// n_kv cells. In steps of 64 pools, which keep the cached graphs valid. A sequence that fills over half of the mask
+// keeps the n_sel cells of the indexer's budget
+static inline uint32_t llama_qsa_visible_cells(uint32_t n_pool, uint32_t kpool, uint32_t n_sel, uint32_t n_kv) {
+    constexpr uint32_t pool_step = 64;
+    const uint32_t n_cells = kpool*GGML_PAD(n_pool, pool_step) + kpool - 1;
+    return 2*n_cells <= n_kv ? std::min(n_sel, n_cells) : n_sel;
 }
 
 struct llama_cparams {
@@ -31,6 +41,7 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
     bool     output_argmax      = false; // also output the arg-max of every logits row (llama_get_argmax_ith)
+    bool     output_logits      = true;  // false: a batch with arg-max outputs may leave its logits out (llama_set_output_logits)
 
     std::vector<int32_t> draft_vocab; // [begin, end) token id pairs a DFlash2 drafter may propose, empty = all
 
