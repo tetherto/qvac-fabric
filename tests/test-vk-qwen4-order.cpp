@@ -141,6 +141,20 @@ bool same_remaining_order(int kv, const std::vector<ggml_tensor *> & off, ggml_t
     return true;
 }
 
+// The single-pass router fusion needs the router, the shared gate, the merged gate + up projection and its SWIGLU in a row.
+int router_groups(ggml_tensor * const * nodes, int n) {
+    int groups = 0;
+    for (int i = 0; i + 3 < n; ++i) {
+        const ggml_tensor * router = nodes[i], * x = router->src[1];
+        const auto reads_row = [&](const ggml_tensor * t, int64_t rows) {
+            return t->op == GGML_OP_MUL_MAT && t->src[1] == x && t->ne[0] == rows;
+        };
+        groups += reads_row(router, 256) && reads_row(nodes[i + 1], 1) && reads_row(nodes[i + 2], 1024) &&
+                  nodes[i + 3]->op == GGML_OP_GLU && nodes[i + 3]->src[0] == nodes[i + 2];
+    }
+    return groups;
+}
+
 int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
     const int n = ggml_graph_n_nodes(graph);
     ggml_tensor ** nodes = ggml_graph_nodes(graph);
@@ -215,11 +229,13 @@ int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
         }
     }
     const bool stable = same_remaining_order(kv, off, nodes, moved);
+    constexpr int moe_layers = 40;
+    const int routers = router_groups(nodes, n);
     std::copy(original.begin(), original.end(), nodes);
     // A truncated or unfused fixture must not pass the differential check vacuously.
-    const bool ok = trios >= 78 && lost == 0 && unpinned == 0 && hc_gates > 0 && unkept == 0 && packed == 79 && mixers == packed && stable;
-    std::fprintf(stderr, "kv=%d nodes=%d off pairs=%d trios(off/on)=%d/%d lost=%d unpinned=%d hc_gates=%d unkept=%d HC_ACT packed=%d/%d stable=%d: %s\n",
-            kv, n, pairs, trios, on_trios, lost, unpinned, hc_gates, unkept, packed, mixers, int(stable), ok ? "PASS" : "FAIL");
+    const bool ok = trios >= 78 && lost == 0 && unpinned == 0 && hc_gates > 0 && unkept == 0 && packed == 79 && mixers == packed && stable && routers == moe_layers;
+    std::fprintf(stderr, "kv=%d nodes=%d off pairs=%d trios(off/on)=%d/%d lost=%d unpinned=%d hc_gates=%d unkept=%d HC_ACT packed=%d/%d stable=%d routers=%d/%d: %s\n",
+            kv, n, pairs, trios, on_trios, lost, unpinned, hc_gates, unkept, packed, mixers, int(stable), routers, moe_layers, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -589,14 +605,16 @@ int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module
             "4-byte binding alignment, 1 GiB chunks; no GPU execution: %s\n",
             n_tokens, c.plain, c.post, c.moe, qualified, c.producer_veto, c.side_veto, c.up_veto,
             c.joint_veto, int(c.overlap_control), pass ? "PASS" : "FAIL");
-    // The shared expert is built after the routed MoE, so it sits between the routed ADD chain and the shared ADD: no
-    // pair matches the post-defer or shared-gate fold. The synthetic fold cases prove the fusions where the pattern exists.
+    // graph_optimize runs the shared expert before the routed MoE, so all wide pairs but one fold their attention post, and
+    // their shared gate where the device has a binding for it.
+    constexpr int folded_pairs = 38;
     bool pairs_ok = true;
     for (const int bindings : {13, 12}) {
         const auto & p = bindings == 13 ? c.bindings13 : c.bindings12;
+        const int folded_gates = bindings == 13 ? folded_pairs : 0;
         const bool ok = p.wide_pairs == 39 && p.cropped_pairs == 1 && p.gate_adjacent == 39 && p.split_add_chains == 0 &&
-                        p.defer_post == 0 && p.shared_gate == 0 && p.both == 0 && p.bare_both == 0 && p.gate_fallback == 0 &&
-                        p.q8 == 0;
+                        p.defer_post == folded_pairs && p.shared_gate == folded_gates && p.both == folded_gates &&
+                        p.bare_both == 0 && p.gate_fallback == folded_pairs - folded_gates && p.q8 == folded_pairs;
         std::fprintf(stderr, "N=%d layout=%d DEFER_POST=%d SHARED_GATE=%d joint=%d (bare=%d), declined gates=%d "
                 "Q8 G2=%d; wide pairs=%d adjacent gates=%d interrupted ADD chains=%d cropped=%d: %s\n",
                 n_tokens, bindings, p.defer_post, p.shared_gate, p.both, p.bare_both, p.gate_fallback, p.q8,

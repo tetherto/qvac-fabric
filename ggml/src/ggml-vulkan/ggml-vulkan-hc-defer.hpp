@@ -316,3 +316,108 @@ static void ggml_vk_hc_pair_alloc_deps(const ggml_cgraph * g, int writer, const 
         }
     }
 }
+
+struct vk_shared_expert_sum {
+    int writer = -1, routed = -1, sum = -1; // the routed MUL_MAT_ID, the last ADD of its slots, the ADD of the shared expert
+};
+
+// sum = ADD(ADD(.., slot view), MUL(shared, SIGMOID(gate))) with the shared expert computed after the routed experts
+static vk_shared_expert_sum ggml_vk_find_late_shared_expert(const ggml_cgraph * g, int i) {
+    constexpr int reach = 64;
+    const auto * sum = g->nodes[i];
+    if (sum->op != GGML_OP_ADD || sum->src[0]->op != GGML_OP_ADD || sum->src[1]->op != GGML_OP_MUL) {
+        return {};
+    }
+    const auto * gated = sum->src[1], * sig = gated->src[1], * slots = sum->src[0]->src[1]->view_src;
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->ne[0] != 1 || !slots) {
+        return {};
+    }
+    const auto * mm = slots->op == GGML_OP_MUL ? slots->src[0] : slots;
+    if (mm->op != GGML_OP_MUL_MAT_ID) {
+        return {};
+    }
+    const int lo = std::max(0, i - reach);
+    const int writer = ggml_vk_find_node(g, mm, lo, i);
+    if (writer < 0 || ggml_vk_find_node(g, gated, writer + 1, i) < 0) {
+        return {};
+    }
+    return { writer, ggml_vk_find_node(g, sum->src[0], writer + 1, i), i };
+}
+
+// The nodes of [begin, end) that the shared expert needs
+template<class IsSrcOf>
+static std::set<const ggml_tensor *> ggml_vk_shared_expert_nodes(const ggml_cgraph * g, int begin, int end,
+                                                                 const ggml_tensor * gated, IsSrcOf is_src_of) {
+    std::set<const ggml_tensor *> needed { gated };
+    for (int j = end - 1; j >= begin; --j) {
+        const auto * t = g->nodes[j];
+        if (std::any_of(needed.begin(), needed.end(), [&](const ggml_tensor * n) { return n != t && is_src_of(n, t); })) {
+            needed.insert(t);
+        }
+    }
+    return needed;
+}
+
+// Run the shared expert before the routed projections and its ADD right behind the slot ADDs, the order that the
+// MoE + HC combine and the shared gate fold match. Structural only: the same order for every token count.
+template<class IsSrcOf>
+static void ggml_vk_order_shared_expert(ggml_cgraph * g, IsSrcOf is_src_of) {
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const auto m = ggml_vk_find_late_shared_expert(g, i);
+        if (m.writer < 0 || m.routed < 0) {
+            continue;
+        }
+        ggml_tensor * sum = g->nodes[m.sum], * routed = g->nodes[m.routed];
+        // the up, gate and GLU of a routed pair stay right before their down projection
+        const int begin = m.writer >= 3 && ggml_vk_routed_pair_shape(g, m.writer - 3) ? m.writer - 3 : m.writer;
+        const auto needed = ggml_vk_shared_expert_nodes(g, begin, m.sum, sum->src[1], is_src_of);
+        if (needed.count(g->nodes[m.writer])) {
+            continue;
+        }
+        std::stable_partition(g->nodes + begin, g->nodes + m.sum, [&](const ggml_tensor * t) { return needed.count(t) != 0; });
+        const int next = ggml_vk_find_node(g, routed, m.writer, m.sum) + 1;
+        if (std::none_of(g->nodes + next, g->nodes + m.sum, [&](const ggml_tensor * t) { return is_src_of(sum, t); })) {
+            std::rotate(g->nodes + next, g->nodes + m.sum, g->nodes + m.sum + 1);
+        }
+    }
+}
+
+// The nodes that follow the router in ggml_vk_ffn_router_shape: shared gate, gate + up projection, SWIGLU. The down
+// projection comes along, it stays right behind the SWIGLU. Empty unless all are found.
+static std::vector<const ggml_tensor *> ggml_vk_ffn_router_followers(const ggml_cgraph * g, int router) {
+    constexpr int reach = 64;
+    const auto * x = g->nodes[router]->src[1];
+    const ggml_tensor * shared = nullptr, * gate_up = nullptr, * glu = nullptr;
+    for (int j = router + 1; j < std::min(router + reach, g->n_nodes); ++j) {
+        const auto * t = g->nodes[j];
+        if (t->op == GGML_OP_MUL_MAT && t->src[1] == x && t->ne[0] == 1) {
+            shared = t;
+        } else if (t->op == GGML_OP_MUL_MAT && t->src[1] == x && t->ne[0] == 1024) {
+            gate_up = t;
+        } else if (t->op == GGML_OP_GLU && gate_up && t->src[0] == gate_up) {
+            glu = t;
+        } else if (t->op == GGML_OP_MUL_MAT && glu && shared && t->src[1] == glu) {
+            return { shared, gate_up, glu, t };
+        }
+    }
+    return {};
+}
+
+// Structural only: the same order for every token count.
+template<class IsSrcOf>
+static void ggml_vk_order_ffn_router(ggml_cgraph * g, IsSrcOf is_src_of) {
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const auto * router = g->nodes[i];
+        if (router->op != GGML_OP_MUL_MAT || router->ne[0] != 256 || router->src[0]->ne[0] != 2048 || router->src[0]->type != GGML_TYPE_F32) {
+            continue;
+        }
+        int at = i;
+        for (const auto * t : ggml_vk_ffn_router_followers(g, i)) {
+            const int from = ggml_vk_find_node(g, t, ++at, g->n_nodes);
+            if (std::any_of(g->nodes + at, g->nodes + from, [&](const ggml_tensor * n) { return is_src_of(t, n); })) {
+                break;
+            }
+            std::rotate(g->nodes + at, g->nodes + from, g->nodes + from + 1);
+        }
+    }
+}

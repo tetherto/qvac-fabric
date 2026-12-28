@@ -1,0 +1,44 @@
+#version 450
+
+// records the last K rows of a block for ggml_gated_delta_net_deferred, the gates activated. one workgroup per
+// (value head, row, sequence)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint H, H_k;
+    uint first; // the token of row 0
+    uint sk1, sk2, sk3;
+    uint sv1, sv2, sv3;
+    uint sb1, sb2, sb3;
+    uint s_rec, rec_v, rec_g, rec_b;
+    uint n_idx;
+};
+
+layout(binding = 0) readonly buffer KBuf    { float data_k[];    };
+layout(binding = 1) readonly buffer VBuf    { float data_v[];    };
+layout(binding = 2) readonly buffer GBuf    { float data_g[];    };
+layout(binding = 3) readonly buffer BetaBuf { float data_beta[]; };
+layout(binding = 4) buffer RecBuf           { float data_rec[];  };
+layout(binding = 5) readonly buffer IdxBuf  { int   data_idx[];  };
+layout(binding = 6) readonly buffer DtBuf   { float data_dt[];   };
+layout(binding = 7) readonly buffer ABuf    { float data_a[];    };
+
+#include "gdn_gates.glsl"
+
+void main() {
+    const uint head = gl_WorkGroupID.x, row = gl_WorkGroupID.y, seq = gl_WorkGroupID.z;
+    const uint i = gl_LocalInvocationID.x;
+    const uint t = first + row;
+    const uint rec = uint(data_idx[seq * n_idx + 2]) * s_rec;
+
+    if (head < H_k) {
+        data_rec[rec + (row * H_k + head) * 128 + i] = data_k[seq * sk3 + t * sk2 + head * sk1 + i];
+    }
+    data_rec[rec + rec_v + (row * H + head) * 128 + i] = data_v[seq * sv3 + t * sv2 + head * sv1 + i];
+    if (i == 0) {
+        const uint gb = seq * sb3 + t * sb2 + head * sb1;
+        data_rec[rec + rec_g + row * H + head] = gdn_log_decay(data_g[gb], data_dt[head], data_a[head]);
+        data_rec[rec + rec_b + row * H + head] = gdn_beta(data_beta[gb]);
+    }
+}

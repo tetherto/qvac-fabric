@@ -111,18 +111,28 @@ public:
     // so the graphs can use the cache rows in place instead of gathering them
     bool    rs_inplace   = false;
     int64_t gdn_rec_size = 0; // floats per record slot
+    uint32_t gdn_k       = 0; // rows per record slot, at least n_rs_seq + 1
+
+    // with fewer pending rows than this a ubatch is only recorded: the base states, which are much larger than the rows, are
+    // then written once every few tokens (0: every ubatch commits, see ggml_gdn_deferred_set_append)
+    uint32_t gdn_append_rows = 0;
+
+    // no cell of the ubatch starts from another cell (or the zeroed state), so no one else reads their record slots
+    bool gdn_cells_stay(uint32_t n_rs) const;
 
     int64_t gdn_conv_channels() const { return hparams.ssm_d_inner + 2*hparams.ssm_n_group*hparams.ssm_d_state; }
 
     std::vector<uint8_t>  rec_slot; // per cell: the record slot holding the current rows
-    std::vector<uint32_t> rec_rows; // per cell: rows recorded by the last ubatch
+    std::vector<uint32_t> rec_rows; // per cell: the used rows of its slot, those of the last ubatch at the end
+    std::vector<uint32_t> rec_last; // per cell: rows of these that the last ubatch recorded, the most a rollback drops
 
     // gdn_tree only (empty otherwise), per cell: the rows of the last ubatch form a tree, its parents, and the accepted
     // path that tree_accept() keeps of it (rec_plen rows of rec_path, -1 before tree_accept())
     std::vector<uint8_t>  rec_tree;
     std::vector<int32_t>  rec_plen;
-    std::vector<int32_t>  rec_path; // [size * (n_rs_seq + 1)]
-    std::vector<int32_t>  rec_par;  // [size * (n_rs_seq + 1)]
+    std::vector<int32_t>  rec_pre;  // the first rows of rec_path that were pending before the last ubatch
+    std::vector<int32_t>  rec_path; // [size * gdn_k]
+    std::vector<int32_t>  rec_par;  // [size * gdn_k]
 
     // the rollback that tree_accept() set up for the accepted tree of a cell: back to its path's last token
     int32_t gdn_tree_rollback(uint32_t cell_id) const;
@@ -132,7 +142,7 @@ public:
     std::vector<int32_t> gdn_replay_rows(uint32_t cell_id, uint32_t rollback) const;
 
     // the rec_idx row of a sequence: {pending, read_row, write_row}, with gdn_tree also path[K] and parents[K]
-    int64_t gdn_n_idx() const { return gdn_tree ? 3 + 2*(int64_t) (n_rs_seq + 1) : 3; }
+    int64_t gdn_n_idx() const { return gdn_tree ? 3 + 2*(int64_t) gdn_k : 3; }
 
     // fills the base-state copy indices and the rec_idx rows of a ubatch (tree_parent: the parents of a tree verify
     // ubatch, else null), then advances the record metadata. must run before s_copy() consumes the rollback indices.
@@ -186,7 +196,7 @@ public:
     std::vector<ggml_tensor *> p_l;
     // gated delta net records, [gdn_rec_size, 2*size] (gdn_deferred only)
     std::vector<ggml_tensor *> d_l;
-    // conv input histories, [(n_rs_seq + d_conv) * conv channels, 2*size] (gdn_deferred only): the conv
+    // conv input histories, [(gdn_k + d_conv - 1) * conv channels, 2*size] (gdn_deferred only): the conv
     // window of a cell starts at its pending row count, the r rows are only used for state save/load
     std::vector<ggml_tensor *> h_l;
 
@@ -270,7 +280,8 @@ public:
 
     bool    get_gdn_deferred() const;
     int64_t get_gdn_n_idx() const; // the rec_idx row (see llama_memory_recurrent::gdn_n_idx)
-    int64_t get_gdn_k() const; // record rows per slot (n_rs_seq + 1)
+    int64_t get_gdn_k() const;     // record rows per slot (see llama_memory_recurrent::gdn_k)
+    bool    get_gdn_append() const; // gdn_append_rows > 0
 
     int32_t s_copy(int i) const;
 

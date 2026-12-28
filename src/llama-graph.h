@@ -367,7 +367,7 @@ public:
     ggml_tensor * s_copy_base       = nullptr; // I32 [n_rs]
     ggml_tensor * s_copy_base_main  = nullptr; // I32 [n_seqs]
     ggml_tensor * s_copy_base_extra = nullptr; // I32 [n_rs - n_seqs]
-    ggml_tensor * rec_idx           = nullptr; // I32 [3, n_seqs] {pending, read_row, write_row}
+    ggml_tensor * rec_idx           = nullptr; // {pending, read_row, write_row}, then path[K] and parents[K] for trees
     ggml_tensor * rec_idx_host      = nullptr; // the input rec_idx derives from with the tree on the device, else rec_idx
     bool          s_base_inplace    = false;   // the base states are read and written in place (s_copy_moved)
 
@@ -1133,7 +1133,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (cparams.output_argmax != other.cparams.output_argmax) {
+        if (cparams.output_argmax != other.cparams.output_argmax || cparams.output_logits != other.cparams.output_logits) {
             return false;
         }
 
@@ -1235,6 +1235,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
     ggml_tensor * t_argmax      = nullptr; // I32 [n_outputs] arg-max of each logits row (cparams.output_argmax)
+    bool          argmax_only   = false;   // t_logits holds no logits: its only reader is t_argmax (cparams.output_logits)
 
     std::vector<ggml_tensor *> t_layer_inp;
 
