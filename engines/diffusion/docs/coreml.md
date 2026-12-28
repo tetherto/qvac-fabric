@@ -4,6 +4,8 @@ On Apple devices, two parts of the pipeline can run as CoreML models on the Neur
 
 `--coreml-diffusion` also takes a Qwen-Image-2.1 export, which runs on Core ML's CPU and GPU. The default export runs every step there, computing the prompt and reference images' attention cache in the first step, and the ggml denoiser weights are not loaded. An export made with `--no-prefix` runs every step after the first; ggml then keeps its denoiser loaded and computes the first step. See [Qwen-Image-2.1](./qwen_image_2_1.md#core-ml-denoiser-on-macos).
 
+[DFlow 2B](./dflow.md#core-ml-prefix-on-metal) uses `--coreml-diffusion` for a directory of six compiled prefix MLPs on macOS 15 or later. This hybrid path requires Metal and keeps the denoiser GGUF loaded. The implementation is in `src/dflow_coreml.mm`.
+
 SDXS-512-DreamShaper on iPhone 16 (512x512, 1 step): the UNet takes 640-680 ms with ggml Metal and 48-53 ms on the ANE, and the images match (36-38 dB PSNR). On an M2, running the tiny decoder on the ANE as well takes a whole image from 1,728 ms (all ggml Metal) to about 95 ms. [examples/ios-bench](../examples/ios-bench/README.md) reproduces this comparison on macOS and iOS.
 
 ### Build

@@ -1002,6 +1002,11 @@ typedef struct {
     int32_t  ig_off;
     int32_t  ig_x0;
     int32_t  ig_x1;
+    // kernel_moe_sp_ch: its grid {ig_ch*tiles, 1, 1} after the two (0: none), and its ch_words counters a tile zeroed
+    // from u32 index ch_off of the tile list's buffer
+    int32_t  ig_ch;
+    int32_t  ch_off;
+    int32_t  ch_words;
 } ggml_metal_kargs_mul_mm_id_map0;
 
 // the four passes of the whole-GPU entry map (kernel_mul_mm_id_map_*)
@@ -1056,10 +1061,28 @@ typedef struct {
     int32_t  ne20;
     int32_t  ne21;
     int32_t  ncol;  // tiles of at most ncol pairs (at most 4) take the column tile
-    int32_t  pad0;
+    int32_t  x_id;  // GGML_OP_MUL_MAT_ID_X: the expert whose tiles read the q8_0 rows (file layout) of srcx, xnb01 bytes a row; else -1
     uint64_t nb01;
     uint64_t nb02;
+    uint64_t xnb01;
 } ggml_metal_kargs_moe_sp;
+
+// kernel_moe_sp_ch: at most this many down column tiles of 64 rows (the kernel's per-tile marks[], one a thread of its
+// 128-thread threadgroup), so a down weight of at most 64*64 outputs
+#define GGML_METAL_MOE_SP_CH_MAX_DN 64
+
+// kernel_moe_sp_ch: the gate/up and down passes of kernel_moe_sp in one dispatch (Splash 1.8.1's chained passes):
+// threadgroup i < ngu*tiles runs gate/up column tile i % ngu of tile i / ngu, the rest down column tile j % ndn of tile
+// j / ndn (j = i - ngu*tiles); cnt is the u32 index of the tiles' counters (1 + ndn words a tile) in the tile list's
+// buffer, polls the down threadgroups' loads of their word before they hand their tile to the last gate/up one
+typedef struct {
+    ggml_metal_kargs_moe_sp gu;
+    ggml_metal_kargs_moe_sp dn;
+    int32_t  ngu;
+    int32_t  ndn;
+    int32_t  cnt;
+    int32_t  polls;
+} ggml_metal_kargs_moe_sp_ch;
 
 // kernel_mul_mm_i8_q8_0: q8_0 weights in the file layout (rows nb01 bytes apart), ne00 inputs in nkb blocks of 32, ne01
 // rows, ne1 tokens, dst rows nb1 bytes apart
@@ -1361,6 +1384,9 @@ typedef struct {
     uint64_t nbc2;   // coefficients: bytes between tokens
     uint64_t nbb1;   // base weights: bytes between the two taps
     uint64_t nbd1;   // dst: bytes between tokens
+    uint64_t nbr1;   // residual: bytes between tokens (GGML_METAL_FUSION_DFLASH2_CONV_ADD), 0 without one
+    uint64_t nbn1;   // normed sum: bytes between tokens (GGML_METAL_FUSION_DFLASH2_CONV_NORM)
+    float    eps;    // its RMS_NORM eps
 } ggml_metal_kargs_dflash2_conv;
 
 typedef struct {
@@ -2236,6 +2262,8 @@ typedef struct {
 
 // GGML_OP_TOP_K_ROWS (ggml_top_k_rows): one threadgroup per group of n_group rows, the picks sorted in threadgroup memory
 #define OP_TOP_K_ROWS_N_SORT_MAX 4096
+// kernel_top_k_rows_sel: chunks of 1024 picks of a row (65536 picks)
+#define OP_TOP_K_ROWS_SEL_CHUNKS 64
 
 typedef struct {
     int32_t  n_kv;
@@ -2261,6 +2289,10 @@ typedef struct {
     uint64_t nb1;      // dst
     uint64_t nb2;
     uint64_t nb3;
+    int32_t  out_type2; // kernel_top_k_rows_sel: the type of a second output (GGML_METAL_FUSION_TOP_K_SEL_PAIR), -1 none
+    uint64_t nbo1;      // the second output
+    uint64_t nbo2;
+    uint64_t nbo3;
 } ggml_metal_kargs_top_k_rows;
 
 typedef struct {
@@ -2414,6 +2446,82 @@ typedef struct {
     int64_t ne01;
 } ggml_metal_kargs_argmax;
 
+// GGML_OP_SPEC_TREE
+#define GGML_METAL_SPEC_TREE_K_MAX     32
+#define GGML_METAL_SPEC_TREE_NODES_MAX 31
+// the lattice scores are clamped to +-this, non-finite ones mapped to it (the CPU op uses the same value)
+#define GGML_METAL_SPEC_TREE_SCORE_MAX 1e30f
+// the kernel's threadgroup memory limit: below the 32 KiB of every Apple GPU, with room to spare. The LP table
+// (n_rows*K*K floats) dominates, so K = GGML_METAL_SPEC_TREE_K_MAX fits only few rows (K = 32: at most 6); larger
+// lattices are refused in supports_op and run on the CPU
+#define GGML_METAL_SPEC_TREE_SMEM_MAX  (28*1024)
+
+#ifndef __METAL_VERSION__
+// the kernel's threadgroup memory: the LP table [n_rows][K][K], the frontier (K + N*K estimates and keys), the selected
+// nodes (5 values each). Used by supports_op and the encoder
+static inline int64_t ggml_metal_spec_tree_smem(int64_t n_rows, int64_t K, int64_t N) {
+    const int64_t F = K + N*K;
+    return (n_rows*K*K + F)*(int64_t) sizeof(float) + F*(int64_t) sizeof(int32_t) + 5*N*(int64_t) sizeof(int32_t);
+}
+#endif
+
+typedef struct {
+    int32_t  top_k;
+    int32_t  n_nodes;
+    int32_t  n_cal;
+    int32_t  n_rows;
+    int32_t  n_out;
+    uint64_t nb1;     // lattice row stride
+    uint64_t nb2;     // lattice sequence stride
+    uint64_t nbd2;    // result sequence stride
+    float    cal[12]; // GGML_SPEC_TREE_CAL_MAX
+} ggml_metal_kargs_spec_tree;
+
+// GGML_OP_TREE_WALK
+#define GGML_METAL_TREE_ROWS_MAX 256
+
+typedef struct {
+    int32_t n_rows;
+    int32_t n_steps;
+    int32_t cnt_a;
+    int32_t cnt_m;
+    int32_t sentinel;
+    int32_t off;
+    int32_t s_row;
+    int32_t s_step;
+    int32_t H;
+    int32_t has_tv;
+    int32_t has_hv;
+    int32_t has_base;
+    int64_t n_base;   // elements of base
+    int32_t step0;
+    int32_t step_inc;
+    int32_t d_mul;
+    int32_t e_mul;
+    int32_t tv_add;
+    int32_t h_add;
+    int32_t has_phase;
+} ggml_metal_kargs_tree_walk;
+
+// GGML_OP_TREE_MASK
+typedef struct {
+    int32_t n_rows;
+    int32_t d_a;
+    int32_t d_m;
+    int32_t has_phase;
+    int64_t n_cols;
+    int64_t n_mask_rows; // ne1*ne2*ne3
+} ggml_metal_kargs_tree_mask;
+
+// GGML_OP_NGRAM_HASH
+typedef struct {
+    int32_t n_gram;
+    int32_t n_heads;
+    int32_t per_gram;
+    int32_t eos;
+    int64_t n_tokens;
+} ggml_metal_kargs_ngram_hash;
+
 // GGML_OP_SPEC_ACCEPT
 #define GGML_METAL_SPEC_ACCEPT_K1_MAX 64
 
@@ -2426,6 +2534,8 @@ typedef struct {
     int32_t  n_sec;   // POS: position sections
     int32_t  has_d;   // MASK: over cell lists
     int32_t  n_tree;  // rows of the tree (the walk stays within them)
+    int32_t  sliced;  // MASK: a slice a sequence (cell lists, or a KV stream a sequence)
+    int32_t  n_cells; // MASK: cells a KV stream (0: one stream)
     int64_t  n_kv;    // MASK: mask columns
     int64_t  n_rows_a; // MASK: mask rows (ne[1])
     uint64_t nba0;    // MASK: mask strides

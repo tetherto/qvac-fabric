@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <algorithm>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -347,11 +348,36 @@ static bool ggml_metal_moe_sp_type(enum ggml_type t) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
 }
 
-bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
-    static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
-    static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
+// GGML_OP_MUL_MAT_ID_X on the expert tiles: the extra expert's weight a q8_0 matrix in rows (file layout), its rows' blocks
+// read whole by a tile's lanes
+bool ggml_metal_op_moe_sp_x_ok(const struct ggml_tensor * op) {
+    const ggml_tensor * ax = op->src[3];
+    return op->op == GGML_OP_MUL_MAT_ID_X && ax && ax->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(ax) &&
+        !ggml_metal_tensor_is_r32(ax) && ax->ne[0] % 64 == 0 && ax->ne[1] % 32 == 0 && ax->nb[1] % 2 == 0;
+}
 
-    if (!on || !ggml_metal_has_tensor_mmid() || gate->op != GGML_OP_MUL_MAT_ID) {
+// GGML_METAL_MOE_SP (on), GGML_METAL_MOE_SP_MIN (5) and GGML_METAL_MOE_SP_MAX (256), read in one place: the fusion,
+// supports_op of GGML_OP_MUL_MAT_ID_X and the range llama builds that op for (ggml_backend_metal_moe_x_range) agree
+bool ggml_metal_op_moe_sp_range(int64_t * mn, int64_t * mx) {
+    static const bool    on   = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
+    static const int64_t r_mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
+    static const int64_t r_mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
+
+    *mn = r_mn;
+    *mx = r_mx;
+    return on;
+}
+
+bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
+    int64_t mn = 0;
+    int64_t mx = 0;
+    const bool on = ggml_metal_op_moe_sp_range(&mn, &mx);
+    GGML_UNUSED(mx);
+
+    if (!on || !ggml_metal_has_tensor_mmid() || (gate->op != GGML_OP_MUL_MAT_ID && gate->op != GGML_OP_MUL_MAT_ID_X)) {
+        return false;
+    }
+    if (gate->op == GGML_OP_MUL_MAT_ID_X && !ggml_metal_op_moe_sp_x_ok(gate)) {
         return false;
     }
 
@@ -370,11 +396,48 @@ bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
         ggml_metal_op_mul_mat_id_extra_in_half(gate) > 0 && ids->nb[0] == sizeof(int32_t);
 }
 
+// supports_op of GGML_OP_MUL_MAT_ID_X: a gate/up (src1 one row a token) or down (src1 a row a pair) of the expert tiles
+// with its few tokens; it runs only fused (ggml_metal_op_mul_mat_id_x), so this repeats every check of
+// ggml_metal_op_moe_sp_gate_ok and ggml_metal_op_moe_sp_ok that one node can answer (the caller also requires fusion on).
+// what one node cannot show, gate and up of the same type and shape, the graph guarantees (qwen4exp's moe_x)
+bool ggml_metal_op_moe_sp_x_supported(const struct ggml_tensor * op) {
+    int64_t mn = 0;
+    int64_t mx = 0;
+    const bool on = ggml_metal_op_moe_sp_range(&mn, &mx);
+
+    const ggml_tensor * w    = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    // a weight not allocated yet (a caller that asks before it allocates, like test-backend-ops) passes on its type and
+    // shape: the scheduler asks about model weights, which are in their buffers by then
+    const bool w_r32 = ggml_metal_tensor_is_r32(w) || (w->buffer == nullptr && ggml_metal_tensor_can_r32(w));
+
+    // gate/up: [k, nf] experts of a token's row (k and nf multiples of 256); down: [nf, n_embd] of a pair's row (n_embd
+    // a multiple of 64)
+    const bool gu = src1->ne[1] == 1;
+    const bool dn = src1->ne[1] == ids->ne[0];
+    const bool shape_ok = w->ne[0] % 256 == 0 && w->ne[0] == src1->ne[0] && w->ne[2] <= 1024 &&
+        ((gu && w->ne[1] % 256 == 0) || (dn && w->ne[1] % 64 == 0));
+
+    return on && ggml_metal_has_tensor_mmid() && ggml_metal_op_moe_sp_x_ok(op) && ggml_metal_moe_sp_type(w->type) &&
+        w_r32 && shape_ok && ids->ne[1] >= mn && ids->ne[1] <= mx && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
+        ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && src1->type == GGML_TYPE_F32 &&
+        src1->ne[2] == ids->ne[1] && src1->nb[0] == sizeof(float) && op->type == GGML_TYPE_F32;
+}
+
 bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_tensor * down) {
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * up   = glu->src[1];
 
-    if (!gate || !up || !ggml_metal_op_moe_sp_gate_ok(gate) || up->op != GGML_OP_MUL_MAT_ID) {
+    if (!gate || !up || !ggml_metal_op_moe_sp_gate_ok(gate) || up->op != gate->op || down->op != gate->op) {
+        return false;
+    }
+    // GGML_OP_MUL_MAT_ID_X: the same extra expert in the three
+    if (gate->op == GGML_OP_MUL_MAT_ID_X &&
+        (!ggml_metal_op_moe_sp_x_ok(up) || !ggml_metal_op_moe_sp_x_ok(down) ||
+         ggml_get_op_params_i32(up, 1) != ggml_get_op_params_i32(gate, 1) ||
+         ggml_get_op_params_i32(down, 1) != ggml_get_op_params_i32(gate, 1))) {
         return false;
     }
 
@@ -386,7 +449,9 @@ bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_t
 
     // past GGML_METAL_MOE_SP_MAX tokens only for a q6_K down projection, which has no int8 tiles: its half kernels
     // are slower (M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M q5_K/q6_K layers at 2048 tokens 3.64 -> 2.78 ms)
-    static const int64_t mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
+    int64_t mn = 0;
+    int64_t mx = 0;
+    ggml_metal_op_moe_sp_range(&mn, &mx);
     if (gate->src[2]->ne[1] > mx && wd->type != GGML_TYPE_Q6_K) {
         return false;
     }
@@ -423,27 +488,52 @@ bool ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate) {
     return ggml_metal_op_moe_sp_rows_fit_n(gate, gate->src[2]->ne[1]);
 }
 
+int64_t ggml_metal_op_mmid_map_gpu_min(void) {
+    static const int64_t mn = getenv("GGML_METAL_MMID_MAP_GPU_MIN") ? atoi(getenv("GGML_METAL_MMID_MAP_GPU_MIN")) : 256;
+    return mn;
+}
+
+// kernel_moe_sp_ch (the two passes of kernel_moe_sp in one dispatch): steps of up to GGML_METAL_MOE_SP_CHAIN_MAX
+// tokens (64) and below the whole-GPU map's minimum (its grid is written by the one-threadgroup map), and at most
+// GGML_METAL_MOE_SP_CH_MAX_DN (64) down column tiles of 64 rows
+static int64_t ggml_metal_moe_sp_chain_max(void) {
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_CHAIN_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_CHAIN_MAX")) : 64;
+    return mx;
+}
+
+bool ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down) {
+    const int64_t ne21 = gate->src[2]->ne[1];
+    return ne21 <= ggml_metal_moe_sp_chain_max() && ne21 < ggml_metal_op_mmid_map_gpu_min() &&
+        down->src[0]->ne[1] <= 64*GGML_METAL_MOE_SP_CH_MAX_DN;
+}
+
 size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
     if (!ggml_metal_op_moe_sp_gate_ok(gate)) {
         return 0;
     }
 
+    const int64_t ne00 = gate->src[0]->ne[0];
+    const int64_t ne02 = gate->src[0]->ne[2];
+    const int64_t ne20 = gate->src[2]->ne[0];
+    const int64_t ne21 = gate->src[2]->ne[1];
+
     // the extra must not shrink as the token count grows: the scheduler reserves the compute buffers with the largest
     // ubatch, and a smaller one must fit in that plan (GGML_SCHED_NO_REALLOC aborts otherwise). where the rows fit in the
     // GLU output, keep the extra of the largest token count whose rows did not (Qwen4-35B-A3B UD-Q4_K_M, 8 of 257
     // experts: 34 tokens, 0.53 MiB; without it a 26-token ubatch outgrew a 48-token reserve)
-    int64_t ne21 = gate->src[2]->ne[1];
-    if (ggml_metal_op_moe_sp_rows_fit_n(gate, ne21)) {
-        const int64_t ne20 = gate->src[2]->ne[0];
-        const int64_t ne02 = gate->src[0]->ne[2];
-        ne21 = (ne02 + 16 + ne20 - 1)/ne20 - 1; // the first count that fits, less one
-        if (ne21 < 1) {
-            return 0;
-        }
+    int64_t ne21r = ne21;
+    if (ggml_metal_op_moe_sp_rows_fit_n(gate, ne21r)) {
+        ne21r = (ne02 + 16 + ne20 - 1)/ne20 - 1; // the first count that fits, less one
     }
+    const size_t rows = ne21r >= 1 ? ggml_metal_op_moe_sp_rows_size_n(gate, ne21r) : 0;
+
+    // then kernel_moe_sp_ch's counters: 1 + hidden/64 words a tile, at most a tile a sorted entry, sized for the largest
+    // chained step up to this one so that they do not shrink either
+    const int64_t ne21c = std::min<int64_t>(ne21, std::min<int64_t>(ggml_metal_moe_sp_chain_max(), ggml_metal_op_mmid_map_gpu_min() - 1));
+    const size_t  cnt   = sizeof(uint32_t)*(ne20*ne21c + ne02)*(1 + ne00/64);
 
     // after the half input rows, 16-byte aligned
-    return 32 + ggml_metal_op_moe_sp_rows_size_n(gate, ne21);
+    return 32 + rows + cnt;
 }
 
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
@@ -783,7 +873,8 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        // the ranges are half-open: ranges that only touch do not intersect
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,

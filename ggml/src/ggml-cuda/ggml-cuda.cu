@@ -3607,6 +3607,31 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
                               ggml_tensor *                        dst,
                               const ggml_cuda_cutlass_activation * activation  = nullptr,
                               const ggml_cuda_mmq_shared_src1 *    shared_src1 = nullptr) {
+    // The src1 quantizers (MMQ, few-row MMQ) and other F32 src1 readers load float4: a src1 view whose data or strides
+    // are not 16-byte aligned (e.g. 4 bytes into a larger tensor) gets an aligned contiguous copy. Only rows of a
+    // multiple of 4 values: other shapes keep unaligned strides in any layout and take paths that do not need them.
+    if (src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->ne[0] % 4 == 0 &&
+            !ggml_cuda_is_aligned(src1, 16) &&
+            (activation == nullptr || activation->src1_written)) {
+        ggml_cuda_pool_alloc<float> src1_aligned(ctx.pool(), ggml_nelements(src1));
+        ggml_tensor src1_copy = *src1;
+        src1_copy.data      = src1_aligned.get();
+        src1_copy.view_src  = nullptr;
+        src1_copy.view_offs = 0;
+        src1_copy.nb[1] = src1_copy.nb[0]*src1->ne[0];
+        src1_copy.nb[2] = src1_copy.nb[1]*src1->ne[1];
+        src1_copy.nb[3] = src1_copy.nb[2]*src1->ne[2];
+        for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    (char *) src1_copy.data + i2*src1_copy.nb[2] + i3*src1_copy.nb[3], src1_copy.nb[1],
+                    (const char *) src1->data + i2*src1->nb[2] + i3*src1->nb[3], src1->nb[1],
+                    src1->ne[0]*src1->nb[0], src1->ne[1], cudaMemcpyDeviceToDevice, ctx.stream()));
+            }
+        }
+        return ggml_cuda_mul_mat(ctx, src0, &src1_copy, dst, activation, shared_src1);
+    }
+
     if (activation == nullptr && ggml_cuda_op_mul_mat_use_convrot_h256(dst) &&
         ggml_cuda_op_convrot_h256(ctx, src1, dst)) {
         return true;
@@ -9359,7 +9384,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    ggml_are_same_shape(op, op->src[0]) &&
                    ggml_are_same_shape(op, op->src[1]);
         case GGML_OP_TOP_K_ROWS:
-            return op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+            // ggml_top_k_rows_sel (no top_k) is not implemented
+            return op->src[0]->type == GGML_TYPE_I32 && (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
         default:
             return false;
     }

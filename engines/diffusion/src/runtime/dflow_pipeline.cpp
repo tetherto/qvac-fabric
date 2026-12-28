@@ -31,7 +31,15 @@ namespace DFlowNative {
         return false;
     }
     Pipeline::Pipeline(const sd_ctx_params_t& p)
-        : model_path_(denoiser_path(p)), encoder_path_(text(p.llm_path)), vae_path_(text(p.vae_path)) {
+        : model_path_(denoiser_path(p)), encoder_path_(text(p.llm_path)), vae_path_(text(p.vae_path)), coreml_path_(text(p.coreml_diffusion_path)) {
+        if (coreml_path_.empty())
+            coreml_path_ = text(p.coreml_unet_path);
+#ifdef SD_USE_COREML
+        if (!coreml_path_.empty())
+            validate_prefix(coreml_path_);
+#else
+        require(coreml_path_.empty(), "Core ML prefix models require an SD_COREML build");
+#endif
         TokenizerConfig tokenizer(p.tokenizer);
         tokenizer_path_ = tokenizer.path(TokenizerConfig::MAIN);
         tokenizer.validate_usage();
@@ -144,14 +152,22 @@ namespace DFlowNative {
             const bool guided    = std::abs(scale - 1.f) > 1e-6f;
             {
                 const auto rotations = position_matrices(width, height, length);
-                const size_t total = tokens + length, padded = (total + 31) / 32 * 32;
-                std::vector<ggml_fp16_t> register_mask(guided ? total * padded : 0, ggml_fp32_to_fp16(0.f));
+                const size_t total = tokens + length;
+                const size_t rows  = sd_backend_is_metal(backend) ? 1 : (total + mask_row_alignment - 1) / mask_row_alignment * mask_row_alignment;
+                std::vector<ggml_fp16_t> register_mask(guided ? total * rows : 0, ggml_fp32_to_fp16(0.f));
                 if (guided)
-                    for (size_t q = 0; q < padded; ++q)
+                    for (size_t q = 0; q < rows; ++q)
                         for (size_t k = total - register_tokens; k < total; ++k)
                             register_mask[q * total + k] = ggml_fp32_to_fp16(register_bias);
                 denoiser.set_conditioning(conditioning, rotations, register_mask);
             }
+#ifdef SD_USE_COREML
+            if (!coreml_path_.empty()) {
+                std::call_once(prefix_once_, [&] { prefix_ = load_prefix(coreml_path_, backend); });
+                denoiser.enable_coreml(prefix_);
+            }
+#endif
+
             const int register_stop      = int(std::floor(register_window * double(s.sample_steps - 1) + .5));
             const float main_query_scale = query_scale(p.width, p.height);
             pretty_progress(0, s.sample_steps, 0.f);
