@@ -9763,6 +9763,18 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx) {
     }
 }
 
+// The host writes queued with the commands of a context: they come before its submit
+static void ggml_vk_run_host_writes(vk_context & subctx) {
+    for (auto& cpy : subctx->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    subctx->in_memcpys.clear();
+    for (auto& mset : subctx->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    subctx->memsets.clear();
+}
+
 template <typename T, typename SetPcRowOffsetFun>
 static void ggml_vk_dispatch_rows_chunked(ggml_backend_vk_context* ctx,
                                           vk_context& subctx,
@@ -9792,14 +9804,7 @@ static void ggml_vk_dispatch_rows_chunked(ggml_backend_vk_context* ctx,
 
     const auto submit_chunk = [&](const bool wait) {
         ggml_vk_ctx_end(subctx);
-        for (auto& cpy : subctx->in_memcpys) {
-            memcpy(cpy.dst, cpy.src, cpy.n);
-        }
-        subctx->in_memcpys.clear();
-        for (auto& mset : subctx->memsets) {
-            memset(mset.dst, mset.val, mset.n);
-        }
-        subctx->memsets.clear();
+        ggml_vk_run_host_writes(subctx);
         if (wait) {
             ggml_vk_submit(subctx, ctx->device->fence);
             wait_for_submission();
@@ -13082,6 +13087,7 @@ static void ggml_vk_convrot_k_columns(ggml_backend_vk_context * ctx, vk_context 
 // Submits the recorded work and waits for it. No command uses a replaced buffer after that
 static void ggml_vk_drain(ggml_backend_vk_context * ctx, vk_context & subctx) {
     ggml_vk_ctx_end(subctx);
+    ggml_vk_run_host_writes(subctx);
     ggml_vk_submit(subctx, {});
     ggml_vk_note_submit(ctx);
     ggml_vk_synchronize(ctx);
@@ -35731,8 +35737,12 @@ static uint64_t ggml_backend_vk_key_bits_mask_count(ggml_backend_t backend) {
 
 static bool ggml_backend_vk_attn_gate_f16_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    return false; // the per-node checks need the product itself
+#else
     const auto & device = ((const ggml_backend_vk_context *) backend->context)->device;
     return !device->disable_fusion && device->pipeline_attn_gate_f16 != nullptr && device->pipeline_gdn_gated_norm_f16out != nullptr;
+#endif
 }
 
 static uint64_t ggml_backend_vk_attn_gate_f16_count(ggml_backend_t backend) {
@@ -35769,8 +35779,18 @@ static uint64_t ggml_backend_vk_row_padding_count(ggml_backend_t backend) {
 
 static bool ggml_backend_vk_select_bits_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    return false; // the per-node checks need the mask itself
+#else
     const auto * ctx = (ggml_backend_vk_context *) backend->context;
     return !ctx->device->disable_fusion && ctx->device->pipeline_select_bits[0] != nullptr;
+#endif
+}
+
+// the bytes of outgrown scratch buffers that the commands recorded so far keep
+static size_t ggml_backend_vk_replaced_scratch(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<const ggml_backend_vk_context *>(backend->context)->replaced_scratch;
 }
 
 // the bytes of outgrown scratch buffers a graph may keep; returns the previous limit
@@ -36582,6 +36602,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_select_bits_supported") == 0) {
         return (void *) ggml_backend_vk_select_bits_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_replaced_scratch") == 0) {
+        return (void *) ggml_backend_vk_replaced_scratch;
     }
     if (strcmp(name, "ggml_backend_vk_set_replaced_scratch_max") == 0) {
         return (void *) ggml_backend_vk_set_replaced_scratch_max;

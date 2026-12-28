@@ -402,18 +402,19 @@ static bool test_vulkan_own_work(ggml_backend_dev_t dev) {
 
 // Products of ever more input rows. The rows are not contiguous, so each product copies them to scratch memory
 struct growing_products {
-    static constexpr int64_t width = 256, stride = 2 * width, max_rows = 1024;
+    static constexpr int64_t width = 256, stride = 2 * width;
 
     graph_ctx                  g;
     ggml_backend_buffer_t      buf = nullptr;
     std::vector<ggml_tensor *> out;
 
-    explicit growing_products(ggml_backend_t backend) {
+    explicit growing_products(ggml_backend_t backend, const std::vector<int64_t> & rows_of = { 64, 128, 256, 512, 1024 }) {
+        const int64_t max_rows = rows_of.back();
         g.ctx = new_ctx(32);
         g.gf  = ggml_new_graph(g.ctx);
         ggml_tensor * w = ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, width, width);
         ggml_tensor * x = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, stride, max_rows);
-        for (int64_t rows = 64; rows <= max_rows; rows *= 2) {
+        for (const int64_t rows : rows_of) {
             out.push_back(ggml_mul_mat(g.ctx, w, ggml_view_2d(g.ctx, x, width, rows, x->nb[1], 0)));
             ggml_build_forward_expand(g.gf, out.back());
         }
@@ -462,6 +463,45 @@ static bool test_vulkan_scratch_limit(ggml_backend_dev_t dev, uint64_t (*queue_w
     return ok;
 }
 
+// With room for one outgrown buffer, not two, the second one drains the device. What the drain and the end of a graph
+// release does not count for the buffers after it
+static bool test_vulkan_scratch_sum(ggml_backend_dev_t dev, uint64_t (*queue_waits)(ggml_backend_t)) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto * set_max = (size_t (*)(ggml_backend_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_set_replaced_scratch_max");
+    auto * kept    = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_replaced_scratch");
+    if (!set_max || !kept) {
+        return false;
+    }
+    ggml_backend_t unlimited = ggml_backend_dev_init(dev, nullptr), backend = ggml_backend_dev_init(dev, nullptr);
+    bool ok = false;
+    {
+        // steps of 128 rows: a device may round a buffer up to 64 KiB
+        const growing_products first(unlimited, { 512, 640 }); // outgrows the buffer of 512 rows
+        ok = run_scale(unlimited, first.g.gf);
+        const size_t size_512 = kept(unlimited);
+        ggml_backend_synchronize(unlimited);
+        ok = ok && size_512 > 0 && kept(unlimited) == 0;
+
+        set_max(backend, 2 * size_512); // 1024 rows
+        const growing_products drained(backend, { 512, 640, 768, 896 }), next(backend, { 1024 });
+        const uint64_t before = queue_waits(backend);
+        ok = run_scale(backend, drained.g.gf) && ok; // 512 stays, 640 drains, 768 stays
+        const uint64_t waits = queue_waits(backend) - before;
+        const size_t   last  = kept(backend);
+        ggml_backend_synchronize(backend);
+        const uint64_t between = queue_waits(backend);
+        ok = run_scale(backend, next.g.gf) && ok; // 896 stays
+        const uint64_t waits_next = queue_waits(backend) - between;
+        ggml_backend_synchronize(backend);
+        printf("  scratch growth with room for one buffer: %d queue waits, %zu bytes kept of %zu, %d waits in the next graph\n",
+                (int) waits, last, 2 * size_512, (int) waits_next);
+        ok = ok && waits == uncovered_waits() && last > size_512 && last <= 2 * size_512 && waits_next == 0;
+    }
+    ggml_backend_free(backend);
+    ggml_backend_free(unlimited);
+    return ok;
+}
+
 // Vulkan scratch buffers that grow while a graph is recorded: the device must not be drained for it, and the commands
 // recorded before keep the buffers they use
 static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
@@ -494,7 +534,9 @@ static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
         ggml_backend_synchronize(backend);
         const bool same = grown == products.read(); // no buffer grows the second time
         printf("  scratch growth: %d queue waits while recording, results %s\n", (int) waits, same ? "equal" : "DIFFER");
-        ok = ok && waits == 0 && same && test_vulkan_scratch_limit(dev, queue_waits, grown);
+        ok = ok && waits == 0 && same;
+        ok = test_vulkan_scratch_limit(dev, queue_waits, grown) && ok;
+        ok = test_vulkan_scratch_sum(dev, queue_waits) && ok;
     }
     ggml_backend_free(backend);
 
