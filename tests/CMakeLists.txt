@@ -773,7 +773,7 @@ if (GGML_VULKAN)
     set_tests_properties(test-vk-relaxed-numerics-no-mmvq PROPERTIES ENVIRONMENT "GGML_VK_RELAXED_NUMERICS=1;GGML_VK_DISABLE_MMVQ=1"
         SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # activations and layer states kept as 16-bit rows, which the unfiltered run leaves out, and masks kept as bits: routes of
-    # RADV GFX11.5
+    # RADV GFX11.5, but GDN_OUT_F16B runs on every RADV RDNA3 device
     llama_test(test-backend-ops NAME test-vk-f16-rows LABEL vulkan-strix
         ARGS -b Vulkan0 -o ROW_PADDING,ATTN_GATE_F16,FA_GATE_F16,GDN_OUT_F16B,HC_RESIDUAL,HC_PRE_F16,SELECT_BITS)
     set_tests_properties(test-vk-f16-rows PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
