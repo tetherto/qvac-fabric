@@ -485,10 +485,13 @@ template<class IsSrcOf>
 static void ggml_vk_order_selection_before_down(ggml_cgraph * g, const ggml_backend_graph_optimize_params * params, int router, int down, IsSrcOf is_src_of) {
     const int weights = ggml_vk_find_expert_weights(g, router);
     const ggml_tensor * projection = g->nodes[down];
-    if (weights < down || std::any_of(g->nodes + down + 1, g->nodes + weights + 1, [&](const ggml_tensor * t) { return is_src_of(t, projection); })) {
+    if (weights < down) {
         return;
     }
     const auto end = std::find_if(g->nodes + weights + 1, g->nodes + g->n_nodes, [](const ggml_tensor * t) { return t->op != GGML_OP_RESHAPE; });
+    if (std::any_of(g->nodes + down + 1, end, [&](const ggml_tensor * t) { return is_src_of(t, projection); })) {
+        return;
+    }
     std::rotate(g->nodes + down, g->nodes + down + 1, end);
     if (params && params->add_alloc_dep) {
         params->add_alloc_dep(params->user_data, g->nodes[router], *(end - 1)); // the projection must not take the logits' memory
