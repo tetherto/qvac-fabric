@@ -16,6 +16,10 @@ on:
         description: Also time unprofiled 50-step renders
         default: true
         type: boolean
+      profile_full:
+        description: Include 50-step timings, GELU_ERF control and per-graph GPU profiles
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -44,7 +48,7 @@ jobs:
       needs.authorize.outputs.allowed == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: qvac-ubuntu2204-x64-gpu
-    timeout-minutes: 90
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -95,12 +99,14 @@ jobs:
           python3 candidate/engines/diffusion/script/prepare_dflow_vulkan.py \
             --assets "$PREFLIGHT/assets" --cli "$PREFLIGHT/baseline/bin/sd-cli"
           (cd "$PREFLIGHT/assets" && sha256sum *.gguf prompt.txt) > "$PREFLIGHT/results/inputs.txt"
-      - name: Compare five warmed pairs and check PNG bytes
+      - name: Compare five warmed runs per configuration and check PNG bytes
         env:
           FULL: ${{ github.event_name == 'pull_request' || inputs.full }}
+          PROFILE_FULL: ${{ github.event_name == 'pull_request' || inputs.profile_full }}
         run: |
           options=(--warmup --repeats 5)
           if [[ "$FULL" == true ]]; then options+=(--full); fi
+          if [[ "$PROFILE_FULL" == true ]]; then options+=(--profile-full); fi
           python3 candidate/engines/diffusion/script/bench_dflow_vulkan.py \
             --baseline "$PREFLIGHT/baseline/bin/sd-cli" --candidate "$PREFLIGHT/candidate/bin/sd-cli" \
             --assets "$PREFLIGHT/assets" --results "$PREFLIGHT/results" --device NVIDIA "${options[@]}"

@@ -29,7 +29,7 @@ class BenchmarkTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.args = SimpleNamespace(assets=root, results=root, device="NVIDIA", repeats=1, warmup=False,
+        self.args = SimpleNamespace(assets=root, results=root, device="NVIDIA", repeats=1, warmup=False, profile_full=False,
                                     baseline=root / "baseline", candidate=root / "candidate")
         self.args.baseline.touch()
         self.args.candidate.touch()
@@ -50,6 +50,11 @@ class BenchmarkTest(unittest.TestCase):
         self.assertAlmostEqual(times["Q4_K matmul"], 0.014)
         self.assertAlmostEqual(times["All profiled GPU operations"], 0.0202)
 
+    def test_rounding_family_includes_replaced_and_fused_operations(self):
+        ops = bench.profile(TIMINGS + "CPY: 3 x 100 us\nROUND_ADD ADD: 1 x 500 us\nGELU_ERF: 1 x 20 us\n")
+        self.assertAlmostEqual(bench.metrics(ops)["ADD, MUL, CPY, GELU_ERF and rounded variants"], 0.00082)
+        self.assertEqual(bench.metrics(bench.profile(TIMINGS))["ADD, MUL, CPY, GELU_ERF and rounded variants"], 0)
+
     def test_profile_preserves_removed_and_new_operations(self):
         path = self.args.results / "profile.csv"
         bench.write_profile(path, bench.profile("ADD: 3 x 400 us"), bench.profile("ROUND_ADD ADD: 2 x 500 us"))
@@ -63,10 +68,13 @@ class BenchmarkTest(unittest.TestCase):
     def simulate(self, cmd, *, env, stdout, stderr, check):
         steps = cmd[cmd.index("--steps") + 1]
         self.assertEqual(env["LD_LIBRARY_PATH"].split(os.pathsep)[0], str(cmd[0].parent))
-        self.assertEqual("GGML_VK_PERF_LOGGER" in env, steps == "3")
+        full_profile = "-50-profile" in Path(cmd[-1]).name
+        self.assertEqual("GGML_VK_PERF_LOGGER" in env, steps == "3" or full_profile)
+        if full_profile:
+            self.assertEqual(env["GGML_VK_PERF_LOGGER_FREQUENCY"], "1")
         self.assertNotIn("GGML_VK_ALLOW_CPU_DEVICES", env)
         stdout.write(GPU + f"DFlow: native denoising ({steps} steps, PDG 2.500)\n")
-        if steps == "3":
+        if steps == "3" or full_profile:
             stdout.write(TIMINGS)
         extra = self.extra if cmd[0] == self.args.candidate else b""
         Path(cmd[-1]).write_bytes(PNG + extra + b"\0\0\0\0IEND\xaeB\x60\x82")
@@ -75,12 +83,46 @@ class BenchmarkTest(unittest.TestCase):
     def test_pairing_and_unprofiled_full_render(self):
         self.extra = b""
         with patch("subprocess.run", side_effect=self.simulate):
-            device = bench.compare(self.args, bench.PROFILE_STEPS)
+            device, _ = bench.compare(self.args, bench.PROFILE_STEPS)
             bench.compare(self.args, bench.FULL_STEPS, device)
         report = json.loads((self.args.results / "comparison-50.json").read_text())
         self.assertTrue(report["identical"])
         self.assertNotIn("operations", report["candidate"])
         self.assertIn("PNG bytes match", (self.args.results / "summary.md").read_text())
+
+    @patch.dict(os.environ, {"GGML_VK_FUSE_ROUND_GELU_ERF": "0", "GGML_VK_FUSE_ROUND_BF16": "0",
+                             "GGML_VK_DISABLE_FUSION": "1", "GGML_VK_PERF_LOGGER_CONCURRENT": "1"})
+    def test_full_profile_and_control(self):
+        self.extra = b""
+        self.args.profile_full = True
+        self.args.repeats = 3
+        self.args.warmup = True
+        with patch("subprocess.run", side_effect=self.simulate) as calls:
+            device, reference = bench.compare(self.args, bench.FULL_STEPS)
+            bench.compare(self.args, bench.FULL_STEPS, device, reference, profile_full=True)
+        self.assertEqual(calls.call_count, 20)
+        for call in calls.call_args_list:
+            env = call.kwargs["env"]
+            command = call.args[0]
+            control = Path(command[-1]).name.startswith(bench.CONTROL)
+            self.assertNotIn("GGML_VK_FUSE_ROUND_BF16", env)
+            self.assertNotIn("GGML_VK_DISABLE_FUSION", env)
+            self.assertNotIn("GGML_VK_PERF_LOGGER_CONCURRENT", env)
+            self.assertEqual(env.get("GGML_VK_FUSE_ROUND_GELU_ERF"), "0" if control else None)
+            if control:
+                self.assertEqual(command[0], self.args.candidate)
+        full = json.loads((self.args.results / "comparison-50.json").read_text())
+        profile = json.loads((self.args.results / "comparison-50-profile.json").read_text())
+        self.assertEqual([p["order"].index(bench.CONTROL) for p in full["pairs"][1:]], [2, 0, 1])
+        self.assertNotIn("operations", full[bench.CONTROL])
+        self.assertNotIn(bench.CONTROL, profile)
+        self.assertIn("operations", profile["baseline"])
+        self.assertTrue((self.args.results / "profile-50.csv").is_file())
+
+    def test_profile_must_reproduce_unprofiled_bytes(self):
+        self.extra = b""
+        with patch("subprocess.run", side_effect=self.simulate), self.assertRaisesRegex(ValueError, "PNG mismatch"):
+            bench.compare(self.args, bench.FULL_STEPS, reference=b"different", profile_full=True)
 
     def test_mismatch_preserves_evidence(self):
         self.extra = b"x"
@@ -126,7 +168,7 @@ class BenchmarkTest(unittest.TestCase):
     def test_rejects_drift_between_matching_pairs(self):
         self.args.warmup = True
 
-        def render(args, name, steps, suffix):
+        def render(args, name, steps, suffix, profile_full):
             return {"device": GPU, "wall_seconds": 1}, suffix.encode()
 
         with patch.object(bench, "render", side_effect=render), self.assertRaisesRegex(ValueError, "PNG mismatch"):

@@ -25,6 +25,9 @@ ATTENTION = "FLASH_ATTN_EXT dst(128,18,7329,1)"
 MATMUL = "MUL_MAT q4_K "
 TRANSPOSE = "FA_V_TRANSPOSE (sub-op)"
 VARIANTS = ("baseline", "candidate")
+CONTROL = "no_gelu_fusion"
+ROUNDING_OPS = {"ADD", "MUL", "CPY", "GELU_ERF", "ROUND_BF16 CPY", "ROUND_ADD ADD",
+                "ROUND_MUL MUL", "ROUND_GELU_ERF CPY"}
 
 
 def gpu_name(log, expected):
@@ -52,9 +55,11 @@ def metrics(ops):
     if attention <= 0 or matmul <= 0:
         raise ValueError("Missing DFlow denoiser attention or Q4_K matmul timings")
     transpose = ops.get(TRANSPOSE, {}).get("ms", 0)
+    rounding = sum(row["ms"] for key, row in ops.items() if key in ROUNDING_OPS)
     return {
         "Denoiser attention including V transpose": (attention + transpose) / 1000,
         "Q4_K matmul": matmul / 1000,
+        "ADD, MUL, CPY, GELU_ERF and rounded variants": rounding / 1000,
         "All profiled GPU operations": sum(row["ms"] for row in ops.values()) / 1000,
     }
 
@@ -82,12 +87,17 @@ def png_bytes(path):
     return data
 
 
-def environment(cli, profiling):
+def environment(cli, profiling, profile_full, control):
     env = os.environ.copy()
-    for key in (*PROFILE_ENV, "GGML_VK_PERF_LOGGER_CONCURRENT", "GGML_VK_ALLOW_CPU_DEVICES"):
+    for key in (*PROFILE_ENV, "GGML_VK_PERF_LOGGER_CONCURRENT", "GGML_VK_ALLOW_CPU_DEVICES",
+                "GGML_VK_FUSE_ROUND_BF16", "GGML_VK_FUSE_ROUND_GELU_ERF", "GGML_VK_DISABLE_FUSION"):
         env.pop(key, None)
     if profiling:
         env.update(PROFILE_ENV)
+    if profile_full:
+        env["GGML_VK_PERF_LOGGER_FREQUENCY"] = "1"
+    if control:
+        env["GGML_VK_FUSE_ROUND_GELU_ERF"] = "0"
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(cli.parent), env.get("LD_LIBRARY_PATH"))))
     return env
 
@@ -104,18 +114,19 @@ def command(cli, assets, steps, image):
     ]
 
 
-def render(args, name, steps, suffix=""):
-    cli = getattr(args, name).resolve(strict=True)
+def render(args, name, steps, suffix="", profile_full=False):
+    cli = (args.baseline if name == "baseline" else args.candidate).resolve(strict=True)
     prefix = args.results / f"{name}-{steps}{suffix}"
     image = prefix.with_suffix(".png")
     log = prefix.with_suffix(".log")
     if image.exists():
         raise FileExistsError(image)
-    profiling = steps == PROFILE_STEPS
+    profiling = steps == PROFILE_STEPS or profile_full
+    env = environment(cli, profiling, profile_full, name == CONTROL)
     print(f"Running {prefix.name}", flush=True)
     with log.open("x") as output:
         start = time.monotonic()
-        subprocess.run(command(cli, args.assets, steps, image), env=environment(cli, profiling),
+        subprocess.run(command(cli, args.assets, steps, image), env=env,
                        stdout=output, stderr=subprocess.STDOUT, check=True)
         elapsed = time.monotonic() - start
     text = log.read_text(errors="replace")
@@ -132,12 +143,17 @@ def render(args, name, steps, suffix=""):
     return result, png
 
 
-def run_pair(args, steps, index, reference, device):
+def run_pair(args, steps, index, reference, device, profile_full):
     order = VARIANTS if index % 2 == 0 else VARIANTS[::-1]
     suffix = "-warmup" if index < 0 else f"-{index + 1}" if args.repeats > 1 else ""
+    if profile_full:
+        suffix = "-profile" + suffix
+    elif steps == FULL_STEPS and args.profile_full:
+        slot = (index - 1) % (len(order) + 1)
+        order = order[:slot] + (CONTROL,) + order[slot:]
     pair = {"order": order, "warmup": index < 0, "identical": True}
     for name in order:
-        result, png = render(args, name, steps, suffix)
+        result, png = render(args, name, steps, suffix, profile_full)
         if device is None:
             device = result["device"]
         if device != result["device"]:
@@ -146,9 +162,8 @@ def run_pair(args, steps, index, reference, device):
             reference = png
         pair[name] = result
         pair["identical"] &= png == reference
-    print(f"{steps} steps{suffix} in {' then '.join(order)} order, "
-          f"baseline {pair['baseline']['wall_seconds']:.4f} s, candidate {pair['candidate']['wall_seconds']:.4f} s",
-          flush=True)
+    timings = ", ".join(f"{name} {pair[name]['wall_seconds']:.4f} s" for name in order)
+    print(f"{steps} steps{suffix} in run order, {timings}", flush=True)
     return pair, reference, device
 
 
@@ -172,49 +187,57 @@ def summarize(samples):
 
 
 def comparison(steps, base, candidate, pairs):
-    lines = [f"### DFlow Q4_K at {WIDTH}×{HEIGHT}, {steps} steps on {base['device']}", "",
+    mode = "profiled" if "operations" in base else "unprofiled"
+    lines = [f"### DFlow Q4_K at {WIDTH}×{HEIGHT}, {steps} {mode} steps on {base['device']}", "",
              f"{len(pairs)} measured pairs. Warmups excluded.", "",
              "| Median time (s) | Baseline | Candidate | Change |", "| --- | ---: | ---: | ---: |"]
     for key, before in base["seconds"].items():
         after = candidate["seconds"][key]
-        lines.append(f"| {key} | {before:.4f} | {after:.4f} | {(after / before - 1):+.2%} |")
+        change = f"{(after / before - 1):+.2%}" if before else "n/a"
+        lines.append(f"| {key} | {before:.4f} | {after:.4f} | {change} |")
+    if CONTROL in pairs[0]:
+        control = median(p[CONTROL]["wall_seconds"] for p in pairs)
+        lines.extend(["", f"Candidate with GELU_ERF fusion disabled, median wall time {control:.4f} s."])
     if steps == FULL_STEPS:
-        lines.extend(["", "| Pair | First | Baseline (s) | Candidate (s) | Change |",
+        lines.extend(["", "| Pair | Run order | Baseline wall (s) | Candidate wall (s) | Change |",
                       "| ---: | --- | ---: | ---: | ---: |"])
         for i, pair in enumerate(pairs, 1):
             before = pair["baseline"]["wall_seconds"]
             after = pair["candidate"]["wall_seconds"]
-            lines.append(f"| {i} | {pair['order'][0]} | {before:.4f} | {after:.4f} | {(after / before - 1):+.2%} |")
+            lines.append(f"| {i} | {', '.join(pair['order'])} | {before:.4f} | {after:.4f} | {(after / before - 1):+.2%} |")
     lines.extend(["", "PNG bytes match.", "",
                   f"Baseline SHA-256 `{base['sha256']}`", "",
                   f"Candidate SHA-256 `{candidate['sha256']}`", ""])
     return "\n".join(lines)
 
 
-def publish(args, steps, report, summary):
-    (args.results / f"comparison-{steps}.json").write_text(json.dumps(report, indent=2) + "\n")
+def publish(args, label, report, summary):
+    (args.results / f"comparison-{label}.json").write_text(json.dumps(report, indent=2) + "\n")
     print(summary, flush=True)
     with (args.results / "summary.md").open("a") as out:
         print(summary, file=out)
 
 
-def compare(args, steps, device=None):
-    reference = None
+def compare(args, steps, device=None, reference=None, profile_full=False):
+    label = f"{steps}-profile" if profile_full else str(steps)
     pairs = []
     for index in range(-int(args.warmup), args.repeats):
-        pair, reference, device = run_pair(args, steps, index, reference, device)
+        pair, reference, device = run_pair(args, steps, index, reference, device, profile_full)
         pairs.append(pair)
         if not pair["identical"]:
-            publish(args, steps, {"steps": steps, "pairs": pairs, **pair}, f"**PNG bytes differ at {steps} steps.**")
+            publish(args, label, {"steps": steps, "pairs": pairs, **pair}, f"**PNG bytes differ at {label} steps.**")
             raise ValueError(f"PNG mismatch at {steps} steps")
     measured = [p for p in pairs if not p["warmup"]]
     base = summarize([p["baseline"] for p in measured])
     candidate = summarize([p["candidate"] for p in measured])
-    if steps == PROFILE_STEPS:
-        write_profile(args.results / "profile.csv", base["operations"], candidate["operations"])
+    if "operations" in base:
+        filename = "profile-50.csv" if profile_full else "profile.csv"
+        write_profile(args.results / filename, base["operations"], candidate["operations"])
     report = {"steps": steps, "baseline": base, "candidate": candidate, "pairs": pairs, "identical": True}
-    publish(args, steps, report, comparison(steps, base, candidate, measured))
-    return device
+    if CONTROL in measured[0]:
+        report[CONTROL] = summarize([p[CONTROL] for p in measured])
+    publish(args, label, report, comparison(steps, base, candidate, measured))
+    return device, reference
 
 
 def main():
@@ -225,15 +248,19 @@ def main():
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--device", required=True, help="Expected Vulkan device name substring")
     parser.add_argument("--full", action="store_true", help="Also compare unprofiled 50-step renders")
+    parser.add_argument("--profile-full", action="store_true",
+                        help="Also profile 50 steps and time the candidate with GELU_ERF fusion off")
     parser.add_argument("--warmup", action="store_true", help="Discard one pair per workload after checking its PNGs")
     parser.add_argument("--repeats", type=int, default=1, help="Number of measured pairs with alternating order")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     args.results.mkdir(parents=True, exist_ok=True)
-    device = compare(args, PROFILE_STEPS)
-    if args.full:
-        compare(args, FULL_STEPS, device)
+    device, _ = compare(args, PROFILE_STEPS)
+    if args.full or args.profile_full:
+        device, reference = compare(args, FULL_STEPS, device)
+        if args.profile_full:
+            compare(args, FULL_STEPS, device, reference, profile_full=True)
 
 
 if __name__ == "__main__":

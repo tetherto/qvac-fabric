@@ -97,13 +97,15 @@ The component RMSE measurements and eight strict denoiser fixtures below were ex
 
 ### Vulkan preflight
 
-The [DFlow Vulkan preflight](../../../.github/workflows/diffusion-dflow-vulkan-preflight.yml) builds the PR merge base and head on the same NVIDIA runner when a same-repository PR changes the workflow or its scripts. For other changes, select the candidate branch in **Run workflow** and enter a baseline branch or commit. Clear **Also time unprofiled 50-step renders** for a profile-only run.
+The [DFlow Vulkan preflight](../../../.github/workflows/diffusion-dflow-vulkan-preflight.yml) builds the PR merge base and head on the same NVIDIA runner when a same-repository PR changes the workflow or its scripts. For other changes, select the candidate branch in **Run workflow** and enter a baseline branch or commit. Leave both 50-step options off for a short profile only.
 
 The job verifies the pinned downloads, converts the denoiser once with the baseline CLI and uses the same Q4_K file for both builds. A three-step run measures GPU operations at 1120x1664, including denoiser attention, the V transpose and Q4_K matmuls. The separate 50-step run times each process from launch to exit with profiling off. Each comparison requires byte-identical PNGs. The job summary shows timings and hashes. The artifact includes raw logs, PNGs, per-operation timings in `profile.csv`, JSON results, revisions, input hashes and Vulkan device information.
 
 CI runs each workload once per build to warm the caches, then measures five pairs, alternating which build runs first. Each render starts a fresh CLI process. All PNGs within a workload must match, including warmups. The reported change compares the two medians, excluding warmups. Each GPU metric is the median of the per-run totals. The JSON includes every sample and its order.
 
-Use the same scripts from the Fabric root on a Strix host with two release builds and a fresh results directory. The Strix-specific kernels require RADV on GFX1151. The command below measures one pair. To match CI, add `--warmup --repeats 5` and allow time for six pairs.
+PR runs also enable `--profile-full`. This adds an unprofiled candidate with only `GGML_VK_FUSE_ROUND_GELU_ERF=0`, rotating its position among the two builds. That keeps the original BF16 round trips and the new ADD/MUL fusions enabled. A separate 50-step run profiles both builds and writes per-graph logs, `profile-50.csv` and `comparison-50-profile.json`. Every 50-step PNG must match across configurations. Use the unprofiled timings for latency because Vulkan timestamps add synchronization. Compare the combined ADD, MUL, CPY, GELU_ERF and rounding times to account for operations replaced by fusions.
+
+Use the same scripts from the Fabric root on a Strix host with two release builds and a fresh results directory. The Strix-specific kernels require RADV on GFX1151. The command below measures one pair per workload. To match PR runs, add `--warmup --repeats 5 --profile-full` and increase the scheduler timeout to cover 42 renders.
 
 ```sh
 python3 engines/diffusion/script/prepare_dflow_vulkan.py \
