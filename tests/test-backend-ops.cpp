@@ -26977,34 +26977,93 @@ struct test_select_list : public test_fuse_select_mask {
         return bytes;
     }
 
-    std::string check_counts(ggml_backend_t backend, uint64_t expected) {
+    std::string check_counts(ggml_backend_t backend, uint64_t want_selected, uint64_t want_read) {
         const uint64_t selected = selections.read(backend) - selections.before;
         const uint64_t read     = lists_read.read(backend) - lists_read.before;
-        return selected == expected && read == expected ? "" :
-               "selections " + std::to_string(selected) + ", lists read " + std::to_string(read) + ", expected " + std::to_string(expected);
+        return selected == want_selected && read == want_read ? "" :
+               "selections " + std::to_string(selected) + ", expected " + std::to_string(want_selected) +
+               "; lists read " + std::to_string(read) + ", expected " + std::to_string(want_read);
+    }
+
+    void poison() {
+        poison_outputs();
+        ggml_backend_tensor_memset(attn, 0xff, 0, ggml_nbytes(attn));
+    }
+
+    std::string replay_without_lists(ggml_backend_t backend) {
+        const auto set = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_select_list");
+        begin_fusion_check(backend);
+        const bool original = set(backend, false);
+        const auto status = ggml_backend_graph_compute(backend, gf);
+        set(backend, original);
+        return status == GGML_STATUS_SUCCESS ? check_counts(backend, 0, 0) : "failed";
+    }
+
+    bool has_procs(ggml_backend_t backend) const {
+        return selections.read && lists_read.read && backend_proc<switch_fn>(backend, "ggml_backend_vk_set_select_list") &&
+               backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
     }
 
     std::string check_outputs(ggml_backend_t backend) override {
-        const auto set = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_select_list");
+        if (!has_procs(backend)) { return "missing Vulkan select-list test proc"; }
         const auto fusions = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
-        if (!selections.read || !lists_read.read || !set || !fusions) { return "missing Vulkan select-list test proc"; }
-        std::string error = check_counts(backend, fusions(backend) && kind != offset_view);
+        const bool fused = fusions(backend) && kind != offset_view;
+        std::string error = check_counts(backend, fused, fused);
         if (error.empty()) { error = check_mask(true); }
         if (!error.empty()) { return error; }
 
         const auto mask_bytes = tensor_bytes(out);
         const auto attn_bytes = tensor_bytes(attn);
-        poison_outputs();
-        ggml_backend_tensor_memset(attn, 0xff, 0, ggml_nbytes(attn));
-        begin_fusion_check(backend);
-        const bool original = set(backend, false);
-        const auto status = ggml_backend_graph_compute(backend, gf);
-        set(backend, original);
-        if (status != GGML_STATUS_SUCCESS) { return "replay failed"; }
-        error = check_counts(backend, 0);
+        poison();
+        error = replay_without_lists(backend);
         if (!error.empty()) { return "replay: " + error; }
         if (tensor_bytes(out) != mask_bytes) { return "the replay changed mask bytes"; }
         return tensor_bytes(attn) == attn_bytes ? "" : "the replay changed attention bytes";
+    }
+};
+
+// Two selections run before their attentions. One list is kept at a time, so the first attention must not read the second's.
+struct test_select_list_pair : public test_select_list {
+    test_select_list second;
+
+    test_select_list_pair(int pools, int queries) : test_select_list(pools, queries), second(pools, queries, cutoff_tie) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SELECT_LIST_PAIR"; }
+    std::string vars() override { return VARS_TO_STR2(pools, queries); }
+    bool skip_backend(ggml_backend_t backend) override {
+        const bool skip = test_select_list::skip_backend(backend);
+        return second.skip_backend(backend) || skip;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        second.mode = mode;
+        test_select_list::build_graph(ctx);
+        second.build_graph(ctx);
+        for (ggml_tensor * t : {out, second.out, attn}) {
+            if (gf) { ggml_build_forward_expand(gf, t); }
+        }
+        return second.attn;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_select_list::initialize_tensors(ctx);
+        second.initialize_tensors(ctx);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!has_procs(backend)) { return "missing Vulkan select-list test proc"; }
+        const bool fused = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled")(backend);
+        std::string error = check_counts(backend, fused ? 2 : 0, fused ? 1 : 0);
+        if (!error.empty()) { return error; }
+
+        const auto first_bytes  = tensor_bytes(attn);
+        const auto second_bytes = tensor_bytes(second.attn);
+        if (tensor_bytes(out) == tensor_bytes(second.out)) { return "both selections keep the same cells"; }
+        poison();
+        second.poison();
+        error = replay_without_lists(backend);
+        if (!error.empty()) { return "replay: " + error; }
+        return tensor_bytes(attn) == first_bytes && tensor_bytes(second.attn) == second_bytes ? "" : "the replay changed attention bytes";
     }
 };
 
@@ -28702,11 +28761,15 @@ struct test_mul_mat_shared_b : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_products(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 1024));
+    }
+
+    ggml_tensor * build_products(ggml_context * ctx, ggml_tensor * last) {
         std::vector<ggml_tensor *> weights = { ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 256) };
         if (with_row) {
             weights.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1));
         }
-        weights.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 1024));
+        weights.push_back(last);
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
         candidate = multiply(ctx, weights, x, true);
@@ -28714,6 +28777,20 @@ struct test_mul_mat_shared_b : public test_case {
         reference = multiply(ctx, weights, x, false);
         ggml_set_name(reference, "reference");
         return reference;
+    }
+};
+
+// A BF16 weight over 16 MiB runs each shared chunk in blocks of rows. Vulkan reads it as f16, as in a model, only from a weights buffer.
+struct test_mul_mat_shared_b_bf16 : public test_mul_mat_shared_b {
+    explicit test_mul_mat_shared_b_bf16(int64_t n) : test_mul_mat_shared_b(n, true) {}
+
+    std::string vars() override { return VARS_TO_STR1(n) + ",bf16=1"; }
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        return build_products(ctx, ggml_new_tensor_2d(ctx_weights, GGML_TYPE_BF16, k, 4352));
     }
 };
 
@@ -30215,6 +30292,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_select_list(4352, 16));
     test_cases.emplace_back(new test_select_list(4352, 2, test_fuse_select_mask::offset_view));
+    test_cases.emplace_back(new test_select_list_pair(4352, 3));
     for (int top : {1, 2}) {
         test_cases.emplace_back(new test_select_list_ties(top));
     }
@@ -32291,6 +32369,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_shared_b(n, with_row));
         }
     }
+    test_cases.emplace_back(new test_mul_mat_shared_b_bf16(2500));
     // float weights on the dense Q8_0 tile: the Qwen4-35B-A3B indexer, k/v and PLE projections, ragged rows and columns, split K
     for (int64_t m : {128, 200, 512, 1024, 8192}) {
         for (int64_t n : {129, 500, 2048}) {
