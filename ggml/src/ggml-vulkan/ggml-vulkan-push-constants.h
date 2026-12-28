@@ -254,6 +254,7 @@ struct vk_ple_tap_pc {
 static constexpr int64_t  ple_gate_columns    = 2048;
 static constexpr uint32_t ple_gate_wave       = 64;
 static constexpr int      ple_inject_taps     = 4;
+static constexpr uint32_t ple_inject_lanes    = 64; // local_size_x of ple_inject.comp, four channels each
 static constexpr uint32_t ple_inject_dilation = 3;
 static constexpr uint32_t ple_inject_steps    = 8; // tokens per thread
 struct vk_ple_inject_push_constants {
