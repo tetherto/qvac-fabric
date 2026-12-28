@@ -529,9 +529,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         if (can_speculate()) {
-            server_spec_reset_draft(spec_draft, spec_draft_q);
-            spec_i_batch.clear();
-            spec_tree_root = false;
+            server_spec_reset_draft(*this);
             spec_ckpt.clear();
         }
         ckpt_pool.clear();
@@ -669,6 +667,11 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    bool can_draft_tree() const {
+        return state == SLOT_STATE_GENERATING && can_speculate() &&
+            task->type != SERVER_TASK_TYPE_TTS && task->type != SERVER_TASK_TYPE_REALTIME;
     }
 
     bool has_prompt_copy() const {
@@ -2868,7 +2871,7 @@ private:
             common_sampler_is_argmax(slot.smpl.get(), vocab);
     }
 
-    // whether the slot samples from the logits: a greedy text request reads the arg-max only
+    // whether the slot samples from the logits: a text request may read the arg-max only, see common_sampler_reads_logits
     static bool slot_reads_logits(const server_slot & slot) {
         const auto & task = slot.task;
         const bool is_text = task && (task->type == SERVER_TASK_TYPE_COMPLETION || task->type == SERVER_TASK_TYPE_INFILL);
@@ -4872,28 +4875,13 @@ private:
         const bool spec_gdn_tree = llama_memory_gdn_tree(llama_get_memory(ctx_tgt));
         const bool spec_tree     = spec_tree_env < 0 ? spec_gdn_tree : spec_tree_env != 0;
         std::vector<server_slot *> tree_slots;
-        std::vector<int32_t>       tree_seqs;
-        const auto can_tree = [&](const server_slot & slot) {
-            return server_spec_can_tree(slot.use_spec_rejection(), slot.spec_draft, spec_rollback_limit, slot.spec_is_replay);
-        };
         if (spec && spec_tree_tgt && spec_tree) {
-            bool all_trees = true;
-            for (auto & slot : slots) {
-                if (slot.state == SLOT_STATE_IDLE) {
-                    continue;
-                }
-                if (slot.state == SLOT_STATE_GENERATING && can_tree(slot) && slot.can_speculate() &&
-                        slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
-                    tree_slots.push_back(&slot);
-                    tree_seqs.push_back(slot.id);
-                } else {
-                    all_trees = false;
-                }
-            }
-            const bool multi_ok = spec_tree_multi && spec_tree_multi_tgt && 2*tree_slots.size() <= (size_t) llama_n_ubatch(ctx_tgt);
-            if (!all_trees || (tree_slots.size() > 1 && !multi_ok)) {
-                tree_slots.clear();
-            }
+            const size_t max_trees = spec_tree_multi && spec_tree_multi_tgt ? std::max<size_t>(1, llama_n_ubatch(ctx_tgt)/2) : 1;
+            tree_slots = server_spec_tree_slots(slots, spec_rollback_limit, max_trees);
+        }
+        std::vector<int32_t> tree_seqs;
+        for (const auto * slot : tree_slots) {
+            tree_seqs.push_back(slot->id);
         }
         // the draft rate policy sizes the trees, also next to copy drafters; otherwise n-auto does, by default only where every
         // drafter grows trees
@@ -5121,12 +5109,8 @@ private:
             }
         }
 
-        // A lookup can exceed the rollback slots of one tree. The whole batch must then use chains.
-        if (tree_dev_step < 0 && std::any_of(tree_slots.begin(), tree_slots.end(), [&](const server_slot * slot) { return !can_tree(*slot); })) {
-            for (auto * slot : tree_slots) {
-                server_spec_keep_chain(slot->spec_draft, slot->spec_draft_parents);
-            }
-            tree_slots.clear();
+        if (tree_dev_step < 0) {
+            server_spec_chain_oversized(tree_slots, spec_rollback_limit);
         }
 
         // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at

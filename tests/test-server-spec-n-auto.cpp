@@ -491,50 +491,89 @@ static bool check_tree_nodes() {
            width.tree_nodes({1}, strong, 1) == 1 && width.tree_nodes({1, 3}, strong, 0) == 0;
 }
 
+// The members of server_slot that the choice between trees and chains reads.
+struct tree_test_slot {
+    bool busy = true, generating = true, sampled = false;
+    bool spec_is_replay = false, spec_tree_root = false;
+    llama_tokens spec_draft;
+    std::vector<int32_t> spec_draft_parents, spec_i_batch;
+    std::vector<std::vector<llama_token_data>> spec_draft_q;
+
+    bool is_processing() const { return busy; }
+    bool can_draft_tree() const { return generating; }
+    bool use_spec_rejection() const { return sampled; }
+};
+
+static constexpr uint32_t tree_test_cap = 15; // rollback slots of a tree
+
+static size_t n_tree_slots(std::vector<tree_test_slot> slots, size_t max_trees = 4) {
+    return server_spec_tree_slots(slots, tree_test_cap, max_trees).size();
+}
+
+static bool check_tree_slots() {
+    std::vector<tree_test_slot> slots(3);
+    slots[1].busy = false;
+    const auto trees = server_spec_tree_slots(slots, tree_test_cap, 2);
+    auto prompt = slots;
+    prompt[2].generating = false;
+    return trees.size() == 2 && trees[0] == &slots[0] && trees[1] == &slots[2] && n_tree_slots(slots, 1) == 0 &&
+           n_tree_slots(prompt) == 0 && n_tree_slots({}) == 0;
+}
+
 static bool check_root_after_reset() {
-    llama_tokens draft = { 7 };
-    std::vector<std::vector<llama_token_data>> candidates = { { { 7, 1.0f, 0.8f }, { 8, 0.0f, 0.2f } } };
-    server_spec_reset_draft(draft, candidates);
+    tree_test_slot slot;
+    slot.spec_draft     = { 7 };
+    slot.spec_draft_q   = { { { 7, 1.0f, 0.8f }, { 8, 0.0f, 0.2f } } };
+    slot.spec_i_batch   = { 0, 1 };
+    slot.spec_tree_root = true;
+    server_spec_reset_draft(slot);
     // A greedy request with one token left verifies only its root, without asking for a new draft.
-    return draft.empty() && candidates.empty();
+    return slot.spec_draft.empty() && slot.spec_draft_q.empty() && slot.spec_i_batch.empty() && !slot.spec_tree_root;
 }
 
 static bool check_tree_replay() {
-    constexpr uint32_t cap = 15;
-    // The sampled peer finishes as the greedy request restores a checkpoint with one correction.
-    const llama_tokens correction = { 8 };
-    return !server_spec_can_tree(true, {}, cap, false) &&
-           !server_spec_can_tree(false, correction, cap, true) &&
-            server_spec_can_tree(false, correction, cap, false);
+    // The sampled peer keeps the greedy slot on chains. It finishes as the greedy slot restores a checkpoint with one correction.
+    std::vector<tree_test_slot> slots(2);
+    slots[0].spec_draft = { 8 };
+    slots[1].sampled = true;
+    const bool chains_beside_sampled = n_tree_slots(slots) == 0;
+    slots[1].busy = false;
+    slots[0].spec_is_replay = true;
+    const bool chain_replays = n_tree_slots(slots) == 0;
+    slots[0].spec_is_replay = false;
+    return chains_beside_sampled && chain_replays && n_tree_slots(slots) == 1;
+}
+
+static bool keeps_tree(size_t n_draft) {
+    tree_test_slot slot;
+    slot.spec_draft.assign(n_draft, 7);
+    std::vector<tree_test_slot *> trees = { &slot };
+    server_spec_chain_oversized(trees, tree_test_cap);
+    return trees.size() == 1 && slot.spec_draft.size() == n_draft;
 }
 
 static bool check_lookup_trees() {
-    constexpr uint32_t cap = 15;
-    auto copy = common_ngram_simple_draft({ 12, 64, true }, llama_tokens(12, 7), 7);
-    if (server_spec_can_tree(false, copy, cap, false)) {
-        return false;
-    }
-    std::vector<int32_t> parents;
-    server_spec_keep_chain(copy, parents);
-    return copy == llama_tokens(47, 7) &&
-           !server_spec_can_tree(false, llama_tokens(27), cap, false) && !server_spec_can_tree(false, llama_tokens(cap + 1), cap, false) &&
-            server_spec_can_tree(false, llama_tokens(cap), cap, false) && server_spec_can_tree(false, llama_tokens(7), cap, false);
+    tree_test_slot slot;
+    slot.spec_draft = common_ngram_simple_draft({ 12, 64, true }, llama_tokens(12, 7), 7);
+    std::vector<tree_test_slot *> trees = { &slot };
+    server_spec_chain_oversized(trees, tree_test_cap);
+    return trees.empty() && slot.spec_draft == llama_tokens(47, 7) && keeps_tree(7) && keeps_tree(tree_test_cap) && !keeps_tree(tree_test_cap + 1);
 }
 
 static bool check_lookup_peer() {
-    llama_tokens copy(27, 7);
-    std::vector<int32_t> copy_parents;
-    for (int32_t i = 0; i < (int32_t) copy.size(); ++i) {
-        copy_parents.push_back(i - 1);
+    std::vector<tree_test_slot> slots(2);
+    auto & copy = slots[0];
+    auto & peer = slots[1];
+    copy.spec_draft.assign(27, 7);
+    for (int32_t i = 0; i < (int32_t) copy.spec_draft.size(); ++i) {
+        copy.spec_draft_parents.push_back(i - 1);
     }
-    llama_tokens peer = { 1, 2, 3, 4, 5 };
-    std::vector<int32_t> parents = { -1, -1, 0, 1, 2 };
-    if (server_spec_can_tree(false, copy, 15, false)) {
-        return false;
-    }
-    server_spec_keep_chain(copy, copy_parents);
-    server_spec_keep_chain(peer, parents);
-    return copy_parents.empty() && copy == llama_tokens(27, 7) && parents.empty() && peer == llama_tokens({ 1, 3, 5 });
+    peer.spec_draft         = { 1, 2, 3, 4, 5 };
+    peer.spec_draft_parents = { -1, -1, 0, 1, 2 };
+    std::vector<tree_test_slot *> trees = { &copy, &peer };
+    server_spec_chain_oversized(trees, tree_test_cap);
+    return trees.empty() && copy.spec_draft_parents.empty() && copy.spec_draft == llama_tokens(27, 7) &&
+           peer.spec_draft_parents.empty() && peer.spec_draft == llama_tokens({ 1, 3, 5 });
 }
 
 int main(int argc, char ** argv) {
@@ -553,6 +592,7 @@ int main(int argc, char ** argv) {
         { check_reserved_slots,       "confidence follows the only generating slot" },
         { check_request_width_modes,  "fixed, rate and history request routing" },
         { check_tree_nodes,   "the rate policy sizes trees" },
+        { check_tree_slots,   "every busy slot drafts a tree, or none does" },
         { check_lookup_trees, "only lookup drafts within rollback capacity verify as trees" },
         { check_lookup_peer,  "a long lookup preserves its copy and one path of a peer's tree" },
         { check_tree_replay,  "a greedy replay stays a chain after its sampled peer finishes" },

@@ -9,13 +9,18 @@
 #include <optional>
 #include <vector>
 
-inline void server_spec_reset_draft(llama_tokens & draft, std::vector<std::vector<llama_token_data>> & candidates) {
-    draft.clear();
-    candidates.clear();
+// The helpers over a Slot read and write the slot's own members. Slot: server_slot, or the stand-in of a test.
+template<class Slot>
+void server_spec_reset_draft(Slot & slot) {
+    slot.spec_draft.clear();
+    slot.spec_draft_q.clear();
+    slot.spec_i_batch.clear();
+    slot.spec_tree_root = false;
 }
 
-inline bool server_spec_can_tree(bool rejection, const llama_tokens & draft, uint32_t rollback_limit, bool replay) {
-    return !rejection && !replay && draft.size() <= rollback_limit;
+template<class Slot>
+bool server_spec_can_tree(const Slot & slot, uint32_t rollback_limit) {
+    return !slot.use_spec_rejection() && !slot.spec_is_replay && slot.spec_draft.size() <= rollback_limit;
 }
 
 // A peer already drafted a tree. Keep one path, never verify siblings as consecutive tokens.
@@ -33,6 +38,34 @@ inline void server_spec_keep_chain(llama_tokens & draft, std::vector<int32_t> & 
     }
     draft.resize(n);
     parents.clear();
+}
+
+// The slots that draft trees this step: every busy slot, or none, since their verify ubatch holds nothing but trees.
+template<class Slot>
+std::vector<Slot *> server_spec_tree_slots(std::vector<Slot> & slots, uint32_t rollback_limit, size_t max_trees) {
+    std::vector<Slot *> trees;
+    for (auto & slot : slots) {
+        if (!slot.is_processing()) {
+            continue;
+        }
+        if (!slot.can_draft_tree() || !server_spec_can_tree(slot, rollback_limit)) {
+            return {};
+        }
+        trees.push_back(&slot);
+    }
+    return trees.size() <= max_trees ? trees : std::vector<Slot *>();
+}
+
+// A lookup can exceed the rollback slots of one tree. The whole batch must then use chains.
+template<class Slot>
+void server_spec_chain_oversized(std::vector<Slot *> & trees, uint32_t rollback_limit) {
+    if (std::all_of(trees.begin(), trees.end(), [&](const Slot * slot) { return server_spec_can_tree(*slot, rollback_limit); })) {
+        return;
+    }
+    for (auto * slot : trees) {
+        server_spec_keep_chain(slot->spec_draft, slot->spec_draft_parents);
+    }
+    trees.clear();
 }
 
 // --spec-draft-n-auto
