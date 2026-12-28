@@ -3,6 +3,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(constant_id = 1) const uint LOAD_BATCH = 1; // splits whose loads go out together
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -18,8 +19,6 @@ layout (push_constant) uniform parameter {
     uint k_num;
     uint sinks;
 } p;
-
-const uint LOAD_BATCH = 8;
 
 shared float tmpsh[BLOCK_SIZE];
 
@@ -104,7 +103,7 @@ void main() {
         const uint o_offset = D * p.ne1 * p.k_num * (i2 + p.ne2 * i3) + D * n + d;
         const uint o_stride = D * p.ne1;
         uint k = 0;
-        // the loads of LOAD_BATCH splits go out together, the sum keeps the order of the splits
+        // the sum keeps the order of the splits
         for (; k + LOAD_BATCH <= k_num; k += LOAD_BATCH) {
             float m[LOAD_BATCH], o[LOAD_BATCH];
             [[unroll]] for (uint j = 0; j < LOAD_BATCH; ++j) {

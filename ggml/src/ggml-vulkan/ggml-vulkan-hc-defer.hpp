@@ -382,9 +382,6 @@ static void ggml_vk_order_shared_expert(ggml_cgraph * g, IsSrcOf is_src_of) {
     }
 }
 
-// graphs of up to this many tokens share one node order
-static constexpr int64_t ggml_vk_few_tokens = 63;
-
 // how far before a selection its indexer and the projections of its attention are looked for
 static constexpr int ggml_vk_select_order_reach = 64;
 // a projection that reads this much runs longer than a selection

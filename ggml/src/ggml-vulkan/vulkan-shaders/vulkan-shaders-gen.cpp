@@ -998,7 +998,7 @@ void process_shaders() {
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
                 if (!f16acc) {
-                    // single tokens of grouped-query attention (GGML_VK_FA_DIRECT)
+                    // grouped-query attention of few tokens (GGML_VK_FA_DIRECT)
                     string_to_spv("flash_attn_f32_f16_direct", "flash_attn_cm1_direct.comp",
                         merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
                     // multi-row prefill flash attention (GGML_VK_FA_MR): f32 accumulation only
@@ -1739,6 +1739,7 @@ void process_shaders() {
     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
     string_to_spv("lightning_indexer_rows_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"ROWS", "1"}}));
     string_to_spv("lightning_indexer_rows_fast", "lightning_indexer_rows_fast.comp", {});
+    string_to_spv("lightning_indexer_rows_wave64", "lightning_indexer_rows_wave64.comp", {});
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("lightning_indexer", "lightning_indexer_cm1.comp", {}, true, true);
 #endif
