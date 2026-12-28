@@ -15,7 +15,7 @@
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
-// Grouped-query attention of single tokens on f16 K/V: the arithmetic of flash_attn_cm1.comp at 64 lanes, bit for bit.
+// Grouped-query attention of few tokens on f16 K/V: the arithmetic of flash_attn_cm1.comp at 64 lanes, bit for bit.
 // Four wave32 load K and V fragments straight into RADV's GFX11 layout: lane l holds row / column l % 16, element i = K i.
 
 layout(binding = 0) readonly buffer QV4 { vec4 data_qv4[]; };

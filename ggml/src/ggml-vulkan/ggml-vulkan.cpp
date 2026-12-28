@@ -3341,9 +3341,13 @@ static bool ggml_vk_gfx11_wmma_f16_device(const vk_device & device) {
 
 static constexpr uint32_t indexer_keys = 64;
 static constexpr uint32_t indexer_cm1_queries = 32;
-static constexpr uint32_t indexer_rows_keys = 16, indexer_rows_queries = 4, indexer_rows_wave = 64;
+static constexpr uint32_t indexer_rows_keys = 32, indexer_rows_queries = 4;
+static constexpr uint32_t indexer_rows_wave64_keys = 16, indexer_rows_wave64_lanes = 64;
 
-// The rows-fast kernel was measured on RADV GFX11 only; its fp16 dot and FMA codegen differs from the plain kernel on other drivers
+// Graphs of up to this many tokens read the indexer's keys through a row list and share one node order.
+static constexpr int64_t ggml_vk_few_tokens = 63;
+
+// these must match select_list.comp
 static constexpr uint32_t select_list_subgroup = 64;
 static constexpr uint32_t select_list_lanes    = 1024;
 static constexpr uint32_t select_list_blk      = 4;  // cells a pool
@@ -3361,16 +3365,26 @@ static bool ggml_vk_select_list_device(const vk_device & device) {
            select_list_lanes <= limits.maxComputeWorkGroupInvocations && select_list_lanes <= limits.maxComputeWorkGroupSize[0];
 }
 
+// The rows-fast kernels were measured on RADV GFX11 only; their fp16 dot and FMA codegen differs from the plain kernel on other drivers
 static bool ggml_vk_indexer_rows_fast_device(const vk_device & device) {
     return ggml_vk_is_radv_gfx11(device);
+}
+
+// lightning_indexer_rows_wave64.comp takes the place of lightning_indexer_rows_fast.comp on the one device it was measured on
+static bool ggml_vk_indexer_rows_wave64_device(const vk_device & device) {
+    return ggml_vk_is_gfx1151(device);
+}
+
+static uint32_t ggml_vk_indexer_rows_keys(const vk_device & device) {
+    return ggml_vk_indexer_rows_wave64_device(device) ? indexer_rows_wave64_keys : indexer_rows_keys;
 }
 
 static bool ggml_vk_indexer_rows_fast_shape(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
     constexpr size_t alignment = 16;
-    return ggml_vk_indexer_rows_fast_device(ctx->device) && dst->src[4] && k->type == GGML_TYPE_F16 && q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] <= 63 &&
-           dst->ne[0] <= int64_t(indexer_rows_keys) * ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+    return ggml_vk_indexer_rows_fast_device(ctx->device) && dst->src[4] && k->type == GGML_TYPE_F16 && q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] <= ggml_vk_few_tokens &&
+           dst->ne[0] <= int64_t(ggml_vk_indexer_rows_keys(ctx->device)) * ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
            (q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2]) % alignment == 0 &&
            ggml_vk_tensor_buffer_offset(ctx, q) % alignment == 0 && ggml_vk_tensor_buffer_offset(ctx, k) % alignment == 0;
 }
@@ -7418,10 +7432,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const char * rows_data = device->fp16 ? lightning_indexer_rows_f32_data : lightning_indexer_rows_f32_fp32_data;
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_f32[k_type], rows_name.c_str(), rows_len, rows_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
-    if (ggml_vk_indexer_rows_fast_device(device)) {
+    if (ggml_vk_indexer_rows_wave64_device(device)) {
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_fast, "lightning_indexer_rows_wave64",
+                                lightning_indexer_rows_wave64_len, lightning_indexer_rows_wave64_data, "main", 6,
+                                sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true, true, indexer_rows_wave64_lanes);
+    } else if (ggml_vk_indexer_rows_fast_device(device)) {
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_fast, "lightning_indexer_rows_fast",
                                 lightning_indexer_rows_fast_len, lightning_indexer_rows_fast_data, "main", 6,
-                                sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true, true, indexer_rows_wave);
+                                sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true);
     }
 #if defined(VK_KHR_cooperative_matrix)
     {
@@ -15311,7 +15329,7 @@ static bool ggml_vk_shared_b_row(const ggml_backend_vk_context * ctx, const ggml
 
 // The number of products from node_idx on that read the same activations and can take turns on each converted chunk of them
 static int ggml_vk_shared_b_span(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
-    constexpr int max_products = 8;
+    constexpr int max_products = 8; // bounds the pairwise overlap checks; must fit op_srcs_fused_elementwise
     const auto active_product = [ctx](const ggml_tensor * node) {
         return node->op == GGML_OP_MUL_MAT && node->src[2] == nullptr && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node) &&
                !ggml_vk_can_use_fwht(ctx, node->src[1], node);
@@ -20949,7 +20967,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
 
     const bool fast = pipeline == ctx->device->pipeline_lightning_indexer_cm1;
     const bool fast_rows = pipeline == ctx->device->pipeline_lightning_indexer_rows_fast;
-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, (fast_rows ? indexer_rows_keys : indexer_keys));
+    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, (fast_rows ? ggml_vk_indexer_rows_keys(ctx->device) : indexer_keys));
     const uint32_t tokens_per_tile = fast_rows ? indexer_rows_queries : (fast ? indexer_cm1_queries : 8);
     const uint32_t n_tiles_t = CEIL_DIV(n_tokens, tokens_per_tile);
     if (fast) {
