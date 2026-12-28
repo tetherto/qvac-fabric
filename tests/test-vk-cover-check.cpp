@@ -2,10 +2,12 @@
 #include "ggml-vulkan/ggml-vulkan-cover-test.h"
 #include "vk-order-loop-fixture.h"
 
+#include <algorithm>
 #include <array>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <set>
 
 #ifdef GGML_BACKEND_DL
 #include "ggml-backend-dl.h"
@@ -161,6 +163,45 @@ static bool check_routed_pair_order(const ggml_vk_cover_test_device & d, int tok
     return false;
 }
 
+bool runs_after_sources(ggml_cgraph * graph) {
+    std::set<const ggml_tensor *> pending;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        pending.insert(ggml_graph_node(graph, i));
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const auto * node = ggml_graph_node(graph, i);
+        if (std::any_of(node->src, node->src + GGML_MAX_SRC, [&](const ggml_tensor * src) { return pending.count(src) != 0; })) {
+            return false;
+        }
+        pending.erase(node);
+    }
+    return true;
+}
+
+// The expert selection goes in front of the shared expert's down projection, but not a reshape of that projection behind it.
+bool check_shared_expert_reshape(const ggml_vk_cover_test_device & d, bool of_projection) {
+    planted_graph g;
+    constexpr int embd = 2048, experts = 256, ff = 512;
+    auto * x = f32(g.ctx, embd);
+    auto * logits = ggml_mul_mat(g.ctx, f32(g.ctx, embd, experts), x);
+    auto * shared = ggml_mul_mat(g.ctx, f32(g.ctx, embd), x);
+    auto * gate_up = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, embd, 2 * ff), x);
+    auto * down = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, ff, embd), ggml_swiglu(g.ctx, gate_up));
+    // as deep as the projection, so that a reshape of either one lands behind both
+    auto * weights = ggml_div(g.ctx, ggml_soft_max(g.ctx, logits), f32(g.ctx, experts));
+    auto * reshaped = of_projection ? ggml_reshape_2d(g.ctx, down, embd / 2, 2) : ggml_reshape_2d(g.ctx, weights, 1, experts);
+    for (auto * t : { logits, shared, down, weights, reshaped }) {
+        ggml_build_forward_expand(g.graph, t);
+    }
+    ggml_backend_graph_optimize_params params { ignore_dep, nullptr };
+    d.backend->iface.graph_optimize(d.backend, g.graph, &params);
+    const int last = ggml_graph_n_nodes(g.graph) - 1;
+    const bool moved = ggml_graph_node(g.graph, last) == down;
+    const bool ok = runs_after_sources(g.graph) && moved == !of_projection;
+    std::printf("  shared expert, reshape of its projection %d: %s\n", of_projection, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 // Independent work near the end of the lookahead must not land inside the combine's norm.
 bool check_hc_act_order(const ggml_vk_cover_test_device & d, bool competing_mul) {
     planted_graph g;
@@ -310,6 +351,8 @@ bool check_gdn_l2_lifetime(const ggml_vk_cover_test_device & d, int tokens, bool
 int test_cover(const ggml_vk_cover_test_device & d) {
     bool ok = check_hc_act_order(d, false);
     ok &= check_hc_act_order(d, true);
+    ok &= check_shared_expert_reshape(d, false);
+    ok &= check_shared_expert_reshape(d, true);
     for (int n : {1, 8, 257, 1033, 4096}) { ok &= check_gdn_l2_lifetime(d, n, false); }
     ok &= check_gdn_l2_lifetime(d, 257, true);
     for (const planted_pattern & p : planted_patterns) {

@@ -38065,7 +38065,7 @@ static void ggml_vk_configure_cover_device(vk_device_struct & device) {
     device.pipeline_loop_ctrl_down_f32 = device.pipeline_loop_ctrl_up_f32 = pipeline;
     device.pipeline_depth_mix_f32[DEPTH_MIX_LAST_NONE] = device.pipeline_l2_clip_f32 = pipeline;
     device.pipeline_mmid_routed[GGML_TYPE_Q4_K] = pipeline;
-    device.pipeline_gdn_gated_norm = pipeline;
+    device.pipeline_gdn_gated_norm = device.pipeline_ffn_router = pipeline;
     device.pipeline_q8_0_wmma_hc_pre = device.pipeline_bf16_wmma_hc_pre = pipeline;
     std::fill(std::begin(device.pipeline_moe_gate_add), std::end(device.pipeline_moe_gate_add), pipeline);
     device.pipeline_ssm_in_conv = pipeline;
