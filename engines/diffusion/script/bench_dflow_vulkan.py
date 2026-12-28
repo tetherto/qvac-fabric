@@ -11,6 +11,7 @@ import struct
 import subprocess
 import time
 from pathlib import Path
+from statistics import median
 
 from prepare_dflow_vulkan import GGUF
 
@@ -23,6 +24,7 @@ TIMING = re.compile(r"^(.+?): (\d+) x ([\d.eE+-]+) us", re.MULTILINE)
 ATTENTION = "FLASH_ATTN_EXT dst(128,18,7329,1)"
 MATMUL = "MUL_MAT q4_K "
 TRANSPOSE = "FA_V_TRANSPOSE (sub-op)"
+VARIANTS = ("baseline", "candidate")
 
 
 def gpu_name(log, expected):
@@ -58,7 +60,7 @@ def metrics(ops):
 
 
 def per_call(row):
-    if not row:
+    if not row or not row["calls"]:
         return 0, "", 0
     return row["calls"], round(row["ms"] / row["calls"], 6), round(row["ms"], 6)
 
@@ -102,15 +104,15 @@ def command(cli, assets, steps, image):
     ]
 
 
-def render(args, name, steps):
+def render(args, name, steps, suffix=""):
     cli = getattr(args, name).resolve(strict=True)
-    prefix = args.results / f"{name}-{steps}"
+    prefix = args.results / f"{name}-{steps}{suffix}"
     image = prefix.with_suffix(".png")
     log = prefix.with_suffix(".log")
     if image.exists():
         raise FileExistsError(image)
     profiling = steps == PROFILE_STEPS
-    print(f"Running {name} with {steps} steps", flush=True)
+    print(f"Running {prefix.name}", flush=True)
     with log.open("x") as output:
         start = time.monotonic()
         subprocess.run(command(cli, args.assets, steps, image), env=environment(cli, profiling),
@@ -130,35 +132,89 @@ def render(args, name, steps):
     return result, png
 
 
-def comparison(steps, base, candidate, identical):
+def run_pair(args, steps, index, reference, device):
+    order = VARIANTS if index % 2 == 0 else VARIANTS[::-1]
+    suffix = "-warmup" if index < 0 else f"-{index + 1}" if args.repeats > 1 else ""
+    pair = {"order": order, "warmup": index < 0, "identical": True}
+    for name in order:
+        result, png = render(args, name, steps, suffix)
+        if device is None:
+            device = result["device"]
+        if device != result["device"]:
+            raise ValueError("Different Vulkan devices reported between runs")
+        if reference is None:
+            reference = png
+        pair[name] = result
+        pair["identical"] &= png == reference
+    print(f"{steps} steps{suffix} in {' then '.join(order)} order, "
+          f"baseline {pair['baseline']['wall_seconds']:.4f} s, candidate {pair['candidate']['wall_seconds']:.4f} s",
+          flush=True)
+    return pair, reference, device
+
+
+def median_operations(samples):
+    keys = set().union(*(s["operations"] for s in samples))
+    return {
+        key: {field: median(s["operations"].get(key, {}).get(field, 0) for s in samples)
+              for field in ("calls", "ms")}
+        for key in keys
+    }
+
+
+def summarize(samples):
+    first = samples[0]
+    result = dict(first)
+    result["wall_seconds"] = median(s["wall_seconds"] for s in samples)
+    result["seconds"] = {key: median(s["seconds"][key] for s in samples) for key in first["seconds"]}
+    if "operations" in first:
+        result["operations"] = median_operations(samples)
+    return result
+
+
+def comparison(steps, base, candidate, pairs):
     lines = [f"### DFlow Q4_K at {WIDTH}×{HEIGHT}, {steps} steps on {base['device']}", "",
-             "| Time (s) | Baseline | Candidate | Change |", "| --- | ---: | ---: | ---: |"]
+             f"{len(pairs)} measured pairs. Warmups excluded.", "",
+             "| Median time (s) | Baseline | Candidate | Change |", "| --- | ---: | ---: | ---: |"]
     for key, before in base["seconds"].items():
         after = candidate["seconds"][key]
         lines.append(f"| {key} | {before:.4f} | {after:.4f} | {(after / before - 1):+.2%} |")
-    lines.extend(["", "PNG bytes match." if identical else "**PNG bytes differ.**", "",
+    if steps == FULL_STEPS:
+        lines.extend(["", "| Pair | First | Baseline (s) | Candidate (s) | Change |",
+                      "| ---: | --- | ---: | ---: | ---: |"])
+        for i, pair in enumerate(pairs, 1):
+            before = pair["baseline"]["wall_seconds"]
+            after = pair["candidate"]["wall_seconds"]
+            lines.append(f"| {i} | {pair['order'][0]} | {before:.4f} | {after:.4f} | {(after / before - 1):+.2%} |")
+    lines.extend(["", "PNG bytes match.", "",
                   f"Baseline SHA-256 `{base['sha256']}`", "",
                   f"Candidate SHA-256 `{candidate['sha256']}`", ""])
     return "\n".join(lines)
 
 
-def compare(args, steps, device=None):
-    base, first = render(args, "baseline", steps)
-    candidate, second = render(args, "candidate", steps)
-    if base["device"] != candidate["device"] or (device and device != base["device"]):
-        raise ValueError("Different Vulkan devices reported between runs")
-    identical = first == second
-    report = {"steps": steps, "baseline": base, "candidate": candidate, "identical": identical}
-    if steps == PROFILE_STEPS:
-        write_profile(args.results / "profile.csv", base["operations"], candidate["operations"])
+def publish(args, steps, report, summary):
     (args.results / f"comparison-{steps}.json").write_text(json.dumps(report, indent=2) + "\n")
-    summary = comparison(steps, base, candidate, identical)
     print(summary, flush=True)
     with (args.results / "summary.md").open("a") as out:
         print(summary, file=out)
-    if not identical:
-        raise ValueError(f"PNG mismatch at {steps} steps")
-    return base["device"]
+
+
+def compare(args, steps, device=None):
+    reference = None
+    pairs = []
+    for index in range(-int(args.warmup), args.repeats):
+        pair, reference, device = run_pair(args, steps, index, reference, device)
+        pairs.append(pair)
+        if not pair["identical"]:
+            publish(args, steps, {"steps": steps, "pairs": pairs, **pair}, f"**PNG bytes differ at {steps} steps.**")
+            raise ValueError(f"PNG mismatch at {steps} steps")
+    measured = [p for p in pairs if not p["warmup"]]
+    base = summarize([p["baseline"] for p in measured])
+    candidate = summarize([p["candidate"] for p in measured])
+    if steps == PROFILE_STEPS:
+        write_profile(args.results / "profile.csv", base["operations"], candidate["operations"])
+    report = {"steps": steps, "baseline": base, "candidate": candidate, "pairs": pairs, "identical": True}
+    publish(args, steps, report, comparison(steps, base, candidate, measured))
+    return device
 
 
 def main():
@@ -169,7 +225,11 @@ def main():
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--device", required=True, help="Expected Vulkan device name substring")
     parser.add_argument("--full", action="store_true", help="Also compare unprofiled 50-step renders")
+    parser.add_argument("--warmup", action="store_true", help="Discard one pair per workload after checking its PNGs")
+    parser.add_argument("--repeats", type=int, default=1, help="Number of measured pairs with alternating order")
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
     args.results.mkdir(parents=True, exist_ok=True)
     device = compare(args, PROFILE_STEPS)
     if args.full:

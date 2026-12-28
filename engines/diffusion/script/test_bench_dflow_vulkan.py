@@ -29,7 +29,7 @@ class BenchmarkTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.args = SimpleNamespace(assets=root, results=root, device="NVIDIA",
+        self.args = SimpleNamespace(assets=root, results=root, device="NVIDIA", repeats=1, warmup=False,
                                     baseline=root / "baseline", candidate=root / "candidate")
         self.args.baseline.touch()
         self.args.candidate.touch()
@@ -89,6 +89,57 @@ class BenchmarkTest(unittest.TestCase):
         report = json.loads((self.args.results / "comparison-3.json").read_text())
         self.assertFalse(report["identical"])
         self.assertNotEqual(report["baseline"]["sha256"], report["candidate"]["sha256"])
+
+    def test_warmup_and_alternating_pairs(self):
+        self.args.warmup = True
+        self.args.repeats = 5
+        self.extra = b""
+        durations = [900, 999, 10, 8, 9, 12, 20, 90, 6, 13, 11, 7]
+        clock = [tick for duration in durations for tick in (0, duration)]
+        with patch("subprocess.run", side_effect=self.simulate) as calls, patch("time.monotonic", side_effect=clock):
+            bench.compare(self.args, bench.FULL_STEPS)
+        order = [call.args[0][0].name for call in calls.call_args_list]
+        self.assertEqual(order, ["candidate", "baseline", "baseline", "candidate"] * 3)
+        report = json.loads((self.args.results / "comparison-50.json").read_text())
+        self.assertEqual(len(report["pairs"]), 6)
+        self.assertTrue(report["pairs"][0]["warmup"])
+        self.assertEqual(report["baseline"]["wall_seconds"], 12)
+        self.assertEqual(report["candidate"]["wall_seconds"], 8)
+        self.assertIn("-33.33%", (self.args.results / "summary.md").read_text())
+
+    def test_profile_medians_use_whole_run_totals(self):
+        def sample(a, b):
+            ops = bench.profile(f"ADD: 1 x {a} us\nMUL: 1 x {b} us")
+            return {"operations": ops, "wall_seconds": 1, "seconds": {"total": (a + b) / 1e6}}
+
+        result = bench.summarize([sample(100, 100), sample(400, 50), sample(50, 900)])
+        self.assertEqual(result["seconds"]["total"], 450 / 1e6)
+        self.assertAlmostEqual(result["operations"]["ADD"]["ms"], 0.1)
+
+    def test_intermittent_operations_count_absent_runs_as_zero(self):
+        samples = [{"operations": bench.profile(text)} for text in
+                   ("ADD: 3 x 100 us", "ROUND_ADD ADD: 2 x 200 us", "ROUND_ADD ADD: 2 x 300 us")]
+        ops = bench.median_operations(samples)
+        self.assertEqual(bench.per_call(ops["ADD"]), (0, "", 0))
+        self.assertEqual(bench.per_call(ops["ROUND_ADD ADD"]), (2, 0.2, 0.4))
+
+    def test_rejects_drift_between_matching_pairs(self):
+        self.args.warmup = True
+
+        def render(args, name, steps, suffix):
+            return {"device": GPU, "wall_seconds": 1}, suffix.encode()
+
+        with patch.object(bench, "render", side_effect=render), self.assertRaisesRegex(ValueError, "PNG mismatch"):
+            bench.compare(self.args, bench.PROFILE_STEPS)
+        report = json.loads((self.args.results / "comparison-3.json").read_text())
+        self.assertFalse(report["identical"])
+
+    def test_warmup_must_match(self):
+        self.args.warmup = True
+        self.extra = b"different"
+        with patch("subprocess.run", side_effect=self.simulate) as calls, self.assertRaisesRegex(ValueError, "PNG mismatch"):
+            bench.compare(self.args, bench.FULL_STEPS)
+        self.assertEqual(calls.call_count, 2)
 
     def test_rejects_stale_or_invalid_output(self):
         image = self.args.results / "baseline-3.png"

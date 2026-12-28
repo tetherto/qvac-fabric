@@ -51,9 +51,21 @@ jobs:
     steps:
       - name: Isolate builds and results
         run: echo "PREFLIGHT=$(mktemp -d "$RUNNER_TEMP/dflow.XXXXXXXX")" >> "$GITHUB_ENV"
+      - name: Resolve the PR merge base
+        if: github.event_name == 'pull_request'
+        id: base
+        uses: actions/github-script@v8
+        with:
+          result-encoding: string
+          script: |
+            const {base, head} = context.payload.pull_request
+            const {data} = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
+              ...context.repo, basehead: base.sha + '...' + head.sha
+            })
+            return data.merge_base_commit.sha
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+          ref: ${{ steps.base.outputs.result || inputs.baseline }}
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v6
@@ -83,11 +95,11 @@ jobs:
           python3 candidate/engines/diffusion/script/prepare_dflow_vulkan.py \
             --assets "$PREFLIGHT/assets" --cli "$PREFLIGHT/baseline/bin/sd-cli"
           (cd "$PREFLIGHT/assets" && sha256sum *.gguf prompt.txt) > "$PREFLIGHT/results/inputs.txt"
-      - name: Compare GPU profiles and PNG bytes
+      - name: Compare five warmed pairs and check PNG bytes
         env:
           FULL: ${{ github.event_name == 'pull_request' || inputs.full }}
         run: |
-          options=()
+          options=(--warmup --repeats 5)
           if [[ "$FULL" == true ]]; then options+=(--full); fi
           python3 candidate/engines/diffusion/script/bench_dflow_vulkan.py \
             --baseline "$PREFLIGHT/baseline/bin/sd-cli" --candidate "$PREFLIGHT/candidate/bin/sd-cli" \
