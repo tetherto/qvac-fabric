@@ -35051,6 +35051,13 @@ static bool ggml_backend_vk_head_screen_supported(ggml_backend_t backend) {
     return dev->pipeline_head_screen_pick && !dev->disable_fusion;
 }
 
+// The private memory of the head screen in bytes: what the backend holds, else what `head` would take (may be null)
+static size_t ggml_backend_vk_head_screen_size(ggml_backend_t backend, const ggml_tensor * head) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const bool on_device = head && head->buffer && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(head->buffer)) == ggml_backend_get_device(backend);
+    return ggml_vk_head_screen_size(static_cast<const ggml_backend_vk_context *>(backend->context), on_device ? head : nullptr);
+}
+
 static bool ggml_backend_vk_draft_head_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->device->pipeline_draft_head[0] != nullptr;
@@ -35738,6 +35745,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_head_screen_supported") == 0) {
         return (void *) ggml_backend_vk_head_screen_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_head_screen_size") == 0) {
+        return (void *) ggml_backend_vk_head_screen_size;
     }
     if (strcmp(name, "ggml_backend_vk_head_screen_count") == 0) {
         return (void *) ggml_backend_vk_head_screen_count;

@@ -2113,14 +2113,26 @@ void llama_context::set_output_logits(bool value) {
     cparams.output_logits = value || !cparams.output_argmax;
 }
 
+template <typename T>
+static T backend_proc(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? (T) ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+}
+
 bool llama_context::screens_argmax() const {
     return std::any_of(backends.begin(), backends.end(), [](const ggml_backend_ptr & backend) {
-        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        using supported_t = bool (*)(ggml_backend_t);
-        auto * supported = reg ? (supported_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_head_screen_supported") : nullptr;
+        const auto supported = backend_proc<bool (*)(ggml_backend_t)>(backend.get(), "ggml_backend_vk_head_screen_supported");
         return supported != nullptr && supported(backend.get());
     });
+}
+
+// the server asks for arg-max outputs once its context exists, so a measured context counts them; a draft never asks
+size_t llama_context::head_screen_size(ggml_backend_t backend) const {
+    const bool draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH;
+    const bool asks  = cparams.output_argmax || (model.no_alloc() && !draft);
+    const auto size  = backend_proc<size_t (*)(ggml_backend_t, const ggml_tensor *)>(backend, "ggml_backend_vk_head_screen_size");
+    return size ? size(backend, asks ? model.output : nullptr) : 0;
 }
 
 bool llama_context::set_draft_vocab(const int32_t * ranges, int32_t n_ranges) {
@@ -6115,6 +6127,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     // A device view over the model's host table owns no additional storage.
     if (buf_tok_embd_dev && tok_embd_dev->data != model.tok_embd->data) {
         ret[ggml_backend_buffer_get_type(buf_tok_embd_dev.get())].context += ggml_backend_buffer_get_size(buf_tok_embd_dev.get());
+    }
+    for (const auto & backend : backends) {
+        if (const size_t size = head_screen_size(backend.get())) {
+            ret[ggml_backend_get_default_buffer_type(backend.get())].context += size;
+        }
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {

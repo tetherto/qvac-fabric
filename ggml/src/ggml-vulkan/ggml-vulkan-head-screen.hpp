@@ -35,13 +35,31 @@ static vk_head_screen_ranges ggml_vk_head_screen_ranges(const ggml_backend_vk_co
     return r;
 }
 
-static bool ggml_vk_head_screen_weight_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * w) {
+static bool ggml_vk_head_screen_enabled(const ggml_backend_vk_context * ctx) {
+    const char * sw = getenv("GGML_VK_HEAD_SCREEN");
+    return ctx->device->pipeline_head_screen_pick && !(sw && atoi(sw) == 0);
+}
+
+static bool ggml_vk_head_screen_shape_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * w) {
     return w->type == GGML_TYPE_Q6_K && ggml_is_matrix(w) && ggml_is_contiguous(w) && w->ne[0] == head_screen_k &&
            w->ne[1] >= head_screen_min_rows && w->ne[1] <= head_screen_max_rows && w->ne[1] % 2 == 0 &&
+           ggml_nbytes(w) <= ctx->device->properties.limits.maxStorageBufferRange;
+}
+
+static bool ggml_vk_head_screen_weight_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * w) {
+    return ggml_vk_head_screen_shape_ok(ctx, w) &&
            w->buffer && ggml_backend_buffer_is_vk(w->buffer) && !(w->flags & GGML_TENSOR_FLAG_PARAM) &&
            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-           get_misalign_bytes(ctx, w) == 0 && ggml_nbytes(w) <= ctx->device->properties.limits.maxStorageBufferRange &&
-           !ggml_vk_bf16_write_pending(ctx, w->buffer);
+           get_misalign_bytes(ctx, w) == 0 && !ggml_vk_bf16_write_pending(ctx, w->buffer);
+}
+
+// The bytes of the buffer the context holds, or that this head would take: known from its shape, before any allocation
+static size_t ggml_vk_head_screen_size(const ggml_backend_vk_context * ctx, const ggml_tensor * head) {
+    if (ctx->head_screen.buffer) {
+        return ctx->head_screen.buffer->size;
+    }
+    const bool screened = head && !ctx->device->disable_fusion && ggml_vk_head_screen_enabled(ctx) && ggml_vk_head_screen_shape_ok(ctx, head);
+    return screened ? ggml_vk_head_screen_ranges(ctx, head->ne[1]).size : 0;
 }
 
 static bool ggml_vk_head_screen_row_tensor_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * t, ggml_type type) {
@@ -89,12 +107,8 @@ static bool ggml_vk_head_screen_unread(const ggml_cgraph * g, int i) {
 }
 
 static bool ggml_vk_can_fuse_head_screen(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
-    if (!ctx->device->pipeline_head_screen_pick || g->nodes[i]->op != GGML_OP_MUL_MAT || i + 1 >= g->n_nodes ||
-        g->nodes[i + 1]->op != GGML_OP_ARGMAX || g->nodes[i + 1]->src[0] != g->nodes[i]) {
-        return false;
-    }
-    const char * sw = getenv("GGML_VK_HEAD_SCREEN");
-    if (sw && atoi(sw) == 0) {
+    if (g->nodes[i]->op != GGML_OP_MUL_MAT || i + 1 >= g->n_nodes || g->nodes[i + 1]->op != GGML_OP_ARGMAX ||
+        g->nodes[i + 1]->src[0] != g->nodes[i] || !ggml_vk_head_screen_enabled(ctx)) {
         return false;
     }
     const ggml_tensor * mm = g->nodes[i], * best = g->nodes[i + 1];
