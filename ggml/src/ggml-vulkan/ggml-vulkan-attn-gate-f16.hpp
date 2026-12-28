@@ -12,6 +12,10 @@ static bool ggml_vk_attn_gate_f16_layout(const ggml_tensor * gate, const ggml_te
 
 // The GEMM that reads the product and can read it as f16 rows, or -1
 static int ggml_vk_attn_gate_f16_consumer(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int sigmoid, int product) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED_VARS(ctx, g, sigmoid, product);
+    return -1; // the per-node checks need the product itself
+#else
     const ggml_tensor * sig = g->nodes[sigmoid], * mul = g->nodes[product], * gate = sig->src[0], * attn = mul->src[0];
     const vk_pipeline & pipeline = ctx->device->pipeline_attn_gate_f16;
     const char * value = getenv("GGML_VK_ATTN_GATE_F16");
@@ -22,6 +26,7 @@ static int ggml_vk_attn_gate_f16_consumer(ggml_backend_vk_context * ctx, const g
     }
     const int mm = ggml_vk_gdn_out_f16b_consumer(ctx, g, product);
     return mm >= 0 && g->nodes[mm]->src[1]->ne[1] == gate->ne[2] ? mm : -1;
+#endif
 }
 
 static void ggml_vk_attn_gate_f16(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i) {
@@ -49,7 +54,10 @@ static int ggml_vk_fa_output_reader(const ggml_cgraph * g, int i) {
 // The gate and product after the attention at i, when the output projection can read the product as f16 rows
 static ggml_backend_vk_context::fa_gate_plan ggml_vk_plan_fa_gate(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
     ggml_backend_vk_context::fa_gate_plan plan;
-    const int mul = ctx->device->disable_fusion ? -1 : ggml_vk_fa_output_reader(g, i);
+    if (ctx->device->disable_fusion || !ctx->device->pipeline_attn_gate_f16) {
+        return plan;
+    }
+    const int mul = ggml_vk_fa_output_reader(g, i);
     if (mul < 0 || g->nodes[mul]->op != GGML_OP_MUL || g->nodes[mul]->src[1]->op != GGML_OP_UNARY) {
         return plan;
     }
