@@ -441,6 +441,27 @@ struct growing_products {
     }
 };
 
+// With no bytes left for outgrown buffers the device is drained at each growth, and the results stay the same
+static bool test_vulkan_scratch_limit(ggml_backend_dev_t dev, uint64_t (*queue_waits)(ggml_backend_t), const std::vector<std::vector<float>> & expected) {
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    auto * set_max = (size_t (*)(ggml_backend_t, size_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+                                                                                             "ggml_backend_vk_set_replaced_scratch_max");
+    bool ok = set_max != nullptr;
+    if (ok) {
+        set_max(backend, 0);
+        const growing_products products(backend);
+        const uint64_t before = queue_waits(backend);
+        ok = run_scale(backend, products.g.gf);
+        const uint64_t waits = queue_waits(backend) - before;
+        ggml_backend_synchronize(backend);
+        const bool same = expected == products.read();
+        printf("  scratch growth over its limit: %d queue waits while recording, results %s\n", (int) waits, same ? "equal" : "DIFFER");
+        ok = ok && (waits > 0) == (uncovered_waits() > 0) && same;
+    }
+    ggml_backend_free(backend);
+    return ok;
+}
+
 // Vulkan scratch buffers that grow while a graph is recorded: the device must not be drained for it, and the commands
 // recorded before keep the buffers they use
 static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
@@ -473,7 +494,7 @@ static bool test_vulkan_scratch_growth(ggml_backend_dev_t dev) {
         ggml_backend_synchronize(backend);
         const bool same = grown == products.read(); // no buffer grows the second time
         printf("  scratch growth: %d queue waits while recording, results %s\n", (int) waits, same ? "equal" : "DIFFER");
-        ok = ok && waits == 0 && same;
+        ok = ok && waits == 0 && same && test_vulkan_scratch_limit(dev, queue_waits, grown);
     }
     ggml_backend_free(backend);
 
