@@ -439,6 +439,34 @@ bool llama_memory_recurrent::tree_accept_check(llama_seq_id seq_id, const std::v
     return true;
 }
 
+bool llama_memory_recurrent::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+        const std::vector<int32_t> & par) {
+    GGML_UNUSED(tok);
+    GGML_UNUSED(pos);
+    if (!gdn_tree) {
+        return true; // no parents kept: the rollback slots are by position
+    }
+    if (seq_id < 0 || seq_id >= (int64_t) size || cells[seq_id].tail < 0) {
+        return false;
+    }
+    // the parents of the tail cell's tree (rec_par, set_input_gdn_deferred), which tree_accept_check walks: the device's
+    // in place of the placeholders' (every node a child of the root)
+    const int32_t  tail_id = cells[seq_id].tail;
+    const uint32_t K       = n_rs_seq + 1;
+    if (!rec_tree[tail_id] || par.size() != rec_rows[tail_id] || par.size() > K) {
+        LLAMA_LOG_ERROR("%s: the last ubatch of seq %d was not a tree of %zu tokens\n", __func__, seq_id, par.size());
+        return false;
+    }
+    for (size_t t = 0; t < par.size(); ++t) {
+        if (t == 0 ? par[t] != -1 : (par[t] < 0 || par[t] >= (int32_t) t)) {
+            LLAMA_LOG_ERROR("%s: token %zu has parent %d, not a tree in batch order\n", __func__, t, par[t]);
+            return false;
+        }
+        rec_par[(size_t) tail_id * K + t] = par[t];
+    }
+    return true;
+}
+
 bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
     if (!tree_accept_check(seq_id, keep, pos_last)) {
         return false;

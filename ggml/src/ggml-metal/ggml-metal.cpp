@@ -318,6 +318,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                 }
             } break;
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             {
                 res += ggml_metal_op_mul_mat_id_extra_tpe(tensor);
                 res += ggml_metal_op_mul_mat_id_extra_ids(tensor);
@@ -328,7 +329,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                 // (GGML_METAL_FUSION_MUL_MV_GLU, ggml_metal_op_mul_mat_id_srt_glu). the sizes need the mat-mul's weights
                 // (the number of experts) and ids: an RPC server rebuilds only one level of srcs, so it sees neither
                 const ggml_tensor * mm = tensor->src[0];
-                if (mm && mm->op == GGML_OP_MUL_MAT_ID && mm->src[0] && mm->src[2]) {
+                if (mm && (mm->op == GGML_OP_MUL_MAT_ID || mm->op == GGML_OP_MUL_MAT_ID_X) && mm->src[0] && mm->src[2]) {
                     res += ggml_metal_op_mul_mat_id_extra_tpe(mm);
                     res += ggml_metal_op_mul_mat_id_extra_ids(mm);
                     res += ggml_metal_op_mul_mat_id_extra_in_half(mm);
@@ -649,6 +650,10 @@ static bool ggml_metal_tensor_in_repack(const ggml_tensor * t) {
 
 bool ggml_metal_tensor_is_r32(const ggml_tensor * t) {
     return ggml_metal_tensor_in_repack(t) && ggml_metal_r32_supported(t->view_src ? t->view_src : t);
+}
+
+bool ggml_metal_tensor_can_r32(const ggml_tensor * t) {
+    return ggml_metal_r32_supported(t->view_src ? t->view_src : t);
 }
 
 // a 2D Q8_0 MUL_MAT weight of at least GGML_METAL_R32_HEAD_MIN rows (65536: the LM heads) in the REPACK buffer, which
@@ -1502,7 +1507,7 @@ static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const 
                 }
                 continue;
             }
-            if (op->op != GGML_OP_MUL_MAT_ID || i != 0 || !ggml_metal_tensor_is_r32(op->src[i]) ||
+            if ((op->op != GGML_OP_MUL_MAT_ID && op->op != GGML_OP_MUL_MAT_ID_X) || i != 0 || !ggml_metal_tensor_is_r32(op->src[i]) ||
                 op->src[1]->type != GGML_TYPE_F32 || !ggml_metal_device_get_props(ctx_dev)->has_tensor_mmid) {
                 return false;
             }
@@ -1690,6 +1695,24 @@ static int32_t ggml_backend_metal_fa_rows_sg(ggml_backend_dev_t dev, const struc
     return n_grp;
 }
 
+// the token counts (ubatch rows) for which this device runs GGML_OP_MUL_MAT_ID_X, reached via proc_address: llama builds
+// the op only inside this range, the one ggml_metal_op_moe_sp_x_supported and the fusion read (GGML_METAL_MOE_SP_MIN,
+// _MAX). false where the device never runs it (no tensor MUL_MAT_ID kernels, GGML_METAL_MOE_SP=0, fusion disabled)
+static bool ggml_backend_metal_moe_x_range(ggml_backend_dev_t dev, int64_t * n_min, int64_t * n_max) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    int64_t mn = 0;
+    int64_t mx = 0;
+    const bool on = ggml_metal_op_moe_sp_range(&mn, &mx);
+    mn = std::max<int64_t>(mn, 1);
+
+    *n_min = mn;
+    *n_max = mx;
+
+    return on && mn <= mx && ggml_metal_device_get_props(ctx_dev)->has_tensor_mmid &&
+        ggml_metal_fusion_info_enabled(ggml_metal_device_get_fusion_info(ctx_dev));
+}
+
 // test/tune-only override for the FA vec (Q, NE) selection, reached via proc_address.
 static void ggml_backend_metal_tuning_set_fa_vec_override(int Q, int NE) {
     ggml_metal_tuning::fa_vec_set_override({ (int8_t) Q, (int8_t) NE });
@@ -1842,6 +1865,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_fa_rows_sg") == 0) {
         return (void *)ggml_backend_metal_fa_rows_sg;
+    }
+    if (strcmp(name, "ggml_backend_metal_moe_x_range") == 0) {
+        return (void *)ggml_backend_metal_moe_x_range;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
