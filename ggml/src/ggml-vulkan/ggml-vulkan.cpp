@@ -10781,8 +10781,8 @@ static bool ggml_vk_has_f16_rows(const ggml_backend_vk_context * ctx, const ggml
                                            t->ne[0] == out->ne[0] && ggml_nelements(t) == ggml_nelements(out)));
 }
 
-static vk_subbuffer ggml_vk_read_f16_rows(ggml_backend_vk_context * ctx) {
-    ctx->hc_pre_f16_need_sync = true; // the next DSV4_HC_PRE waits for this read
+// The caller sets hc_pre_f16_need_sync behind its last read, so that no barrier in between clears it
+static vk_subbuffer ggml_vk_f16_rows(const ggml_backend_vk_context * ctx) {
     const uint64_t row = (ctx->hc_pre_f16->ne[0] + ctx->hc_pre_f16_padding) * sizeof(ggml_fp16_t);
     return { ctx->hc_pre_f16_buf, 0, ctx->hc_pre_f16->ne[1] * row };
 }
@@ -14402,7 +14402,8 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
             ggml_vk_sync_buffers(ctx, subctx);
         }
     }
-    const vk_subbuffer half = stored ? ggml_vk_read_f16_rows(ctx) : vk_subbuffer{ctx->prealloc_y, 0, bytes};
+    // a barrier follows the product below, so nothing has to wait for this read
+    const vk_subbuffer half = stored ? ggml_vk_f16_rows(ctx) : vk_subbuffer{ctx->prealloc_y, 0, bytes};
     if (stored) {
         ctx->hc_pre_f16_count.fetch_add(1, std::memory_order_relaxed);
     } else if (pc.x_stride != pc.k) {
@@ -14707,8 +14708,9 @@ static void ggml_vk_mul_mat_f16_columns(ggml_backend_vk_context * ctx, vk_contex
     const ggml_tensor b = ggml_vk_f16_columns(*src1_chunk, src1_chunk->ne[1], ctx->hc_pre_f16_padding);
     ctx->private_f16_b = true;
     ggml_vk_mul_mat_row_blocks(ctx, subctx, dst->src[0], &b, dst_chunk, ggml_vk_dense_row_block(dst->src[0]), dst->ne[1],
-                               ggml_vk_read_f16_rows(ctx).buffer, n0 * b.nb[1]);
+                               ggml_vk_f16_rows(ctx).buffer, n0 * b.nb[1]);
     ctx->private_f16_b = false;
+    ctx->hc_pre_f16_need_sync = true;
     ctx->hc_pre_f16_count.fetch_add(n0 == 0, std::memory_order_relaxed);
 }
 
@@ -15983,7 +15985,7 @@ static void ggml_vk_mmid_routed_pair(ggml_backend_vk_context * ctx, vk_context &
     vk_subbuffer activation = ggml_vk_tensor_subbuffer(ctx, b);
     if (stored) {
         ggml_vk_sync_buffers(ctx, subctx);
-        activation = ggml_vk_read_f16_rows(ctx);
+        activation = ggml_vk_f16_rows(ctx);
         ctx->hc_pre_f16_count.fetch_add(1, std::memory_order_relaxed);
     } else if (b_row != k) {
         activation = vk_subbuffer{ctx->prealloc_x, 0, x_size};
@@ -16002,6 +16004,9 @@ static void ggml_vk_mmid_routed_pair(ggml_backend_vk_context * ctx, vk_context &
                       std::move(d_ids), map, m, slots, k, k, b_row, m, ggml_vk_batch_stride(w), b_row * b->ne[1], m * slots,
                       experts, slots, tokens, ids->nb[1] / sizeof(int32_t), b->ne[1], row_ids_offset, tiles,
                       nullptr, nullptr, &up_weights);
+    if (stored) {
+        ctx->hc_pre_f16_need_sync = true;
+    }
     ctx->prealloc_split_k_need_sync = true;
     if (down->src[2] == ids && down->src[0]->ne[2] == experts && ggml_vk_count_experts_wg_enabled()) {
         ctx->routed_map_down = down;
@@ -17237,7 +17242,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer mask_buf = use_key_bits ? ggml_vk_key_bits_subbuffer(ctx, mask) : mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     if (use_key_bits) {
         ctx->key_bits_count.fetch_add(1, std::memory_order_relaxed);
-        ctx->key_list_need_sync = true;
     }
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     if (use_gate) {
@@ -17260,7 +17264,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               external_mr_groups ? vk_subbuffer{ ctx->prealloc_y, 0, mr_groups_size } : q_buf;
     if (use_key_list) {
         ctx->key_list_count.fetch_add(1, std::memory_order_relaxed);
-        ctx->key_list_need_sync = true;
     }
     if (use_mask_opt || compact_mask || kv_rows_in_shader || external_mr_groups) {
         // the mask opt bits, the sparse index list and the group lists overwrite a matmul input converted into prealloc_y
@@ -17570,7 +17573,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    // K/V conversion can clear the reservation's barrier flag before attention writes the gated rows.
+    // Set behind the dispatch: a barrier for the gate or the K/V conversion would clear these flags too early.
+    if (use_key_list || use_key_bits) {
+        ctx->key_list_need_sync = true;
+    }
     if (use_gate) {
         ctx->gdn_f16b_need_sync = true;
     }
