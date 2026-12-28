@@ -15,7 +15,7 @@ cmake -S . -B build-dflow -DBUILD_LLAMA=OFF \
 cmake --build build-dflow --target sd-cli -j
 ```
 
-For Metal, replace the CUDA build options with `-DSD_METAL=ON -DGGML_METAL=ON` and use `--backend metal` when generating images.
+For Vulkan, replace the CUDA build options with `-DSD_VULKAN=ON -DGGML_VULKAN=ON` and use `--backend vulkan` when generating images. For Metal, use `-DSD_METAL=ON -DGGML_METAL=ON` and `--backend metal`.
 
 Use [dinac3_96 v1.51](https://huggingface.co/data-archetype/dinac3_96/tree/8f80cbfff730a12f3ad6d7fb47db565225aabe43) for the VAE. The retrained v2.0 decoder lacks the expected `decoder.conv_up_head.handoff_upsample.conv.weight` tensor.
 
@@ -95,6 +95,22 @@ The tokenizer test reads `DFLOW_TEST_TOKENIZER`; the API test also needs `DFLOW_
 
 The component RMSE measurements and eight strict denoiser fixtures below were external validation artifacts from 17 December, not CI tests. Their historical results do not imply that every configuration is covered by the committed tests.
 
+### Vulkan preflight
+
+The [DFlow Vulkan preflight](../../../.github/workflows/diffusion-dflow-vulkan-preflight.yml) builds the PR base and head on the same NVIDIA runner when a same-repository PR changes the workflow or its scripts. For other changes, select the candidate branch in **Run workflow** and enter a baseline branch or commit. Clear **Also time unprofiled 50-step renders** for a profile-only run.
+
+The job verifies the pinned downloads, converts the denoiser once with the baseline CLI and uses the same Q4_K file for both builds. A three-step run measures GPU operations at 1120x1664, including denoiser attention, the V transpose and Q4_K matmuls. The separate 50-step run times each process from launch to exit with profiling off. Each comparison requires byte-identical PNGs. The job summary shows timings and hashes. The artifact includes raw logs, PNGs, per-operation timings in `profile.csv`, JSON results, revisions, input hashes and Vulkan device information.
+
+Use the same scripts from the Fabric root on a Strix host with two release builds and a fresh results directory. The Strix-specific kernels require RADV on GFX1151.
+
+```sh
+python3 engines/diffusion/script/prepare_dflow_vulkan.py \
+  --cli build-base/bin/sd-cli --assets dflow-inputs
+gpu-run -n 1 --wait --timeout 1200 -- python3 engines/diffusion/script/bench_dflow_vulkan.py \
+  --baseline build-base/bin/sd-cli --candidate build-head/bin/sd-cli \
+  --assets dflow-inputs --results dflow-results --device 8060S --full
+```
+
 ## Validation and measurements
 
 Review validation on 21 December 2026: all five DFlow CTest targets passed on CUDA/RTX 5090, including 15 image API cases and the fit/video/flash-attention guards. The 1120x1664, 50-step seed-7002 render was pixel-identical to the retained baseline when given the same prompt bytes. The five Metal BF16 allocation-dependency cases passed with fusion both enabled and disabled in a metadata-only harness. Native Metal and Vulkan GPU regressions were not rerun in this review pass; the Mac Studio test link was blocked by insufficient disk space.
@@ -135,10 +151,38 @@ HMX matrix products accumulate in half precision, so the NPU does not reproduce 
 
 ## Backend work retained
 
-Metal converts contiguous F32 and BF16 tensors with a flat dispatch. Strided tensors use the general copy kernel. For the denoiser MLP, Metal can read BF16 inputs, evaluate GELU_ERF in F32, round to BF16 and write F32 in one dispatch. The fusion requires contiguous casts, single-use intermediates that are not graph outputs, and disjoint input and output memory ranges. The preceding F32 to BF16 cast runs separately because the graph allocator can reuse part of its input for the final output.
+For the denoiser MLP, Metal and Vulkan can read BF16 inputs, evaluate GELU_ERF in F32, round to BF16 and write F32 in one dispatch. The fusion requires contiguous casts, single-use intermediates that are not graph outputs, and disjoint input and output memory ranges. The preceding F32 to BF16 cast runs separately because the graph allocator can reuse part of its input for the final output.
+
+Vulkan can also round the result of a contiguous F32 ADD or MUL through BF16 in the same dispatch. The second input must have the same shape or be a single row repeated across the first input.
+
+On Strix Halo with RADV, the cooperative matrix attention kernel reads complete, aligned F16 key tiles directly and uses bounds-checked shared memory for the partial tile. For eligible 128-wide heads it transposes V once and zero-pads the final tile. Only the original keys participate in softmax. The Q4_K projections can use 256x256 tiles for wide inputs at shorter K, keeping the same dequantization and accumulation order. Set `GGML_VK_FA_VT=0` or `GGML_VK_MM_XL=0` to disable the transposed values or larger matmul tiles independently.
+
+On Strix Halo (Radeon 8060S, RADV), the 1120x1664 Q4_K perfume prompt above used 50 Euler ancestral steps, guidance 2.5, seed 7002 and CPU RNG. Each row is one release CLI run measured from log creation to the final write after saving the PNG. The earlier Vulkan timing excludes file writing.
+
+| Vulkan configuration | Elapsed time |
+| --- | ---: |
+| BF16 round-trip fusion only | 308.28 s |
+| With GELU_ERF fusion | 298.37 s |
+| With GELU_ERF fusion, direct key loads and ADD/MUL rounding fusion | 255.05 s |
+
+All three PNGs were byte-identical. The combined changes reduced elapsed time by 17.3% from the first run and 14.5% from the GELU_ERF run. The two-step 512x512 PNG also matched the baseline.
+
+A three-step profile at 1120x1664 measured 25.25 s of GPU operations with GELU_ERF fusion, 24.05 s after enabling direct key loads and 21.92 s after also fusing ADD and MUL. Fusing 1,050 adds and 1,648 multiplies reduced standalone BF16 round trips from 5,672 to 2,974. All three profiles produced identical PNGs.
+
+The Strix preflight compared the last configuration above with a build that separates full and partial key loads, transposes V with padding and uses larger Q4_K tiles. The three-step PNGs matched byte for byte.
+
+| Three-step GPU time | Previous build | With attention and Q4_K changes |
+| --- | ---: | ---: |
+| Denoiser attention including V transpose | 6.373 s | 3.498 s |
+| Q4_K matmuls | 4.552 s | 4.303 s |
+| All logged GPU operations | 22.073 s | 19.231 s |
+
+With profiling off, the preflight timed one 50-step CLI process per build from launch to exit. The previous build took 255.48 s and the new build took 209.38 s, a reduction of 46.10 s (18.0%). The PNG matched both the previous build and the original baseline byte for byte. A separate two-step 512x512 comparison also matched.
+
+Metal converts contiguous F32 and BF16 tensors with a flat dispatch. Strided tensors use the general copy kernel.
 
 On an M3 Ultra, the 1120x1664 Q4_K perfume prompt above (50 Euler ancestral steps, guidance 2.5, seed 7002) took 289.24 s before the Metal changes, 280.42 s with the im2col and mask changes, and 231.78 s with the additional cast and GELU_ERF changes. These are single runs of the release CLI timed with `/usr/bin/time -l`, including startup and PNG writing. Peak RSS was 2.21, 1.81 and 1.81 GiB respectively. All three PNGs were byte-identical.
 
-Set `GGML_METAL_FUSION_ROUND_BF16_DISABLE=1` or `GGML_VK_FUSE_ROUND_BF16=0` to disable BF16 round-trip fusion. On Metal this also disables the fused GELU_ERF path. Set `GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE=1` to disable only the GELU_ERF fusion while retaining BF16 round-trip fusion. The backend regression tests run with it enabled and disabled, and skip devices lacking either cast direction or the fusion inspection API. Metal allocation-dependency tests also cover ineligible cast pairs.
+Set `GGML_METAL_FUSION_ROUND_BF16_DISABLE=1` or `GGML_VK_FUSE_ROUND_BF16=0` to disable BF16 round-trip fusion and all fusions that depend on it. Set `GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE=1` or `GGML_VK_FUSE_ROUND_GELU_ERF=0` to disable only GELU_ERF fusion. The backend regression tests run with each configuration and skip devices lacking either cast direction or the fusion inspection API. Metal allocation-dependency tests also cover ineligible cast pairs.
 
 Exact eligible F32 -> BF16 -> F32 cast fusion remains in Fabric's normal Metal and Vulkan backends, preserving the original conversion and rejecting retained intermediates, extra readers, unsupported layouts and unsafe overlap. CUDA uses existing fused RoPE. The Hexagon backend adds F32/BF16 copy kernels with the same fused rounding pass, a fused RoPE kernel and `GGML_OP_MEAN`. On Hexagon the VAE head hands its channel-last activations to the direct convolution kernel as a permuted view and builds each 2x upsample from four phase convolutions interleaved in channel-last layout, which avoids both the im2col matrices and the transposed convolution. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate; this update does not claim to include it.

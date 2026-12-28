@@ -1,0 +1,108 @@
+name: DFlow Vulkan preflight
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/diffusion-dflow-vulkan-preflight.yml'
+      - 'engines/diffusion/script/*dflow_vulkan.py'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Fabric branch or commit to compare against
+        required: true
+        default: temp-12429
+        type: string
+      full:
+        description: Also time unprofiled 50-step renders
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dflow-vulkan-preflight-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  authorize:
+    permissions: {}
+    uses: ./.github/workflows/reusable-authorize-self-hosted.yml
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s engines/diffusion/script -p 'test_*dflow_vulkan.py' -v -b
+
+  compare:
+    name: DFlow Q4_K on NVIDIA Vulkan
+    needs: [authorize, scripts]
+    if: >-
+      needs.authorize.outputs.allowed == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: qvac-ubuntu2204-x64-gpu
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Isolate builds and results
+        run: echo "PREFLIGHT=$(mktemp -d "$RUNNER_TEMP/dflow.XXXXXXXX")" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Record GPU, driver and revisions
+        run: |
+          mkdir -p "$PREFLIGHT/results"
+          vulkaninfo --summary | tee "$PREFLIGHT/results/vulkan.txt"
+          for variant in baseline candidate; do
+            revision=$(git -C "$variant" rev-parse HEAD)
+            echo "$variant $revision" | tee -a "$PREFLIGHT/results/revisions.txt"
+          done
+      - name: Build both release CLIs
+        run: |
+          for variant in baseline candidate; do
+            cmake -S "$variant" -B "$PREFLIGHT/$variant" -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_LLAMA=OFF -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_EXAMPLES=ON \
+              -DSD_VULKAN=ON -DGGML_VULKAN=ON -DGGML_VULKAN_BUILD_ADRENO_SHADERS=OFF \
+              -DSD_WEBP=OFF -DSD_WEBM=OFF
+            cmake --build "$PREFLIGHT/$variant" --parallel 4 --target sd-cli
+          done
+      - name: Verify pinned inputs and quantize once
+        run: |
+          python3 candidate/engines/diffusion/script/prepare_dflow_vulkan.py \
+            --assets "$PREFLIGHT/assets" --cli "$PREFLIGHT/baseline/bin/sd-cli"
+          (cd "$PREFLIGHT/assets" && sha256sum *.gguf prompt.txt) > "$PREFLIGHT/results/inputs.txt"
+      - name: Compare GPU profiles and PNG bytes
+        env:
+          FULL: ${{ github.event_name == 'pull_request' || inputs.full }}
+        run: |
+          options=()
+          if [[ "$FULL" == true ]]; then options+=(--full); fi
+          python3 candidate/engines/diffusion/script/bench_dflow_vulkan.py \
+            --baseline "$PREFLIGHT/baseline/bin/sd-cli" --candidate "$PREFLIGHT/candidate/bin/sd-cli" \
+            --assets "$PREFLIGHT/assets" --results "$PREFLIGHT/results" --device NVIDIA "${options[@]}"
+      - name: Publish measurements
+        if: always()
+        run: |
+          if [[ -f "$PREFLIGHT/results/summary.md" ]]; then
+            cat "$PREFLIGHT/results/revisions.txt" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+            cat "$PREFLIGHT/results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && env.PREFLIGHT != ''
+        with:
+          name: dflow-vulkan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.PREFLIGHT }}/results
+          retention-days: 7
