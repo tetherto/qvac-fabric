@@ -14,7 +14,7 @@ layout (binding = 1) writeonly buffer D {f16vec4 data_b[];};
 // dest row stride, and p.M = HS. The pad keeps the row stride off a multiple of 4 KB, which would put every
 // hs row of a coopmat fragment on the same memory channel.
 // One workgroup moves one 64 kv x 64 hs tile through LDS, so reads and writes are both coalesced:
-// gl_WorkGroupID = (hs tile, kv tile, head). Host gate: KV % 64 == 0, HS % 64 == 0.
+// gl_WorkGroupID = (hs tile, kv tile, head).
 shared uint16_t tile[64][65];   // [kv][hs], padded to spread the transposed reads over the banks
 
 void main() {
@@ -29,7 +29,7 @@ void main() {
         const uint r = idx / 16;
         const uint c = idx % 16;
         const uint src = (nh * p.stride_b + (tkv * 64 + r) * p.stride_a + ths * 64) / 4 + c;
-        const f16vec4 v = data_a[src];
+        const f16vec4 v = tkv * 64 + r < p.nel ? data_a[src] : f16vec4(0.0);
         tile[r][4 * c + 0] = float16BitsToUint16(v.x);
         tile[r][4 * c + 1] = float16BitsToUint16(v.y);
         tile[r][4 * c + 2] = float16BitsToUint16(v.z);

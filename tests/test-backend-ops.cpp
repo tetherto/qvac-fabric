@@ -31366,10 +31366,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(384, 33, 2336));
     test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(385, 33, 2304));
 
-    // f16-B register-prefetch coopmat matmul (Vulkan RADV RDNA3, K >= 1024 and N >= 32): whole tiles, ragged M and N tiles
-    // (non-prefetch loop), a batch with an odd superblock count per row, and a narrow shape split along k. On 40 CUs the
-    // m >= 1536 rows with k >= 4096 take the 256x256 XL tile (also m 12288 n 512, m 17000 n 500 and m 17408 n 467: two
-    // waves with little idle area); the k < 4096 rows stay on smaller tiles (q4_K) or int8 MMQ.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2304, 4129, 2304, { 1, 1 }, { 1, 1 }));
     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 512, 1024, { 1, 1 }, { 1, 1 }));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4200, 500, 1024, { 1, 1 }, { 1, 1 }));
@@ -33577,6 +33574,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {1, 1}, 513, 33, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
         }
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 513, 33, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        for (bool mask : {false, true}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1057, 1057, mask, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+        for (int keys : {1025, 1087}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, keys, 128, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
 
         // backward pass through autodiff (grad mode)
         for (bool mask : {false, true}) {

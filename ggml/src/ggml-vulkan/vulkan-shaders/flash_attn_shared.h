@@ -12,4 +12,6 @@
 // with MR_GROUPS: binding 2 holds V rows, staged per tile into LDS (no V^T scratch)
 #define FA_SHARED_FLAG_MR_VSTAGE     262144
 
+#define FA_SHARED_FLAG_DIRECT_FULL_K (1u << 24)
+
 #endif
