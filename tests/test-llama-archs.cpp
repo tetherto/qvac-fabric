@@ -4915,11 +4915,12 @@ static bool compare_tree_append(ggml_backend_dev_t dev) {
 }
 
 static void upload_tree_round(llama_context * ctx, common_batch & batch, const tree_round & round, llama_pos pos) {
+    // the planes of ggml_spec_tree: 0 token, 1 parent, 2 depth, 3 estimate (not read here), 4-5 (token, parent) pairs
     const int32_t stride = llama_tree_dev_n_out(ctx);
     std::vector<int32_t> planes(6*stride, 0);
     for (int32_t i = 0; i < batch.size(); ++i) {
-        planes[i] = planes[4*stride + i] = batch.tokens[i].id;
-        planes[stride + i] = planes[5*stride + i] = round.parents[i];
+        planes[i] = planes[4*stride + 2*i] = batch.tokens[i].id;
+        planes[stride + i] = planes[4*stride + 2*i + 1] = round.parents[i];
         planes[2*stride + i] = tree_depth_of(round, i);
     }
     GGML_ASSERT(llama_tree_dev_upload(ctx, planes.data()));
