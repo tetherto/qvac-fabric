@@ -340,6 +340,7 @@ llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-d
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-cohere-cross-attention-reuse ARGS --cohere-cross-attention-reuse)
+llama_test(test-llama-archs NAME test-embedding-context-memory ARGS --embedding-context-memory)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
 # -ngl 0 and a partial -ngl do not count as RADV gfx1151; the device cases run only on a Radeon 8060S
 llama_test(test-llama-archs NAME test-radv-gfx1151-offload ARGS --radv-gfx1151-offload)
