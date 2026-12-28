@@ -29782,14 +29782,19 @@ static bool ggml_vk_only_attention_reads(const ggml_cgraph * graph, int i) {
 
 // Cell bits stand for the mask when its base is all zeros and the prompt attention, which reads them, is its only reader.
 static vk_pipeline ggml_vk_select_bits_route(const ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED_VARS(ctx, graph, i);
+    return nullptr; // the per-node checks need the mask itself
+#else
     const ggml_tensor * mask = graph->nodes[i + 1];
     const ggml_tensor * base = mask->src[0];
-    if (!ctx->select_bits_enabled || !ctx->fa_prep_fuse_enabled || base->op != GGML_OP_FILL || ggml_get_op_params_f32(base, 0) != 0.0f ||
+    if (!ctx->device->pipeline_select_bits[0] || !ctx->select_bits_enabled || !ctx->fa_prep_fuse_enabled || base->op != GGML_OP_FILL || ggml_get_op_params_f32(base, 0) != 0.0f ||
         mask->ne[2] != 1 || mask->ne[3] != 1 || !ggml_vk_only_attention_reads(graph, i + 1)) {
         return nullptr;
     }
     const auto it = std::lower_bound(select_mask_capacities.begin(), select_mask_capacities.end(), graph->nodes[i]->src[0]->ne[0]);
     return it == select_mask_capacities.end() ? nullptr : ctx->device->pipeline_select_bits[it - select_mask_capacities.begin()];
+#endif
 }
 
 // the shader moves two cells a word
