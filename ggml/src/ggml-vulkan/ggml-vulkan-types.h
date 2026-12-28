@@ -436,12 +436,12 @@ static constexpr uint32_t vk_spec_accept_wg_size = 64;
 static constexpr int32_t vk_spec_accept_max_path = 64;
 static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
 static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
+// columns of a row that an invocation of the split argmax scans, see argmax.comp
+static constexpr uint32_t argmax_split_cols_per_invocation = 8;
 // RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Up to
 // dense_n_chunk_small_weights a chunk has too few workgroups for all compute units and loses more than it gains.
 static constexpr int64_t dense_n_chunk_cols_radv_rdna3 = 512;
 static constexpr int64_t dense_n_chunk_small_weights = 2097152;
-// columns of a row that an invocation of the split argmax scans, see argmax.comp
-static constexpr uint32_t argmax_split_cols_per_invocation = 8;
 // ... while a Q8_0 or F32 GEMM with a small weight and more than one row tile (Qwen4's shared-expert and k/v
 // projections, its MoE router), and on gfx1151 any BF16 GEMM, runs as chunks of this width, since past 4096 columns it
 // slows down per column
