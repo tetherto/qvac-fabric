@@ -14,6 +14,10 @@
 #include <stdexcept>
 #include <unordered_map>
 
+// n_kv is a multiple of this, so that consecutive ubatches can share a graph
+static constexpr uint32_t N_KV_PAD      = 256;
+static constexpr uint32_t N_KV_PAD_WIDE = 1024; // see llama_wide_kv_pad_tokens
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -89,9 +93,11 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-                 uint32_t   n_stream_k_extra) :
+                 uint32_t   n_stream_k_extra,
+                 uint32_t   k_pad) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    wide_pad_tokens(llama_wide_kv_pad_tokens(model)),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -307,7 +313,7 @@ llama_kv_cache::llama_kv_cache(
         resolve_tq_type(type_k, "k", hparams.n_embd_head_k(il), n_embd_k_gqa);
         resolve_tq_type(type_v, "v", hparams.n_embd_head_v(il), n_embd_v_gqa);
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream + n_stream_k_extra) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, int64_t(n_embd_k_gqa) + k_pad, kv_size, n_stream + n_stream_k_extra) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
@@ -317,7 +323,7 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, k->ne[0], kv_size, k->nb[1], s*k->nb[2]) : nullptr);
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
@@ -535,6 +541,10 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    tree_cells.clear();
+    tree_strms.clear();
+    tree_seqs .clear();
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -547,6 +557,46 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
+bool llama_kv_cache::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+        const std::vector<int32_t> & par) {
+    GGML_UNUSED(par); // the cells keep no parents: the mask of a tree comes from its ubatch
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return true;
+    }
+    std::vector<size_t> own;
+    for (size_t i = 0; i < tree_seqs.size(); ++i) {
+        if (tree_seqs[i] == seq_id) {
+            own.push_back(i);
+        }
+    }
+    if (own.size() != tok.size() || own.size() != pos.size()) {
+        LLAMA_LOG_ERROR("%s: the last tree of seq %d does not have %zu tokens\n", __func__, seq_id, tok.size());
+        return false;
+    }
+
+    for (size_t j = 0; j < own.size(); ++j) {
+        auto & cells = v_cells[tree_strms[own[j]]];
+        const uint32_t idx = tree_cells[own[j]];
+        if (!cells.seq_has(idx, seq_id)) {
+            continue;
+        }
+        const llama_pos p0 = cells.pos_get(idx);
+        llama_kv_cell_ext e = cells.ext_get(idx);
+        // a text token's 2-D position is its position (see apply_ubatch)
+        if (e.x == p0 && e.y == p0) {
+            e.x = e.y = pos[j];
+        }
+        e.tok = tok[j];
+        cells.ext_set(idx, e);
+        if (p0 != pos[j]) {
+            cells.pos_move(idx, pos[j]);
+        }
+    }
+
+    return true;
+}
+
 bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
     GGML_UNUSED(seq_id);
     GGML_UNUSED(pos_last);
@@ -555,7 +605,7 @@ bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bo
     if (other) {
         return true;
     }
-    // the tokens of seq_id in the last ubatch, in order: keep has one entry each
+    // the tokens of seq_id's last tree verify, in order: keep has one entry each
     std::vector<size_t> own;
     for (size_t i = 0; i < tree_seqs.size(); ++i) {
         if (tree_seqs[i] == seq_id) {
@@ -563,7 +613,7 @@ bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bo
         }
     }
     if (own.size() != keep.size()) {
-        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens of seq %d\n", __func__, keep.size(), seq_id);
+        LLAMA_LOG_ERROR("%s: the last tree of seq %d does not have %zu tokens\n", __func__, seq_id, keep.size());
         return false;
     }
     return true;
@@ -586,10 +636,9 @@ bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & 
         }
     }
 
-    auto & cells = v_cells[tree_strm];
-    auto & head  = v_heads[tree_strm];
-
     for (size_t j = 0; j < own.size(); ++j) {
+        auto & cells = v_cells[tree_strms[own[j]]];
+        auto & head  = v_heads[tree_strms[own[j]]];
         const uint32_t idx = tree_cells[own[j]];
         if (!keep[j] && cells.seq_has(idx, seq_id) && cells.seq_rm(idx, seq_id)) {
             head = std::min(head, idx);
@@ -599,6 +648,7 @@ bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & 
 
     if (std::all_of(tree_seqs.begin(), tree_seqs.end(), [](llama_seq_id s) { return s < 0; })) {
         tree_cells.clear();
+        tree_strms.clear();
         tree_seqs.clear();
     }
 
@@ -1002,6 +1052,12 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // and the tree records: apply_ubatch() below records the trees of the ubatches it places, and only the apply of the
+    // committed ubatches may replace a sequence's verified tree (a later ubatch may find no space)
+    auto tree_cells_old = tree_cells;
+    auto tree_strms_old = tree_strms;
+    auto tree_seqs_old  = tree_seqs;
+
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
@@ -1046,6 +1102,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             head = it->v_heads_old[s];
         }
     }
+
+    tree_cells = std::move(tree_cells_old);
+    tree_strms = std::move(tree_strms_old);
+    tree_seqs  = std::move(tree_seqs_old);
 
     if (!success) {
         return {};
@@ -1343,16 +1403,32 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         return;
     }
 
-    tree_cells.clear();
-    tree_seqs .clear();
     if (ubatch.is_tree()) {
-        GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == ubatch.n_tokens);
-        tree_cells = sinfo.idxs[0];
-        tree_strm  = sinfo.strm[0];
-        tree_seqs.resize(ubatch.n_tokens);
+        GGML_ASSERT(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+        // the sequences of this ubatch drop their earlier trees
+        std::vector<bool> in_ub(LLAMA_MAX_SEQ, false);
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             GGML_ASSERT(ubatch.n_seq_id[i] == 1 && "tree verify: a token of one sequence");
-            tree_seqs[i] = ubatch.seq_id[i][0];
+            in_ub[ubatch.seq_id[i][0]] = true;
+        }
+        size_t n = 0;
+        for (size_t i = 0; i < tree_seqs.size(); ++i) {
+            if (tree_seqs[i] >= 0 && !in_ub[tree_seqs[i]]) {
+                tree_cells[n] = tree_cells[i];
+                tree_strms[n] = tree_strms[i];
+                tree_seqs [n] = tree_seqs [i];
+                ++n;
+            }
+        }
+        tree_cells.resize(n);
+        tree_strms.resize(n);
+        tree_seqs .resize(n);
+        // token i of the ubatch is cell i % size of stream i / size
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const uint32_t s = i / sinfo.size();
+            tree_cells.push_back(sinfo.idxs[s][i % sinfo.size()]);
+            tree_strms.push_back(sinfo.strm[s]);
+            tree_seqs .push_back(ubatch.seq_id[i][0]);
         }
     }
 
@@ -1514,6 +1590,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
+    // each new size rebuilds every cached graph of the small ubatches, so these take fewer sizes
+    const bool     wide      = !sinfo.empty() && sinfo.size()*sinfo.n_stream() <= wide_pad_tokens;
+    const uint32_t n_pad_min = wide ? N_KV_PAD_WIDE : N_KV_PAD;
+
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -1522,9 +1602,9 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         const uint32_t used = cells.used_max_p1();
 
         // also pad to at least 1/16 of the used cells: when many sequences grow at once, the padded size (and the
-        // graph) then changes every ~30 ubatches instead of every few. the pad is the first power of two from 256 that
-        // reaches used/16, so it stays under used/8: less than 12.5% more masked cells
-        uint32_t n_pad = 256;
+        // graph) then changes every ~30 ubatches instead of every few. the pad is the first power of two from n_pad_min
+        // that reaches used/16, so above n_pad_min it stays under used/8: less than 12.5% more masked cells
+        uint32_t n_pad = n_pad_min;
         while ((n_pad & (n_pad - 1)) == 0 && n_pad < used / 16) {
             n_pad *= 2;
         }
@@ -1654,19 +1734,14 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
-    const uint64_t n_embd_k_gqa = k->ne[0];
-
-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    assert(k->ne[0] >= hparams.n_embd_k_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
-            ggml_row_size(k->type, n_embd_k_gqa),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            k->nb[1], k->nb[2], k->nb[2]*sinfo.s0);
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1746,10 +1821,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     const int64_t n_stream = k->ne[2];
 
-    if (n_stream > 1) {
+    if (n_embd_gqa != k->ne[0]) {
+        GGML_ASSERT(n_embd_gqa == hparams.n_embd_k_gqa(il) && n_embd_gqa < k->ne[0]);
+        k = ggml_view_2d(ctx, k, n_embd_gqa, k->ne[1]*n_stream, k->nb[1], 0);
+    } else if (n_stream > 1) {
         const int64_t kv_size = get_size();
 
-        assert(n_embd_gqa == k->ne[0]);
         assert(kv_size    == k->ne[1]);
 
         // merge the buffer across all streams because the idxs are global
@@ -2451,7 +2528,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     const int64_t n_head_kv     = hparams.n_head_kv(il);
     const int64_t n_embd_k_gqa  = hparams.n_embd_k_gqa(il);
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
-    const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
+    const int64_t n_cells       = k->ne[1]*n_stream;
 
     if (!ggml_is_quantized(k->type) && k->type != GGML_TYPE_F8_E4M3 && !rot && !rp.k_norm) {
         // we rotate only the n_rot dimensions
@@ -2459,7 +2536,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
             ggml_view_3d(ctx, k,
                 rp.n_rot, n_head_kv, n_cells,
                 ggml_row_size(k->type, n_embd_head_k),
-                ggml_row_size(k->type, n_embd_k_gqa),
+                k->nb[1],
                 ggml_row_size(k->type, rp.n_offs));
 
         if (is_mrope_shift) {
@@ -2474,6 +2551,9 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     }
 
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
+    if (k->ne[0] != n_embd_k_gqa || k->ne[2] != n_stream) {
+        k = ggml_view_2d(ctx, k, n_embd_k_gqa, n_cells, k->nb[1], 0);
+    }
     ggml_tensor * tmp = ggml_reshape_3d(ctx, ggml_cast(ctx, k, GGML_TYPE_F32), n_embd_head_k, n_head_kv, n_cells);
 
     // rotate back
@@ -2810,12 +2890,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         // Write row size of key
         const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
+        const size_t packed_row = k_size_row == k->nb[1] ? 0 : k_size_row;
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            io.write_tensor(k, range.first * k->nb[1], buf_size, packed_row);
         }
     }
 
@@ -3143,9 +3224,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
         }
+        const size_t packed_row = k_size_row == k->nb[1] ? 0 : k_size_row;
 
         for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            io.read_tensor(k, r.from * k->nb[1], (size_t) (r.to - r.from) * k_size_row, packed_row);
         }
     }
 
@@ -3281,13 +3363,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     const bool is_contiguous = sinfo.is_contiguous();
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = k->nb[1];
 
         if (is_contiguous) {
             llama_clear_tensor_data(k, sinfo.head() * k_size_row, cell_count * k_size_row);

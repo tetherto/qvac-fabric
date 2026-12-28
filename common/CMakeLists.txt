@@ -80,12 +80,15 @@ set(${TARGET}_HEADERS
     laya.h
     log.h
     ngram-cache.h
+    ngram-copy.h
     ngram-map.h
     ngram-mod.h
     peg-parser.h
     preset.h
     reasoning-budget.h
     sampling.h
+    sampling-argmax.h
+    spec-draft-rate.h
     speculative.h
     subproc.h
     trie.h

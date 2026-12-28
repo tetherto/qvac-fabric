@@ -7,6 +7,22 @@
 #include <memory>
 #include <vector>
 
+inline size_t llama_idx_row_pad(size_t logical_bytes, uint32_t kpool, size_t element_bytes) {
+    constexpr size_t dram_interleave = 256;
+    constexpr size_t period = 2 * dram_interleave;
+    constexpr size_t row_alignment = 16;
+
+    if (kpool > 1) {
+        for (size_t pad = 0; pad < period; ++pad) {
+            const size_t pitch = logical_bytes + pad * element_bytes;
+            if (pitch % row_alignment == 0 && (pitch * kpool) % period == dram_interleave) {
+                return pad;
+            }
+        }
+    }
+    return 0;
+}
+
 //
 // llama_memory_hybrid_idx
 //
@@ -60,6 +76,8 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+            const std::vector<int32_t> & par) override;
     bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
     bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
     bool can_tree_accept() const override;
@@ -83,6 +101,7 @@ public:
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+    uint32_t get_kpool_row() const { return hparams_idx.indexer_kpool_row; }
 
     // pools a token picks (glm5-next and qwen4exp)
     uint32_t get_kpool_top() const { return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0; }
@@ -92,6 +111,9 @@ public:
 
     // idx K rows for pooled keys: all cells, then the spare streams
     uint64_t get_kpool_n_rows() const { return (uint64_t) mem_idx->get_size()*mem_idx->get_n_stream() + n_kpool_spare; }
+
+    // the most pools a graph scores, which the reserve sizes the indexer for: see the definition
+    uint32_t get_kpool_n_graph_max() const;
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It lives here because it outlives the batch: a ubatch only appends to it, and a sequence edit drops it from the
@@ -154,13 +176,14 @@ public:
     class kpool_access {
     public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
+        ggml_tensor * scatter_key(ggml_tensor * values, ggml_tensor * idxs) const; // per-token part only (no gate)
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd, uint32_t row_slots);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -220,7 +243,16 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, uint32_t n_kv_graph = 0,
-                         ggml_tensor * dense_top_k = nullptr) const;
+                         ggml_tensor * dense_top_k = nullptr, ggml_tensor * tree_aux = nullptr) const;
+
+    // the tree on the device (llama_ubatch::tree_dev): every tree row holds a pool slot, whose members, visibility, tail
+    // and position the graph derives from the device's tree with tree_aux (I32 [kpool_tree_aux_size(n_tokens)]):
+    //   [0, n)      the cell of each tree row          [n, 2n)  its global cell (stream offset)
+    //   [2n, 3n)    root position - kpool + 1           [3n, 4n) the pool slot of each tree row
+    //   then kpool - 1 cells and kpool - 1 global cells before the root, oldest first (-1: none)
+    //   then the phases {r0 + 1, ip0*kpool}, {r0 + 1, i_new0*kpool}, {r0 + 1, i_new0}: r0 the root's rank, ip0 and i_new0
+    //   the first tree row's pool slot and new pool
+    static int64_t kpool_tree_aux_size(int64_t n, uint32_t kpool) { return 4*n + 2*(int64_t) (kpool - 1) + 6; }
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

@@ -118,7 +118,8 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
         // extra K streams past the cells, used for k-pool private rows
-                     uint32_t   n_stream_k_extra = 0);
+                     uint32_t   n_stream_k_extra = 0,
+                     uint32_t   k_pad = 0);
 
     ~llama_kv_cache() = default;
 
@@ -145,6 +146,8 @@ public:
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
+    bool tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos,
+            const std::vector<int32_t> & par) override;
     bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
     bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
     bool can_tree_accept() const override { return true; }
@@ -312,6 +315,9 @@ private:
 
     const bool is_indexer = false;
 
+    // see llama_wide_kv_pad_tokens
+    const uint32_t wide_pad_tokens = 0;
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
@@ -348,11 +354,12 @@ private:
     // scratch of seq_rm: the cells of the removed positions
     std::vector<uint32_t> seq_rm_idxs;
 
-    // the cells of the tokens of the last ubatch when it was a tree, and their sequences (-1 once accepted), see
-    // tree_accept(): a ubatch can hold the trees of several sequences
+    // the cells of each sequence's last tree verify, their streams and sequences (-1 once accepted), see tree_accept():
+    // a ubatch can hold the trees of several sequences, and without a unified cache the trees of one batch take a
+    // ubatch per stream, so a sequence's tree stays until its own next tree or its acceptance
     std::vector<uint32_t>     tree_cells;
+    std::vector<uint32_t>     tree_strms;
     std::vector<llama_seq_id> tree_seqs;
-    uint32_t                  tree_strm = 0;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
