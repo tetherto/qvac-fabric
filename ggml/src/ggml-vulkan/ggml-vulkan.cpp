@@ -2674,6 +2674,19 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
     return major > 2 || (major == 2 && build >= 416);
 }
 
+static constexpr bool ggml_vk_is_rtx_5090(uint32_t vendor_id, uint32_t device_id) {
+    constexpr uint32_t rtx_5090 = 0x2b85;
+    return vendor_id == VK_VENDOR_ID_NVIDIA && device_id == rtx_5090;
+}
+
+static_assert(ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x2b85));
+static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x27b0), "RTX 4000 SFF Ada uses the standard pipelines");
+static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_AMD, 0x2b85));
+
+static bool ggml_vk_is_rtx_5090(const vk_device & device) {
+    return ggml_vk_is_rtx_5090(device->vendor_id, device->properties.deviceID);
+}
+
 static bool ggml_vk_is_gfx1151(const vk_device & device) {
     // RADV names Strix Halo either GFX1151 or STRIX_HALO, depending on the Mesa version.
     const char * name = device->properties.deviceName.data();
@@ -11355,7 +11368,7 @@ static vk_pipeline ggml_vk_q4_k_predecode(ggml_backend_vk_context * ctx, const g
     constexpr uint32_t medium_rows = 4096;
     const auto & device = ctx->device;
     if (a->type != GGML_TYPE_Q4_K || b_type != GGML_TYPE_F16 || ggml_prec_get_acc(dst) != GGML_PREC_F32 ||
-        !device->coopmat2 || device->vendor_id != VK_VENDOR_ID_NVIDIA || device->uma ||
+        !device->coopmat2 || !ggml_vk_is_rtx_5090(device) || device->uma ||
         !ggml_is_matrix(b) || !ggml_is_contiguous(a) || a->ne[0] < min_depth || a->ne[1] < min_rows ||
         a->ne[1] % medium_tile != 0 || b->ne[1] < min_cols || b->ne[1] % small_tile == 0) {
         return nullptr;
@@ -16955,7 +16968,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff,
                                                                    bias_bins);
     constexpr uint32_t compact_min_rows = 1024;
-    if (tuning_params.path == FA_COOPMAT2 && tuning_params.workgroup_size == 128 && HSK == 128 && HSV == 128 &&
+    if (tuning_params.path == FA_COOPMAT2 && ggml_vk_is_rtx_5090(ctx->device) &&
+        tuning_params.workgroup_size == 128 && HSK == 128 && HSV == 128 &&
         f32acc && kv_f16 && N >= compact_min_rows && KV >= compact_min_rows &&
         !kv_rows && !use_sparse && !has_bias && max_bias == 0.0f && logit_softcap == 0.0f) {
         fa_pipeline_state.flags |= FA_SHARED_FLAG_COMPACT_SOFTMAX;
