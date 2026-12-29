@@ -40,6 +40,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s engines/diffusion/script -p 'test_*dflow_vulkan.py' -v -b
+      - run: python3 tests/bench-vulkan-q4-probe.py --test
 
   compare:
     name: DFlow Q4_K on NVIDIA Vulkan
@@ -88,12 +89,35 @@ jobs:
       - name: Build both release CLIs
         run: |
           for variant in baseline candidate; do
+            hooks=OFF
+            if [[ "$variant" == candidate && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then hooks=ON; fi
             cmake -S "$variant" -B "$PREFLIGHT/$variant" -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_VULKAN_TEST_HOOKS="$hooks" \
               -DBUILD_LLAMA=OFF -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_EXAMPLES=ON \
               -DSD_VULKAN=ON -DGGML_VULKAN=ON -DGGML_VULKAN_BUILD_ADRENO_SHADERS=OFF \
               -DSD_WEBP=OFF -DSD_WEBM=OFF
             cmake --build "$PREFLIGHT/$variant" --parallel 4 --target sd-cli
           done
+      - name: Time Q4_K routes and compare raw Vulkan output
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          bin="$PREFLIGHT/candidate/bin"
+          c++ -std=c++17 -O2 -Icandidate/ggml/include -Icandidate/ggml/src/ggml-vulkan \
+            candidate/tests/bench-vulkan-q4-probe.cpp -L"$bin" -lggml -lggml-base -lggml-vulkan -o "$bin/q4-probe"
+          export LD_LIBRARY_PATH="$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=1 "$bin/q4-probe" > "$PREFLIGHT/results/q4-probe.log" 2>&1
+          python3 candidate/tests/bench-vulkan-q4-probe.py "$PREFLIGHT/results"
+      - name: Save per-shape timings before rendering
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: q4-timings-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.PREFLIGHT }}/results/q4-probe.csv
+            ${{ env.PREFLIGHT }}/results/q4-plan.txt
+            ${{ env.PREFLIGHT }}/results/vulkan.txt
+            ${{ env.PREFLIGHT }}/results/revisions.txt
+          retention-days: 7
       - name: Verify pinned inputs and quantize once
         run: |
           python3 candidate/engines/diffusion/script/prepare_dflow_vulkan.py \
@@ -107,9 +131,16 @@ jobs:
           options=(--warmup --repeats 5)
           if [[ "$FULL" == true ]]; then options+=(--full); fi
           if [[ "$PROFILE_FULL" == true ]]; then options+=(--profile-full); fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            read -r DFLOW_Q4_PROBE < "$PREFLIGHT/results/q4-plan.txt"
+            export DFLOW_Q4_PROBE
+          fi
           python3 candidate/engines/diffusion/script/bench_dflow_vulkan.py \
             --baseline "$PREFLIGHT/baseline/bin/sd-cli" --candidate "$PREFLIGHT/candidate/bin/sd-cli" \
             --assets "$PREFLIGHT/assets" --results "$PREFLIGHT/results" --device NVIDIA "${options[@]}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 candidate/tests/bench-vulkan-q4-probe.py --validate "$PREFLIGHT/results"
+          fi
       - name: Publish measurements
         if: always()
         run: |

@@ -47,7 +47,8 @@ const uint BNover2 = BN / 2 >= BNmin ? BN / 2 : BNmin;
 const uint BNover4 = enable_smaller_matrices ? (BN / 4 >= BNmin ? BN / 4 : BNmin) : BNover2;
 layout (constant_id = 5) const uint ALIGNED = 0;
 layout (constant_id = 6) const uint subgroup_size = 32;
-#define GROUP_A_BUDGET (8u * 1024u * 1024u)
+layout (constant_id = 9) const uint panel_mib = 0;
+const uint GROUP_A_BUDGET = (panel_mib == 0 ? 8u : panel_mib) * 1024u * 1024u;
 
 #ifdef MULMAT_QUANT
 
