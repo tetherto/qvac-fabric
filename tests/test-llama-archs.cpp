@@ -3557,7 +3557,7 @@ static void test_qwen4_mtp_cpu() {
     ggml_backend_dev_t cpu_only[] = { nullptr };
     mp.devices = cpu_only;
     mp.load_mtp = true;
-    tensor_data_params data = { 1234, 0.1f };
+    tensor_data_params data = { 1234, 0.1f, false };
     init_normal_pool(data.seed, data.stdev);
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &data, mp));
     GGML_ASSERT(model);
@@ -5138,12 +5138,9 @@ static void accept_tree_round(llama_context * ctx, const tree_round & round, lla
 }
 
 static llama_context_ptr tree_append_ctx(llama_model * model, const char * append_rows, uint32_t n_seqs) {
-    set_env_var("LLAMA_GDN_DEFERRED", "1");
-    set_env_var("LLAMA_GDN_APPEND_ROWS", append_rows);
-    llama_context_ptr ctx = tree_test_ctx(model, 15, 64, n_seqs, true);
-    set_env_var("LLAMA_GDN_APPEND_ROWS", nullptr);
-    set_env_var("LLAMA_GDN_DEFERRED", nullptr);
-    return ctx;
+    const scoped_env_var deferred("LLAMA_GDN_DEFERRED", "1");
+    const scoped_env_var append("LLAMA_GDN_APPEND_ROWS", append_rows);
+    return tree_test_ctx(model, 15, 64, n_seqs, true);
 }
 
 static const llama_memory_recurrent * tree_append_memory(llama_context * ctx) {
@@ -5304,7 +5301,7 @@ static void compare_tree_upload(ggml_backend_dev_t dev) {
     ggml_backend_dev_t devices[] = { dev, nullptr };
     mp.devices = devices;
     mp.n_gpu_layers = 1; // device output, CPU recurrent records
-    tensor_data_params data = { 1234, 0.1f };
+    tensor_data_params data = { 1234, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &data, mp));
     GGML_ASSERT(model);
     const auto host = run_tree_upload(model.get(), false);
