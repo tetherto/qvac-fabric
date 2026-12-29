@@ -78,23 +78,27 @@ void vk_memory_logger::log_allocation(vk_buffer_ref buf_ref, size_t size) {
     VK_LOG_MEMORY(buf->device->name << ": +" << format_size(size) << " " << type << " at " << buf->buffer << ". Total device: " << format_size(total_device) << ", total host: " << format_size(total_host));
 }
 
-void vk_memory_logger::log_deallocation(vk_buffer_ref buf_ref) {
-    if (buf_ref.expired() || buf_ref.lock()->size == 0 || !vk_memory_logger_enabled) {
+size_t vk_memory_logger::live_bytes() const {
+    std::lock_guard<std::mutex> guard(log_mutex);
+    return total_device + total_host;
+}
+
+void vk_memory_logger::log_deallocation(const vk_buffer_struct & buf) {
+    if (!vk_memory_logger_enabled) {
         return;
     }
 
     std::lock_guard<std::mutex> guard(log_mutex);
-    vk_buffer buf = buf_ref.lock();
-    const bool device = bool(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+    const bool device = bool(buf.memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
     std::string type = device ? "device" : "host";
-    auto it = allocations.find(buf->buffer);
+    auto it = allocations.find(buf.buffer);
     if (it != allocations.end()) {
         total_device -= device ? it->second : 0;
         total_host -= device ? 0 : it->second;
-        VK_LOG_MEMORY(buf->device->name << ": -" << format_size(it->second) << " " << type << " at " << buf->buffer << ". Total device: " << format_size(total_device) << ", total host: " << format_size(total_host));
+        VK_LOG_MEMORY(buf.device->name << ": -" << format_size(it->second) << " " << type << " at " << buf.buffer << ". Total device: " << format_size(total_device) << ", total host: " << format_size(total_host));
         allocations.erase(it);
     } else {
-        VK_LOG_MEMORY("ERROR " << buf->device->name << ": Attempted to deallocate unknown " << type << " memory at " << buf->buffer);
+        VK_LOG_MEMORY("ERROR " << buf.device->name << ": Attempted to deallocate unknown " << type << " memory at " << buf.buffer);
     }
 }
 
@@ -1456,7 +1460,8 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             tensor_clone = ggml_ssm_scan(ggml_ctx, src_clone[0], src_clone[1], src_clone[2],
                                          src_clone[3], src_clone[4], src_clone[5], src_clone[6], K);
         } else if (tensor->op == GGML_OP_SSM_CONV) {
-            tensor_clone = ggml_ssm_conv(ggml_ctx, src_clone[0], src_clone[1]);
+            tensor_clone = src_clone[2] ? ggml_ssm_conv_tree(ggml_ctx, src_clone[0], src_clone[1], src_clone[2]) :
+                                          ggml_ssm_conv(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_CONV_1D_DW_DIRECT) {
             const int dilation = ggml_get_op_params_i32(tensor, 1);
             const int seg_len  = ggml_get_op_params_i32(tensor, 4);
@@ -1513,6 +1518,14 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
                                          ggml_get_op_params_i32(tensor, 0),
                                          ggml_get_op_params_i32(tensor, 1),
                                          ggml_get_op_params_i32(tensor, 2));
+        } else if (tensor->op == GGML_OP_SPEC_ACCEPT) {
+            tensor_clone = ggml_spec_accept(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3],
+                                            src_clone[4], src_clone[5], src_clone[6],
+                                            (ggml_spec_accept_mode) ggml_get_op_params_i32(tensor, 0),
+                                            ggml_get_op_params_i32(tensor, 1),
+                                            ggml_get_op_params_i32(tensor, 2),
+                                            ggml_get_op_params_i32(tensor, 3),
+                                            ggml_get_op_params_i32(tensor, 4));
         } else if (tensor->op == GGML_OP_SSM_CONV_BACK_SX) {
             tensor_clone = ggml_ssm_conv_back_sx(ggml_ctx, src_clone[0], src_clone[1], tensor);
         } else if (tensor->op == GGML_OP_SSM_CONV_BACK_C) {

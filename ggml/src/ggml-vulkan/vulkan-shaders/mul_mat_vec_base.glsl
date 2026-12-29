@@ -57,7 +57,16 @@ uint expert_i1;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
 #endif
 
+#ifdef HEAD_SCREEN
+uint head_col; // the input whose rows head_screen_exact.glsl scores
+#endif
+
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+#ifdef HEAD_SCREEN
+    a_offset = 0;
+    b_offset = head_col * p.batch_stride_b;
+    d_offset = head_col * p.batch_stride_d;
+#else
 #ifdef MUL_MAT_ID
     // The batch dispatch flattens the eight expert slots of each token into Y.
     // On the per-token path Y is always smaller than nei0, including for nei0=8.
@@ -101,6 +110,7 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
             expert_i0 * p.stride_d + expert_i1 * p.batch_stride_d;
 #else
             batch_idx * p.batch_stride_d;
+#endif
 #endif
 }
 

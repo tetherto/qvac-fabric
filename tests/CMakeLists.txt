@@ -321,8 +321,11 @@ llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-
 llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
 llama_test(test-llama-archs NAME test-qsa-lists-plan ARGS --qsa-lists-plan)
 llama_test(test-llama-archs NAME test-qsa-dense-eval-cb ARGS --qsa-dense-eval-cb)
+llama_test(test-llama-archs NAME test-qsa-dense-mask ARGS --qsa-dense-mask --seed 1)
 llama_test(test-llama-archs NAME test-rs-seq-cap ARGS --rs-seq-cap --seed 1)
+llama_test(test-llama-archs NAME test-output-logits-off ARGS --output-logits-off --seed 1)
 llama_test(test-llama-archs NAME test-qwen4-packed ARGS --qwen4-packed --seed 1)
+llama_test(test-llama-archs NAME test-qwen4-append ARGS --qwen4-append --seed 1)
 llama_test(test-llama-archs NAME test-qsa-output-rows ARGS --qsa-output-rows --seed 1)
 set_tests_properties(test-qsa-output-rows PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
 llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
@@ -339,8 +342,10 @@ llama_test(test-llama-archs NAME test-tree-verify-failed-prepare ARGS --tree-ver
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
+llama_test(test-llama-archs NAME test-fit-head-screen ARGS --fit-head-screen)
 llama_test(test-llama-archs NAME test-cohere-cross-attention-reuse ARGS --cohere-cross-attention-reuse)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+llama_test(test-llama-archs NAME test-graph-cache-kv-pad ARGS --graph-cache-kv-pad)
 # -ngl 0 and a partial -ngl do not count as RADV gfx1151; the device cases run only on a Radeon 8060S
 llama_test(test-llama-archs NAME test-radv-gfx1151-offload ARGS --radv-gfx1151-offload)
 if (LLAMA_BUILD_TOOLS AND GGML_CPU AND NOT CMAKE_CROSSCOMPILING)
@@ -718,6 +723,8 @@ add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+# the acceptance of draft trees on every GPU of the machine
+llama_test(test-backend-ops NAME test-spec-accept-ops LABEL main ARGS -o SPEC_ACCEPT)
 if (GGML_VULKAN)
     llama_build(test-vulkan-q8-wmma.cpp LINK ggml)
     if (GGML_BACKEND_DL)
@@ -734,7 +741,7 @@ if (GGML_VULKAN)
              -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vk-env-table.cmake)
     set_tests_properties(test-vk-env-table-red PROPERTIES PASS_REGULAR_EXPRESSION "GGML_VK_UNLISTED_SWITCH")
     llama_test(test-backend-ops NAME test-vk-glue-fusions LABEL main
-        ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP)
+        ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP,PLE_BLOCK)
     set_tests_properties(test-vk-glue-fusions PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
@@ -758,8 +765,13 @@ if (GGML_VULKAN)
         ARGS -b Vulkan0 -o MUL_MAT_WMMA_WIDE,MUL_MAT_WMMA_WIDE_F16)
     set_tests_properties(test-vk-relaxed-numerics-no-mmvq PROPERTIES ENVIRONMENT "GGML_VK_RELAXED_NUMERICS=1;GGML_VK_DISABLE_MMVQ=1"
         SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
+    # activations and layer states kept as 16-bit rows, which the unfiltered run leaves out, and masks kept as bits: routes of
+    # RADV GFX11.5, but GDN_OUT_F16B runs on every RADV RDNA3 device
+    llama_test(test-backend-ops NAME test-vk-f16-rows LABEL vulkan-strix
+        ARGS -b Vulkan0 -o ROW_PADDING,ATTN_GATE_F16,FA_GATE_F16,GDN_OUT_F16B,HC_RESIDUAL,HC_PRE_F16,SELECT_BITS)
+    set_tests_properties(test-vk-f16-rows PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # producer waves on the 40-CU Radeon 8060S its canary counts are written for; other devices skip. The route
-    # bounds run in main, the 120-shape sweep (about 11 minutes) under its own label.
+    # bounds run in main, the 120-shape sweep (about 40 seconds) under its own label.
     set(vk_cases_skip_marker VK_CASES_SKIPPED)
     foreach(sweep IN ITEMS bounds full)
         set(name test-vulkan-q8-wmma)
@@ -1113,6 +1125,14 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     set_tests_properties(test-tbq-init-correction PROPERTIES ENVIRONMENT "GGML_TQ_NORM_CORRECTION=1")
     llama_build_and_test(test-gdn-deferred.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-events.cpp LABEL "main behavior backend" LINK ggml)
+    if (GGML_VULKAN)
+        # uploads on the dedicated transfer queue
+        llama_test(test-backend-events NAME test-vk-events-transfer-queue LABEL main)
+        set_tests_properties(test-vk-events-transfer-queue PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1")
+        # the serialized diagnostic mode hangs on llvmpipe, one of the devices that run main
+        llama_test(test-backend-events NAME test-vk-events-serialized LABEL vulkan-strix)
+        set_tests_properties(test-vk-events-serialized PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1;GGML_VK_SERIALIZE_SUBMISSIONS=1")
+    endif()
     llama_build_and_test(test-graph-leaves.cpp LABEL "main behavior backend" LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)

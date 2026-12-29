@@ -43,3 +43,18 @@ check_route("Q6_K small-K expert mat-vec" MUL_MAT_ID "small_k=1" 1)
 check_route("GLU into the mat-vec" SWIGLU_MATVEC "" 1)
 check_route("routed MUL_MAT_ID pair" MUL_MAT_ID_ROUTED_PAIR "" 1)
 check_route("MoE combine into the HC post" MOE_HC_COMBINE "" 1)
+
+# a batch of 65 to 127 columns gives a short weight fewer row tiles than compute units, so its K must be split like that of
+# narrower and wider batches
+function(check_split_k filter)
+    set(ENV{GGML_VK_PIPELINE_STATS} split_k_reduce)
+    execute_process(COMMAND "${TEST_EXE}" test -b Vulkan0 -o MUL_MAT -p "${filter}"
+                    RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE log)
+    unset(ENV{GGML_VK_PIPELINE_STATS})
+    if(NOT status STREQUAL "0" OR NOT log MATCHES "1;32mOK" OR NOT log MATCHES "split_k_reduce")
+        message(FATAL_ERROR "split K at ${filter}: exit ${status}\n${log}")
+    endif()
+    message(STATUS "split K at ${filter}: reduce pass compiled")
+endfunction()
+
+check_split_k("m=260,n=96,k=8192")

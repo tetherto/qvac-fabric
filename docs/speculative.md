@@ -177,10 +177,17 @@ A preceding n-gram copy is not capped.
 `--spec-draft-widths 2,4,7` restricts model widths; use ascending unique integers up to
 `--spec-draft-n-max`, or the empty string for all positive widths. If none fits the remaining
 budget, no model token is verified. This rule replaces the greedy `p-min`, `n-min` and `n-short` cuts.
-The rule tracks acceptance separately for each request. A single sequence prices its step from the measured 3, 5 and 7 row steps (21.5, 25.6 and 29.4 ms) and a learned long-run rate. A packed step on RADV gfx1151 (Strix Halo) prices one fixed 17.7 ms plus 1.6 ms per sequence and about 2 ms per row, 0.5 ms more per row above 6 rows and 1.6 ms less per row above 32. The packed costs are not measured on other devices, so joint packed pricing is used only when every layer of the target is offloaded to RADV gfx1151 devices; elsewhere, including a partial `-ngl`, each request in a packed step chooses its own width from its learned rate.
+The rule tracks acceptance separately for each request. A single sequence prices its step from the measured 3, 5 and 7 row steps (21.5, 25.6 and 29.4 ms) and a learned long-run rate. A packed step on RADV gfx1151 (Strix Halo) prices 3.7 ms plus 1.75 ms per sequence plus the time of its rows, interpolated between measured steps of 4 to 64 rows. For example, two sequences with four rows in total cost 3.7 + 2 x 1.75 + 20.1 = 27.3 ms. The packed costs are not measured on other devices, so joint packed pricing is used only when every layer of the target is offloaded to RADV gfx1151 devices; elsewhere, including a partial `-ngl`, each request in a packed step chooses its own width from its learned rate.
 The width is chosen per sequence, without the shared `n-auto` controller, when every generating sequence is a greedy request that qualifies for the rule and either only one sequence is generating, or the verifier is packed (a Qwen4 server with deferred GDN, see below) and `--spec-draft-widths` is empty. On RADV gfx1151 a packed step then chooses the widths of all its sequences together from one row budget, per draft decode call.
 In every other case the shared `n-auto` controller sets one model width: a sampled request, a sequence that does not qualify, several concurrent generators with an equal-width verifier or with `--spec-draft-widths`, or a server started without the confidence flag.
 Without the confidence flag, neither fixed widths nor `n-auto` change.
+
+Greedy requests draft a tree instead of a chain where the target verifies trees: Qwen4 with the deferred GDN commit, on Metal and Vulkan.
+A tree holds the most likely tokens of the block, also second choices, and the target keeps the one path that matches.
+With the confidence flag on a target fully offloaded to RADV gfx1151, the rule above sizes the trees too, also next to an n-gram drafter.
+Otherwise `n-auto` sizes them, and only when DFlash2 is the only drafter. Set `LLAMA_SPEC_TREE=0` to draft chains.
+On Metal and on Strix Halo with Vulkan, the GPU itself accepts the paths of greedy trees and drafts the next blocks right behind the verify step, without waiting for the host.
+Strix Halo keeps a copy of the target's token embeddings for this (286 MB for Qwen4-35B-A3B Q4_K_M). Set `LLAMA_SPEC_GPU_ACCEPT=0` to accept on the host.
 
 See:
 
@@ -311,7 +318,9 @@ This implementation looks for the most recent occurrence of the current n-gram i
 Only on a target with every layer offloaded to RADV gfx1151 (Strix Halo), if the two occurrences overlap or are adjacent, they contain at least two complete periods of a repeated suffix.
 For a suffix of at least six tokens, the drafter then extends that period up to m tokens even if the history holds fewer than m tokens after the match, and it also accepts matches at distance 1 and at the start of the history.
 On every other device the original lookup is used: it needs more than n + m + 1 tokens of history, skips such matches, and drafts only when the matched n-gram is followed by at least n tokens.
-The period extension changes the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
+There a draft also grows with the evidence: up to 47 tokens after a short match, then up to twice the number of tokens that have matched so far, and never more than m.
+A larger m (`--spec-ngram-simple-size-m 255`) therefore only costs time where a long copy ends. Next to a model drafter, raise `--spec-ngram-rs-max` to the same value.
+The period extension and the growing length change the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
 `--spec-ngram-simple-series` additionally lets it propose a repeated pattern whose decimal fields grow in an arithmetic progression (for example numbered lines). It is off by default.
 The target verifies each proposed token.
 
@@ -396,11 +405,13 @@ Unsupported samplers and device layouts fall back to CPU sampling. Tensor split 
 
 ### Qwen4 Packed Sequences
 
-A Qwen4 server with the deferred gated delta net commit (on by default where every layer runs on Metal, `LLAMA_GDN_DEFERRED=1` elsewhere) and more than one slot verifies sequences of different lengths in one packed step instead of equal splits. `LLAMA_RS_RAGGED=0` turns packed steps off.
+A Qwen4 server with the deferred gated delta net commit (on by default where every layer runs on Metal, `LLAMA_GDN_DEFERRED=1` elsewhere) and more than one slot runs sequences of different lengths, such as prompts or speculative verifications, in one packed step instead of equal splits. `LLAMA_RS_RAGGED=0` turns packed steps off.
+
+On CPU and Vulkan the deferred commit also writes the states only once every few tokens, for plain decoding too: while fewer than `LLAMA_GDN_APPEND_ROWS` (default 12) recorded tokens wait for a sequence's state, a step is only recorded, and the next steps replay it. This includes tree verification: the next tree is recorded behind the accepted path, and only that path is replayed. The results are the same as with `LLAMA_GDN_APPEND_ROWS=0`, which commits every step.
 
 ### DFlash2 Draft Shortlist
 
-`LLAMA_DFLASH2_SHORTLIST=32` keeps the 32 best rows of a first pass over the drafter head and rescores them in float with the original head rows before the selector. It is off by default and no other value turns it on.
+`LLAMA_DFLASH2_SHORTLIST=32` keeps the 32 best rows of a first pass over the drafter head and rescores them in float with the original head rows before the selector. It is on by default where the Vulkan backend has the kernel for that first pass (Strix Halo) and off elsewhere; `LLAMA_DFLASH2_SHORTLIST=0` turns it off. Only the proposals can change, the target still verifies every token. The kernel keeps a compact copy of the head (57 MB for a draft vocabulary of 98304 tokens).
 It applies only when the head is the target's shared Q6_K head (2048 columns, 2048 to 262144 rows, a multiple of 16), the drafter decodes blocks of 8 tokens with at most 8 blocks per step, and no logits are requested. Any other drafter keeps the full head and logs the reason when the variable is set.
 
 ### Synthetic Acceptance

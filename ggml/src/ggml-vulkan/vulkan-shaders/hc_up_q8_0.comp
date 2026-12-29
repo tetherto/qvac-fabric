@@ -22,10 +22,15 @@ layout(std430, binding = 3) readonly buffer X { float hx[]; };
 layout(std430, binding = 3) readonly buffer X4 { vec4 hx4[]; };
 #endif
 
+#if NORM_F16
+layout(std430, binding = 4) writeonly buffer H4 { f16vec4 half4[]; };
+#endif
+
 layout(push_constant) uniform parameter {
     uint N, a_offset; // a_offset in bytes; hx/hd offsets and strides in scalar elements
     uint hx_offset, hx_stride, hd_offset, hd_stride;
     float hc_scale;
+    uint half_offset, half_stride; // the f16 copy of the output, in elements; a stride of 0 stores none
 } p;
 
 const uint H = 2048, K = 256, BM = 256, BN = 128, BK = 32, F = 16;
@@ -194,6 +199,9 @@ void epilogue(uint m0, uint n0, uint tid, uint wr, uint wt) {
                 uint di = p.hd_offset + t * p.hd_stride + h;
                 if ((di & 3u) == 0) { dst4[di / 4] = value; }
                 else { [[unroll]] for (uint c = 0; c < 4; ++c) { dst[di + c] = value[c]; } }
+#if NORM_F16
+                if (p.half_stride != 0) { half4[(p.half_offset + t * p.half_stride + h) / 4] = f16vec4(value); }
+#endif
             }
             barrier();
         }

@@ -1,14 +1,14 @@
 // The cache copy and final multiply are the only materialized outputs of this block.
-static constexpr ggml_op vk_gdn_norm_ops[] = {
-    GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_VIEW,
-    GGML_OP_UNARY, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL,
-};
+static std::array<ggml_op, 8> ggml_vk_gdn_norm_ops(const ggml_tensor * core) {
+    return { core->op, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL };
+}
 enum vk_gdn_norm_node { GDN_CORE, GDN_TAIL, GDN_COPY, GDN_RAW, GDN_SIG, GDN_RMS, GDN_WEIGHTED, GDN_OUT, GDN_NODES };
 using vk_gdn_norm_indices = std::array<int, GDN_NODES>;
 
 static bool ggml_vk_gdn_norm_layout(const ggml_cgraph * g, const vk_gdn_norm_indices & idx) {
     const int outputs[] = { idx[GDN_COPY], idx[GDN_OUT] };
-    if (!ggml_can_fuse_subgraph_ext(g, idx.data(), GDN_NODES, vk_gdn_norm_ops, outputs, 2)) {
+    if (!ggml_vk_is_gdn_cache_op(g->nodes[idx[GDN_CORE]]) ||
+        !ggml_can_fuse_subgraph_ext(g, idx.data(), GDN_NODES, ggml_vk_gdn_norm_ops(g->nodes[idx[GDN_CORE]]).data(), outputs, 2)) {
         return false;
     }
     const auto node = [&](vk_gdn_norm_node n) { return g->nodes[idx[n]]; };
@@ -40,7 +40,8 @@ static bool ggml_vk_pack_gdn_prefix(ggml_cgraph * g, const vk_gdn_norm_indices &
     for (int b = 0; b < GDN_SIG; ++b) {
         block[b] = g->nodes[idx[b]];
         for (int k = idx[b] + 1; k < end; ++k) {
-            if (std::find(idx.begin(), idx.begin() + GDN_SIG, k) != idx.begin() + GDN_SIG) {
+            // a node without elements reads and writes nothing (the record copies of a ubatch without moved cells)
+            if (std::find(idx.begin(), idx.begin() + GDN_SIG, k) != idx.begin() + GDN_SIG || ggml_is_empty(g->nodes[k])) {
                 continue;
             }
             if (!ggml_op_is_empty(g->nodes[k]->op) || is_src_of(g->nodes[k], block[b])) {
@@ -68,7 +69,7 @@ static void ggml_vk_order_gdn_gated_norm(const ggml_backend_vk_context * ctx, gg
             continue;
         }
         const auto * raw = rms->src[0], * core = raw->src[0];
-        if (core->op != GGML_OP_GATED_DELTA_NET) { continue; }
+        if (!ggml_vk_is_gdn_cache_op(core)) { continue; }
         const int first = ggml_vk_find_node(g, core, std::max(0, sig - reach), sig);
         const int copy_offset = first < 0 ? 0 : ggml_vk_gdn_cache_cpy_offset(ctx, g, first);
         if (!copy_offset || first + copy_offset >= sig) { continue; }
@@ -122,16 +123,22 @@ static bool ggml_vk_gdn_out_f16b_route_ok(ggml_backend_vk_context * ctx, const g
     return true;
 }
 
-// Measured on RADV RDNA3: below this width the f16 B route loses to the f32 B route at 993 columns and ties at 2049; from 3071
-// every measured width gains. 3072 is a multiple of the 512-column chunk.
+// Measured on RADV RDNA3 without a gap between the rows: below this width the f16 B route loses to the f32 B route at 993
+// columns and ties at 2049; from 3071 every measured width gains. 3072 is a multiple of the 512-column chunk.
 static constexpr int64_t gdn_out_f16b_min_cols = 3072;
 static_assert(gdn_token_ahead_min_tokens <= gdn_out_f16b_min_cols, "the f16 output variant always runs above the token-ahead threshold");
+
+// Rows with a gap gain at every width that runs in chunks.
+static int64_t ggml_vk_gdn_out_f16b_min_cols(const ggml_backend_vk_context * ctx, const ggml_tensor * b) {
+    return ggml_vk_f16_row_padding(ctx->device, b->ne[0], b->ne[1]) ? f16_row_padding_min_rows : gdn_out_f16b_min_cols;
+}
 
 // The node of the GEMM that reads the gated norm output at out_idx through one reshape, when that GEMM can read the output as
 // f16 from the side buffer instead; -1 otherwise.
 static int ggml_vk_gdn_out_f16b_consumer(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int out_idx) {
     const ggml_tensor * out = g->nodes[out_idx];
-    if (!ggml_vk_gdn_out_f16b_enabled() || !ctx->device->pipeline_gdn_gated_norm_f16out ||
+    // Attention and gated norm share one buffer until the reserved projection reads it.
+    if (ctx->gdn_f16b_consumer || !ggml_vk_gdn_out_f16b_enabled() || !ctx->device->pipeline_gdn_gated_norm_f16out ||
         !ggml_node_has_n_uses(g, out_idx, 1)) {
         return -1;
     }
@@ -140,12 +147,13 @@ static int ggml_vk_gdn_out_f16b_consumer(ggml_backend_vk_context * ctx, const gg
         return -1;
     }
     const int mm_idx = ggml_vk_gdn_out_f16b_find(g, reshape + 1, GGML_OP_MUL_MAT, g->nodes[reshape], 1);
-    if (mm_idx < 0) {
+    // An eval callback at the projection can read its F32 input (llama-imatrix).
+    if (mm_idx < 0 || !ggml_vk_has_compute_node_after(g, mm_idx)) {
         return -1;
     }
     const ggml_tensor * mm = g->nodes[mm_idx];
     const int64_t chunk = ggml_vk_dense_n_chunk_cols_for(ctx, g, mm_idx, true);
-    if (chunk == 0 || mm->src[1]->ne[1] < gdn_out_f16b_min_cols || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->ne[0] != mm->src[0]->ne[0] ||
+    if (chunk == 0 || mm->src[1]->ne[1] < ggml_vk_gdn_out_f16b_min_cols(ctx, mm->src[1]) || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->ne[0] != mm->src[0]->ne[0] ||
         ggml_vk_hc_gemm_shape(mm) || ctx->fused_glu_q8_1 == mm->src[1] ||
         ggml_vk_can_fuse(ctx, g, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD }) ||
         ggml_vk_can_fuse(ctx, g, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
@@ -166,6 +174,28 @@ static bool ggml_vk_gdn_norm_bindings_ok(const ggml_backend_vk_context * ctx, co
     return !ggml_vk_tensors_overlap(gamma, out, false) && !ggml_vk_tensors_overlap(z, out, false);
 }
 
+// the reference-structure kernel reads t as vec4s
+static bool ggml_vk_is_vec4_addressable(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
+    constexpr size_t vec4_bytes = 4 * sizeof(float);
+    return get_misalign_bytes(ctx, t) == 0 && (ggml_vk_tensor_subbuffer(ctx, t).offset | t->nb[1] | t->nb[2] | t->nb[3]) % vec4_bytes == 0;
+}
+
+// What ggml_vk_gdn_deferred_gated_norm needs of a GATED_DELTA_NET_DEFERRED: every sequence commits (the block is longer than
+// the record) into the cache rows its state is read from, and the reference-structure kernel can run it.
+static bool ggml_vk_gdn_norm_deferred_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * core, const ggml_tensor * cache, const ggml_tensor * z) {
+    const auto & refs = ctx->device->pipeline_gdn_gated_norm_ref_deferred;
+    const ggml_tensor * q = core->src[0], * k = core->src[1], * v = core->src[2], * g = core->src[3], * beta = core->src[4];
+    const bool packed = ggml_get_op_params_i32(core, 2) != 0;
+    if (!ggml_vk_gdn_ref_enabled() || !refs[0] || (ctx->device->fp16 && !refs[1]) || packed || core->src[8] == nullptr ||
+        v->ne[2] < gdn_ref_min_tokens || v->ne[2] <= ggml_get_op_params_i32(core, 0) || !ggml_are_same_stride(g, beta) ||
+        !ggml_vk_is_gdn_cache_slot0(core->src[vk_gdn_state_src], cache)) {
+        return false;
+    }
+    return get_misalign_bytes(ctx, g) == 0 && get_misalign_bytes(ctx, beta) == 0 &&
+           ggml_vk_is_vec4_addressable(ctx, q) && ggml_vk_is_vec4_addressable(ctx, k) && ggml_vk_is_vec4_addressable(ctx, v) &&
+           ggml_vk_is_vec4_addressable(ctx, z) && ggml_vk_is_vec4_addressable(ctx, cache);
+}
+
 static int ggml_vk_gdn_gated_norm_end(const ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i, int copy_offset, int last) {
     if (!ctx->device->pipeline_gdn_gated_norm || copy_offset != GDN_COPY || i + GDN_OUT >= last) { return 0; }
     const char * sw = getenv("GGML_VK_GDN_GATED_NORM");
@@ -175,6 +205,10 @@ static int ggml_vk_gdn_gated_norm_end(const ggml_backend_vk_context * ctx, const
     if (!ggml_vk_gdn_norm_layout(g, idx) || !ggml_vk_can_fuse_sigmoid_gated_norm(ctx, g, i + GDN_SIG)) { return 0; }
     for (int j : idx) {
         if (ctx->skip_node[j]) { return 0; }
+    }
+    if (g->nodes[i]->op == GGML_OP_GATED_DELTA_NET_DEFERRED &&
+        !ggml_vk_gdn_norm_deferred_ok(ctx, g->nodes[i], g->nodes[i + GDN_COPY]->src[1], g->nodes[i + GDN_SIG]->src[0])) {
+        return 0;
     }
     return ggml_vk_gdn_norm_bindings_ok(ctx, g->nodes[i], g->nodes[i + GDN_COPY]->src[1], g->nodes[i + GDN_OUT],
             g->nodes[i + GDN_WEIGHTED]->src[1], g->nodes[i + GDN_SIG]->src[0]) ? i + GDN_OUT : 0;

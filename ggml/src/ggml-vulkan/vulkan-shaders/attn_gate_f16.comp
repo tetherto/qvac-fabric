@@ -1,0 +1,41 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Attention output times the sigmoid of its gate, stored as the f16 rows of the output projection. Lengths are in vec4s.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform parameter { uint head, row, rows, stride; } p;
+layout(binding = 0) readonly buffer G { vec4 gate[]; }; // [query | gate] per head
+layout(binding = 1) readonly buffer A { vec4 attn[]; };
+layout(binding = 2) writeonly buffer D { f16vec4 dst[]; };
+
+const uint STEPS = 4; // the host dispatches one workgroup per STEPS * 128 vec4s
+
+// The product rounds to f32 before it rounds to f16. Without this detour ACO merges both into one v_fma_mixlo_f16.
+shared vec4 gated[STEPS][gl_WorkGroupSize.x];
+
+uint element(const uint step_idx) { return (gl_WorkGroupID.x * STEPS + step_idx) * gl_WorkGroupSize.x + gl_LocalInvocationID.x; }
+
+vec4 multiply(const uint idx) {
+    const vec4 g = gate[(2 * (idx / p.head) + 1) * p.head + idx % p.head];
+    return 1.0f / (1.0f + exp(-g)) * attn[idx];
+}
+
+void main() {
+    const uint count = p.row * p.rows;
+    [[unroll]] for (uint i = 0; i < STEPS; ++i) {
+        const uint idx = element(i);
+        if (idx < count) {
+            gated[i][gl_LocalInvocationID.x] = multiply(idx);
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < STEPS; ++i) {
+        const uint idx = element(i);
+        if (idx < count) {
+            dst[idx / p.row * p.stride + idx % p.row] = f16vec4(gated[i][gl_LocalInvocationID.x]);
+        }
+    }
+}
