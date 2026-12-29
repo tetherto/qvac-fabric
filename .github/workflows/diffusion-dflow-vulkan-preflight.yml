@@ -88,26 +88,20 @@ jobs:
       - name: Build both release CLIs
         run: |
           for variant in baseline candidate; do
-            hooks=OFF
-            if [[ "$variant" == candidate && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then hooks=ON; fi
             cmake -S "$variant" -B "$PREFLIGHT/$variant" -DCMAKE_BUILD_TYPE=Release \
-              -DGGML_VULKAN_TEST_HOOKS="$hooks" \
               -DBUILD_LLAMA=OFF -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_EXAMPLES=ON \
               -DSD_VULKAN=ON -DGGML_VULKAN=ON -DGGML_VULKAN_BUILD_ADRENO_SHADERS=OFF \
               -DSD_WEBP=OFF -DSD_WEBM=OFF
             cmake --build "$PREFLIGHT/$variant" --parallel 4 --target sd-cli
           done
-      - name: Compare raw F32 projections and sweep attention kernels
+      - name: Compare raw F32 projection and attention bytes from both release builds
         if: github.event_name == 'workflow_dispatch'
         run: |
           for variant in baseline candidate; do
             bin="$PREFLIGHT/$variant/bin"
             c++ -std=c++17 -O2 -I"$variant/ggml/include" candidate/tests/bench-vulkan-q4-probe.cpp \
               -L"$bin" -lggml -lggml-base -lggml-vulkan -o "$bin/q4-probe"
-            args=()
-            if [[ "$variant" == candidate ]]; then args+=(--sweep); fi
-            LD_LIBRARY_PATH="$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin/q4-probe" "$bin/output.bin" "${args[@]}" \
-              2>> "$PREFLIGHT/results/routes.log" \
+            LD_LIBRARY_PATH="$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin/q4-probe" "$bin/output.bin" \
               | tee "$PREFLIGHT/results/q4-$variant.csv"
           done
           cmp "$PREFLIGHT/baseline/bin/output.bin" "$PREFLIGHT/candidate/bin/output.bin"
@@ -117,19 +111,6 @@ jobs:
           python3 candidate/engines/diffusion/script/prepare_dflow_vulkan.py \
             --assets "$PREFLIGHT/assets" --cli "$PREFLIGHT/baseline/bin/sd-cli"
           (cd "$PREFLIGHT/assets" && sha256sum *.gguf prompt.txt) > "$PREFLIGHT/results/inputs.txt"
-      - name: Isolate Q4_K and attention effects with GPU clocks
-        if: github.event_name == 'workflow_dispatch'
-        run: python3 candidate/engines/diffusion/script/probe_attention.py "$PREFLIGHT"
-      - name: Publish attention controls before full renders
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: attention-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.PREFLIGHT }}/results/*.csv
-            ${{ env.PREFLIGHT }}/results/*.log
-            ${{ env.PREFLIGHT }}/results/*.txt
-          retention-days: 7
       - name: Compare five warmed runs per configuration and check PNG bytes
         env:
           FULL: ${{ github.event_name == 'pull_request' || inputs.full }}
@@ -138,10 +119,6 @@ jobs:
           options=(--warmup --repeats 5)
           if [[ "$FULL" == true ]]; then options+=(--full); fi
           if [[ "$PROFILE_FULL" == true ]]; then options+=(--profile-full); fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            read -r DFLOW_FA_TRIAL < "$PREFLIGHT/results/attention-plan.txt"
-            export DFLOW_FA_TRIAL
-          fi
           python3 candidate/engines/diffusion/script/bench_dflow_vulkan.py \
             --baseline "$PREFLIGHT/baseline/bin/sd-cli" --candidate "$PREFLIGHT/candidate/bin/sd-cli" \
             --assets "$PREFLIGHT/assets" --results "$PREFLIGHT/results" --device NVIDIA "${options[@]}"

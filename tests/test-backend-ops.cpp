@@ -35498,6 +35498,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (bool mask : {false, true}) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1057, 1057, mask, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1024, 1024, mask, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 18, {1, 1}, 7329, 7329, mask, false, 0.0f, 0.0f,
+                GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false));
         }
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1057, 1057, true, false, 8.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1057, 1057, true, false, 0.0f, 0.0f,

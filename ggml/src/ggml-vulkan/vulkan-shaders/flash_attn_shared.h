@@ -20,8 +20,5 @@
 
 #define FA_SHARED_FLAG_DIRECT_FULL_K   (1u << 27)
 #define FA_SHARED_FLAG_COMPACT_SOFTMAX (1u << 28)
-#define FA_SHARED_FLAG_MEDIUM_SOFTMAX  (1u << 29)
-#define FA_SHARED_FLAG_FIXED_STRIDES   (1u << 30)
-#define FA_SHARED_FLAG_COLUMN_TAIL     (1u << 31)
 
 #endif
