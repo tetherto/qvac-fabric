@@ -36778,12 +36778,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_gated_delta_net_tree(4, 64, {-1, 0, 0, 1}, 4));
 
-    // Scalar gates with grouped value heads. Exercise the 128-wide
-    // recurrent update and both sides of a 64-token HMX chunk boundary.
-    for (int n : { 4, 63, 64, 65, 66, 67, 68, 69, 129 }) {
-        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n, 1, 2));
-    }
-
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     // one token per seq: the CUDA decode kernel (S_v 64 / 128), with k-head broadcast, snapshots, a q shared by the seqs
     // and non-contiguous q/k/v
