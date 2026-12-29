@@ -6,9 +6,6 @@
 #include "ggml-vulkan-host-memory.h"
 #include "ggml-vulkan-irq-keeper.h"
 #include "ggml-vulkan-route-switches.h"
-#ifdef GGML_VULKAN_TEST_HOOKS
-#include "q4-probe.h"
-#endif
 
 #ifdef __APPLE__
 #include <pthread.h>
@@ -2683,12 +2680,33 @@ static constexpr bool ggml_vk_is_rtx_5090(uint32_t vendor_id, uint32_t device_id
 }
 
 static_assert(ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x2b85));
-static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x27b0), "RTX 4000 SFF Ada uses the standard pipelines");
+static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x27b0));
 static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_AMD, 0x2b85));
 
 static bool ggml_vk_is_rtx_5090(const vk_device & device) {
     return ggml_vk_is_rtx_5090(device->vendor_id, device->properties.deviceID);
 }
+
+static bool ggml_vk_is_rtx_4000_sff_ada(const vk_device & device) {
+    constexpr uint32_t rtx_4000_sff_ada = 0x27b0;
+    return device->vendor_id == VK_VENDOR_ID_NVIDIA && device->properties.deviceID == rtx_4000_sff_ada;
+}
+
+static constexpr bool ggml_vk_ada_q4_k_shape(int64_t m, int64_t n, int64_t k) {
+    constexpr int64_t tokens = 7329;
+    constexpr int64_t width = 2304;
+    constexpr int64_t qkv = 3 * width;
+    constexpr int64_t expanded = 4 * width;
+    return n == tokens && ((k == width && (m == width || m == qkv || m == expanded)) ||
+                           (k == expanded && m == width));
+}
+
+static_assert(ggml_vk_ada_q4_k_shape(2304, 7329, 2304));
+static_assert(ggml_vk_ada_q4_k_shape(2304, 7329, 9216));
+static_assert(ggml_vk_ada_q4_k_shape(6912, 7329, 2304));
+static_assert(ggml_vk_ada_q4_k_shape(9216, 7329, 2304));
+static_assert(!ggml_vk_ada_q4_k_shape(2304, 7360, 9216));
+static_assert(!ggml_vk_ada_q4_k_shape(6912, 7329, 9216));
 
 static bool ggml_vk_is_gfx1151(const vk_device & device) {
     // RADV names Strix Halo either GFX1151 or STRIX_HALO, depending on the Mesa version.
@@ -4506,26 +4524,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         spec_fn_t cm2_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_cm2_spec(wt, a); };
-#ifdef GGML_VULKAN_TEST_HOOKS
-        for (const auto & t : q4_probe::trials) {
-            if (t.mode == q4_probe::route::standard) {
-                continue;
-            }
-            const auto & tile = t.cols == 64 ? s_warptile : t.cols == 128 ?
-                (t.decode() ? m_warptile : m_warptile_mmq_k) : l_warptile;
-            auto spec = cm2_spec(tile, true);
-            constexpr size_t panel_spec = 9;
-            spec.resize(panel_spec + 1);
-            spec[panel_spec] = t.panel_mib;
-            const std::string name = std::string("q4_trial_") + t.code;
-            ggml_vk_create_pipeline(device, device->q4_trials[t.code], name.c_str(),
-                t.decode() ? matmul_f16_cm2_len : matmul_q4_k_f16_cm2_len,
-                t.decode() ? matmul_f16_cm2_data : matmul_q4_k_f16_cm2_data,
-                "main", 4, sizeof(vk_mat_mat_push_constants), {t.rows, t.cols, 1}, spec, 128, true);
+        if (ggml_vk_is_rtx_4000_sff_ada(device)) {
+            constexpr size_t panel_spec_id = 9;
+            constexpr uint32_t panel_mib = 16;
+            auto spec = cm2_spec(l_warptile, true);
+            spec.resize(panel_spec_id + 1);
+            spec[panel_spec_id] = panel_mib;
+            ggml_vk_create_pipeline(device, device->pipeline_q4_k_predecoded, "matmul_q4_k_predecoded",
+                matmul_f16_cm2_len, matmul_f16_cm2_data, "main", 4, sizeof(vk_mat_mat_push_constants),
+                l_wg_denoms, spec, l_align, true);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_q4_k_packed, "dequant_q4_k_packed",
+                dequant_q4_k_packed_len, dequant_q4_k_packed_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
         }
-        ggml_vk_create_pipeline(device, device->q4_packed, "dequant_q4_k_packed", dequant_q4_k_packed_len,
-            dequant_q4_k_packed_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
-#endif
         auto create_cm2_pipelines = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc,
                                         const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc, const spec_fn_t& spec) {
             create_mm_pipelines(key, tc, name, len, data, pc_size, pc, spec, true);
@@ -11362,38 +11372,6 @@ static bool ggml_vk_converts_b_to_f16(ggml_backend_vk_context * ctx, const ggml_
            ggml_vk_dense_b_route(ctx, w, b, dst, f16_type, false, false).type == GGML_TYPE_F16;
 }
 
-static void ggml_vk_perf_mark_subop(ggml_backend_vk_context * ctx, vk_context & subctx, const char * name);
-
-#ifdef GGML_VULKAN_TEST_HOOKS
-static const q4_probe::trial * ggml_vk_q4_trial(const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
-    if (a->type != GGML_TYPE_Q4_K || b->ne[1] != q4_probe::columns || !ggml_is_matrix(a) || !ggml_is_matrix(b) ||
-        !ggml_is_contiguous(a) || ggml_prec_get_acc(dst) != GGML_PREC_F32) {
-        return nullptr;
-    }
-    const char * selection = getenv(q4_probe::env);
-    if (!selection || strlen(selection) != q4_probe::count) {
-        return nullptr;
-    }
-    for (unsigned i = 0; i < q4_probe::count; ++i) {
-        const auto & shape = q4_probe::projections[i];
-        if (a->ne[1] == shape.rows && a->ne[0] == shape.depth) {
-            for (const auto & t : q4_probe::trials) {
-                if (t.code == selection[i]) {
-                    static thread_local char last[q4_probe::count] = {};
-                    if (last[i] != t.code) {
-                        fprintf(stderr, "Q4_ROUTE %u %c\n", i, t.code);
-                        last[i] = t.code;
-                    }
-                    return &t;
-                }
-            }
-            GGML_ABORT("Unknown Q4_K trial");
-        }
-    }
-    return nullptr;
-}
-#endif
-
 static bool ggml_vk_q4_k_scratch_fits(const ggml_backend_vk_context * ctx, uint64_t bytes) {
     constexpr uint64_t max_scratch = 64ull << 20;
     constexpr uint64_t reserve = 1ull << 30;
@@ -11423,9 +11401,20 @@ static vk_pipeline ggml_vk_q4_k_predecode(ggml_backend_vk_context * ctx, const g
     constexpr uint32_t medium_rows = 4096;
     const auto & device = ctx->device;
     if (a->type != GGML_TYPE_Q4_K || b_type != GGML_TYPE_F16 || ggml_prec_get_acc(dst) != GGML_PREC_F32 ||
-        !device->coopmat2 || !ggml_vk_is_rtx_5090(device) || device->uma ||
+        !device->coopmat2 || device->uma ||
         !ggml_is_matrix(b) || !ggml_is_contiguous(a) || a->ne[0] < min_depth || a->ne[1] < min_rows ||
         a->ne[1] % medium_tile != 0 || b->ne[1] < min_cols || b->ne[1] % small_tile == 0) {
+        return nullptr;
+    }
+    if (device->pipeline_q4_k_predecoded) {
+        if (!ggml_vk_ada_q4_k_shape(a->ne[1], b->ne[1], a->ne[0]) ||
+            b->type != GGML_TYPE_F32 || !ggml_is_matrix(a) || !ggml_is_contiguous(b) ||
+            !ggml_vk_q4_k_scratch_fits(ctx, ggml_nelements(a) * sizeof(ggml_fp16_t))) {
+            return nullptr;
+        }
+        return device->pipeline_q4_k_predecoded;
+    }
+    if (!ggml_vk_is_rtx_5090(device)) {
         return nullptr;
     }
     const auto * map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F16, b_type, GGML_PREC_F32);
@@ -11568,16 +11557,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const std::vector<vk_matmul_pipeline_pair>* mmp_map = wmma_map ? wmma_map : full_f32 ? full_f32_map :
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, prefetch);
 
-    vk_pipeline q4_k_pipeline = !src0_override && !src1_override && !dst_override && !fused_glu && !split_k_override ?
+    const vk_pipeline q4_k_pipeline = !src0_override && !src1_override && !dst_override && !fused_glu && !split_k_override ?
         ggml_vk_q4_k_predecode(ctx, src0, src1, dst, mmp_type_b) : nullptr;
-#ifdef GGML_VULKAN_TEST_HOOKS
-    const auto * trial = graph && ctx->device->coopmat2 && !src0_override && !src1_override && !dst_override &&
-        !fused_glu && !split_k_override && mmp_type_b == GGML_TYPE_F16 ? ggml_vk_q4_trial(src0, src1, dst) : nullptr;
-    if (trial) {
-        GGML_ASSERT(!trial->decode() || ggml_vk_q4_k_scratch_fits(ctx, ggml_nelements(src0) * sizeof(ggml_fp16_t)));
-        q4_k_pipeline = trial->decode() ? ctx->device->q4_trials.at(trial->code) : nullptr;
-    }
-#endif
     const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig || q4_k_pipeline != nullptr;
     const bool qy_needs_dequant = y_needs_reformat;
 
@@ -11648,12 +11629,6 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (use_stream_k && stream_k_groups == 0) {
         pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
     }
-#ifdef GGML_VULKAN_TEST_HOOKS
-    if (trial && trial->mode == q4_probe::route::direct) {
-        GGML_ASSERT(aligned && !stream_k_groups && split_k == 1 && !qx_needs_dequant);
-        pipeline = ctx->device->q4_trials.at(trial->code);
-    }
-#endif
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
@@ -11678,14 +11653,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (x_non_contig) {
         to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, src0, nullptr, x_reformat_type);
+    } else if (q4_k_pipeline && ctx->device->pipeline_dequant_q4_k_packed) {
+        to_fp16_vk_0 = ctx->device->pipeline_dequant_q4_k_packed;
     } else {
         to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
     }
-#ifdef GGML_VULKAN_TEST_HOOKS
-    if (trial && trial->mode == q4_probe::route::packed) {
-        to_fp16_vk_0 = ctx->device->q4_packed;
-    }
-#endif
     if (y_needs_reformat) {
         // a fused GLU stores its result as the f16 B itself
         to_fp16_vk_1 = fused_glu != nullptr ? ctx->device->pipeline_swiglu_f32_f16 : ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
@@ -11872,11 +11844,6 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         const std::vector<uint32_t> pc = { (uint32_t)ne01, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)(ggml_nelements(src0)) };
         ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_0, { vk_subbuffer{ d_Qx, qx_buf_offset, qx_sz }, vk_subbuffer{ d_X, 0, x_sz } }, pc, { (uint32_t)(x_ne), 1, 1});
         ggml_vk_sync_buffers(ctx, subctx);
-#ifdef GGML_VULKAN_TEST_HOOKS
-        if (trial && trial->decode()) {
-            ggml_vk_perf_mark_subop(ctx, subctx, "MUL_MAT q4_K decode");
-        }
-#endif
     }
     if (y_needs_reformat) {
         if (ctx->prealloc_y_last_pipeline_used != to_fp16_vk_1.get() ||
@@ -15232,6 +15199,7 @@ static vk_mmid_b_route ggml_vk_mmid_b_route(ggml_backend_vk_context * ctx, const
                                                   ggml_vk_mmid_can_quantize_y(ctx, b, dst), prefer_f16) };
 }
 
+static void ggml_vk_perf_mark_subop(ggml_backend_vk_context * ctx, vk_context & subctx, const char * name);
 
 static bool ggml_vk_count_experts_wg_enabled() {
     const char * value = getenv("GGML_VK_COUNT_EXPERTS_WG");
@@ -16447,11 +16415,6 @@ static void ggml_vk_perf_mark_subop(ggml_backend_vk_context * ctx, vk_context& s
 }
 
 static int ggml_vk_perf_node_subop_marks(const ggml_tensor * node) {
-#ifdef GGML_VULKAN_TEST_HOOKS
-    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q4_K) {
-        return 1;
-    }
-#endif
     if (node->op == GGML_OP_MUL_MAT_ID) {
         return 1;
     }

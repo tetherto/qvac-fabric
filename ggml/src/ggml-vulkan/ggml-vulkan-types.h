@@ -1084,10 +1084,8 @@ struct vk_device_struct {
     uint32_t storage_bindings = MAX_PARAMETER_COUNT;
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
-#ifdef GGML_VULKAN_TEST_HOOKS
-    std::map<char, vk_pipeline> q4_trials;
-    vk_pipeline q4_packed;
-#endif
+    vk_pipeline pipeline_q4_k_predecoded;
+    vk_pipeline pipeline_dequant_q4_k_packed;
     vk_pipeline pipeline_mmid_routed[GGML_TYPE_COUNT];
     vk_pipeline pipeline_mmid_routed_slots[GGML_TYPE_COUNT]; // unweighted packed f16 for HC combine
     vk_pipeline pipeline_mmid_routed_pair[GGML_TYPE_COUNT][2]; // output f32, staged f16
