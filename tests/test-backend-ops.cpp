@@ -14638,6 +14638,20 @@ struct test_mul_mat_convrot_h256 : public test_case {
     }
 };
 
+struct test_mul_mat_acc_f32 : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return "acc=f32," + test_mul_mat::vars();
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        GGML_ASSERT(ggml_prec_set_acc(out, GGML_PREC_F32));
+        return out;
+    }
+};
+
 // F32 x F32 with GGML_PREC_F32 accumulation and src1 operand: F16 or TF32 staging fails the bar
 struct test_mul_mat_prec_f32 : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
@@ -31367,6 +31381,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(385, 33, 2304));
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2304, 4129, 2304, { 1, 1 }, { 1, 1 }));
+    for (int rows : {2048, 4096}) {
+        test_cases.emplace_back(new test_mul_mat_acc_f32(GGML_TYPE_Q4_K, GGML_TYPE_F32, rows, 4097, 2048, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_acc_f32(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2048, 4096, 2048, {1, 1}, {1, 1}));
     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 512, 1024, { 1, 1 }, { 1, 1 }));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4200, 500, 1024, { 1, 1 }, { 1, 1 }));
@@ -33576,7 +33594,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 513, 33, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         for (bool mask : {false, true}) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1057, 1057, mask, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1024, 1024, mask, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1057, 1057, true, false, 8.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 1057, 1057, true, false, 0.0f, 0.0f,
+            GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false, false, 0, 0, 1, -1, 0.0f, 0));
         for (int keys : {1025, 1087}) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, keys, 128, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         }

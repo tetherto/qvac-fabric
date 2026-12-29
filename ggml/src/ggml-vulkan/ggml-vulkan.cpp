@@ -10919,6 +10919,54 @@ static vk_dense_b_route ggml_vk_dense_b_route(ggml_backend_vk_context * ctx, con
     return {map ? GGML_TYPE_F16 : type, map};
 }
 
+static bool ggml_vk_q4_k_scratch_fits(const ggml_backend_vk_context * ctx, uint64_t bytes) {
+    constexpr uint64_t max_scratch = 64ull << 20;
+    constexpr uint64_t reserve = 1ull << 30;
+    const auto & device = ctx->device;
+    if (bytes > max_scratch || bytes > device->properties.limits.maxStorageBufferRange ||
+        bytes > device->max_buffer_size || bytes > device->max_memory_allocation_size) {
+        return false;
+    }
+    if (bytes <= ctx->prealloc_size_x) {
+        return true;
+    }
+    if (!vk_instance.device_supports_membudget[device->idx]) {
+        return false;
+    }
+    size_t free_bytes, total_bytes;
+    ggml_backend_vk_get_device_memory(device->idx, &free_bytes, &total_bytes);
+    return free_bytes >= bytes + reserve;
+}
+
+static vk_pipeline ggml_vk_q4_k_predecode(ggml_backend_vk_context * ctx, const ggml_tensor * a, const ggml_tensor * b,
+                                         const ggml_tensor * dst, ggml_type b_type) {
+    constexpr uint32_t min_rows = 2048;
+    constexpr uint32_t min_cols = 4096;
+    constexpr uint32_t min_depth = 2048;
+    constexpr uint32_t small_tile = 64;
+    constexpr uint32_t medium_tile = 128;
+    constexpr uint32_t medium_rows = 4096;
+    const auto & device = ctx->device;
+    if (a->type != GGML_TYPE_Q4_K || b_type != GGML_TYPE_F16 || ggml_prec_get_acc(dst) != GGML_PREC_F32 ||
+        !device->coopmat2 || device->vendor_id != VK_VENDOR_ID_NVIDIA || device->uma ||
+        !ggml_is_matrix(b) || !ggml_is_contiguous(a) || a->ne[0] < min_depth || a->ne[1] < min_rows ||
+        a->ne[1] % medium_tile != 0 || b->ne[1] < min_cols || b->ne[1] % small_tile == 0) {
+        return nullptr;
+    }
+    const auto * map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F16, b_type, GGML_PREC_F32);
+    if (!map || !ggml_vk_q4_k_scratch_fits(ctx, ggml_nelements(a) * sizeof(ggml_fp16_t))) {
+        return nullptr;
+    }
+    const uint32_t tile = a->ne[1] < medium_rows ? small_tile : medium_tile;
+    for (const auto & pair : *map) {
+        if (pair.aligned && pair.aligned->wg_denoms[0] == tile && pair.aligned->wg_denoms[1] == tile &&
+            a->ne[0] % pair.align == 0) {
+            return pair.aligned;
+        }
+    }
+    return nullptr;
+}
+
 static bool ggml_vk_convrot_gemm_prefers_split_k(const vk_device & device, int64_t rows, int64_t columns, int64_t depth) {
     constexpr int64_t max_small_rows    = 512;
     constexpr int64_t max_small_columns = 64;
@@ -11014,7 +11062,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const std::vector<vk_matmul_pipeline_pair>* mmp_map = wmma_map ? wmma_map : full_f32 ? full_f32_map :
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, prefetch);
 
-    bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
+    const vk_pipeline q4_k_pipeline = !src0_override && !src1_override && !dst_override && !fused_glu && !split_k_override ?
+        ggml_vk_q4_k_predecode(ctx, src0, src1, dst, mmp_type_b) : nullptr;
+    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig || q4_k_pipeline != nullptr;
     const bool qy_needs_dequant = y_needs_reformat;
 
     if (qx_needs_dequant) {
@@ -11029,7 +11079,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool bf16_as_f16 = mmp_type_a == GGML_TYPE_BF16 && mmp_type_b == GGML_TYPE_F16;
 
     const std::vector<vk_matmul_pipeline_pair> * regular_mmp_map = mmp_map;
-    bool use_stream_k = ctx->device->coopmat2 && !ctx->device->disable_stream_k && !disable_split_k && !full_f32 &&
+    bool use_stream_k = ctx->device->coopmat2 && !ctx->device->disable_stream_k && !disable_split_k && !full_f32 && !q4_k_pipeline &&
                         split_k_override == 0 && src0_override == nullptr && dst_override == nullptr && !ggml_is_tbq(src0->type);
     if (use_stream_k) {
         mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, true);
@@ -11046,7 +11096,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         use_stream_k = false;
     }
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
+    vk_pipeline pipeline = q4_k_pipeline ? q4_k_pipeline : ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
     vk_pipeline xl_pipeline = prefetch && aligned && y_kernel_type == GGML_TYPE_F16 && !qx_needs_dequant ?
                               ggml_vk_mm_xl_pipeline(ctx->device, src0->type, ne01, ne11, ne10, fused_glu == nullptr) : nullptr;
     if (xl_pipeline != nullptr) {
@@ -16025,6 +16075,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff,
                                                                    bias_bins);
+    constexpr uint32_t compact_min_rows = 1024;
+    if (tuning_params.path == FA_COOPMAT2 && tuning_params.workgroup_size == 128 && HSK == 128 && HSV == 128 &&
+        f32acc && kv_f16 && N >= compact_min_rows && KV >= compact_min_rows &&
+        !kv_rows && !use_sparse && !has_bias && max_bias == 0.0f && logit_softcap == 0.0f) {
+        fa_pipeline_state.flags |= FA_SHARED_FLAG_COMPACT_SOFTMAX;
+    }
     // kv_rows: the kernel reads K/V through the lists, unless the contiguize pass already gathered the rows of each slice
     const bool kv_rows_in_shader = kv_rows && !use_dequant_kv;
     if (kv_rows_in_shader) {

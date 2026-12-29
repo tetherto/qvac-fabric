@@ -13,5 +13,6 @@
 #define FA_SHARED_FLAG_MR_VSTAGE     262144
 
 #define FA_SHARED_FLAG_DIRECT_FULL_K (1u << 24)
+#define FA_SHARED_FLAG_COMPACT_SOFTMAX (1u << 25)
 
 #endif
