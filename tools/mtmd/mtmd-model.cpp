@@ -1589,7 +1589,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool convert_bf16_to_f16,
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool require_f16,
                       bool allow_qkv_packing) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
@@ -1614,6 +1614,11 @@ struct mtmd_model_loader {
         auto * device = ggml_backend_buft_get_device(buft);
         auto * registry = device ? ggml_backend_dev_backend_reg(device) : nullptr;
         const std::string_view backend = registry ? ggml_backend_reg_name(registry) : "";
+        bool convert_bf16_to_f16 = require_f16;
+        if (!require_f16 && backend == "MTL" && model.proj_type == PROJECTOR_TYPE_COHERE_ASR_V2) {
+            const char * value = std::getenv("MTMD_COHERE_METAL_F16");
+            convert_bf16_to_f16 = value && std::strcmp(value, "1") == 0;
+        }
         const bool qwen3tts_gpu = model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN &&
                                 (backend == "CUDA" || backend == "Vulkan");
         const bool pack_qwen3tts_predictor = allow_qkv_packing && qwen3tts_gpu && backend == "CUDA";
@@ -4356,9 +4361,11 @@ struct mtmd_model_loader {
                         }
                     }
                 }
-                if (n_converted > 0) {
+                if (n_converted > 0 && require_f16) {
                     LOG_WRN("%s: %s does not support bf16; converted %zu bf16 weights to f16 on load\n",
                             __func__, ggml_backend_buft_name(buft), n_converted);
+                } else if (n_converted > 0) {
+                    LOG_INF("%s: converted %zu Cohere encoder weights from bf16 to f16 for Metal\n", __func__, n_converted);
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
             } else {

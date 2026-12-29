@@ -11,8 +11,14 @@
 #define FA_SHARED_FLAG_MR_GROUPS     4194304
 // with MR_GROUPS: binding 2 holds V rows, staged per tile into LDS (no V^T scratch)
 #define FA_SHARED_FLAG_MR_VSTAGE     262144
+// with MR_PREP: binding 3 holds one bit per mask cell (set: 0, clear: -inf), rows padded to whole words
+#define FA_SHARED_FLAG_MR_BITS       33554432
+// with MR_PREP: binding 4 holds the [query | gate] heads and binding 5 takes the output times sigmoid(gate) as f16 rows,
+// FA_SHARED_F16_ROW_PADDING elements apart
+#define FA_SHARED_FLAG_MR_GATE       67108864
+#define FA_SHARED_F16_ROW_PADDING    32
 
-#define FA_SHARED_FLAG_DIRECT_FULL_K (1u << 24)
-#define FA_SHARED_FLAG_COMPACT_SOFTMAX (1u << 25)
+#define FA_SHARED_FLAG_DIRECT_FULL_K   (1u << 27)
+#define FA_SHARED_FLAG_COMPACT_SOFTMAX (1u << 28)
 
 #endif

@@ -5,7 +5,40 @@
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
+// rows much shorter than a workgroup: an invocation per output element instead of a workgroup per row
+layout(constant_id = 1) const bool short_rows = false;
+
+void copy_element(const uint i00, const uint i10, const uint i11, const uint i12) {
+    const uint i01 = data_b[get_boffset() + i10*p.nb10 + i11*p.nb11 + i12*p.nb12];
+
+    const uint a_offset = get_aoffset() + i01*p.nb01 + i11*p.nb02 + i12*p.nb03;
+    const uint d_offset = get_doffset() + i10*p.nb21 + i11*p.nb22 + i12*p.nb23;
+
+#if defined(DATA_A_BF16)
+    TEMP_TYPE v = TEMP_TYPE(bf16_to_fp32(data_a[a_offset + i00]));
+#else
+    TEMP_TYPE v = TEMP_TYPE(data_a[a_offset + i00]);
+#endif
+    data_d[d_offset + i00] = D_TYPE(v);
+}
+
+void copy_flat_element() {
+    const uint idx = get_idx();
+    if (idx >= p.ne20 * p.ne21 * p.ne22 * p.ne23) {
+        return;
+    }
+
+    const uint row   = idx / p.ne20;
+    const uint batch = row / p.ne21;
+    copy_element(idx % p.ne20, row % p.ne21, batch % p.ne22, batch / p.ne22);
+}
+
 void main() {
+    if (short_rows) {
+        copy_flat_element();
+        return;
+    }
+
     const uint i00 = gl_GlobalInvocationID.x;
 
     if (i00 >= p.ne00) {
@@ -16,25 +49,7 @@ void main() {
     while (gid_z < p.ne11 * p.ne12) {
         uint gid_y = gl_GlobalInvocationID.y;
         while (gid_y < p.ne10) {
-            const uint i10 = gid_y;
-            const uint i11 = gid_z / p.ne12;
-            const uint i12 = gid_z % p.ne12;
-
-            const uint i01 = data_b[get_boffset() + i10*p.nb10 + i11*p.nb11 + i12*p.nb12];
-
-            const uint a_offset = get_aoffset() + i01*p.nb01 + i11*p.nb02 + i12*p.nb03;
-            const uint d_offset = get_doffset() + i10*p.nb21 + i11*p.nb22 + i12*p.nb23;
-
-#if defined(DATA_A_BF16)
-            TEMP_TYPE v = TEMP_TYPE(bf16_to_fp32(data_a[a_offset + i00]));
-#else
-            TEMP_TYPE v = TEMP_TYPE(data_a[a_offset + i00]);
-#endif
-#ifndef OPTIMIZATION_ERROR_WORKAROUND
-            data_d[d_offset + i00] = D_TYPE(v);
-#else
-            data_d[d_offset + i00] = D_TYPE(v);
-#endif
+            copy_element(i00, gid_y, gid_z / p.ne12, gid_z % p.ne12);
             gid_y += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
         }
         gid_z += gl_WorkGroupSize.z * gl_NumWorkGroups.z;

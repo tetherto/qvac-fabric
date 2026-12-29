@@ -93,11 +93,15 @@ static void test_implicit_limit() {
 
 static void test_packed() {
     common_spec_draft_rate a(false), b(false), c(false);
-    a.probs.assign(7, 1.0f);
+    a.probs.assign(6, 1.0f);
     b.probs.assign(7, 0.01f);
     const auto choose = common_spec_draft_rate::choose_packed;
+    // weak drafts do not pay for their rows
+    assert(choose({ &a, &b }) == std::vector<std::size_t>({6, 0}));
+    assert(choose({ &b, &a }) == std::vector<std::size_t>({0, 6}));
+    // steps have an even number of rows: a seventh sure draft takes one weak draft along
+    a.probs.assign(7, 1.0f);
     assert(choose({ &a, &b }) == std::vector<std::size_t>({7, 1}));
-    assert(choose({ &b, &a }) == std::vector<std::size_t>({1, 7}));
     // A slot can run up against its remaining token budget.
     a.probs.resize(4);
     b.probs.assign(1, 1.0f);
@@ -107,8 +111,8 @@ static void test_packed() {
     c.probs.assign(7, 1.0f);
     c.probs.front() = 0;
     a.probs.assign(7, 1.0f);
-    b.probs = a.probs;
-    assert(choose({ &a, &b, &c }) == std::vector<std::size_t>({7, 7, 1}));
+    b.probs.assign(6, 1.0f);
+    assert(choose({ &a, &b, &c }) == std::vector<std::size_t>({7, 6, 0}));
     assert(c.probs.size() == 7);
 }
 
@@ -139,26 +143,82 @@ static void test_other_devices_keep_the_learned_rate() {
     common_spec_draft_rate a(false), b(false);
     a.probs.assign(7, 0.9f);
     b.probs.assign(7, 0.9f);
-    // off RADV gfx1151 each policy chooses alone from its learned rate; the fixed step costs would give 4 and 4
+    // off RADV gfx1151 each policy chooses alone from its learned rate; the fixed step costs would give 6 and 6
     assert(a.choose({}) == 7 && b.choose({}) == 7);
-    assert(common_spec_draft_rate::choose_packed({ &a, &b }) == std::vector<std::size_t>({4, 4}));
+    assert(common_spec_draft_rate::choose_packed({ &a, &b }) == std::vector<std::size_t>({6, 6}));
 }
 
 static void test_packed_step_cost() {
     using rate = common_spec_draft_rate;
     const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
-    // fixed + per-sequence + per-row, then the knee above 6 rows and the matrix saving above 32
-    assert(near(rate::packed_step_ms(1, 0.0), rate::packed_fixed_ms + rate::packed_per_seq_ms));
-    assert(near(rate::packed_step_ms(2, 6.0), rate::packed_fixed_ms + 2 * rate::packed_per_seq_ms + 6.0 * rate::packed_per_row_ms));
-    assert(near(rate::packed_step_ms(2, 8.0) - rate::packed_step_ms(2, 6.0),
-                2.0 * rate::packed_per_row_ms + 2.0 * rate::packed_knee_ms));
-    const double marginal_above = rate::packed_step_ms(2, 40.0) - rate::packed_step_ms(2, 32.0);
-    assert(near(marginal_above, 8.0 * (rate::packed_per_row_ms + rate::packed_knee_ms - rate::packed_matrix_save_ms)));
+    // Worked example in docs/speculative.md: two sequences sharing four verification rows.
+    assert(near(rate::packed_step_ms(2, 4), 27.3));
+    const auto & points = rate::packed_verify_ms;
+    const auto fixed = [](std::size_t n_seqs) { return rate::packed_fixed_ms + double(n_seqs) * rate::packed_per_seq_ms; };
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        assert(near(rate::packed_step_ms(2, points[i].rows), fixed(2) + points[i].ms));
+        assert(i == 0 || (points[i].rows > points[i - 1].rows && points[i].ms > points[i - 1].ms));
+    }
+    const double midway = (points[1].rows + points[2].rows) / 2;
+    assert(near(rate::packed_step_ms(8, midway), fixed(8) + (points[1].ms + points[2].ms) / 2));
+    // both ends extend their segment
+    assert(rate::packed_step_ms(2, 2.0) < rate::packed_step_ms(2, 4.0));
+    assert(rate::packed_step_ms(8, 72.0) > rate::packed_step_ms(8, 64.0));
+}
+
+// slots with weak proposals verify their anchor alone, and the rows go to the slots with strong ones
+static void test_packed_skips_weak_drafts() {
+    common_spec_draft_rate weak(false), strong(false);
+    weak.probs.assign(7, 0.1f);
+    strong.probs.assign(6, 0.985f); // an even number of rows with the four anchors
+    const auto widths = common_spec_draft_rate::choose_packed({ &weak, &weak, &weak, &strong });
+    assert(widths[0] == 0 && widths[1] == 0 && widths[2] == 0 && widths[3] >= 4);
+    assert(common_spec_draft_rate::choose_packed({ &weak, &weak }) == std::vector<std::size_t>({0, 0}));
+}
+
+// rows are cheap in a wide step: eight uncertain drafts all get some
+static void test_packed_widens_uncertain_drafts() {
+    std::vector<common_spec_draft_rate> policies(8, common_spec_draft_rate(false));
+    std::vector<common_spec_draft_rate *> refs;
+    for (auto & policy : policies) {
+        policy.probs.assign(7, 0.85f);
+        refs.push_back(&policy);
+    }
+    std::size_t rows = refs.size();
+    for (std::size_t width : common_spec_draft_rate::choose_packed(refs)) {
+        rows += width;
+    }
+    assert(rows >= 24);
+}
+
+// a tree keeps the nodes that pay for their rows, and more of them once the learned rate is lower
+static void test_choose_nodes() {
+    common_spec_draft_rate policy(false);
+    const std::vector<double> values = { 0.9, 0.5, 0.2, 0.17, 0.1 };
+    assert(policy.choose_nodes(values) == 3);
+    assert(policy.choose_nodes({}) == 0);
+    assert(policy.choose_nodes({ 0.05, 0.05 }) == 0);
+    assert(policy.choose_nodes(std::vector<double>(63, 1.0)) == 63);
+    for (int i = 0; i < 100; ++i) {
+        policy.observe_rate(1, 0);
+    }
+    assert(policy.choose_nodes(values) == values.size());
+}
+
+// the trees of a packed step share one row budget
+static void test_packed_rows() {
+    assert(common_spec_draft_rate::packed_rows(2, {}) == 0);
+    assert(common_spec_draft_rate::packed_rows(2, std::vector<double>(4, 0.01)) == 0);
+    assert(common_spec_draft_rate::packed_rows(2, std::vector<double>(6, 1.0)) == 6);
 }
 
 int main() {
     test_packed();
+    test_choose_nodes();
+    test_packed_rows();
     test_packed_step_cost();
+    test_packed_skips_weak_drafts();
+    test_packed_widens_uncertain_drafts();
     test_split_draft_warning_once();
     test_joint_pricing_only_on_radv_gfx1151();
     test_other_devices_keep_the_learned_rate();

@@ -718,6 +718,8 @@ static void test_buffer_size_zero() {
 static void test_reallocation() {
     dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
     ggml_gallocr_ptr galloc;
+    ggml_gallocr_ptr measured(ggml_gallocr_new(&backend.buffer_type));
+    size_t estimate = 0;
     {
         auto [ctx, graph, ctx_ptr] = make_context();
         ggml_tensor * x[4];
@@ -727,7 +729,12 @@ static void test_reallocation() {
         x[3] = ggml_add(ctx, x[2], x[1]);
         assign_names(ctx);
 
-        galloc = allocate_graph(graph, x[3], &backend.buffer_type);
+        ggml_set_output(x[3]);
+        ggml_build_forward_expand(graph, x[3]);
+        ggml_gallocr_reserve_n_size(measured.get(), graph, nullptr, nullptr, &estimate);
+        GGML_ASSERT(estimate == 40 && backend.context->allocated_total() == 0);
+        galloc.reset(ggml_gallocr_new(&backend.buffer_type));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
         check_all_allocated(graph);
         GGML_ASSERT(backend.context->allocated_total() == 40);
     }
@@ -741,11 +748,123 @@ static void test_reallocation() {
         ggml_set_output(x[2]);
         ggml_build_forward_expand(graph, x[2]);
 
+        ggml_gallocr_reserve_n_size(measured.get(), graph, nullptr, nullptr, &estimate);
         bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
         GGML_ASSERT(result);
         check_all_allocated(graph);
-        GGML_ASSERT(backend.context->allocated_total() == 40);
+        GGML_ASSERT(backend.context->allocated_total() == 44); // the chunks of 24 and 20 bytes
+        GGML_ASSERT(estimate == backend.context->allocated_total());
     }
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_build_forward_expand(graph, ggml_scale(ctx, make_input_with_size(ctx, 16), 2.0f));
+        ggml_gallocr_reserve_n_size(measured.get(), graph, nullptr, nullptr, &estimate);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), graph));
+        GGML_ASSERT(estimate == backend.context->allocated_total());
+    }
+}
+
+static void alloc_two_inputs(ggml_gallocr_t galloc, size_t size_a, size_t size_b) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * a   = make_input_with_size(ctx, size_a);
+    ggml_tensor * b   = make_input_with_size(ctx, size_b);
+    ggml_tensor * out = ggml_add(ctx, ggml_view_1d(ctx, a, 4, 0), ggml_view_1d(ctx, b, 4, 0));
+    assign_names(ctx);
+    ggml_build_forward_expand(graph, out);
+    GGML_ASSERT(ggml_gallocr_reserve(galloc, graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, graph));
+    check_all_allocated(graph);
+}
+
+static void alloc_two_scales(ggml_gallocr_t galloc, size_t size_a, size_t size_b) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    make_scale_graph(ctx, graph, size_a);
+    make_scale_graph(ctx, graph, size_b);
+    assign_names(ctx);
+    GGML_ASSERT(ggml_gallocr_reserve(galloc, graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, graph));
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+}
+
+// a plan of its own would put 28 bytes into the chunk of 16, but the two chunks can hold the graph the other way around
+static void test_replan_packs_into_existing_chunks() {
+    dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    alloc_two_scales(galloc.get(), 28, 16);
+    const size_t n_alloc = backend.context->n_alloc;
+    const size_t total   = backend.context->allocated_total();
+    GGML_ASSERT(total == 44);
+    alloc_two_scales(galloc.get(), 16, 28);
+    GGML_ASSERT(backend.context->n_alloc == n_alloc);
+    GGML_ASSERT(backend.context->allocated_total() == total);
+}
+
+// the scheduler that packs into the buffers it shares keeps sharing them
+static void test_replan_keeps_shared_chunks() {
+    dummy_backend backend = dummy_backend_init(32, /*align*/ 4);
+
+    auto src = dummy_backend_sched_new(backend);
+    auto a   = make_context();
+    make_scale_graph(a.ctx, a.graph, 28);
+    make_scale_graph(a.ctx, a.graph, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), a.graph));
+
+    auto sharer = dummy_backend_sched_new(backend);
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(sharer.get(), src.get()));
+    const size_t n_alloc = backend.context->n_alloc;
+
+    auto b = make_context();
+    make_scale_graph(b.ctx, b.graph, 16);
+    make_scale_graph(b.ctx, b.graph, 28);
+    ggml_backend_sched_reset(src.get());
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), b.graph));
+    GGML_ASSERT(backend.context->n_alloc == n_alloc);
+}
+
+static void test_replan_empty_tensor(bool shared) {
+    dummy_backend backend = dummy_backend_init(32, /*align*/ 4);
+    auto sched = dummy_backend_sched_new(backend);
+    auto a = make_context();
+    make_scale_graph(a.ctx, a.graph, 28);
+    make_scale_graph(a.ctx, a.graph, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), a.graph));
+
+    ggml_backend_sched_ptr sharer;
+    if (shared) {
+        sharer = dummy_backend_sched_new(backend);
+        GGML_ASSERT(ggml_backend_sched_share_compute_buffers(sharer.get(), sched.get()));
+    }
+
+    auto b = make_context();
+    make_scale_graph(b.ctx, b.graph, 16);
+    make_scale_graph(b.ctx, b.graph, 28);
+    ggml_tensor * empty = make_scale_graph(b.ctx, b.graph, 0);
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), b.graph));
+    GGML_ASSERT(empty->src[0]->buffer != nullptr && empty->buffer != nullptr);
+    check_no_overlap(b.graph);
+    if (shared) {
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sharer.get(), a.graph));
+        check_all_allocated(a.graph);
+    }
+}
+
+// graphs that split the same total differently over the chunks take turns on one allocator: once each chunk is as large
+// as either graph needs, no buffer is allocated again
+static void test_alternating_chunk_sizes_settle() {
+    dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    alloc_two_inputs(galloc.get(), 28, 16);
+    alloc_two_inputs(galloc.get(), 20, 24);
+    const size_t n_alloc = backend.context->n_alloc;
+    for (int i = 0; i < 3; ++i) {
+        alloc_two_inputs(galloc.get(), 28, 16);
+        alloc_two_inputs(galloc.get(), 20, 24);
+    }
+    GGML_ASSERT(backend.context->n_alloc == n_alloc);
 }
 
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
@@ -2276,6 +2395,11 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_alternating_chunk_sizes_settle", test_alternating_chunk_sizes_settle);
+    run("test_replan_packs_into_existing_chunks", test_replan_packs_into_existing_chunks);
+    run("test_replan_keeps_shared_chunks", test_replan_keeps_shared_chunks);
+    run("test_replan_empty_tensor(false)", []() { test_replan_empty_tensor(false); });
+    run("test_replan_empty_tensor(true)",  []() { test_replan_empty_tensor(true); });
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_device_alloc_deps_keep_tensor_alive", test_device_alloc_deps_keep_tensor_alive);
     run("test_device_alloc_deps_checked_before_layout_reuse", test_device_alloc_deps_checked_before_layout_reuse);

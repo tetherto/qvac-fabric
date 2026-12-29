@@ -68,6 +68,10 @@ struct vk_mat_vec_push_constants {
     uint32_t broadcast3;
 };
 
+struct vk_head_screen_push_constants {
+    uint32_t rows, cols;
+};
+
 struct vk_hc_up_pre_vec_push_constants {
     vk_mat_vec_push_constants mat_vec;
     uint32_t hx_offset, hx_stride, hd_offset, hd_stride;
@@ -247,6 +251,16 @@ struct vk_ple_tap_pc {
     uint32_t add_sum;
 };
 
+static constexpr int64_t  ple_gate_columns    = 2048;
+static constexpr uint32_t ple_gate_wave       = 64;
+static constexpr int      ple_inject_taps     = 4;
+static constexpr uint32_t ple_inject_lanes    = 64; // local_size_x of ple_inject.comp, four channels each
+static constexpr uint32_t ple_inject_dilation = 3;
+static constexpr uint32_t ple_inject_steps    = 8; // tokens per thread
+struct vk_ple_inject_push_constants {
+    uint32_t channels, tokens;
+};
+
 struct vk_op_fwht_push_constants {
     uint32_t n_rows;
     uint32_t n_blk;
@@ -382,6 +396,12 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t b_offset;
     uint32_t e_offset;
     uint32_t d_offset;
+};
+
+struct vk_op_key_bits_mask_push_constants {
+    uint32_t n_kv;
+    uint32_t row_words;
+    uint32_t row_stride;
 };
 
 struct vk_op_count_experts_push_constants {
@@ -984,6 +1004,16 @@ struct vk_op_gated_delta_net_deferred_push_constants {
 
 static_assert(sizeof(vk_op_gated_delta_net_deferred_push_constants) <= 128);
 
+struct vk_op_gdn_record_push_constants {
+    uint32_t H, H_k;
+    uint32_t first;
+    uint32_t sk1, sk2, sk3;
+    uint32_t sv1, sv2, sv3;
+    uint32_t sb1, sb2, sb3;
+    uint32_t s_rec, rec_v, rec_g, rec_b;
+    uint32_t n_idx;
+};
+
 struct vk_op_gdn_conv_deferred_push_constants {
     uint32_t C, n_tokens, K, n_norm;
     float    eps;
@@ -992,6 +1022,7 @@ struct vk_op_gdn_conv_deferred_push_constants {
     uint32_t s_hist;
     uint32_t x_off;
     uint32_t packed_seqs;
+    uint32_t append;
 };
 
 struct vk_op_gated_delta_net_back_push_constants {
@@ -1167,6 +1198,13 @@ struct vk_op_tdt_step_push_constants {
     uint32_t n_dur;
     int32_t  blank_id, max_symbols, rnnt;
     uint32_t token_offset, dur_idx_offset, state_offset, dur_table_offset, dst_offset;
+};
+
+struct vk_op_spec_accept_push_constants {
+    int32_t  mode, k1, nb, mask_token;
+    uint32_t n_seq, n_sec;
+    int32_t  n_tree;
+    uint32_t n_kv, n_mask_rows, lists, list_stride, sliced, n_cells;
 };
 
 struct vk_op_ssm_conv_back_sx_push_constants {

@@ -3,22 +3,25 @@
 #include <string_view>
 #include <tuple>
 
-void llama_cross::allocate_cohere_kv(const llama_model & model, uint32_t frames) {
-    GGML_ASSERT(!kv);
-
-    const auto & hp = model.hparams;
-    if (hp.n_layer() == 0) {
-        return;
-    }
-    const auto device = model.dev_layer(0);
+ggml_type llama_cross::cohere_kv_type(const llama_model & model, bool flash_attn) {
+    const auto device = model.hparams.n_layer() ? model.dev_layer(0) : nullptr;
     if (!device) {
-        return;
+        return GGML_TYPE_COUNT;
     }
     const auto reg = ggml_backend_dev_backend_reg(device);
     const std::string_view backend = reg ? ggml_backend_reg_name(reg) : "";
-    if (backend != "CUDA" && backend != "Vulkan") {
-        return;
+    if (backend == "MTL") {
+        // Flash attention casts K and V to F16. Do this once per audio chunk.
+        return flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
     }
+    return backend == "CUDA" || backend == "Vulkan" ? GGML_TYPE_F32 : GGML_TYPE_COUNT;
+}
+
+void llama_cross::allocate_cohere_kv(const llama_model & model, uint32_t frames, ggml_type type) {
+    GGML_ASSERT(!kv && type != GGML_TYPE_COUNT);
+
+    const auto & hp = model.hparams;
+    const auto device = model.dev_layer(0);
 
     auto cache = std::make_unique<projections>();
     cache->ctx.reset(ggml_init({2 * hp.n_layer() * ggml_tensor_overhead(), nullptr, true}));
@@ -29,7 +32,7 @@ void llama_cross::allocate_cohere_kv(const llama_model & model, uint32_t frames)
         if (model.dev_layer(il) != device) {
             return;
         }
-        cache->keys.push_back(ggml_new_tensor_3d(cache->ctx.get(), GGML_TYPE_F32, hp.n_embd_head_k(), hp.n_head(), frames));
+        cache->keys.push_back(ggml_new_tensor_3d(cache->ctx.get(), type, hp.n_embd_head_k(), hp.n_head(), frames));
         cache->values.push_back(ggml_dup_tensor(cache->ctx.get(), cache->keys.back()));
     }
     cache->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(cache->ctx.get(), ggml_backend_dev_buffer_type(device)));

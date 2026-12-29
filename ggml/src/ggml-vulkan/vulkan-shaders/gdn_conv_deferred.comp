@@ -6,6 +6,9 @@
 // per (head of HEAD_DIM channels, token, seq), one invocation per channel; the leading n_norm heads are L2-normalized
 
 layout(constant_id = 0) const uint HEAD_DIM = 128;
+// 1: rec_idx has the tree layout, {pending, read_row, write_row, path[K], parents[K]}
+layout(constant_id = 1) const uint TREE = 0;
+const uint N_IDX = 3u;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -20,6 +23,7 @@ layout(push_constant) uniform Parameters {
     uint s_hist;
     uint x_off;
     uint packed_seqs;
+    uint append; // sequences with write_row == read_row record behind their pending rows
 };
 
 layout(binding = 0) readonly buffer XBuf    { float data_x[];    };
@@ -29,6 +33,17 @@ layout(binding = 3) readonly buffer IdxBuf  { int   data_idx[];  };
 layout(binding = 4)          buffer DstBuf  { float data_dst[];  };
 
 shared float sh[HEAD_DIM];
+
+// The history column of window column i, counted after the pending rows of the sequence.
+uint window_column(uint idx, uint pending, uint i) {
+    const uint e = pending + i;
+    return TREE != 0 && e >= 3 ? 3 + uint(data_idx[idx + N_IDX + e - 3]) : e;
+}
+
+// The token before token t on its path, -1 in front of the block. A block of more than K tokens is a chain.
+int previous_token(uint idx, uint count, int t) {
+    return TREE != 0 && t >= 0 && count <= K ? min(data_idx[idx + N_IDX + K + t], t - 1) : t - 1;
+}
 
 void main() {
     const uint ih = gl_WorkGroupID.x;
@@ -40,21 +55,22 @@ void main() {
     // Dispatch each packed token once. Workgroups share one sequence
     // lookup across all channels of a head. The offsets are increasing.
     const bool packed_rows = packed_seqs != 0;
+    const uint n_idx = N_IDX + (TREE != 0 ? 2 * K : 0);
     if (packed_rows) {
         uint end = packed_seqs;
         while (is + 1 < end) {
             const uint mid = (is + end) / 2;
-            if (uint(data_idx[mid * 5 + 3]) <= t) {
+            if (uint(data_idx[mid * (n_idx + 2) + n_idx]) <= t) {
                 is = mid;
             } else {
                 end = mid;
             }
         }
     }
-    const uint idx = (packed_rows ? 5u : 3u) * is;
+    const uint idx = (packed_rows ? n_idx + 2 : n_idx) * is;
     const uint batch = packed_rows ? 0u : is;
-    const uint off = packed_rows ? uint(data_idx[idx + 3]) : 0u;
-    const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
+    const uint off = packed_rows ? uint(data_idx[idx + n_idx]) : 0u;
+    const uint count = packed_rows ? uint(data_idx[idx + n_idx + 1]) : n_tokens;
     // A token outside every sequence range writes nothing: the whole workgroup agrees.
     if (t < off || t - off >= count || off + (t - off) >= n_tokens) {
         return;
@@ -66,11 +82,12 @@ void main() {
 
     const uint xs = x_off + batch * sx2 + off * sx1 + c;
 
-    // conv input column i: the window for i < 3, then the new inputs
+    // the last four conv inputs on the path of token t: new inputs, then the window
     float ci[4];
-    [[unroll]] for (uint j = 0; j < 4; ++j) {
-        const uint i = t + j;
-        ci[j] = i < 3 ? data_hist[h_in + (pending + i) * C + c] : data_x[xs + (i - 3) * sx1];
+    int e = int(t);
+    [[unroll]] for (int j = 3; j >= 0; --j) {
+        ci[j] = e < 0 ? data_hist[h_in + window_column(idx, pending, uint(3 + e)) * C + c] : data_x[xs + uint(e) * sx1];
+        e = previous_token(idx, count, e);
     }
 
     float sumf = 0.0;
@@ -94,6 +111,12 @@ void main() {
     }
 
     data_dst[(off + t) * s1 + batch * s2 + c] = y;
+
+    // the window columns and the replayed rows stay, see ggml_gdn_deferred_set_append
+    if (append != 0 && h_in == h_out) {
+        data_hist[h_out + (window_column(idx, pending, 2) + 1 + t) * C + c] = ci[3];
+        return;
+    }
 
     // keep the last R + 3 conv input columns, i.e. column i - (count - R) for i >= count - R
     const uint i0 = count - min(count, K);

@@ -9,6 +9,66 @@
 #include <optional>
 #include <vector>
 
+// The helpers over a Slot read and write the slot's own members. Slot: server_slot, or the stand-in of a test.
+template<class Slot>
+void server_spec_reset_draft(Slot & slot) {
+    slot.spec_draft.clear();
+    slot.spec_draft_q.clear();
+    slot.spec_draft_parents.clear();
+    slot.spec_i_batch.clear();
+    slot.spec_tree_root = false;
+}
+
+template<class Slot>
+bool server_spec_can_tree(const Slot & slot, uint32_t rollback_limit) {
+    return !slot.use_spec_rejection() && !slot.spec_is_replay && slot.spec_draft.size() <= rollback_limit;
+}
+
+// A peer already drafted a tree. Keep one path, never verify siblings as consecutive tokens.
+inline void server_spec_keep_chain(llama_tokens & draft, std::vector<int32_t> & parents) {
+    if (parents.empty()) {
+        return;
+    }
+    int32_t parent = -1;
+    size_t n = 0;
+    for (size_t i = 0; i < parents.size(); ++i) {
+        if (parents[i] == parent) {
+            draft[n++] = draft[i];
+            parent = (int32_t) i;
+        }
+    }
+    draft.resize(n);
+    parents.clear();
+}
+
+// The slots that draft trees this step: every busy slot, or none, since their verify ubatch holds nothing but trees.
+template<class Slot>
+std::vector<Slot *> server_spec_tree_slots(std::vector<Slot> & slots, uint32_t rollback_limit, size_t max_trees) {
+    std::vector<Slot *> trees;
+    for (auto & slot : slots) {
+        if (!slot.is_processing()) {
+            continue;
+        }
+        if (!slot.can_draft_tree() || !server_spec_can_tree(slot, rollback_limit)) {
+            return {};
+        }
+        trees.push_back(&slot);
+    }
+    return trees.size() <= max_trees ? trees : std::vector<Slot *>();
+}
+
+// A lookup can exceed the rollback slots of one tree. The whole batch must then use chains.
+template<class Slot>
+void server_spec_chain_oversized(std::vector<Slot *> & trees, uint32_t rollback_limit) {
+    if (std::all_of(trees.begin(), trees.end(), [&](const Slot * slot) { return server_spec_can_tree(*slot, rollback_limit); })) {
+        return;
+    }
+    for (auto * slot : trees) {
+        server_spec_keep_chain(slot->spec_draft, slot->spec_draft_parents);
+    }
+    trees.clear();
+}
+
 // --spec-draft-n-auto
 //
 // one draft length k per step for all generating slots: the k with the most expected tokens per second,
@@ -272,6 +332,19 @@ struct server_spec_width {
         return rate ? &*rate : nullptr;
     }
 
+    // The rate policy sizes the drafts of all these slots.
+    bool all_rated(const std::vector<int32_t> & seqs) {
+        return !seqs.empty() && std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; });
+    }
+
+    // The nodes that the trees of a step keep in all, at most n_max: a prefix of values, the acceptance probabilities,
+    // largest first.
+    size_t tree_nodes(const std::vector<int32_t> & seqs, const std::vector<double> & values, size_t n_max) {
+        const size_t n = seqs.size() == 1 ? rate_for(seqs[0])->choose_nodes(values) :
+                                            common_spec_draft_rate::packed_rows(seqs.size(), values);
+        return std::min(n, n_max);
+    }
+
     void begin_request(int32_t seq, const common_params_speculative_draft & draft,
                        const common_params_sampling & sampling, bool eligible) {
         auto & rate = rates.at(seq);
@@ -295,8 +368,7 @@ struct server_spec_width {
         if (!n_auto) {
             return nullptr;
         }
-        if (!seqs.empty() && (seqs.size() == 1 || packed) &&
-                std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; })) {
+        if ((seqs.size() == 1 || packed) && all_rated(seqs)) {
             return nullptr;
         }
         return &history;

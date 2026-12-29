@@ -38,6 +38,10 @@ selection with either mode. To run both model components on CPU, pass
 `-ngl 0 --no-mmproj-offload`. The CLI returns text from each audio chunk.
 The decoder and encoder graphs are based on [llama.cpp #34034](https://github.com/ggml-org/llama.cpp/pull/34034).
 
+### FP16 encoder weights on Metal
+
+Set `MTMD_COHERE_METAL_F16=1` before loading the Cohere audio projector to convert its BF16 weights to FP16 in memory. This can reduce encoder time on Apple Silicon, but may change transcription results. The GGUF files and decoder weights stay unchanged. Unset the variable to use the default precision for the device.
+
 ### Word timestamps and forced alignment
 
 Reconvert the audio encoder GGUF to include the two alignment heads. Use
@@ -86,6 +90,12 @@ channels between Metal and a Core ML program configured for CPU and Neural
 Engine. The sidecar uses FP16 weights and works with transcription and forced
 alignment. Slices below 96 encoder frames use the regular graph. The decoder
 continues to use its configured llama backend.
+
+For longer sessions, set `MTMD_COHERE_COREML_FULL=1` before loading the encoder
+to split both feed-forward blocks in all 48 layers. This experimental mode
+requires the same Core ML cache option. It reuses the original 36 programs
+and adds 60, increasing the compiled cache from about 541 MiB to 1.4 GiB.
+Expect higher startup and memory costs. FP16 rounding can change the output.
 
 Native callers can use `mtmd_cohere_run_file_with_coreml` with a cache path or
 set `mtmd_context_params.coreml_ffn_cache` when they manage their own MTMD

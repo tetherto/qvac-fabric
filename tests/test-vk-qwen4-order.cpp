@@ -141,6 +141,48 @@ bool same_remaining_order(int kv, const std::vector<ggml_tensor *> & off, ggml_t
     return true;
 }
 
+// The single-pass router fusion needs the router, the shared gate, the merged gate + up projection and its SWIGLU in a row.
+int router_groups(ggml_tensor * const * nodes, int n) {
+    int groups = 0;
+    for (int i = 0; i + 3 < n; ++i) {
+        const ggml_tensor * router = nodes[i], * x = router->src[1];
+        const auto reads_row = [&](const ggml_tensor * t, int64_t rows) {
+            return t->op == GGML_OP_MUL_MAT && t->src[1] == x && t->ne[0] == rows;
+        };
+        groups += reads_row(router, 256) && reads_row(nodes[i + 1], 1) && reads_row(nodes[i + 2], 1024) &&
+                  nodes[i + 3]->op == GGML_OP_GLU && nodes[i + 3]->src[0] == nodes[i + 2];
+    }
+    return groups;
+}
+
+bool is_view_op(const ggml_tensor * t) {
+    return t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE;
+}
+
+// the next node that computes something
+const ggml_tensor * next_pass(ggml_tensor * const * nodes, int n, int i) {
+    do {
+        ++i;
+    } while (i < n && is_view_op(nodes[i]));
+    return i < n ? nodes[i] : nullptr;
+}
+
+// a projection that reads enough weights to hide a small pass beside it
+bool is_wide_projection(const ggml_tensor * t) {
+    constexpr size_t wide_bytes = 4 * 1024 * 1024;
+    return t != nullptr && t->op == GGML_OP_MUL_MAT && ggml_nbytes(t->src[0]) >= wide_bytes;
+}
+
+// Count the shared experts whose down projection runs right behind the expert selection
+int selections_before_down(ggml_tensor * const * nodes, int n) {
+    int found = 0;
+    for (int i = 0; i < n; ++i) {
+        const auto * down = nodes[i]->op == GGML_OP_DIV ? next_pass(nodes, n, i) : nullptr;
+        found += down != nullptr && down->op == GGML_OP_MUL_MAT && down->src[1]->op == GGML_OP_GLU;
+    }
+    return found;
+}
+
 int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
     const int n = ggml_graph_n_nodes(graph);
     ggml_tensor ** nodes = ggml_graph_nodes(graph);
@@ -215,11 +257,15 @@ int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
         }
     }
     const bool stable = same_remaining_order(kv, off, nodes, moved);
+    constexpr int moe_layers = 40;
+    const int routers = router_groups(nodes, n);
+    const int selections = selections_before_down(nodes, n);
     std::copy(original.begin(), original.end(), nodes);
     // A truncated or unfused fixture must not pass the differential check vacuously.
-    const bool ok = trios >= 78 && lost == 0 && unpinned == 0 && hc_gates > 0 && unkept == 0 && packed == 79 && mixers == packed && stable;
-    std::fprintf(stderr, "kv=%d nodes=%d off pairs=%d trios(off/on)=%d/%d lost=%d unpinned=%d hc_gates=%d unkept=%d HC_ACT packed=%d/%d stable=%d: %s\n",
-            kv, n, pairs, trios, on_trios, lost, unpinned, hc_gates, unkept, packed, mixers, int(stable), ok ? "PASS" : "FAIL");
+    const bool ok = trios >= 78 && lost == 0 && unpinned == 0 && hc_gates > 0 && unkept == 0 && packed == 79 && mixers == packed && stable && routers == moe_layers && selections == moe_layers;
+    std::fprintf(stderr, "kv=%d nodes=%d off pairs=%d trios(off/on)=%d/%d lost=%d unpinned=%d hc_gates=%d unkept=%d HC_ACT packed=%d/%d stable=%d routers=%d/%d selections=%d/%d: %s\n",
+            kv, n, pairs, trios, on_trios, lost, unpinned, hc_gates, unkept, packed, mixers, int(stable), routers, moe_layers,
+            selections, moe_layers, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -485,6 +531,14 @@ static bool check_indexer_shape(const ggml_tensor * score, int n, bool expect_fa
     return pass;
 }
 
+// Whether the wide projection runs right behind the TOP_K_MASK at i and nothing takes the memory the selection reads until then
+static bool selection_is_covered(ggml_tensor * const * nodes, int n, int i, const dep_set & deps) {
+    const ggml_tensor * projection = next_pass(nodes, n, i);
+    return is_wide_projection(projection) && std::all_of(nodes[i]->src, nodes[i]->src + GGML_MAX_SRC, [&](const ggml_tensor * src) {
+        return src == nullptr || deps.count({ src->view_src ? src->view_src : src, projection }) != 0;
+    });
+}
+
 int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, int layers, int rows_max, const char * module);
 
 // The last QSA layer attends for the n_out output rows only, the other layers for all n; one row is never on the fast shape.
@@ -512,11 +566,14 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, in
     auto select_mask = ggml_vk_test_select_mask;
 #endif
     // Apply the production graph ordering before testing adjacency. Nothing is allocated or executed.
-    ggml_backend_graph_optimize_params params { [](void *, ggml_tensor * t, ggml_tensor * until) {
+    dep_set deps;
+    ggml_backend_graph_optimize_params params { [](void * deps, ggml_tensor * t, ggml_tensor * until) {
         GGML_ASSERT(t && until);
-    }, nullptr };
+        static_cast<dep_set *>(deps)->emplace(t, until);
+    }, &deps };
     order(graph, true, &params);
 
+    int covered = 0, few_token_layers = 0;
     int indexers = 0, masks = 0, matched = 0, enabled_by_size = 0;
     bool shapes_ok = true;
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
@@ -540,6 +597,8 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, in
         }
         shapes_ok &= check_indexer_shape(score, n_q, expect_fast && !last, rows_route, masks == 0 || last, shape);
         ++masks;
+        few_token_layers += rows_route;
+        covered += rows_route && selection_is_covered(ggml_graph_nodes(graph), ggml_graph_n_nodes(graph), i, deps);
         bool profitable = false;
         if (i > 0 && select_mask(graph, i - 1, &profitable)) {
             ++matched;
@@ -549,9 +608,9 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, in
         }
     }
     const int expected_by_size = (n >= 512 ? layers - 1 : 0) + (n_out >= 512 ? 1 : 0);
-    const bool pass = shapes_ok && indexers == layers && masks == layers && matched == layers && enabled_by_size == expected_by_size;
-    std::printf("N=%d indexers=%d masks=%d select-mask pairs=%d/%d enabled by size=%d/%d: %s\n",
-                n, indexers, masks, matched, layers, enabled_by_size, expected_by_size, pass ? "PASS" : "FAIL");
+    const bool pass = shapes_ok && indexers == layers && masks == layers && matched == layers && enabled_by_size == expected_by_size && covered == few_token_layers;
+    std::printf("N=%d indexers=%d masks=%d select-mask pairs=%d/%d enabled by size=%d/%d beside a wide projection=%d/%d: %s\n",
+                n, indexers, masks, matched, layers, enabled_by_size, expected_by_size, covered, few_token_layers, pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }
 
@@ -589,14 +648,16 @@ int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module
             "4-byte binding alignment, 1 GiB chunks; no GPU execution: %s\n",
             n_tokens, c.plain, c.post, c.moe, qualified, c.producer_veto, c.side_veto, c.up_veto,
             c.joint_veto, int(c.overlap_control), pass ? "PASS" : "FAIL");
-    // The shared expert is built after the routed MoE, so it sits between the routed ADD chain and the shared ADD: no
-    // pair matches the post-defer or shared-gate fold. The synthetic fold cases prove the fusions where the pattern exists.
+    // graph_optimize runs the shared expert before the routed MoE, so all wide pairs but one fold their attention post, and
+    // their shared gate where the device has a binding for it.
+    constexpr int folded_pairs = 38;
     bool pairs_ok = true;
     for (const int bindings : {13, 12}) {
         const auto & p = bindings == 13 ? c.bindings13 : c.bindings12;
+        const int folded_gates = bindings == 13 ? folded_pairs : 0;
         const bool ok = p.wide_pairs == 39 && p.cropped_pairs == 1 && p.gate_adjacent == 39 && p.split_add_chains == 0 &&
-                        p.defer_post == 0 && p.shared_gate == 0 && p.both == 0 && p.bare_both == 0 && p.gate_fallback == 0 &&
-                        p.q8 == 0;
+                        p.defer_post == folded_pairs && p.shared_gate == folded_gates && p.both == folded_gates &&
+                        p.bare_both == 0 && p.gate_fallback == folded_pairs - folded_gates && p.q8 == folded_pairs;
         std::fprintf(stderr, "N=%d layout=%d DEFER_POST=%d SHARED_GATE=%d joint=%d (bare=%d), declined gates=%d "
                 "Q8 G2=%d; wide pairs=%d adjacent gates=%d interrupted ADD chains=%d cropped=%d: %s\n",
                 n_tokens, bindings, p.defer_post, p.shared_gate, p.both, p.bare_both, p.gate_fallback, p.q8,
