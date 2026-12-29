@@ -13937,7 +13937,6 @@ struct test_mul_mat_fp8_bf16_shared : public test_case {
     }
 };
 
-// Several quantized matmuls on one src1, as the projections of a transformer layer: MMQ can quantize src1 once for all.
 // Q4_K gate/up projections with shared activations and an optional second gate consumer.
 struct test_mul_mat_swiglu : public test_case {
     const int64_t m, n, k;
@@ -13960,6 +13959,7 @@ struct test_mul_mat_swiglu : public test_case {
     }
 };
 
+// Several quantized matmuls on one src1, as the projections of a transformer layer: MMQ can quantize src1 once for all.
 struct test_mul_mat_shared_src1 : public test_case {
     const std::array<ggml_type, 3> type_a;
     const std::array<int64_t, 3>   m;

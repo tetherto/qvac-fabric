@@ -1246,7 +1246,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 }
 
 #if defined(__ANDROID__) && defined(GGML_USE_HEXAGON)
-bool common_hexagon_qwen35_defaults(const std::string & path, const std::vector<ggml_backend_dev_t> & devices) {
+ggml_backend_dev_t common_hexagon_qwen35_match(const std::string & path, const std::vector<ggml_backend_dev_t> & devices) {
     // Explicit device lists have a null terminator. For auto selection require
     // exactly one offload device, so mixed backends retain their own defaults.
     ggml_backend_dev_t dev = nullptr;
@@ -1257,7 +1257,7 @@ bool common_hexagon_qwen35_defaults(const std::string & path, const std::vector<
                 continue;
             }
             if (dev) {
-                return false;
+                return nullptr;
             }
             dev = candidate;
         }
@@ -1265,18 +1265,18 @@ bool common_hexagon_qwen35_defaults(const std::string & path, const std::vector<
         dev = devices.front();
     }
     if (!dev || path.empty()) {
-        return false;
+        return nullptr;
     }
     auto * reg = ggml_backend_dev_backend_reg(dev);
     auto get_arch = (int (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_arch");
     if (!get_arch || get_arch() != 79) {
-        return false;
+        return nullptr;
     }
 
     // A renamed model must select the same defaults. Leave tensor descriptors to the model loader.
     gguf_context_ptr meta(gguf_init_from_file(path.c_str(), { /* no_alloc */ true, nullptr, /* kv_only */ true }));
     if (!meta) {
-        return false;
+        return nullptr;
     }
     auto matches = [&](const char * key, uint32_t value) {
         const int64_t id = gguf_find_key(meta.get(), key);
@@ -1287,14 +1287,17 @@ bool common_hexagon_qwen35_defaults(const std::string & path, const std::vector<
             strcmp(gguf_get_val_str(meta.get(), arch), "qwen35") != 0 ||
             !matches("qwen35.block_count", 32) || !matches("qwen35.embedding_length", 2560) ||
             !matches("general.file_type", LLAMA_FTYPE_MOSTLY_Q4_K_M)) {
-        return false;
+        return nullptr;
     }
+    return dev;
+}
+
+void common_hexagon_enable_default_polling(ggml_backend_dev_t dev) {
+    auto * reg = ggml_backend_dev_backend_reg(dev);
     auto poll = (void (*)(ggml_backend_dev_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_set_default_oppoll");
     if (poll) {
         poll(dev, true);
     }
-    setenv("OMP_WAIT_POLICY", "PASSIVE", 0);
-    return true;
 }
 #endif
 

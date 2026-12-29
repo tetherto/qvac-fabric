@@ -364,6 +364,7 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
 // A pair of independent Q4_K projections with the same activation can share
 // a single HMX output tile. Keep ordinary NX when either result escapes.
 static bool fuse_hmx_swiglu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    // Only v79 has been validated for the paired HMX projections and fused HVX activation.
     if (prev.opcode != HTP_OP_MUL_MAT_NX || prev.inputs.size() != 3 || prev.outputs.size() != 2 ||
         prev.fused.size() != 1 || cur.node->op != GGML_OP_GLU || opt_arch != 79 || htp_session_mdev_count(sess) != 1) {
         return false;

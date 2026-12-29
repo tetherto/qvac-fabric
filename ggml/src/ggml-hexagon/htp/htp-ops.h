@@ -137,7 +137,8 @@ enum htp_op_code {
     HTP_OP_INVALID
 };
 
-// ABI 4 adds the paired HMX SwiGLU output to the direct SSM prefill ABI.
+// ABI 4 includes htp_mm_kernel_params.swiglu and direct SSM_CONV with a third input
+// for the current tokens and a second output for the updated history.
 #define HTP_OPS_ABI_VERSION    4
 
 #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS

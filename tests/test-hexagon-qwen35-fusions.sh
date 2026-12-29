@@ -3,7 +3,7 @@
 set -eu
 ops=${1:-./test-backend-ops}
 export GGML_HEXAGON_DEVICES=HTP0 GGML_HEXAGON_NHMX=1 GGML_HEXAGON_PROFILE=1
-export GGML_HEXAGON_MM_SELECT=2 OMP_WAIT_POLICY=PASSIVE
+export GGML_HEXAGON_MM_SELECT=2
 unset GGML_HEXAGON_OPFUSION
 
 # Isolate each graph so a different shape cannot satisfy its dispatch check.

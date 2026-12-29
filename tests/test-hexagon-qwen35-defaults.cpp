@@ -53,6 +53,13 @@ int main() {
     assert(p.speculative.ngram_simple.size_n == 2 && p.speculative.ngram_simple.size_m == 3);
     assert(p.n_ctx == 1536 && p.no_host && p.no_extra_bufts && !p.sampling.backend_sampling_auto);
     assert(!p.fit_params && p.n_gpu_layers == 99);
+
+    setenv("LLAMA_ARG_NO_HOST", "0", 1);
+    const auto with_host = parse({"-dev", device});
+    assert(enabled(with_host) && !with_host.no_host);
+    assert(parse({"-dev", device, "--no-host"}).no_host);
+    unsetenv("LLAMA_ARG_NO_HOST");
+
     auto check_fit = [&](const common_params & fitted) {
         assert(enabled(fitted) && fitted.fit_params && fitted.n_gpu_layers == -1);
     };

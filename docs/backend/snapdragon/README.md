@@ -155,8 +155,10 @@ The benchmark uses mmap and a 512-token microbatch. The server defaults to one s
 Requests with `n_probs > 0` and `post_sampling_probs: true` skip drafting so the server can return the sampled probabilities.
 The example context leaves 512 slots beyond a 1,024-token prompt. Set the generation length in the request.
 
-Explicit options take precedence. Use `--spec-type none` for the ordinary server defaults or
-`GGML_HEXAGON_OPPOLL=0` to disable polling. Multiple server slots and separate draft models keep the ordinary defaults.
+Explicit options take precedence. Both tools bypass the host buffer by default. To keep it, set
+`LLAMA_ARG_NO_HOST=0` for `llama-server` or pass `--no-host 0` to `llama-bench`.
+Set `GGML_HEXAGON_OPPOLL=0` to disable polling. Use `--spec-type none` for the ordinary server defaults.
+Multiple server slots and separate draft models keep the ordinary defaults.
 The server also keeps the ordinary defaults if the draft length is shorter than the lookup length, or if the batch
 or context cannot hold one sampled token plus the entire draft (four tokens with the default settings).
 

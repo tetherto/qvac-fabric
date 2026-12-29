@@ -987,6 +987,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     const int32_t batch = supplied.count("-b") ? params.n_batch : 1024;
     const uint16_t lookup_tokens = supplied.count("--spec-ngram-simple-size-n") ? params.speculative.ngram_simple.size_n : 2;
     const uint16_t draft_tokens = supplied.count("--spec-ngram-simple-size-m") ? params.speculative.ngram_simple.size_m : 3;
+    ggml_backend_dev_t qwen35_dev = nullptr;
     if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.embedding &&
             !params.usage && !params.completion && !params.model.path.empty() &&
             params.model.hf_repo.empty() && params.model.url.empty() &&
@@ -996,8 +997,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             // The ordinary ngram-simple path rejects copies shorter than the lookup.
             draft_tokens >= lookup_tokens &&
             // Verification needs one sampled token and the entire draft in the same batch.
-            batch > draft_tokens && (params.n_ctx == 0 || params.n_ctx > draft_tokens) &&
-            common_hexagon_qwen35_defaults(params.model.path, params.devices)) {
+            batch > draft_tokens && (params.n_ctx == 0 || params.n_ctx > draft_tokens)) {
+        qwen35_dev = common_hexagon_qwen35_match(params.model.path, params.devices);
+    }
+    if (qwen35_dev) {
+        common_hexagon_enable_default_polling(qwen35_dev);
         params.n_parallel = 1;
         params.n_batch = batch;
         if (!supplied.count("-ub"))                     params.n_ubatch = 128;
