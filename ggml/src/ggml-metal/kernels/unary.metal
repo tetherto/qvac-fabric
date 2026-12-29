@@ -496,6 +496,37 @@ kernel void kernel_swiglu(
     }
 }
 
+kernel void kernel_bias_half_resid_f32(
+        constant uint & width,
+        device const float4 * x,
+        device const float4 * bias,
+        device const float4 * residual,
+        device float4 * dst,
+        uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= width) {
+        return;
+    }
+    const ulong i = ulong(pos.y)*width + pos.x;
+    dst[i] = residual[i] + (x[i] + bias[pos.x])*0.5f;
+}
+
+kernel void kernel_bias_swiglu_f32(
+        constant uint & width,
+        device const float4 * gate,
+        device const float4 * gate_bias,
+        device const float4 * up,
+        device const float4 * up_bias,
+        device float4 * dst,
+        uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= width) {
+        return;
+    }
+    const ulong i = ulong(pos.y)*width + pos.x;
+    const float4 g = gate[i] + gate_bias[pos.x];
+    const float4 u = up[i] + up_bias[pos.x];
+    dst[i] = (g / (1.0f + exp(-g)))*u;
+}
+
 typedef decltype(kernel_swiglu<float>) kernel_swiglu_t;
 
 template [[host_name("kernel_swiglu_f32")]] kernel kernel_swiglu_t kernel_swiglu<float>;
