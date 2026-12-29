@@ -1265,11 +1265,6 @@ target_link_libraries(test-hexagon-runtime-info PRIVATE Threads::Threads)
 llama_test(test-hexagon-runtime-info)
 set_tests_properties(test-hexagon-runtime-info PROPERTIES TIMEOUT 30)
 
-if (ANDROID AND GGML_HEXAGON AND NOT GGML_BACKEND_DL)
-    llama_build_and_test(test-hexagon-qwen35-defaults.cpp LABEL behavior)
-    set_tests_properties(test-hexagon-qwen35-defaults PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-endif()
-
 foreach(hexagon_test test-hexagon-runtime-info-device test-hexagon-conv-taps)
     add_executable(${hexagon_test} ${hexagon_test}.cpp)
     target_link_libraries(${hexagon_test} PRIVATE ggml)
@@ -1278,6 +1273,11 @@ foreach(hexagon_test test-hexagon-runtime-info-device test-hexagon-conv-taps)
 endforeach()
 
 set_tests_properties(test-hexagon-conv-taps PROPERTIES ENVIRONMENT "GGML_HEXAGON_DMA64=0")
+
+if (ANDROID AND GGML_HEXAGON AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-hexagon-qwen35-defaults.cpp LABEL behavior)
+    set_tests_properties(test-hexagon-qwen35-defaults PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
 
 llama_build_and_test(test-coreml-ffn.cpp LINK llama)
 if (LLAMA_COREML_FFN)

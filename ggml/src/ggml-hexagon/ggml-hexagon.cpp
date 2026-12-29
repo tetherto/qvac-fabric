@@ -2019,6 +2019,7 @@ void ggml_hexagon_session::flush_async() {
 
 void ggml_hexagon_session::flush_pending(bool all) {
     htp_runtime_activity activity;
+    const bool poll = dev_ctx->poll_completions.load(std::memory_order_relaxed);
     for (auto & sub : this->mdev.sessions) {
         sub->flush_pending(all);
         if (sub->last_error > HTP_STATUS_OK) {
@@ -2026,7 +2027,6 @@ void ggml_hexagon_session::flush_pending(bool all) {
         }
     }
 
-    const uint32_t timeo = dev_ctx->poll_completions.load(std::memory_order_relaxed) ? 0 : DSPQUEUE_TIMEOUT;
     while (this->batch_rsp_seq < this->batch_req_seq) {
         struct htp_opbatch_rsp rsp;
         uint32_t               rsp_size;
@@ -2036,6 +2036,8 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         // Read response packet from queue
+        const uint32_t timeo = poll ? 0 : DSPQUEUE_TIMEOUT;
+
         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
         if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
             continue;
