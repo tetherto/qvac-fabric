@@ -83,7 +83,7 @@ struct otf_layer {
     std::vector<_Float16> up_bias, gate_bias; // [inter]
 
     void read(const std::string & gguf_path, int layer, const std::string & prefix = "blk.", bool gated = true,
-            bool gated_biases = false) {
+            bool gated_biases = false, const char * projection_suffix = "") {
         ggml_context * meta = nullptr;
         gguf_context * gguf = gguf_init_from_file(gguf_path.c_str(), {true, &meta});
         std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf_owner(gguf, gguf_free);
@@ -91,7 +91,7 @@ struct otf_layer {
         if (!gguf || !meta) { throw std::runtime_error("could not read GGUF header of " + gguf_path); }
         std::ifstream file(gguf_path, std::ios::binary);
         auto load = [&](const char * kind, std::vector<_Float16> & out, int64_t & ne0, int64_t & ne1, const char * suffix = "weight") {
-            const std::string name = prefix + std::to_string(layer) + ".ffn_" + kind + "." + suffix;
+            const std::string name = prefix + std::to_string(layer) + ".ffn_" + kind + projection_suffix + "." + suffix;
             const int64_t id = gguf_find_tensor(gguf, name.c_str());
             const ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
             const int dims = std::string(suffix) == "bias" ? 1 : 2;
