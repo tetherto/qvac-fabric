@@ -367,7 +367,7 @@ struct gated_layer {
     static constexpr int S = 128;
 
     int  H_k, n_seqs, K;
-    bool deferred; // else ggml_gated_delta_net with activated gates
+    bool deferred; // else ggml_gated_delta_net_ext with activated gates
 
     std::vector<float>   state, rec;
     std::vector<int32_t> rec_idx;
@@ -388,7 +388,7 @@ struct gated_layer {
         }
         ggml_tensor * decay = ggml_softplus(ctx, ggml_add(ctx, ggml_cont(ctx, g), ggml_reshape_2d(ctx, dt, 1, H())));
         decay = ggml_mul(ctx, decay, ggml_reshape_2d(ctx, a, 1, H()));
-        return ggml_gated_delta_net(ctx, q, k, v, decay, ggml_sigmoid(ctx, ggml_cont(ctx, b)), st, 1);
+        return ggml_gated_delta_net_ext(ctx, q, k, v, decay, ggml_sigmoid(ctx, ggml_cont(ctx, b)), st, nullptr, nullptr, nullptr, nullptr, false);
     }
 
     // runs a block of T tokens on hx (qkv, gates, z, dt, a, gamma) and returns its normalized outputs, empty on failure
