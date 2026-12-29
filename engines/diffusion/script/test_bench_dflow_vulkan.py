@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import bench_dflow_vulkan as bench
+import probe_attention as probe
 
 
 GPU = "ggml_vulkan: 0 = NVIDIA Test GPU (nvidia) | uma: 0\n[V] Initializing backend: Vulkan0\n"
@@ -41,6 +42,32 @@ class BenchmarkTest(unittest.TestCase):
         for text in ("", TIMINGS.replace("q4_K", "f16"), TIMINGS.replace("FLASH_ATTN_EXT", "RMS_NORM")):
             with self.assertRaises(ValueError):
                 bench.metrics(bench.profile(text))
+
+    def test_select_independent_attention_routes(self):
+        root = self.args.results
+        flags = []
+        with (root / "q4-candidate.csv").open("w") as data:
+            for mask, fastest in enumerate("5c"):
+                for code in probe.TRIALS:
+                    flags.append(f"ATTENTION_TRIAL {mask} {code} flags=0")
+                    for run in range(probe.ROUNDS + 1):
+                        us = 7 if code == fastest and run > 1 else 9
+                        print(f"trial,{mask},{run},{code},{us}", file=data)
+        routes = root / "routes.log"
+        routes.write_text("\n".join(flags))
+        self.assertEqual(probe.choose(root), "5c")
+        routes.write_text("\n".join(flags[:-1]))
+        with self.assertRaisesRegex(ValueError, "Inactive"):
+            probe.choose(root)
+
+    def test_clock_window(self):
+        from datetime import datetime
+        path = self.args.results / "time.csv"
+        path.write_text("".join(f"2026/01/01 00:00:0{i}.000, {sm}\n" for i, sm in enumerate((300, 1800, 1700, 300))))
+        start = datetime(2026, 1, 1).timestamp()
+        self.assertEqual(probe.clocks(path, [start + 1, start + 2]), 1750)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            probe.clocks(path, [start + 4, start + 5])
 
     def test_weighted_times_with_repeated_groups(self):
         ops = bench.profile(TIMINGS)

@@ -11412,6 +11412,15 @@ static vk_pipeline ggml_vk_q4_k_predecode(ggml_backend_vk_context * ctx, const g
             !ggml_vk_q4_k_scratch_fits(ctx, ggml_nelements(a) * sizeof(ggml_fp16_t))) {
             return nullptr;
         }
+#ifdef GGML_VULKAN_TEST_HOOKS
+        const bool skip = getenv("DFLOW_INLINE_Q4") != nullptr;
+        static thread_local bool seen = false;
+        if (!seen) {
+            fprintf(stderr, "Q4_PREDECODE %d\n", int(!skip));
+            seen = true;
+        }
+        if (skip) return nullptr;
+#endif
         return device->pipeline_q4_k_predecoded;
     }
     if (!ggml_vk_is_rtx_5090(device)) {
@@ -17014,6 +17023,29 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff,
                                                                    bias_bins);
     constexpr uint32_t compact_min_rows = 1024;
+#ifdef GGML_VULKAN_TEST_HOOKS
+    const char * probe = getenv("DFLOW_FA_TRIAL");
+    if (probe && tuning_params.path == FA_COOPMAT2 && N == 7329 && KV == N &&
+        HSK == 128 && HSV == HSK && neq2 == 18 && gqa_ratio == 1 && neq3 == 1 && !sinks &&
+        q_stride_eff == HSK && k_stride == HSK && v_stride == HSV &&
+        f32acc && kv_f16 && !kv_rows && !use_sparse && !has_bias && max_bias == 0.0f && logit_softcap == 0.0f) {
+        constexpr char choices[] = "0123456789abcdef";
+        GGML_ASSERT(strlen(probe) == 2);
+        const char * code = strchr(choices, probe[mask != nullptr]);
+        GGML_ASSERT(code);
+        const auto choice = uint32_t(code - choices);
+        if (choice & 1u) fa_pipeline_state.flags |= FA_SHARED_FLAG_COMPACT_SOFTMAX;
+        if (choice & 2u) fa_pipeline_state.flags |= FA_SHARED_FLAG_MEDIUM_SOFTMAX;
+        if (choice & 4u) fa_pipeline_state.flags |= FA_SHARED_FLAG_FIXED_STRIDES;
+        if (choice & 8u) fa_pipeline_state.flags |= FA_SHARED_FLAG_COLUMN_TAIL;
+        static thread_local uint32_t last[2] = {UINT32_MAX, UINT32_MAX};
+        auto & prev = last[mask != nullptr];
+        if (prev != choice) {
+            fprintf(stderr, "ATTENTION_TRIAL %d %c flags=%u\n", int(mask != nullptr), *code, fa_pipeline_state.flags);
+            prev = choice;
+        }
+    } else
+#endif
     if (tuning_params.path == FA_COOPMAT2 && ggml_vk_is_rtx_5090(ctx->device) &&
         tuning_params.workgroup_size == 128 && HSK == 128 && HSV == 128 &&
         f32acc && kv_f16 && N >= compact_min_rows && KV >= compact_min_rows &&

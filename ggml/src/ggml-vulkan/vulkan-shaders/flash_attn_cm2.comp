@@ -386,6 +386,13 @@ void main() {
 
     init_indices();
 
+    if ((Flags & FA_SHARED_FLAG_FIXED_STRIDES) != 0) {
+        q_stride = HSK;
+        k_stride = HSK;
+        v_stride = HSV;
+    }
+    const bool clear_last_rows = (Flags & FA_SHARED_FLAG_COLUMN_TAIL) == 0 && (i + 1) * Br > N;
+
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tensorLayoutQ = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     tensorLayoutNV<2, Clamp> tensorLayoutK = createTensorLayoutNV(2, Clamp);
     tensorLayoutNV<2, Clamp> tensorLayoutV = createTensorLayoutNV(2, Clamp);
@@ -476,9 +483,11 @@ void main() {
 
     coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> O = coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(0);
 
-    const bool compact = (Flags & FA_SHARED_FLAG_COMPACT_SOFTMAX) != 0;
+    const bool small = (Flags & FA_SHARED_FLAG_COMPACT_SOFTMAX) != 0;
+    const bool medium = (Flags & FA_SHARED_FLAG_MEDIUM_SOFTMAX) != 0;
+    const bool compact = small || medium;
     const uint compact_cols = 16;
-    const uint softmax_cols = compact ? compact_cols : Bc;
+    const uint softmax_cols = small == medium ? Bc : small ? compact_cols : 2 * compact_cols;
     coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator> M;
     coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator> L =
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator>(0);
@@ -699,11 +708,9 @@ void main() {
         }
 
         // Clear padding elements to -inf, so they don't contribute to rowmax
-        if (Clamp != 0 &&
-            ((j + 1) * Bc > KV ||
-             (i + 1) * Br > N)) {
+        if (Clamp != 0 && ((j + 1) * Bc > KV || clear_last_rows)) {
 
-            uint R = ((i + 1) * Br >  N) ?  (N % Br) : Br;
+            uint R = clear_last_rows ? (N % Br) : Br;
             uint C = ((j + 1) * Bc > KV) ? (KV % Bc) : Bc;
 
             coopMatPerElementNV(S, S, replacePadding, ACC_TYPE_NEG, R, C);
@@ -727,11 +734,9 @@ void main() {
         coopMatPerElementNV(eM, Mold - M, Exp);
 
         // Clear padding elements to 0, so they don't contribute to rowsum
-        if (Clamp != 0 &&
-            ((j + 1) * Bc > KV ||
-             (i + 1) * Br > N)) {
+        if (Clamp != 0 && ((j + 1) * Bc > KV || clear_last_rows)) {
 
-            uint R = ((i + 1) * Br >  N) ?  (N % Br) : Br;
+            uint R = clear_last_rows ? (N % Br) : Br;
             uint C = ((j + 1) * Bc > KV) ? (KV % Bc) : Bc;
 
             coopMatPerElementNV(P, P, replacePadding, ACC_TYPE(0.0), R, C);
