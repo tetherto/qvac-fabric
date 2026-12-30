@@ -37038,6 +37038,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 3, 2, 3, false, 9, true));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 9, 1, 3, false, 9, false, true));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 3, 2, 3, false, 9, true,  true));
+    // prompts: CUDA runs the tokens before the last K ones on tensor cores
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128,  100, 1, 2, false,  8, false));
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128,  300, 2, 2, false, 16, true,  true, GDN_STATE_IN_PLACE));
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 2048, 1, 2, false, 64, true,  true, GDN_STATE_IN_PLACE));
     // the base read in place from the cache rows the cpy rewrites (LLAMA_GDN_DEFERRED=1), and the 27B spec-decode shape
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 3, 2, 3, false, 9, true, true, GDN_STATE_IN_PLACE));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 4, 4, 3, false, 4, true, true, GDN_STATE_IN_PLACE));

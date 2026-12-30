@@ -28,11 +28,16 @@ struct ggml_cuda_gdn_mma_args {
     int64_t sb1;
     int64_t sb2;
     int64_t sb3;
+    int64_t sd3; // floats from one seq to the next in dst
     float   scale;
     bool    eligible;
 
-    // ragged: the tokens of seq s are [seq_off[s], seq_off[s + 1]) and sq3/sv3/sb3 are unused (else null)
+    // ragged: the tokens of seq s are [seq_off[s], seq_off[s + 1]) and sq3/sv3/sb3/sd3 are unused (else null)
     const int32_t * seq_off;
 };
 
+// whether ggml_cuda_gdn_mma_launch runs a block of this shape
+bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & args);
+
+// state_out may be state
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);
