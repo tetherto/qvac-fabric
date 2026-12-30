@@ -1,4 +1,5 @@
 #include "moe-weighted-reduction.cuh"
+#include "convert.cuh"
 #include "ggml-impl.h"
 
 #include <vector>
@@ -139,12 +140,13 @@ bool ggml_cuda_match_moe_weighted_reduction(
     return true;
 }
 
-static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
-                                                  const float * __restrict__ expert_scale,
-                                                  const float * __restrict__ weights,
-                                                  float * __restrict__ dst,
-                                                  const int64_t n_embd,
-                                                  const int     n_expert_used) {
+template <typename T>
+static __global__ void moe_weighted_reduction(const T * __restrict__     experts,
+                                              const float * __restrict__ expert_scale,
+                                              const float * __restrict__ weights,
+                                              float * __restrict__       dst,
+                                              const int64_t              n_embd,
+                                              const int                  n_expert_used) {
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
@@ -153,17 +155,18 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
 
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+    float          sum         = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
 
     for (int expert = 1; expert < n_expert_used; ++expert) {
         const uint64_t row   = first_row + expert;
         const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
+        sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
     }
     dst[token * n_embd + col] = sum;
 }
 
-static void launch_moe_weighted_reduction(const float * experts,
+template <typename T>
+static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
                                           const float * weights,
                                           float *       dst,
@@ -173,7 +176,7 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
-    moe_weighted_reduction_f32
+    moe_weighted_reduction<T>
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
@@ -196,9 +199,16 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     cudaStream_t  stream        = ctx.stream();
 
-    launch_moe_weighted_reduction((const float *) experts->data,
-                                  expert_scale ? (const float *) expert_scale->data : nullptr,
-                                  (const float *) weights->data,
-                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+    const auto launch = [&](const auto * experts_data) {
+        launch_moe_weighted_reduction(experts_data,
+                                      expert_scale ? (const float *) expert_scale->data : nullptr,
+                                      (const float *) weights->data,
+                                      (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+    };
+    if (ctx.bf16_experts.read(experts)) {
+        launch((const nv_bfloat16 *) experts->data);
+    } else {
+        launch((const float *) experts->data);
+    }
     CUDA_CHECK(cudaGetLastError());
 }

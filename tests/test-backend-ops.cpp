@@ -9482,6 +9482,92 @@ struct test_q8_1_sink : public test_case {
     }
 };
 
+// the down matmul of a MoE and the weighted sum over the experts of a token, which is the only reader of the expert outputs:
+// DGX Spark stores them in BF16
+struct test_moe_bf16_experts : public test_case {
+    const ggml_type type;
+    const int64_t   n_t;
+    const bool      reader; // another node reads the expert outputs too
+    const bool      scaled; // each expert has a scale that is applied to its outputs
+
+    const int64_t n_embd = 512, n_ff = 256, n_expert = 16, n_used = 8;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_moe_bf16_experts(ggml_type type, int64_t n_t, bool reader = false, bool scaled = false) :
+        type(type), n_t(n_t), reader(reader), scaled(scaled) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_BF16_EXPERTS";
+    }
+
+    std::string vars() override { return VARS_TO_STR4(type, n_t, reader, scaled); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return type == GGML_TYPE_NVFP4 ? 2e-2 : 5e-4; } // NVFP4: the GPU rounds the inputs to 4 bits
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bf16_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool is_bf16() const { return n_t >= 512 && !reader; }
+
+    bool expect_fusion()    override { return has_counter &&  is_bf16(); }
+    bool expect_no_fusion() override { return has_counter && !is_bf16(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * down    = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_expert);
+        ggml_tensor * x       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n_t);
+        ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_t);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_t);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * experts = ggml_mul_mat_id(ctx, down, x, ids);
+        if (scaled) {
+            ggml_tensor * scale = ggml_reshape_3d(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert), 1, n_expert, 1);
+            experts = ggml_mul(ctx, experts, ggml_get_rows(ctx, ggml_repeat_4d(ctx, scale, 1, n_expert, n_t, 1), ids));
+        }
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        const auto expert = [&](int64_t i) { return ggml_view_2d(ctx, weighted, n_embd, n_t, weighted->nb[2], i * weighted->nb[1]); };
+        ggml_tensor * sum = expert(0);
+        for (int64_t i = 1; i < n_used; ++i) {
+            sum = ggml_add(ctx, sum, expert(i));
+        }
+        keep(sum);
+        return reader ? keep(ggml_sum_rows(ctx, experts)) : sum;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ids") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<int32_t> order(n_expert);
+            std::iota(order.begin(), order.end(), 0);
+            for (int64_t i = 0; i < n_t; ++i) {
+                std::shuffle(order.begin(), order.end(), rng);
+                ggml_backend_tensor_set(t, order.data(), i * t->nb[1], n_used * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // elementwise groups of a Qwen3.5/3.6 layer, for generated fused kernels (GGML_CUDA_NVRTC_FUSION)
 struct test_qwen35_elementwise : public test_case {
     const int     pattern;
@@ -36867,6 +36953,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0, 32, 1000, true, false));
     test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0,  5,  300, true, false));
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_NVFP4 }) {
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 64));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 2048));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600, true));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600, false, true));
+    }
     for (int64_t n_t : { 100, 256, 1000, 1001, 4096 }) { // 1000: 8 full tiles of 125 tokens, 1001: a tile with one token
         test_cases.emplace_back(new test_mm_gdn_conv(n_t));
     }

@@ -7918,6 +7918,42 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+// below this the traffic of the expert outputs does not limit the speed
+static constexpr int64_t BF16_EXPERTS_MIN_TOKENS = 512;
+
+// whether results that only the fused kernels of this backend read may be stored in BF16, which changes their rounding
+static bool ggml_cuda_bf16_intermediates_enabled(const ggml_backend_cuda_context & ctx) {
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BF16_INTERMEDIATES");
+    return !disabled && !ggml_cuda_fusion_disabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_DGX_SPARK;
+}
+
+// whether node i_reader is the only reader of t, one of the nodes before it
+static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_reader, const ggml_tensor * t) {
+    for (int i = i_reader - 1; i >= 0; --i) {
+        if (cgraph->nodes[i] == t) {
+            return (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && t->view_src == nullptr && ggml_node_get_use_count(cgraph, i) == 1;
+        }
+    }
+    return false;
+}
+
+// DGX Spark: the experts write their outputs at the speed of the memory, and the weighted sum reads them at that speed
+static void ggml_cuda_allow_bf16_experts(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    ctx.bf16_experts.allowed.clear();
+    ctx.bf16_experts.written.clear();
+    for (int i = 0; ggml_cuda_bf16_intermediates_enabled(ctx) && i < cgraph->n_nodes; ++i) {
+        ggml_cuda_moe_weighted_reduction_match match;
+        if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+            continue;
+        }
+        const int i_dst = i + match.node_count - 1;
+        if (ggml_nrows(match.dst) >= BF16_EXPERTS_MIN_TOKENS && ggml_cuda_is_only_reader(cgraph, i, match.experts) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &i_dst, 1)) {
+            ctx.bf16_experts.allowed.insert(match.experts);
+        }
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -7990,6 +8026,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif
 
+    if ((!use_cuda_graph || cuda_graph_update_required) && !concurrent_events_active) {
+        ggml_cuda_allow_bf16_experts(*cuda_ctx, cgraph);
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -8005,6 +8045,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef GGML_CUDA_NVRTC_FUSION
     ggml_cuda_nvrtc_fusion_free(nvrtc_plan);
 #endif
+    GGML_ASSERT(!evaluated || cuda_ctx->bf16_experts.written.empty());
     if (!evaluated) {
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) {
@@ -9690,6 +9731,11 @@ static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
     return ctx->mlp_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_bf16_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->bf16_count;
+}
+
 #ifdef GGML_CUDA_NVRTC_FUSION
 static uint64_t ggml_backend_cuda_q8_1_sink_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
@@ -9750,12 +9796,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_device_supports_async_upload;
     }
     // only on the device that uses these paths, so that tests expect them only there
-    if (strcmp(name, "ggml_backend_cuda_token_chain_count") == 0 || strcmp(name, "ggml_backend_cuda_mm_gdn_conv_count") == 0) {
-        const auto & info = ggml_cuda_info();
-        if (info.device_count == 0 || info.devices[0].cc != GGML_CUDA_CC_DGX_SPARK) {
-            return nullptr;
+    const auto & info = ggml_cuda_info();
+    if (info.device_count > 0 && info.devices[0].cc == GGML_CUDA_CC_DGX_SPARK) {
+        if (strcmp(name, "ggml_backend_cuda_token_chain_count") == 0) {
+            return (void *)ggml_backend_cuda_token_chain_count;
         }
-        return strcmp(name, "ggml_backend_cuda_token_chain_count") == 0 ? (void *)ggml_backend_cuda_token_chain_count : (void *)ggml_backend_cuda_mm_gdn_conv_count;
+        if (strcmp(name, "ggml_backend_cuda_mm_gdn_conv_count") == 0) {
+            return (void *)ggml_backend_cuda_mm_gdn_conv_count;
+        }
+        if (strcmp(name, "ggml_backend_cuda_bf16_count") == 0) {
+            return (void *)ggml_backend_cuda_bf16_count;
+        }
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;

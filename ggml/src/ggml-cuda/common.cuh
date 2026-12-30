@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1539,6 +1540,27 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// Outputs of the experts that only the weighted sum reads. The matmul that computes them may store them in BF16 to save half
+// of the memory traffic, and the sum asks how they are stored.
+struct ggml_cuda_bf16_experts {
+    std::unordered_set<const ggml_tensor *> allowed;
+    std::unordered_set<const ggml_tensor *> written;
+
+    // called by the kernel that writes t: whether it has to write BF16
+    bool write(const ggml_tensor * t) {
+        if (allowed.count(t) == 0) {
+            return false;
+        }
+        written.insert(t);
+        return true;
+    }
+
+    // called by the only reader of t: whether t is stored in BF16
+    bool read(const ggml_tensor * t) {
+        return written.erase(t) != 0;
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1556,6 +1578,9 @@ struct ggml_backend_cuda_context {
     void * h3_flash_workspace = nullptr;
     size_t h3_flash_workspace_size = 0;
     uint64_t mlp_fusion_count = 0;
+    ggml_cuda_bf16_experts bf16_experts;
+    uint64_t bf16_count = 0; // F32 results that a kernel stored in BF16
+
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens
     uint64_t q8_1_sink_count   = 0; // Q8_1 copies of a matmul input written by the kernel that computes the input
     uint64_t mm_gdn_conv_count = 0; // input projections of a gated delta net run together with their conv
