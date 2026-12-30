@@ -4682,7 +4682,67 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
 
     const bool use_dscan = use_deferred && dscan_env && dscan_chains && S_v == 128 && G == 1 && n_norm == 0 && !gdn_tree_q;
 
-    if (use_dscan) {
+    // the same seqs in blocks of 16 tokens on the matrix units (kernel_gdn_blocks_scan): the block solves into the scratch
+    // behind dst, then the scan. A library without the kernels (built for an older OS) keeps the scan below
+    const size_t blk_size = use_dscan ? ggml_metal_gdn_blocks_size(op) : 0;
+    ggml_metal_pipeline_with_params pipeline_bp = {};
+    ggml_metal_pipeline_with_params pipeline_bs = {};
+    if (blk_size > 0 && ggml_metal_library_has_function(lib, "kernel_gdn_blocks_scan")) {
+        pipeline_bp = ggml_metal_library_get_pipeline_gdn_blocks(lib, op, true);
+        pipeline_bs = ggml_metal_library_get_pipeline_gdn_blocks(lib, op, false);
+    }
+    const bool use_blocks = pipeline_bp.pipeline && pipeline_bs.pipeline &&
+        ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_bp) >= 128 &&
+        ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_bs) >= 64;
+
+    if (use_blocks) {
+        args.skip_ntok = use_verify ? (int32_t) nt_max : 0;
+
+        const int64_t B   = GGML_METAL_GDN_BLOCK;
+        const int64_t H_k = k->ne[1];
+        const size_t  kqs = ggml_metal_gdn_blocks_size_kq(op);
+        const int64_t n_blk = kqs/(H_k*2*B*128*sizeof(ggml_fp16_t));
+
+        const int32_t n_seqs_i = (int32_t) n_seqs;
+
+        const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+        ggml_metal_buffer_id bid_kq  = bid_dst;
+        bid_kq.offs  += GGML_PAD(ggml_nbytes(op), 256);
+        ggml_metal_buffer_id bid_sol = bid_kq;
+        bid_sol.offs += kqs;
+
+        const ggml_metal_buffer_id bid_dt = op->src[8] ? ggml_metal_get_buffer_id(op->src[8]) : bid_dst;
+        const ggml_metal_buffer_id bid_a  = op->src[9] ? ggml_metal_get_buffer_id(op->src[9]) : bid_dst;
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline_bp);
+        ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_bytes (enc, (void *) &n_seqs_i, sizeof(n_seqs_i), 1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 2); // q
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 3); // k
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[3]), 4); // gate
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[4]), 5); // beta
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[7]), 6); // record indices
+        ggml_metal_encoder_set_buffer(enc, bid_dt,  7);
+        ggml_metal_encoder_set_buffer(enc, bid_a,   8);
+        ggml_metal_encoder_set_buffer(enc, bid_kq,  9);
+        ggml_metal_encoder_set_buffer(enc, bid_sol, 10);
+        ggml_metal_encoder_dispatch_threadgroups(enc, H_k, n_blk, 1, 128, 1, 1);
+
+        ggml_metal_encoder_memory_barrier(enc);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline_bs);
+        ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+        for (int i = 0; i < 8; ++i) {
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[i]), 1 + i); // q, k, v, gate, beta, state, record, indices
+        }
+        ggml_metal_encoder_set_buffer(enc, bid_dst,  9);
+        ggml_metal_encoder_set_buffer(enc, bid_fuse, 10); // new base (fused)
+        ggml_metal_encoder_set_buffer(enc, bid_dt,   11);
+        ggml_metal_encoder_set_buffer(enc, bid_a,    12);
+        ggml_metal_encoder_set_buffer(enc, bid_kq,   13);
+        ggml_metal_encoder_set_buffer(enc, bid_sol,  14);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 8, H, n_seqs, 64, 1, 1);
+    } else if (use_dscan) {
         args.skip_ntok = use_verify ? (int32_t) nt_max : 0;
 
         auto pipeline_s = ggml_metal_library_get_pipeline_gated_delta_net_deferred_scan(lib, op);
