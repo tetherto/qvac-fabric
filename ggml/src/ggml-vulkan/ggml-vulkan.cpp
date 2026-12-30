@@ -2692,6 +2692,21 @@ static bool ggml_vk_is_rtx_4000_sff_ada(const vk_device & device) {
     return device->vendor_id == VK_VENDOR_ID_NVIDIA && device->properties.deviceID == rtx_4000_sff_ada;
 }
 
+static constexpr bool ggml_vk_ada_fa_layout(uint32_t n, uint32_t kv, uint32_t heads,
+                                           uint32_t q_stride, uint32_t k_stride, uint32_t v_stride) {
+    constexpr uint32_t tokens = 7329;
+    constexpr uint32_t head_count = 18;
+    constexpr uint32_t width = 128;
+    return n == tokens && kv == tokens && heads == head_count &&
+           q_stride == width && k_stride == width && v_stride == width;
+}
+
+static_assert(ggml_vk_ada_fa_layout(7329, 7329, 18, 128, 128, 128));
+static_assert(!ggml_vk_ada_fa_layout(7329, 7360, 18, 128, 128, 128));
+static_assert(!ggml_vk_ada_fa_layout(7329, 7329, 18, 136, 128, 128));
+static_assert(!ggml_vk_ada_fa_layout(7329, 7329, 18, 128, 136, 128));
+static_assert(!ggml_vk_ada_fa_layout(7329, 7329, 18, 128, 128, 136));
+
 static constexpr bool ggml_vk_ada_q4_k_shape(int64_t m, int64_t n, int64_t k) {
     constexpr int64_t tokens = 7329;
     constexpr int64_t width = 2304;
@@ -4146,7 +4161,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const void * spv_data;
             size_t spv_size;
             const char * name;
-            if (bf16_kv) {
+            if (fa.first.flags & FA_FLAG_FIXED_STRIDES) {
+                spv_data = flash_attn_f32_f16_fixed_cm2_data;
+                spv_size = flash_attn_f32_f16_fixed_cm2_len;
+                name = "flash_attn_f32_f16_fixed_cm2";
+            } else if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
                 if (!device->coopmat2_bf16_support) continue;
                 spv_data = flash_attn_f32_f16_bf16_cm2_data;
@@ -17014,11 +17033,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff,
                                                                    bias_bins);
     constexpr uint32_t compact_min_rows = 1024;
-    if (tuning_params.path == FA_COOPMAT2 && ggml_vk_is_rtx_5090(ctx->device) &&
+    if (tuning_params.path == FA_COOPMAT2 &&
         tuning_params.workgroup_size == 128 && HSK == 128 && HSV == 128 &&
         f32acc && kv_f16 && N >= compact_min_rows && KV >= compact_min_rows &&
         !kv_rows && !use_sparse && !has_bias && max_bias == 0.0f && logit_softcap == 0.0f) {
-        fa_pipeline_state.flags |= FA_SHARED_FLAG_COMPACT_SOFTMAX;
+        if (ggml_vk_is_rtx_5090(ctx->device)) {
+            fa_pipeline_state.flags |= FA_SHARED_FLAG_COMPACT_SOFTMAX;
+        } else if (ggml_vk_is_rtx_4000_sff_ada(ctx->device) && !use_dequant_kv && !sinks &&
+                   q->type == GGML_TYPE_F32 && neq3 == 1 && neq2 == nek2 && neq2 == nev2 && gqa_ratio == 1 &&
+                   ggml_vk_ada_fa_layout(N, KV, neq2, q_stride_eff, k_stride, v_stride)) {
+            fa_pipeline_state.flags |= FA_FLAG_FIXED_STRIDES;
+            if (mask) {
+                fa_pipeline_state.flags |= FA_SHARED_FLAG_COMPACT_SOFTMAX;
+            }
+        }
     }
     // kv_rows: the kernel reads K/V through the lists, unless the contiguize pass already gathered the rows of each slice
     const bool kv_rows_in_shader = kv_rows && !use_dequant_kv;

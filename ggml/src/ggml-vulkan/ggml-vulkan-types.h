@@ -531,6 +531,8 @@ static constexpr uint32_t FA_FLAG_MR_PREP      = 1u << 23; // host only: build t
 static constexpr uint32_t FA_FLAG_MR_BITS      = FA_SHARED_FLAG_MR_BITS; // with MR_PREP: the mask is read as cell bits
 static constexpr uint32_t FA_FLAG_MR_GATE      = FA_SHARED_FLAG_MR_GATE; // with MR_PREP: store the gated output as f16 rows
 static constexpr uint32_t FA_FLAG_DIRECT       = 1u << 24; // host only: build the pipeline from flash_attn_cm1_direct
+static constexpr uint32_t FA_FLAG_FIXED_STRIDES = 1u << 29;
+static_assert((FA_FLAG_FIXED_STRIDES & (FA_SHARED_FLAG_DIRECT_FULL_K | FA_SHARED_FLAG_COMPACT_SOFTMAX)) == 0);
 static_assert((FA_SHARED_FLAG_DIRECT_FULL_K & (FA_FLAG_DIRECT | FA_FLAG_MR_BITS | FA_FLAG_MR_GATE)) == 0);
 static_assert((FA_SHARED_FLAG_COMPACT_SOFTMAX & (FA_FLAG_DIRECT | FA_FLAG_MR_BITS | FA_FLAG_MR_GATE | FA_SHARED_FLAG_DIRECT_FULL_K)) == 0);
 

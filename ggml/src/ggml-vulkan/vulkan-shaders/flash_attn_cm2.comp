@@ -386,6 +386,12 @@ void main() {
 
     init_indices();
 
+#ifdef FA_FIXED_STRIDES
+    q_stride = HSK;
+    k_stride = HSK;
+    v_stride = HSV;
+#endif
+
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tensorLayoutQ = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     tensorLayoutNV<2, Clamp> tensorLayoutK = createTensorLayoutNV(2, Clamp);
     tensorLayoutNV<2, Clamp> tensorLayoutV = createTensorLayoutNV(2, Clamp);
