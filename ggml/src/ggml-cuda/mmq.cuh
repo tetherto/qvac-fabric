@@ -1035,6 +1035,32 @@ static __device__ __forceinline__ void mul_mat_q_accumulate(
     }
 }
 
+// Calls f(accumulator, row of the tile, column of the tile) for the outputs that this thread owns after mul_mat_q_accumulate,
+// see ggml_cuda_mmq_write_back_mma.
+template <ggml_type type, int J, ggml_prec prec_src1, typename F>
+static __device__ __forceinline__ void mul_mat_q_for_each_output(F && f) {
+#ifdef TURING_MMA_AVAILABLE
+    using tile_C = ggml_cuda_mma::tile<16, 8, int>;
+    constexpr int ntx = ggml_cuda_mmq_get_rows_per_warp(type, J, false, prec_src1) / tile_C::I;
+
+    const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                f((j0/tile_C::J + n)*tile_C::ne + l, i0 + n*tile_C::I + tile_C::get_i(l),
+                  j0 + (threadIdx.y % ntx)*tile_C::J + tile_C::get_j(l));
+            }
+        }
+    }
+#else
+    GGML_UNUSED(f);
+    NO_DEVICE_CODE;
+#endif // TURING_MMA_AVAILABLE
+}
+
 // has_fusion: x and x_gate are the up and gate weights.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
 static __device__ __forceinline__ void mul_mat_q_process_tile(

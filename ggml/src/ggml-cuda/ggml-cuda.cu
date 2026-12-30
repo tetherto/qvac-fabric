@@ -46,6 +46,7 @@
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mm-small.cuh"
 #include "ggml-cuda/mmq-cutlass.cuh"
+#include "ggml-cuda/mmq-gdn-conv.cuh"
 #include "ggml-cuda/mmq-hc-pre.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
@@ -7282,6 +7283,27 @@ static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_c
     return chain.last - chain.first;
 }
 
+// Runs the input projection of a gated delta net at node i together with its conv, if the conv is before node limit.
+// Returns the number of nodes to skip.
+static int ggml_cuda_try_mm_gdn_conv(ggml_backend_cuda_context &       ctx,
+                                     const ggml_cgraph *               cgraph,
+                                     int                               i,
+                                     int                               limit,
+                                     const ggml_cuda_mmq_shared_src1 * shared_src1) {
+    const int i_conv = ggml_cuda_fusion_disabled() ? -1 : ggml_cuda_match_mm_gdn_conv(cgraph, i, ctx.device);
+    if (i_conv < 0 || i_conv >= limit) {
+        return 0;
+    }
+    for (int j = i + 1; j < i_conv; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            GGML_ASSERT(ggml_cuda_compute_forward(ctx, cgraph->nodes[j]));
+        }
+    }
+    ggml_cuda_op_mm_gdn_conv(ctx, cgraph->nodes[i], cgraph->nodes[i_conv], shared_src1);
+    ctx.mm_gdn_conv_count++;
+    return i_conv - i;
+}
+
 // whether the matmuls that read the normalized streams are the ones that read the Q8_1 copy of the group
 static bool ggml_cuda_is_group_of_hc_norm(const ggml_cuda_cutlass_activation_plan::group & g, const ggml_cuda_hc_norm_match & match) {
     return g.q8_1_ds_layout >= 0 && ggml_is_matrix(g.src1) && std::equal(g.nodes.begin(), g.nodes.end(), match.matmuls.begin(), match.matmuls.end());
@@ -7729,7 +7751,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context *    
                     continue;
                 }
 
-                int nodes_to_skip = activation_plan.src1_only_quantized(node) ? 0 : ggml_cuda_try_fuse(cuda_ctx, fuse_graph, i, &activation_plan);
+                int nodes_to_skip = is_concurrent_event_active ? 0 :
+                    ggml_cuda_try_mm_gdn_conv(*cuda_ctx, cgraph, i, fuse_graph->n_nodes, activation_plan.q8_1_src1(node));
+                if (nodes_to_skip == 0 && !activation_plan.src1_only_quantized(node)) {
+                    nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, fuse_graph, i, &activation_plan);
+                }
 
                 if (nodes_to_skip < 0) {
                     GGML_LOG_ERROR("%s: fusion failed %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -9601,6 +9627,11 @@ static uint64_t ggml_backend_cuda_token_chain_count(ggml_backend_t backend) {
     return ctx->token_chain_count;
 }
 
+static uint64_t ggml_backend_cuda_mm_gdn_conv_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->mm_gdn_conv_count;
+}
+
 static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->mlp_fusion_count;
@@ -9660,10 +9691,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_dev_supports_async_upload") == 0) {
         return (void *)ggml_backend_cuda_device_supports_async_upload;
     }
-    // only where chains run in slices, so that tests expect them only there
-    if (strcmp(name, "ggml_backend_cuda_token_chain_count") == 0) {
+    // only on the device that uses these paths, so that tests expect them only there
+    if (strcmp(name, "ggml_backend_cuda_token_chain_count") == 0 || strcmp(name, "ggml_backend_cuda_mm_gdn_conv_count") == 0) {
         const auto & info = ggml_cuda_info();
-        return info.device_count > 0 && info.devices[0].cc == GGML_CUDA_CC_DGX_SPARK ? (void *)ggml_backend_cuda_token_chain_count : nullptr;
+        if (info.device_count == 0 || info.devices[0].cc != GGML_CUDA_CC_DGX_SPARK) {
+            return nullptr;
+        }
+        return strcmp(name, "ggml_backend_cuda_token_chain_count") == 0 ? (void *)ggml_backend_cuda_token_chain_count : (void *)ggml_backend_cuda_mm_gdn_conv_count;
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;

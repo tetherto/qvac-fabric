@@ -1557,6 +1557,7 @@ struct ggml_backend_cuda_context {
     size_t h3_flash_workspace_size = 0;
     uint64_t mlp_fusion_count = 0;
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens
+    uint64_t mm_gdn_conv_count = 0; // input projections of a gated delta net run together with their conv
     uint64_t nvrtc_fusion_count = 0; // generated kernels launched by the NVRTC fusion pass
 
 #ifdef USE_CUDA_GRAPH

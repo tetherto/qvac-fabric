@@ -2,37 +2,10 @@
 #include "mma.cuh"
 #include "quantize.cuh"
 
-using namespace ggml_cuda_mma;
-
 static constexpr ggml_prec HC_PREC     = GGML_PREC_Q8;
 static constexpr int       HC_J        = 64; // tokens per block
 static constexpr int       HC_NTHREADS = 256;
 static constexpr int       HC_I        = 128; // values of n_embd per block
-
-// Calls f(accumulator, row of the tile, column of the tile) for the outputs of this thread, see ggml_cuda_mmq_write_back_mma.
-template <ggml_type type, typename F>
-static __device__ __forceinline__ void for_each_output(F && f) {
-#ifdef TURING_MMA_AVAILABLE
-    using tile_C = tile<16, 8, int>;
-    constexpr int ntx = ggml_cuda_mmq_get_rows_per_warp(type, HC_J, false, HC_PREC) / tile_C::I;
-
-    const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
-#pragma unroll
-    for (int j0 = 0; j0 < HC_J; j0 += ntx*tile_C::J) {
-#pragma unroll
-        for (int n = 0; n < ntx; ++n) {
-#pragma unroll
-            for (int l = 0; l < tile_C::ne; ++l) {
-                f((j0/tile_C::J + n)*tile_C::ne + l, i0 + n*tile_C::I + tile_C::get_i(l),
-                  j0 + (threadIdx.y % ntx)*tile_C::J + tile_C::get_j(l));
-            }
-        }
-    }
-#else
-    GGML_UNUSED(f);
-    NO_DEVICE_CODE;
-#endif // TURING_MMA_AVAILABLE
-}
 
 // A block computes the same rows of all streams one after the other, so that the gates and the sums stay in registers.
 // It asks for the values of a stream before the matmul of the gate, so that they arrive in the meantime.
@@ -57,7 +30,7 @@ static __global__ void mul_mat_q_hc_pre(
         const int row0 = ih*n_embd + embd0;
 
         float xs[n_sums];
-        for_each_output<type>([&](const int c, const int i, const int j) {
+        mul_mat_q_for_each_output<type, HC_J, HC_PREC>([&](const int c, const int i, const int j) {
             const int64_t token = token0 + j;
             xs[c] = token < n_tokens ? x[token*hc*n_embd + row0 + i] : 0.0f;
         });
@@ -66,7 +39,7 @@ static __global__ void mul_mat_q_hc_pre(
         mul_mat_q_accumulate<type, HC_J, false, HC_PREC, false>(
             gates, w, nullptr, row0*stride_row_w, y_tile, stride_row_w, n_tokens, HC_I - 1, 0, blocks_per_row);
 
-        for_each_output<type>([&](const int c, const int i, const int j) {
+        mul_mat_q_for_each_output<type, HC_J, HC_PREC>([&](const int c, const int i, const int j) {
             const int token = token0 + j;
             if (token >= n_tokens) {
                 return;
@@ -78,7 +51,7 @@ static __global__ void mul_mat_q_hc_pre(
         });
     }
 
-    for_each_output<type>([&](const int c, const int i, const int j) {
+    mul_mat_q_for_each_output<type, HC_J, HC_PREC>([&](const int c, const int i, const int j) {
         if (token0 + j < n_tokens) {
             dst[(int64_t) (token0 + j)*n_embd + embd0 + i] = scale * sums[c];
         }

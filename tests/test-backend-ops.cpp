@@ -11421,6 +11421,96 @@ struct test_gdn_conv_deferred : public test_case {
     }
 };
 
+// the input projection of a gated delta net and its deferred conv, as the Qwen4 graphs build them: the conv reads the first
+// rows of the matmul, the output gate the others. DGX Spark runs both in one kernel for prompts.
+struct test_mm_gdn_conv : public test_case {
+    enum variant { plain, clear_history, second_reader };
+
+    const int64_t n_t;
+    const int64_t K;
+    const int64_t n_gate;
+    const variant probe;
+
+    const int64_t n_embd = 1024, head_dim = 128, n_channels = 8 * head_dim, n_norm = 4;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_mm_gdn_conv(int64_t n_t, int64_t K = 8, int64_t n_gate = 512, variant probe = plain) : n_t(n_t), K(K), n_gate(n_gate), probe(probe) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MM_GDN_CONV";
+    }
+
+    std::string vars() override {
+        static const char * const names[] = { "plain", "clear_history", "second_reader" };
+        return VARS_TO_STR3(n_t, K, n_gate) + ",probe=" + names[probe];
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 2e-3; } // a q8_0 matmul, then the norm of its small values
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_mm_gdn_conv_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool is_fused() const { return n_t >= 256 && probe != second_reader; }
+
+    bool expect_fusion()    override { return has_counter &&  is_fused(); }
+    bool expect_no_fusion() override { return has_counter && !is_fused(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t);
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_channels + n_gate);
+        ggml_tensor * w_conv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_channels);
+        ggml_tensor * hist   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + 3) * n_channels, 2);
+        ggml_tensor * idx    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 1);
+        ggml_set_name(idx, "rec_idx");
+
+        ggml_tensor * mm  = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * qkv = ggml_view_2d(ctx, mm, n_channels, n_t, mm->nb[1], 0);
+        if (gf) {
+            ggml_build_forward_expand(gf, qkv);
+            const int64_t n_clear = probe == clear_history ? ggml_nelements(hist) : 0;
+            ggml_build_forward_expand(gf, ggml_scale_inplace(ctx, ggml_view_1d(ctx, hist, n_clear, 0), 0.0f));
+        }
+        keep(ggml_gdn_conv_deferred(ctx, qkv, w_conv, hist, idx, K, n_norm, head_dim, 1e-6f));
+        if (probe == second_reader) {
+            keep(ggml_scale(ctx, mm, 2.0f));
+        }
+        if (n_gate > 0) {
+            keep(ggml_sigmoid(ctx, ggml_view_2d(ctx, mm, n_gate, n_t, mm->nb[1], n_channels * sizeof(float))));
+        }
+        return keep(ggml_scale_inplace(ctx, hist, 2.0f)); // in place: a plain read has no order behind the update of hist
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "rec_idx") == 0) {
+                const std::vector<int32_t> values = gdn_deferred_rec_idx(rng, 1, K, false, false, n_t);
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Packed rec_idx rows that do not tile the tokens (a leading gap, a hole, a range past the end) must leave the rows
 // outside every valid range untouched: the output is filled with 0xff bytes, which no valid float result equals.
 static std::vector<int32_t> malformed_packed_rec_idx(const std::vector<std::array<int32_t, 2>> & ranges) {
@@ -36688,6 +36778,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_token_slices(1000, type));
     }
     test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
+    for (int64_t n_t : { 100, 256, 1000, 1001, 4096 }) { // 1000: 8 full tiles of 125 tokens, 1001: a tile with one token
+        test_cases.emplace_back(new test_mm_gdn_conv(n_t));
+    }
+    test_cases.emplace_back(new test_mm_gdn_conv(1100, 64)); // the history starts in the tile before the last one
+    test_cases.emplace_back(new test_mm_gdn_conv(1000, 8, 0));
+    test_cases.emplace_back(new test_mm_gdn_conv(1000, 8, 512, test_mm_gdn_conv::clear_history));
+    test_cases.emplace_back(new test_mm_gdn_conv(1000, 8, 512, test_mm_gdn_conv::second_reader));
     for (int64_t n_t : { 1, 2, 3, 64 }) {
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t, 2));
