@@ -175,21 +175,50 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             }
         }
     };
-    // Carry the first eight input rows across chunks to hide global-load latency.
-    constexpr bool PREFETCH = C == 16 && V == 32;
-    float4         next_q, next_k;
-    if constexpr (PREFETCH) {
-        read_qk(0, next_q, next_k);
-    }
+    constexpr int PROJECTION_WARPS = V == 32 ? 4 : WARPS;
+    constexpr int PROJECTION_TILES = ((C / 16) * (V / N) + PROJECTION_WARPS - 1) / PROJECTION_WARPS; // per warp
+    const int     projection_warp  = V == 32 ? warp - 4 : warp;
+    auto          read_v           = [&](int64_t t0, int tile, acc & x) {
+        const int ti = projection_warp + tile * PROJECTION_WARPS, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            const int64_t t = t0 + r + acc::get_i(i);
+            x.x[i]          = t < n_tok ? a.v[voff + t * a.sv2 + c + acc::get_j(i)] : 0.f;
+        }
+    };
+    // Carry the inputs of the next chunk to hide global-load latency: a whole head has the registers for all of them,
+    // the narrow slices only for the first eight rows of q and k.
+    constexpr bool PREFETCH_ALL  = C == 16 && V == D;
+    constexpr int  PREFETCH_ROWS = PREFETCH_ALL ? 2 : (C == 16 && V == 32 ? 1 : 0); // of q and k per warp
+    float4         next_q[C / 8], next_k[C / 8];
+    float          next_g = 0.f, next_beta = 0.f;
+    acc            next_v[PROJECTION_TILES];
+    auto           prefetch = [&](int64_t t0) {
+#pragma unroll
+        for (int j = 0; j < PREFETCH_ROWS; ++j) {
+            read_qk(t0 + 8 * j, next_q[j], next_k[j]);
+        }
+        if constexpr (PREFETCH_ALL) {
+#pragma unroll
+            for (int j = 0; j < PROJECTION_TILES; ++j) {
+                read_v(t0, j, next_v[j]);
+            }
+            if (warp == 0) {
+                next_g    = lane < C && t0 + lane < n_tok ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
+                next_beta = lane < C && t0 + lane < n_tok ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
+            }
+        }
+    };
+    prefetch(0);
     for (int64_t t0 = 0; t0 < n_tok; t0 += C) {
         const int valid = min((int64_t) C, n_tok - t0);
 #pragma unroll
         for (int j = 0; j < C / 8; ++j) {
             const int t = warp + 8 * j, d = 4 * lane;
             float4    q, k;
-            if (PREFETCH && j == 0) {
-                q = next_q;
-                k = next_k;
+            if (j < PREFETCH_ROWS) {
+                q = next_q[j];
+                k = next_k[j];
             } else {
                 read_qk(t0 + 8 * j, q, k);
             }
@@ -203,8 +232,8 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             float carry = 0.f;
             for (int base = 0; base < C; base += 32) {
                 const int   t    = base + lane;
-                float       g    = t < valid ? a.g[goff + (t0 + t) * a.sb2] : 0.f;
-                const float beta = t < valid ? a.beta[goff + (t0 + t) * a.sb2] : 0.f;
+                float       g    = PREFETCH_ALL ? next_g : (t < valid ? a.g[goff + (t0 + t) * a.sb2] : 0.f);
+                const float beta = PREFETCH_ALL ? next_beta : (t < valid ? a.beta[goff + (t0 + t) * a.sb2] : 0.f);
 #pragma unroll
                 for (int offset = 1; offset < 32; offset *= 2) {
                     const float previous = ggml_cuda_shfl_up(g, offset, 32);
@@ -225,11 +254,16 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             const int ti = warp + j * WARPS;
             store(s.scratch.state, state[j], (ti / (V / N)) * 16, (ti % (V / N)) * N);
         }
-        __syncthreads();
-        if constexpr (PREFETCH) {
-            if (t0 + C < n_tok) {
-                read_qk(t0 + C, next_q, next_k);
+        acc values[PROJECTION_TILES];
+        if constexpr (PREFETCH_ALL) {
+#pragma unroll
+            for (int j = 0; j < PROJECTION_TILES; ++j) {
+                values[j] = next_v[j];
             }
+        }
+        __syncthreads();
+        if (t0 + C < n_tok) {
+            prefetch(t0 + C);
         }
         // V32 overlaps Gram work with one output tile per projection warp.
         constexpr bool SPLIT_PROJECTION = C == 16 && V == 32;
@@ -241,17 +275,20 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                     return;
                 }
             }
-            for (int ti = (V == 32 ? warp - 4 : warp); ti < (C / 16) * (V / N); ti += (V == 32 ? 4 : WARPS)) {
+            for (int ti = projection_warp; ti < (C / 16) * (V / N); ti += PROJECTION_WARPS) {
                 const int r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-                acc       qs, ks;
+                acc &     vs = values[ti / PROJECTION_WARPS];
+                if constexpr (!PREFETCH_ALL) {
+                    read_v(t0, ti / PROJECTION_WARPS, vs);
+                }
+                acc qs, ks;
                 product<D, false, true>(qs, s.q, s.scratch.state, r, c);
                 product<D, false, true>(ks, s.k, s.scratch.state, r, c);
 #pragma unroll
                 for (int i = 0; i < acc::ne; ++i) {
                     const int   t = r + acc::get_i(i), v = c + acc::get_j(i);
                     const float decay = expf(s.prefix[t]);
-                    const float vv    = t < valid ? a.v[voff + (t0 + t) * a.sv2 + v] : 0.f;
-                    s.delta.store(t, v, s.beta[t] * (vv - decay * ks.x[i]));
+                    s.delta.store(t, v, s.beta[t] * (vs.x[i] - decay * ks.x[i]));
                     base_output[ti / WARPS].x[i] = decay * qs.x[i];
                 }
             }
