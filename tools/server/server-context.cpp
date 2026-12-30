@@ -1249,6 +1249,7 @@ private:
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_width spec_width;
     int32_t spec_n_auto_rows = 0;
+    int32_t spec_tree_dev_rows = 0; // the rows of the last step if it verified a device tree, else 0
     server_spec_clock spec_clock;
 
     int64_t spec_time_us(server_spec_time_point point, int32_t rows = 0) const {
@@ -1257,12 +1258,15 @@ private:
 
     // tree drafts with --spec-draft-n-auto: per count of tree slots, the last tree size picked (-1: none yet) and the steps
     // taken, for the probes; per tree size, the tokens that a tree of that many nodes is expected to verify, a slot's
-    // mean over the steps (decay spec_tree_e_decay a step)
+    // mean over the steps (decay spec_tree_e_decay a step), and the sums of the drafted tokens among them (_num) and of
+    // those of the tree one node smaller on the same steps (_den)
     std::vector<int32_t> spec_tree_k_last;
     std::vector<int64_t> spec_tree_steps;
     std::vector<int32_t> spec_tree_probe_k;    // the size being probed, -1: none
     std::vector<int32_t> spec_tree_probe_left; // its steps left
     std::vector<double>  spec_tree_e;
+    std::vector<double>  spec_tree_e_num;
+    std::vector<double>  spec_tree_e_den;
     static constexpr double spec_tree_e_decay = 0.95;
 
     // prompt-lookup chains: per match-length bucket (spec_lk_len_min, from spec_lk_len_mid, from spec_lk_len_long tokens)
@@ -1444,7 +1448,8 @@ private:
         // a probe of a size with fewer than two timed steps lasts three steps (the first of a shape is not timed), and
         // comes every 8 steps until the probed sizes have them. Each step's own size (below) is one of the timed
         // sizes, so the probes time two sizes below the plan as well
-        // a device tree's step has no size of its own (dev): its probes time the plan's neighbors only
+        // a device tree's step has no size of its own (dev): its probes time the plan's neighbors only, three steps each,
+        // since the first step of another size is not timed (spec_tree_dev_rows)
         static const std::vector<int32_t> offs_step  = { 1, -1, -2 };
         static const std::vector<int32_t> offs_plain = { 1, -1 };
         const std::vector<int32_t> & probe_offs = spec_tree_step_on() && !dev ? offs_step : offs_plain;
@@ -1472,7 +1477,7 @@ private:
                 if (kp >= 0 && kp <= n_min && spec_width.history.allowed(kp)) {
                     k_best     = kp;
                     probe_k    = kp;
-                    probe_left = spec_width.history.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
+                    probe_left = dev || spec_width.history.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
                     probing    = true;
                 }
             }
@@ -1594,7 +1599,7 @@ private:
             // one size for many steps: the drafter's estimates of the kept nodes predict a step's tokens well (M5 Ultra, 3-7
             // nodes: 2-7% low), but a step's own estimates swing 2-5x, and sizing each step from them lost to a fixed size
             // at every load (2-7%). So the estimates are averaged over the steps, per slot, and the size moves by a node
-            // at a time from the last size of this many trees, to a neighbor 2% better that has two timed steps. The
+            // at a time from the last size of this many trees, to a neighbor 1% better that has two timed steps. The
             // neighbors are timed by a probe every probe_every steps, as n-auto does: timing every size first cost 16
             // steps for each count of trees, up to 64-row steps at 8 slots, and rating a size not timed yet at the time
             // of a smaller one kept the size climbing
@@ -1603,7 +1608,9 @@ private:
 
             // this step's expected tokens a slot with k nodes a tree, into the means
             if (spec_tree_e.size() < (size_t) n_min + 1) {
-                spec_tree_e.resize(n_min + 1, 0.0);
+                spec_tree_e    .resize(n_min + 1, 0.0);
+                spec_tree_e_num.resize(n_min + 1, 0.0);
+                spec_tree_e_den.resize(n_min + 1, 0.0);
             }
             double e_step = 1.0;
             std::vector<double> e_now(n_min + 1, 1.0); // this step's
@@ -1620,7 +1627,21 @@ private:
                     e_step = 1.0 + all_sum[std::min((size_t) k*n_gen, all_nodes.size())] / n_gen;
                 }
                 e_now[k] = e_step;
-                spec_tree_e[k] = spec_tree_e[k] > 0.0 ? spec_tree_e_decay*spec_tree_e[k] + (1.0 - spec_tree_e_decay)*e_step : e_step;
+            }
+            // the sizes above the one in use are only seen on the steps of a probe, and a step's own estimates swing 2-5x:
+            // each size is the one below it times their ratio on the steps that had both
+            for (int32_t k = 0; k < (int32_t) spec_tree_e.size(); ++k) {
+                if (k < 2) {
+                    if (k <= n_min) {
+                        spec_tree_e[k] = spec_tree_e[k] > 0.0 ? spec_tree_e_decay*spec_tree_e[k] + (1.0 - spec_tree_e_decay)*e_now[k] : e_now[k];
+                    }
+                    continue;
+                }
+                if (k <= n_min) {
+                    spec_tree_e_num[k] = spec_tree_e_decay*spec_tree_e_num[k] + e_now[k]     - 1.0;
+                    spec_tree_e_den[k] = spec_tree_e_decay*spec_tree_e_den[k] + e_now[k - 1] - 1.0;
+                }
+                spec_tree_e[k] = spec_tree_e_den[k] > 0.0 ? 1.0 + (spec_tree_e[k - 1] - 1.0)*spec_tree_e_num[k]/spec_tree_e_den[k] : 0.0;
             }
 
             const auto t_of = [&](int32_t k) {
@@ -1628,10 +1649,10 @@ private:
             };
             const auto rate = [&](int32_t k) {
                 const double t = t_of(k);
-                return spec_width.history.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
+                return spec_width.history.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() && spec_tree_e[k] > 0.0 ? n_gen*spec_tree_e[k] / t : -1.0;
             };
 
-            // the best of the sizes with two timed steps, if 2% better than the last one. The step cost runs in steps of
+            // the best of the sizes with two timed steps, if 1% better than the last one. The step cost runs in steps of
             // the row tiles, flat over several sizes: moving a node at a time stayed on such flats. A slot at the end
             // of its budget can make all the trees smaller for a step (n_min): that does not move the size
             // a device tree (dev_learn) has the planned size or a probe's: the size above it is rated from the steps that
@@ -1643,7 +1664,7 @@ private:
             double r_best = r0;
             for (int32_t k = 0; k <= n_cand; ++k) {
                 const double r = rate(k);
-                if (k != k0 && r > 0.0 && r > r_best && (r0 <= 0.0 || r0 < server_spec_n_auto::r_keep * r)) {
+                if (k != k0 && r > 0.0 && r > r_best && (r0 <= 0.0 || r0 < server_spec_n_auto::r_keep_tree * r)) {
                     r_best = r;
                     k_best = k;
                 }
@@ -1800,7 +1821,8 @@ private:
         }
     }
 
-    // the tree size of n_gen tree slots: the last one picked, else 3 nodes. Not the size of another count of slots: one
+    // the tree size of n_gen tree slots: the last one picked, else 3 nodes, or all the nodes of a device tree: its rows
+    // are cheap, and from 3 nodes a request ended before the probes had climbed. Not the size of another count of slots: one
     // request takes 5-7 nodes on an M5 Ultra, two of them 3, and with the step cost flat from 10 to 16 rows the search
     // stayed on those
     int32_t spec_tree_plan(int32_t n_gen) {
@@ -1812,7 +1834,7 @@ private:
         }
         int32_t & k = spec_tree_k_last[n_gen];
         if (k < 0) {
-            k = 3;
+            k = n_gen == 1 && tree_dev_nodes() > 0 ? tree_dev_nodes() : 3;
         }
         return k;
     }
@@ -4538,6 +4560,12 @@ private:
         const int32_t n_step_rows = spec_n_auto_rows > 0 && (int32_t) batch.size() == spec_n_auto_rows ? spec_n_auto_rows : 0;
         bool          step_failed = false;
 
+        // a device tree's size holds for many steps, and the first step of another one sets up its graphs: 0.2-0.9 ms more
+        // on an M5 Ultra (Qwen4-35B-A3B + DFlash2 at 64K), where a node costs 0.1-0.3. It is not timed
+        const int32_t n_dev_rows    = tree_dev_step >= 0 ? (int32_t) batch.size() : 0;
+        const bool    dev_rows_new  = n_dev_rows > 0 && n_dev_rows != spec_tree_dev_rows;
+        spec_tree_dev_rows = n_dev_rows;
+
         if (batch.slot_batched) {
             auto & slot_batched      = batch.slot_batched;
             auto & alora_scale       = batch.alora_scale;
@@ -4600,7 +4628,7 @@ private:
         }
 
         // the whole step (draft, verify, sampling) is the cost of its rows
-        if (n_step_rows > 0 && !step_failed) {
+        if (n_step_rows > 0 && !step_failed && !dev_rows_new) {
             const int64_t elapsed_us = spec_time_us(server_spec_time_point::step_end, n_step_rows) - t_step_start;
             spec_width.history.observe_step(n_step_rows, 1e-6 * (double) elapsed_us, spec_n_auto_gen);
         }
