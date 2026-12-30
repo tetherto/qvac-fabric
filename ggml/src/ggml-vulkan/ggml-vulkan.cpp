@@ -2680,12 +2680,33 @@ static constexpr bool ggml_vk_is_rtx_5090(uint32_t vendor_id, uint32_t device_id
 }
 
 static_assert(ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x2b85));
-static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x27b0), "RTX 4000 SFF Ada uses the standard pipelines");
+static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_NVIDIA, 0x27b0));
 static_assert(!ggml_vk_is_rtx_5090(VK_VENDOR_ID_AMD, 0x2b85));
 
 static bool ggml_vk_is_rtx_5090(const vk_device & device) {
     return ggml_vk_is_rtx_5090(device->vendor_id, device->properties.deviceID);
 }
+
+static bool ggml_vk_is_rtx_4000_sff_ada(const vk_device & device) {
+    constexpr uint32_t rtx_4000_sff_ada = 0x27b0;
+    return device->vendor_id == VK_VENDOR_ID_NVIDIA && device->properties.deviceID == rtx_4000_sff_ada;
+}
+
+static constexpr bool ggml_vk_ada_q4_k_shape(int64_t m, int64_t n, int64_t k) {
+    constexpr int64_t tokens = 7329;
+    constexpr int64_t width = 2304;
+    constexpr int64_t qkv = 3 * width;
+    constexpr int64_t expanded = 4 * width;
+    return n == tokens && ((k == width && (m == width || m == qkv || m == expanded)) ||
+                           (k == expanded && m == width));
+}
+
+static_assert(ggml_vk_ada_q4_k_shape(2304, 7329, 2304));
+static_assert(ggml_vk_ada_q4_k_shape(2304, 7329, 9216));
+static_assert(ggml_vk_ada_q4_k_shape(6912, 7329, 2304));
+static_assert(ggml_vk_ada_q4_k_shape(9216, 7329, 2304));
+static_assert(!ggml_vk_ada_q4_k_shape(2304, 7360, 9216));
+static_assert(!ggml_vk_ada_q4_k_shape(6912, 7329, 9216));
 
 static bool ggml_vk_is_gfx1151(const vk_device & device) {
     // RADV names Strix Halo either GFX1151 or STRIX_HALO, depending on the Mesa version.
@@ -4503,6 +4524,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         spec_fn_t cm2_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_cm2_spec(wt, a); };
+        if (ggml_vk_is_rtx_4000_sff_ada(device)) {
+            constexpr size_t panel_spec_id = 9;
+            constexpr uint32_t panel_mib = 16;
+            auto spec = cm2_spec(l_warptile, true);
+            spec.resize(panel_spec_id + 1);
+            spec[panel_spec_id] = panel_mib;
+            ggml_vk_create_pipeline(device, device->pipeline_q4_k_predecoded, "matmul_q4_k_predecoded",
+                matmul_f16_cm2_len, matmul_f16_cm2_data, "main", 4, sizeof(vk_mat_mat_push_constants),
+                l_wg_denoms, spec, l_align, true);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_q4_k_packed, "dequant_q4_k_packed",
+                dequant_q4_k_packed_len, dequant_q4_k_packed_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
+        }
         auto create_cm2_pipelines = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc,
                                         const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc, const spec_fn_t& spec) {
             create_mm_pipelines(key, tc, name, len, data, pc_size, pc, spec, true);
@@ -11368,9 +11401,20 @@ static vk_pipeline ggml_vk_q4_k_predecode(ggml_backend_vk_context * ctx, const g
     constexpr uint32_t medium_rows = 4096;
     const auto & device = ctx->device;
     if (a->type != GGML_TYPE_Q4_K || b_type != GGML_TYPE_F16 || ggml_prec_get_acc(dst) != GGML_PREC_F32 ||
-        !device->coopmat2 || !ggml_vk_is_rtx_5090(device) || device->uma ||
+        !device->coopmat2 || device->uma ||
         !ggml_is_matrix(b) || !ggml_is_contiguous(a) || a->ne[0] < min_depth || a->ne[1] < min_rows ||
         a->ne[1] % medium_tile != 0 || b->ne[1] < min_cols || b->ne[1] % small_tile == 0) {
+        return nullptr;
+    }
+    if (device->pipeline_q4_k_predecoded) {
+        if (!ggml_vk_ada_q4_k_shape(a->ne[1], b->ne[1], a->ne[0]) ||
+            b->type != GGML_TYPE_F32 || !ggml_is_matrix(a) || !ggml_is_contiguous(b) ||
+            !ggml_vk_q4_k_scratch_fits(ctx, ggml_nelements(a) * sizeof(ggml_fp16_t))) {
+            return nullptr;
+        }
+        return device->pipeline_q4_k_predecoded;
+    }
+    if (!ggml_vk_is_rtx_5090(device)) {
         return nullptr;
     }
     const auto * map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F16, b_type, GGML_PREC_F32);
@@ -11609,6 +11653,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (x_non_contig) {
         to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, src0, nullptr, x_reformat_type);
+    } else if (q4_k_pipeline && ctx->device->pipeline_dequant_q4_k_packed) {
+        to_fp16_vk_0 = ctx->device->pipeline_dequant_q4_k_packed;
     } else {
         to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
     }

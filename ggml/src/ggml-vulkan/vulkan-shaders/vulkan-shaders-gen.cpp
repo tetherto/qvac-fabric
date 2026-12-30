@@ -1264,6 +1264,9 @@ void process_shaders() {
                 dequant_source = "dequant_tbq4_0.comp";
             }
             string_to_spv("dequant_" + tname, dequant_source, merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
+            if (tname == "q4_k") {
+                string_to_spv("dequant_q4_k_packed", "dequant_q4_k_packed.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
+            }
         }
         // Fused dequant+transpose variant for FA quant-KV (per-head-contiguous f16 scratch).
         if (tname == "q8_0") {
