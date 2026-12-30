@@ -248,6 +248,7 @@
 #define FC_FLASH_ATTN_EXT_ROWS_TENSOR  3400
 #define FC_MOE_I8                      3500
 #define FC_TOP_K_SAMPLED               3900
+#define FC_MOE_SP                      3800
 #define FC_NARROW                      3600 // + 0: the inputs, + 1: the output are half rows at half the offsets (ggml_metal_op::narrow)
 
 // op-specific constants

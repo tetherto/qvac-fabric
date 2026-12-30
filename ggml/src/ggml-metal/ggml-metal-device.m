@@ -972,6 +972,10 @@ struct ggml_metal_device {
     // ref: https://github.com/ggml-org/llama.cpp/pull/15906
     id<MTLCommandQueue> mtl_queue;
 
+    // the last graph command buffer committed to the queue by any backend, see ggml_metal_device_is_busy
+    id<MTLCommandBuffer> cmd_buf_last;
+    NSLock * cmd_buf_lock;
+
     ggml_metal_rsets_t rsets;
 
     ggml_metal_library_t library;
@@ -1199,7 +1203,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
             dev->mtl_device = MTLCreateSystemDefaultDevice();
 
             if (dev->mtl_device) {
-                dev->mtl_queue = [dev->mtl_device newCommandQueue];
+                dev->mtl_queue    = [dev->mtl_device newCommandQueue];
+                dev->cmd_buf_lock = [NSLock new];
                 if (dev->mtl_queue == nil) {
                     GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
                 }
@@ -1700,6 +1705,12 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         ggml_metal_library_free(dev->library);
         dev->library = NULL;
 
+        [dev->cmd_buf_last release];
+        dev->cmd_buf_last = nil;
+
+        [dev->cmd_buf_lock release];
+        dev->cmd_buf_lock = nil;
+
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
             dev->mtl_queue = nil;
@@ -1720,6 +1731,26 @@ void * ggml_metal_device_get_obj(ggml_metal_device_t dev) {
 
 void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
     return dev->mtl_queue;
+}
+
+void ggml_metal_device_set_cmd_buf_last(ggml_metal_device_t dev, void * cmd_buf) {
+    [dev->cmd_buf_lock lock];
+
+    [(id<MTLCommandBuffer>) cmd_buf retain];
+    [dev->cmd_buf_last release];
+    dev->cmd_buf_last = (id<MTLCommandBuffer>) cmd_buf;
+
+    [dev->cmd_buf_lock unlock];
+}
+
+bool ggml_metal_device_is_busy(ggml_metal_device_t dev) {
+    [dev->cmd_buf_lock lock];
+
+    const bool res = dev->cmd_buf_last && [dev->cmd_buf_last status] < MTLCommandBufferStatusCompleted;
+
+    [dev->cmd_buf_lock unlock];
+
+    return res;
 }
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {

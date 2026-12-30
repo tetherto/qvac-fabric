@@ -9039,9 +9039,19 @@ static int ggml_metal_op_moe_i8(ggml_metal_op_t ctx, int idx, int n_fuse, bool o
 // the iq4_xs table of kernel_moe_sp (256 half2) in threadgroup memory beside the dynamic stages
 static constexpr size_t GGML_METAL_MOE_SP_LUT_SMEM = 256*2*sizeof(uint16_t);
 
+// GGML_METAL_MOE_SP_MX=0: the staged tiles instead of the matrix tiles (moe_mx_tile)
+static bool ggml_metal_op_moe_sp_mx(void) {
+    static const bool res = getenv("GGML_METAL_MOE_SP_MX") == nullptr || atoi(getenv("GGML_METAL_MOE_SP_MX")) != 0;
+    return res;
+}
+
 // a K part's threadgroup memory: two simdgroups, each a weight stage of 32 rows x (32 + 8) halves and an activation stage
 // of rr rows x (64 + 8)
 static size_t ggml_metal_op_moe_sp_smem(int rr, int kp) {
+    // the matrix tile: the sums of 16 rows x 32 a simdgroup (moe_mx_tile, its scales lie there first)
+    if (ggml_metal_op_moe_sp_mx()) {
+        return 2*(size_t) kp*16*32*sizeof(float);
+    }
     return 2*(size_t) kp*(32*40 + rr*72)*sizeof(uint16_t);
 }
 
@@ -9050,6 +9060,21 @@ static int ggml_metal_op_moe_sp_env_kp(const char * name) {
     const char * v = getenv(name);
     const int    k = v ? atoi(v) : 2;
     return k >= 4 ? 4 : k >= 2 ? 2 : 1;
+}
+
+static struct ggml_metal_pipeline_with_params ggml_metal_op_moe_sp_pipeline(ggml_metal_library_t lib, const char * base) {
+    char name[96];
+    const bool mx = ggml_metal_op_moe_sp_mx();
+    snprintf(name, sizeof(name), "%s_mx=%d", base, mx);
+
+    auto res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, mx, FC_MOE_SP + 0);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+    return res;
 }
 
 static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
@@ -9214,10 +9239,7 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         char name[64];
         snprintf(name, sizeof(name), "kernel_moe_sp_ch_%s_%s_%d_%d", ggml_type_name(wg->type), ggml_type_name(wd->type), rr, kp_ch);
 
-        auto pipeline = ggml_metal_library_get_pipeline(lib, name);
-        if (!pipeline.pipeline) {
-            pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-        }
+        auto pipeline = ggml_metal_op_moe_sp_pipeline(lib, name);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -9274,10 +9296,7 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         char name[64];
         snprintf(name, sizeof(name), "kernel_moe_sp_%s_%s_%d_%d", gu ? "gu" : "dn", ggml_type_name(w->type), rr, kp);
 
-        auto pipeline = ggml_metal_library_get_pipeline(lib, name);
-        if (!pipeline.pipeline) {
-            pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-        }
+        auto pipeline = ggml_metal_op_moe_sp_pipeline(lib, name);
 
         ggml_metal_op_concurrency_reset(ctx);
 
