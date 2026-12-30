@@ -1670,6 +1670,21 @@ static bool ggml_backend_metal_fa_rows_tensor(ggml_backend_dev_t dev, const stru
         ggml_metal_op_flash_attn_ext_use_rows_tensor(op, ggml_metal_device_get_props(ctx_dev)->has_tensor);
 }
 
+// the tokens that share a kv_rows list of a prompt-size ubatch on the matrix units, reached via proc_address: 4 where
+// kernel_flash_attn_ext_rows_prompt takes the op, else 2 (kernel_flash_attn_ext_rows_tensor). Qwen4-35B-A3B, 8192-token
+// ubatches on an M5 Ultra: 5.4 ms an attention layer with 4, 11.9 with 2
+static int32_t ggml_backend_metal_fa_rows_prompt(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    const auto * props = ggml_metal_device_get_props(ctx_dev);
+
+    if (op->op != GGML_OP_FLASH_ATTN_EXT || !ggml_metal_op_flash_attn_ext_use_rows_tensor(op, props->has_tensor)) {
+        return 0;
+    }
+
+    return props->has_tensor_mmid && op->src[0]->ne[0] == 256 ? 4 : 2;
+}
+
 // the tokens that share a kv_rows list of a prompt-size ubatch where a device without the tensor API runs such lists
 // on simdgroup matrices (kernel_flash_attn_ext_rows_sg), 0 where it keeps the prompt on the dense mask, reached via
 // proc_address. a list attends the union of its tokens' picks: Qwen4-35B-A3B Q8_0 on an M3 Ultra, llama-bench pp2048
@@ -1866,6 +1881,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_enable_conv_1d_mm") == 0) {
         return (void *)ggml_backend_metal_enable_conv_1d_mm;
+    }
+    if (strcmp(name, "ggml_backend_metal_fa_rows_prompt") == 0) {
+        return (void *)ggml_backend_metal_fa_rows_prompt;
     }
     if (strcmp(name, "ggml_backend_metal_fa_rows_tensor") == 0) {
         return (void *)ggml_backend_metal_fa_rows_tensor;

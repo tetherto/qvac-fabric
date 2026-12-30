@@ -3151,6 +3151,11 @@ struct hc_big_q8_0 {
 
 #define HC_BIG_LD (256 + 8)
 
+// the gated rows from the streams themselves (f32) times their norm scales and the gamma, as kernel_dsv4_hc_post_norm_i8 has
+// them, instead of from the normed half rows
+constant bool FC_hc_big_rx_ [[function_constant(FC_HC_PRE_MM + 10)]];
+constant bool FC_hc_big_rx = is_function_constant_defined(FC_hc_big_rx_) && FC_hc_big_rx_;
+
 template<typename WB, short F>
 kernel void kernel_hc_pre_mm_big(
         constant ggml_metal_kargs_hc_pre_mm & args,
@@ -3158,6 +3163,8 @@ kernel void kernel_hc_pre_mm_big(
         device const char * src_w,
         device const char * src_x,
         device       char * dst,
+        device const float * src_rs [[function_constant(FC_hc_big_rx)]],
+        device const char  * src_g  [[function_constant(FC_hc_big_rx)]],
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -3243,15 +3250,30 @@ kernel void kernel_hc_pre_mm_big(
     const short cl = lx%8;   // its 4 columns from c0 + cl
     const short cw = lx/8;   // the token row it writes: ly + 8 cw (lane ^ 8 writes the other)
 
+    float4 g0v = 1.0f;
+    float4 g2v = 1.0f;
+    if (FC_hc_big_rx) {
+        g0v = *(device const float4 *) (src_g + (s0    )*args.nb_rs + (c0 + cl)*sizeof(float));
+        g2v = *(device const float4 *) (src_g + (s0 + 2)*args.nb_rs + (c0 + cl)*sizeof(float));
+    }
+
     FOR_UNROLL (short f = 0; f < F; ++f) {
         thread auto & d = f == 0 ? d0 : f == 1 ? d1 : f == 2 ? d2 : d3;
 
         float4 part[2];
         FOR_UNROLL (short c = 0; c < 2; ++c) {
             const int tok = ta[f] + ly + 8*c;
-            device const half * xq = (device const half *) src_x + (uint64_t) tok*4*n_embd + c0 + cl;
-            const float4 x0 = float4(*(device const half4 *) (xq + (s0    )*n_embd));
-            const float4 x2 = float4(*(device const half4 *) (xq + (s0 + 2)*n_embd));
+            float4 x0;
+            float4 x2;
+            if (FC_hc_big_rx) {
+                device const char * xq = src_x + (uint64_t) tok*args.nb_x2 + (c0 + cl)*sizeof(float);
+                x0 = *(device const float4 *) (xq + (s0    )*args.nb_x1)*src_rs[tok*4 + s0    ]*g0v;
+                x2 = *(device const float4 *) (xq + (s0 + 2)*args.nb_x1)*src_rs[tok*4 + s0 + 2]*g2v;
+            } else {
+                device const half * xq = (device const half *) src_x + (uint64_t) tok*4*n_embd + c0 + cl;
+                x0 = float4(*(device const half4 *) (xq + (s0    )*n_embd));
+                x2 = float4(*(device const half4 *) (xq + (s0 + 2)*n_embd));
+            }
             FOR_UNROLL (short e = 0; e < 4; ++e) {
                 const float g0 = d[     4*c + e];
                 const float g2 = d[8 + 4*c + e];
@@ -3275,6 +3297,123 @@ kernel void kernel_hc_pre_mm_big(
 
 typedef decltype(kernel_hc_pre_mm_big<hc_big_bf16, 1>) hc_pre_mm_big_t;
 
+// kernel_hc_mix_i8 (ggml_metal_op_hc_mix_big_encode): the prompt-size mixer's q8_0 down projection on the int8 matrix
+// units, its activations from kernel_dsv4_hc_post_norm_i8, and the epilogue of kernel_hc_mix_lo. Every operand stays in
+// registers, as in Splash's int8 tile (Splash, runtime/metal/kernels/common/gguf_prefill_int8_bytes.h, Apache License 2.0):
+// a simdgroup takes 32 tokens x 32 weight rows, threadgroup (x: 128 tokens, y: 32 rows). The activations of token tile t
+// (32 tokens) and block k (32 values): 256 words at (t*nk + k)*256, word 128 h + 4 l + r the values x..x + 3 of half h of
+// token y + 8 r, lane l at x = 4 (l&1) + 8 (l>>3&1), y = (l>>1&3) + 4 (l>>4&1); the scale of token y + 8 r at 4 y + r of 32
+template<typename T>
+inline void hc_i8_put(thread T & t, short at, uint v) {
+    const char4 q = as_type<char4>(v);
+    t[at + 0] = q.x;
+    t[at + 1] = q.y;
+    t[at + 2] = q.z;
+    t[at + 3] = q.w;
+}
+
+kernel void kernel_hc_mix_i8(
+        constant ggml_metal_kargs_hc_mix_i8 & args,
+        device const char   * src_w,
+        device const uint4  * act,
+        device const float4 * act_s,
+        device       char   * dst_s,
+        device       half   * dst_lo,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int tile = tgpig.x*4 + sgitg;
+    const int r0   = tgpig.y*32;
+    const int nk   = args.nkb;
+
+    if (tile*32 >= args.nt) {
+        return;
+    }
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroup> mm;
+
+    auto ca = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto cw = mm.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto c0 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+    auto c1 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+
+    const short x = 4*(tiisg & 1) + 8*((tiisg >> 3) & 1);
+    const short y = ((tiisg >> 1) & 3) + 4*((tiisg >> 4) & 1);
+
+    act   += (uint64_t) tile*nk*64 + tiisg;
+    act_s += (uint64_t) tile*nk*8  + y;
+
+    // rows past the last one repeat it, their products are not stored
+    device const char * wv[4];
+    device const char * wd[8];
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        wv[j]     = src_w + (uint64_t) min(r0 + y + 8*j,  args.nr - 1)*args.nb_w1 + x;
+        wd[j]     = src_w + (uint64_t) min(r0 + x + j,    args.nr - 1)*args.nb_w1;
+        wd[j + 4] = src_w + (uint64_t) min(r0 + x + 16 + j, args.nr - 1)*args.nb_w1;
+    }
+
+    float acc[2][16];
+    FOR_UNROLL (short i = 0; i < 16; ++i) {
+        acc[0][i] = 0.0f;
+        acc[1][i] = 0.0f;
+    }
+
+    for (int kp = 0; kp < nk; kp += 2) {
+        FOR_UNROLL (short o = 0; o < 2; ++o) {
+            const int k = kp + o;
+
+            // block k: a half scale, then 32 values, at 2 mod 4 in the even blocks (rows of an even number of blocks)
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                device const uint * p = (device const uint *) (wv[j] + 34*k + (o ? 2 : 0));
+                device const uint * q = p + 4;
+                if (o) {
+                    hc_i8_put(cw,      4*j, p[0]);
+                    hc_i8_put(cw, 16 + 4*j, q[0]);
+                } else {
+                    hc_i8_put(cw,      4*j, (p[0] >> 16) | (p[1] << 16));
+                    hc_i8_put(cw, 16 + 4*j, (q[0] >> 16) | (q[1] << 16));
+                }
+            }
+
+            float sw[8];
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                sw[j] = *(device const half *) (wd[j] + 34*k);
+            }
+
+            const uint4  a0 = act[k*64];
+            const uint4  a1 = act[k*64 + 32];
+            const float4 sa = act_s[k*8];
+
+            hc_i8_put(ca, 0, a0.x); hc_i8_put(ca, 4, a0.y); hc_i8_put(ca, 8, a1.x); hc_i8_put(ca, 12, a1.y);
+            mm.run(ca, cw, c0);
+            hc_i8_put(ca, 0, a0.z); hc_i8_put(ca, 4, a0.w); hc_i8_put(ca, 8, a1.z); hc_i8_put(ca, 12, a1.w);
+            mm.run(ca, cw, c1);
+
+            FOR_UNROLL (short i = 0; i < 16; ++i) {
+                const float w = sw[4*(i >> 3) + (i & 3)];
+                acc[0][i] = fma(sa[    ((i >> 2) & 1)]*w, float(c0[i]), acc[0][i]);
+                acc[1][i] = fma(sa[2 + ((i >> 2) & 1)]*w, float(c1[i]), acc[1][i]);
+            }
+        }
+    }
+
+    FOR_UNROLL (short f = 0; f < 2; ++f) {
+        FOR_UNROLL (short i = 0; i < 16; ++i) {
+            const int it = tile*32 + 16*f + y + 8*((i >> 2) & 1);
+            const int r  = r0 + x + 16*(i >> 3) + (i & 3);
+            if (it < args.nt && r < args.nr) {
+                const float v = acc[f][i]*args.s_scale + args.s_bias;
+                *(device float *) (dst_s + (uint64_t) it*args.nb_s1 + r*sizeof(float)) = v;
+                if (r < 256) {
+                    dst_lo[(uint64_t) it*256 + r] = (half) (v/(1.0f + exp(-v)));
+                }
+            }
+        }
+    }
+}
+
 template [[host_name("kernel_hc_pre_mm_big_bf16_f1")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_bf16, 1>;
 template [[host_name("kernel_hc_pre_mm_big_bf16_f2")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_bf16, 2>;
 template [[host_name("kernel_hc_pre_mm_big_bf16_f4")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_bf16, 4>;
@@ -3292,6 +3431,10 @@ template [[host_name("kernel_hc_pre_mm_big_q8_0_f4")]] kernel hc_pre_mm_big_t ke
 // 2048 tokens: gate/up 0.83-0.88 ms and down 0.47 ms where the half kernels (activations half, weights dequantized to half
 // in threadgroup memory) take 1.03-1.09 and 0.63-0.66 ms
 #define MOE_I8_NP GGML_METAL_MOE_I8_NP
+
+// the down pass writes half rows, saturated, for kernel_moe_reduce_f32 (GGML_METAL_MOE_OUT_HALF)
+constant bool FC_moe_i8_out_half_ [[function_constant(FC_MOE_I8 + 0)]];
+constant bool FC_moe_i8_out_half = is_function_constant_defined(FC_moe_i8_out_half_) && FC_moe_i8_out_half_;
 
 constant constexpr short MOE_I8_ACT = MOE_I8_NP*32; // activations [64][32] int8
 constant constexpr short MOE_I8_W   = 4*32*32;      // weights [4 simdgroups][32 rows][32] int8
@@ -3331,6 +3474,17 @@ inline float moe_i8_nonfinite(float4 x) {
 #define MOE_I8_Q8_0   0
 #define MOE_I8_Q4_K   1
 #define MOE_I8_Q5_K   2
+#define MOE_I8_Q6_K   3 // q - 32, two products of 16 inputs a block (a scale each)
+#define MOE_I8_W_IQ4_XS 4 // the values of the iq4 table, a scale a block
+
+// the iq4_nl values of 4 nibbles, one a byte
+constant uint moe_i8_iq4_tab[4] = { 0xBFAD9881, 0xF6EADDCF, 0x26190D01, 0x71594535 };
+
+static inline uint moe_i8_iq4(uint q) {
+    const uint4 n = (uint4(q) >> uint4(0, 8, 16, 24)) & 15;
+    const uint4 v = (uint4(moe_i8_iq4_tab[n.x >> 2], moe_i8_iq4_tab[n.y >> 2], moe_i8_iq4_tab[n.z >> 2], moe_i8_iq4_tab[n.w >> 2]) >> (8*(n & 3))) & 0xFF;
+    return v.x | (v.y << 8) | (v.z << 16) | (v.w << 24);
+}
 
 // the 6-bit scale and min of sub-block j of a k-quant head h (d, dmin, then the 12 scale bytes), as mul_mv.metal's
 static inline uint2 vmv_scale_min_h(uint4 h, short j) {
@@ -3407,16 +3561,19 @@ kernel void kernel_moe_i8(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     constexpr short NP = MOE_I8_NP;
 
-    constexpr bool KQ   = WT != MOE_I8_Q8_0;
+    constexpr bool KQ   = WT == MOE_I8_Q4_K || WT == MOE_I8_Q5_K; // a min term
+    constexpr bool Q6   = WT == MOE_I8_Q6_K;
+    constexpr bool IQ   = WT == MOE_I8_W_IQ4_XS;
+    constexpr bool SW2  = KQ || Q6;                               // two floats a row and block: scale and min, or two scales
     constexpr int  TB   = WT == MOE_I8_Q4_K ? GGML_METAL_R32_TILE_Q4_K : WT == MOE_I8_Q5_K ? GGML_METAL_R32_TILE_Q5_K :
-                          GGML_METAL_R32_TILE_Q8_0;
+                          Q6 ? GGML_METAL_R32_TILE_Q6_K : IQ ? GGML_METAL_R32_TILE_IQ4_XS : GGML_METAL_R32_TILE_Q8_0;
     constexpr int  HEAD = WT == MOE_I8_Q5_K ? GGML_METAL_R32_Q5_K_HEAD : GGML_METAL_R32_Q4_K_HEAD;
     // activation scales [64] float, then (k-quants) the activation blocks' int sums [64] float; weight scales [4][32]
     // half, or (scale, min) float2 for the k-quants
     constexpr short SA  = MOE_I8_NP*4*(KQ ? 2 : 1);
-    constexpr short SW  = KQ ? 4*32*8 : 4*32*2;
+    constexpr short SW  = SW2 ? 4*32*8 : 4*32*2;
     constexpr short BUF = MOE_I8_ACT + MOE_I8_W + SA + SW;
-    static_assert(BUF == (KQ ? GGML_METAL_MOE_I8_BUF_KQ : GGML_METAL_MOE_I8_BUF),
+    static_assert(SW2 ? BUF <= GGML_METAL_MOE_I8_BUF_KQ : BUF == GGML_METAL_MOE_I8_BUF,
             "the host's threadgroup memory sizes (ggml-metal-impl.h) follow this layout");
 
     device const uint32_t * tpe = (device const uint32_t *) htpe;
@@ -3463,6 +3620,7 @@ kernel void kernel_moe_i8(
     uint4 rhd = 0;
     float rsa = 0.0f;
     half  rsw = 0.0h;
+    float2 rs2 = 0.0f;
     short rj  = 0;
 
     auto load = [&](int kb) {
@@ -3482,6 +3640,26 @@ kernel void kernel_moe_i8(
                 rh1 = *((device const uint4 *) (tl + GGML_METAL_R32_KQ_QH + GGML_METAL_R32_KQ_LANE*lane + 16));
             }
             rhd = *((device const uint4 *) (tl + HEAD + GGML_METAL_R32_KQ_HEAD_SIZE*lane));
+        } else if (Q6) {
+            // sub-block rj = 4 n + i: the ql group 2 n + i % 2 (nibble i/2), the qh bytes of half n (bits 2 i)
+            device const char * tl = w0 + (uint64_t) (kb/8)*TB;
+            rj = kb % 8;
+            const short n = rj/4, i = rj%4;
+            device const char * tu = tl + GGML_METAL_R32_KQ_UNIT*(2*n + i%2) + GGML_METAL_R32_KQ_LANE*lane;
+            device const char * th = tl + GGML_METAL_R32_Q6_K_QH + GGML_METAL_R32_KQ_UNIT*n + GGML_METAL_R32_KQ_LANE*lane;
+            rw0 = *((device const uint4 *) (tu));
+            rw1 = *((device const uint4 *) (tu + 16));
+            rh0 = *((device const uint4 *) (th));
+            rh1 = *((device const uint4 *) (th + 16));
+            device const char * sc = tl + GGML_METAL_R32_Q6_K_SC + 16*lane + 8*n + 2*i;
+            rs2 = float(*((device const half *) (tl + GGML_METAL_R32_Q6_K_D + 2*lane)))*float2(sc[0], sc[1]);
+        } else if (IQ) {
+            device const char * tl = w0 + (uint64_t) (kb/8)*TB;
+            rj = kb % 8;
+            rw0 = *((device const uint4 *) (tl + GGML_METAL_R32_IQ4_XS_SUB*rj + 16*lane));
+            const uint2 h = *((device const uint2 *) (tl + GGML_METAL_R32_IQ4_XS_HEAD + 8*lane));
+            const int ls = (int) (((h.y >> 4*rj) & 0xF) | (((h.x >> (16 + 2*rj)) & 3) << 4));
+            rsw = (half) (float(as_type<half2>(h.x).x)*(ls - 32));
         } else {
             device const char * t = wt + (uint64_t) kb*GGML_METAL_R32_TILE_Q8_0;
             rw0 = *((device const uint4 *) (t));
@@ -3495,7 +3673,12 @@ kernel void kernel_moe_i8(
 
     // the weights as [32 rows][32] int8
     auto store = [&](threadgroup char * b) {
-        *((threadgroup uint4 *) (b + ar*32 + (tid % 2)*16)) = ra;
+        if (Q6) {
+            // [2 halves of the block][64 rows][16]
+            *((threadgroup uint4 *) (b + (tid % 2)*NP*16 + ar*16)) = ra;
+        } else {
+            *((threadgroup uint4 *) (b + ar*32 + (tid % 2)*16)) = ra;
+        }
         if (KQ) {
             // the int sum of the activation row's block, its halves in lanes tid and tid ^ 1
             const char4 c0 = as_type<char4>(ra.x), c1 = as_type<char4>(ra.y), c2 = as_type<char4>(ra.z), c3 = as_type<char4>(ra.w);
@@ -3516,13 +3699,36 @@ kernel void kernel_moe_i8(
                 q1 |= ((rh1 >> (uint) rj) & 0x01010101) << 4;
             }
         }
-        threadgroup char * bw = b + MOE_I8_ACT + sg*1024 + 8*kc;
-        *((threadgroup uint2 *) (bw + (m0     )*32)) = q0.xy;
-        *((threadgroup uint2 *) (bw + (m0 +  8)*32)) = q0.zw;
-        *((threadgroup uint2 *) (bw + (m0 + 16)*32)) = q1.xy;
-        *((threadgroup uint2 *) (bw + (m0 + 24)*32)) = q1.zw;
-        if (KQ) {
-            ((threadgroup float2 *) (b + MOE_I8_ACT + MOE_I8_W + SA))[sg*32 + lane] = moe_i8_scale_min(rhd, rj);
+        if (Q6) {
+            // each row's 4 values of the first 16 inputs, then 4 of the last 16; [2 halves][32 rows][16]
+            const uint sl = 4*((rj % 4)/2), sh = 2*(rj % 4);
+            // q - 32 in each byte: bit 7 keeps the subtraction from borrowing across bytes, then flips back
+            q0 = ((q0 >> sl) & 0x0F0F0F0F) | (((rh0 >> sh) & 0x03030303) << 4);
+            q1 = ((q1 >> sl) & 0x0F0F0F0F) | (((rh1 >> sh) & 0x03030303) << 4);
+            q0 = ((q0 | 0x80808080) - 0x20202020) ^ 0x80808080;
+            q1 = ((q1 | 0x80808080) - 0x20202020) ^ 0x80808080;
+            threadgroup char * b6 = b + MOE_I8_ACT + sg*1024 + 4*kc;
+            const uint v[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
+            FOR_UNROLL (short t = 0; t < 4; ++t) {
+                *((threadgroup uint *) (b6 +       (m0 + 8*t)*16)) = v[2*t];
+                *((threadgroup uint *) (b6 + 512 + (m0 + 8*t)*16)) = v[2*t + 1];
+            }
+        } else if (IQ) {
+            // the low nibbles are the first 16 inputs, the high ones the last
+            threadgroup char * bq = b + MOE_I8_ACT + sg*1024 + 4*kc;
+            FOR_UNROLL (short t = 0; t < 4; ++t) {
+                *((threadgroup uint *) (bq + (m0 + 8*t)*32))      = moe_i8_iq4(rw0[t] & 0x0F0F0F0F);
+                *((threadgroup uint *) (bq + (m0 + 8*t)*32 + 16)) = moe_i8_iq4((rw0[t] >> 4) & 0x0F0F0F0F);
+            }
+        } else {
+            threadgroup char * bw = b + MOE_I8_ACT + sg*1024 + 8*kc;
+            *((threadgroup uint2 *) (bw + (m0     )*32)) = q0.xy;
+            *((threadgroup uint2 *) (bw + (m0 +  8)*32)) = q0.zw;
+            *((threadgroup uint2 *) (bw + (m0 + 16)*32)) = q1.xy;
+            *((threadgroup uint2 *) (bw + (m0 + 24)*32)) = q1.zw;
+        }
+        if (SW2) {
+            ((threadgroup float2 *) (b + MOE_I8_ACT + MOE_I8_W + SA))[sg*32 + lane] = Q6 ? rs2 : moe_i8_scale_min(rhd, rj);
         } else {
             ((threadgroup half *) (b + MOE_I8_ACT + MOE_I8_W + SA))[sg*32 + lane] = rsw;
         }
@@ -3540,6 +3746,15 @@ kernel void kernel_moe_i8(
     ti8 tA0((threadgroup int8_t *) smem, dextents<int32_t, 2>(32, 16));
     ti8 tW0((threadgroup int8_t *) (smem + MOE_I8_ACT), dextents<int32_t, 2>(32, 32));
     auto cI = mm.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), int32_t>();
+
+    // q6_K: the products of the block's two halves
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroup> mh;
+    ti8 tAh((threadgroup int8_t *) smem, dextents<int32_t, 2>(16, 16));
+    ti8 tWh((threadgroup int8_t *) (smem + MOE_I8_ACT), dextents<int32_t, 2>(16, 32));
+    auto cL = mh.template get_destination_cooperative_tensor<decltype(tAh), decltype(tWh), int32_t>();
+    auto cH = mh.template get_destination_cooperative_tensor<decltype(tAh), decltype(tWh), int32_t>();
 
     float facc[4][16];
     FOR_UNROLL (short f = 0; f < 4; ++f) {
@@ -3565,7 +3780,7 @@ kernel void kernel_moe_i8(
         threadgroup const float * sa = (threadgroup const float *) (b + MOE_I8_ACT + MOE_I8_W);
 
         float4 w0v, w1v, m0v = 0.0f, m1v = 0.0f;
-        if (KQ) {
+        if (SW2) {
             threadgroup const float2 * swk = (threadgroup const float2 *) (b + MOE_I8_ACT + MOE_I8_W + SA) + sg*32;
             FOR_UNROLL (short e = 0; e < 4; ++e) {
                 const float2 p0 = swk[x + e];
@@ -3581,7 +3796,22 @@ kernel void kernel_moe_i8(
 
         ti8 tW((threadgroup int8_t *) (b + MOE_I8_ACT + sg*1024), dextents<int32_t, 2>(32, 32));
         FOR_UNROLL (short f = 0; f < 4; ++f) {
-            if (f < nf) {
+            if (Q6) {
+                if (f < nf) {
+                    ti8 aL((threadgroup int8_t *) (b + f*16*16),         dextents<int32_t, 2>(16, 16));
+                    ti8 aH((threadgroup int8_t *) (b + NP*16 + f*16*16), dextents<int32_t, 2>(16, 16));
+                    ti8 wL((threadgroup int8_t *) (b + MOE_I8_ACT + sg*1024),       dextents<int32_t, 2>(16, 32));
+                    ti8 wH((threadgroup int8_t *) (b + MOE_I8_ACT + sg*1024 + 512), dextents<int32_t, 2>(16, 32));
+                    mh.run(aL, wL, cL);
+                    mh.run(aH, wH, cH);
+                    const float a0 = sa[f*16 + y];
+                    const float a1 = sa[f*16 + y + 8];
+                    FOR_UNROLL (short i = 0; i < 16; ++i) {
+                        const short h = i >> 3, c = (i >> 2) & 1, e = i & 3;
+                        facc[f][i] = fma(fma(float(cL[i]), h ? w1v[e] : w0v[e], float(cH[i])*(h ? m1v[e] : m0v[e])), c ? a1 : a0, facc[f][i]);
+                    }
+                }
+            } else if (f < nf) {
                 ti8 tA((threadgroup int8_t *) (b + f*16*32), dextents<int32_t, 2>(32, 16));
                 mm.run(tA, tW, cI);
                 const float a0 = sa[f*16 + y];
@@ -3666,7 +3896,16 @@ kernel void kernel_moe_i8(
                 FOR_UNROLL (short c = 0; c < 2; ++c) {
                     const int r = f*16 + y + 8*c;
                     if (r < np) {
-                        device float * orow = (device float *) dst + (uint64_t) ents[first + r]*args.ne0 + tgpig.x*128 + sg*32;
+                        const uint64_t o0 = (uint64_t) ents[first + r]*args.ne0 + tgpig.x*128 + sg*32 + x;
+                        if (FC_moe_i8_out_half) {
+                            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                                const float4 v = float4(facc[f][8*h + 4*c + 0], facc[f][8*h + 4*c + 1],
+                                                        facc[f][8*h + 4*c + 2], facc[f][8*h + 4*c + 3]);
+                                *((device half4 *) ((device half *) dst + o0 + 16*h)) = half4(select(v, clamp(v, -65504.0f, 65504.0f), fabs(v) < INFINITY));
+                            }
+                            continue;
+                        }
+                        device float * orow = (device float *) dst + o0 - x;
                         FOR_UNROLL (short h = 0; h < 2; ++h) {
                             *((device float4 *) (orow + x + 16*h)) = float4(facc[f][8*h + 4*c + 0], facc[f][8*h + 4*c + 1],
                                                                              facc[f][8*h + 4*c + 2], facc[f][8*h + 4*c + 3]);
@@ -3859,6 +4098,10 @@ template [[host_name("kernel_moe_i8_gu_q4_K")]]   kernel kernel_moe_i8_t kernel_
 template [[host_name("kernel_moe_i8_dn_q4_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<false, MOE_I8_Q4_K>;
 template [[host_name("kernel_moe_i8_gu_q5_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<true,  MOE_I8_Q5_K>;
 template [[host_name("kernel_moe_i8_dn_q5_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<false, MOE_I8_Q5_K>;
+template [[host_name("kernel_moe_i8_gu_q6_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<true,  MOE_I8_Q6_K>;
+template [[host_name("kernel_moe_i8_dn_q6_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<false, MOE_I8_Q6_K>;
+template [[host_name("kernel_moe_i8_gu_iq4_xs")]] kernel kernel_moe_i8_t kernel_moe_i8<true,  MOE_I8_W_IQ4_XS>;
+template [[host_name("kernel_moe_i8_dn_iq4_xs")]] kernel kernel_moe_i8_t kernel_moe_i8<false, MOE_I8_W_IQ4_XS>;
 
 // kernel_moe_sp: few-row MoE expert passes after Splash's GGUF expert tiles (Splash, runtime/metal/kernels/shared/
 // moe_gguf.metal and common/gguf_staged_tile.h, Apache License 2.0), reading the r32 k-quant tiles: a threadgroup takes

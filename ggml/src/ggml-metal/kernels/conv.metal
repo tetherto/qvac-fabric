@@ -64,6 +64,35 @@ kernel void kernel_im2col(
 template [[host_name("kernel_im2col_f32")]] kernel im2col_t kernel_im2col<float>;
 template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
 
+// a 1D im2col of one channel without padding at stride 1 (a depthwise conv's: N = channels x sequences): 4 windows a
+// thread. threadgroup (x: 1024 windows, y: row)
+template <typename T>
+kernel void kernel_im2col_1d(
+        constant ggml_metal_kargs_im2col & args,
+        device const float * x,
+        device        char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3  tgpg[[threadgroups_per_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int OW = args.IW - (args.KW - 1)*args.d0;
+    const int w0 = (tgpig.x*ntg.x + tpitg.x)*4;
+
+    device const float * s = x + (uint64_t) tgpig.y*args.ofs0;
+    device       T     * d = (device T *) dst + (uint64_t) tgpig.y*OW*args.KW;
+
+    for (int w = w0; w < min(w0 + 4, OW); ++w) {
+        for (int k = 0; k < args.KW; ++k) {
+            d[w*args.KW + k] = s[w + k*args.d0];
+        }
+    }
+}
+
+typedef decltype(kernel_im2col_1d<float>) im2col_1d_t;
+
+template [[host_name("kernel_im2col_1d_f32")]] kernel im2col_1d_t kernel_im2col_1d<float>;
+template [[host_name("kernel_im2col_1d_f16")]] kernel im2col_1d_t kernel_im2col_1d<half>;
+
 // TODO: optimize
 typedef void (im2col_ext_t)(
         constant ggml_metal_kargs_im2col & args,

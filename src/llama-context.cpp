@@ -987,6 +987,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // the probe's graph is still the reserved one
             bool    mtl_rows_tensor = false;
             int32_t mtl_rows_sg     = 0;
+            int32_t mtl_rows_prompt = 0;
             bool    first           = true;
             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
                 if (node.op != LLM_FUSED_OP_FLASH_ATTN_KV_ROWS || node.tensor->op != GGML_OP_FLASH_ATTN_EXT) {
@@ -1002,17 +1003,20 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 using fa_rows_sg_t     = int32_t (*)(ggml_backend_dev_t, const ggml_tensor *);
                 auto * fa_rows_tensor = (fa_rows_tensor_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_fa_rows_tensor");
                 auto * fa_rows_sg     = (fa_rows_sg_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_fa_rows_sg");
+                auto * fa_rows_prompt = (fa_rows_sg_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_fa_rows_prompt");
                 const bool    t = fa_rows_tensor != nullptr && fa_rows_tensor(dev, node.tensor);
                 const int32_t n = !t && fa_rows_sg != nullptr ? fa_rows_sg(dev, node.tensor) : 0;
                 mtl_rows_tensor = t && (first || mtl_rows_tensor);
                 mtl_rows_sg     = first || mtl_rows_sg == n ? n : 0;
+                const int32_t p = t && fa_rows_prompt != nullptr ? fa_rows_prompt(dev, node.tensor) : 2;
+                mtl_rows_prompt = first || mtl_rows_prompt == p ? p : 2;
                 first = false;
                 if (!mtl_rows_tensor && mtl_rows_sg == 0) {
                     break;
                 }
             }
             cparams.fused_kv_rows_grp = mtl_rows_tensor || mtl_rows_sg > 0;
-            cparams.kv_rows_grp_n     = mtl_rows_sg > 0 ? mtl_rows_sg : 2;
+            cparams.kv_rows_grp_n     = mtl_rows_sg > 0 ? mtl_rows_sg : mtl_rows_prompt;
             if (cparams.fused_kv_rows_grp) {
                 LLAMA_LOG_INFO("%s: kv_rows lists of %u tokens for prompt-size ubatches (Metal)\n", func, cparams.kv_rows_grp_n);
             } else {

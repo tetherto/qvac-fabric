@@ -593,6 +593,239 @@ template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk256_dv256_r2_g8")]
 template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk128_dv128_r1_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<128, 128, 1, 8>;
 template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk128_dv128_r2_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<128, 128, 2, 8>;
 
+// kernel_flash_attn_ext_rows_tensor for a prompt: lists of 4 query rows, a threadgroup the 8 query heads of one KV head for
+// a whole list (32 fused rows, row j and head h at 8 j + h). After Splash's sparse chunk tile (Splash,
+// runtime/metal/kernels/common/sparse_chunk_tile.h, Apache License 2.0): a step takes 128 cells, simdgroup s scores cells
+// 16 s.. with their keys loaded into its registers, the weights go through threadgroup memory, and simdgroup s sums the
+// value columns 32 s.. of all 128. Two barriers a step. lane l has the scores of rows y + 8 r at cells x..x + 3 of its 16,
+// x = 4 (l&1) + 8 (l>>3&1), y = (l>>1&3) + 4 (l>>4&1): head y of query row r. The attention gate stays
+// its own op: made at the end of this kernel it ran 20 times slower (M5 Ultra)
+// grid: (KV heads, slices)
+kernel void kernel_flash_attn_ext_rows_prompt(
+        constant ggml_metal_kargs_flash_attn_ext_rows_prompt & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const int  * rows,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR  = 4;
+    constexpr short GQA = 8;
+    constexpr short M   = NR*GQA;
+    constexpr short D   = 256;
+    constexpr short C   = 128;
+    constexpr short NSG = D/32;
+    constexpr short NT  = NSG*32;
+
+    const int ikv = tgpig[0];
+    const int iq3 = tgpig[1];
+
+    threadgroup half  * sq = (threadgroup half  *) shmem;  // [M, D] queries
+    threadgroup half  * sp = sq + M*D;                      // [M, C] weights
+    threadgroup float * sm = (threadgroup float *) (sp + M*C); // [NSG, M] row maxima, then row sums
+    threadgroup float * sr = sm + NSG*M;                    // [M] rescale of the output rows
+
+    // the queries with the scale folded in
+    for (short i = tiitg; i < M*D/4; i += NT) {
+        const short f = i/(D/4);
+
+        const float4 q4 = ((device const float4 *) (q + (f/GQA)*args.nb01 + (ikv*GQA + f%GQA)*args.nb02 + iq3*args.nb03))[i%(D/4)];
+
+        ((threadgroup half4 *) sq)[i] = (half4) (q4*args.scale);
+    }
+
+    device const int * list = rows + (int64_t) (iq3%args.ne33)*args.ne11;
+
+    k += ikv*args.nb12;
+    v += ikv*args.nb22;
+
+    // the cells up to the last live one: the padding follows it
+    int n_live = 0;
+    for (int i = tiitg; i < args.ne11; i += NT) {
+        n_live = list[i] >= 0 ? i + 1 : n_live;
+    }
+    n_live = simd_max(n_live);
+    if (tiisg == 0) {
+        ((threadgroup int *) sm)[sgitg] = n_live;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short i = 0; i < NSG; ++i) {
+        n_live = max(n_live, ((threadgroup const int *) sm)[i]);
+    }
+
+    // the maxima are written before the first barrier of the loop
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short x = 4*(tiisg & 1) + 8*((tiisg >> 3) & 1);
+    const short y = ((tiisg >> 1) & 3) + 4*((tiisg >> 4) & 1);
+
+    device const half * pm[NR];
+    FOR_UNROLL (short r = 0; r < NR; ++r) {
+        pm[r] = (device const half *) (mask + r*args.nb31 + (iq3%args.ne33)*args.nb33) + sgitg*16 + x;
+    }
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(M, 16, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm_qk;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(M, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm_pv;
+
+    auto tq0 = tensor(sq, extents<int32_t, 32, M>(), array<int, 2>({1, D}));
+    auto tp0 = tensor(sp, extents<int32_t, 32, M>(), array<int, 2>({1, C}));
+
+    auto ck = mm_qk.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cv = mm_pv.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cs = mm_qk.template get_destination_cooperative_tensor<decltype(tq0), decltype(ck), float>();
+    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp0), decltype(cv), float>();
+
+    FOR_UNROLL (short i = 0; i < 32; ++i) {
+        co[i] = 0.0f;
+    }
+
+    float4 Mr = -FLT_MAX/2; // the running maximum of the lane's rows y + 8 r
+    float4 Sr = 0.0f;       // the lane's part of their sums
+
+    for (int ic = 0; ic < n_live; ic += C) {
+        FOR_UNROLL (short i = 0; i < 16; ++i) {
+            cs[i] = 0.0f;
+        }
+
+        {
+            device const int * cells = list + ic + sgitg*16 + y;
+
+            const int c0 = cells[0];
+            const int c1 = cells[8];
+
+            device const half * k0 = (device const half *) (k + (uint64_t) max(c0, 0)*args.nb11) + x;
+            device const half * k1 = (device const half *) (k + (uint64_t) max(c1, 0)*args.nb11) + x;
+
+            for (short d = 0; d < D; d += 32) {
+                FOR_UNROLL (short t = 0; t < 2; ++t) {
+                    const half4 a = c0 >= 0 ? *(device const half4 *) (k0 + d + 16*t) : half4(0.0h);
+                    const half4 b = c1 >= 0 ? *(device const half4 *) (k1 + d + 16*t) : half4(0.0h);
+                    FOR_UNROLL (short i = 0; i < 4; ++i) {
+                        ck[8*t + i]     = a[i];
+                        ck[8*t + 4 + i] = b[i];
+                    }
+                }
+
+                auto tq = tensor(sq + d, extents<int32_t, 32, M>(), array<int, 2>({1, D}));
+
+                mm_qk.run(tq, ck, cs);
+            }
+        }
+
+        float4 s[NR];
+        FOR_UNROLL (short r = 0; r < NR; ++r) {
+            s[r] = float4(cs[4*r + 0], cs[4*r + 1], cs[4*r + 2], cs[4*r + 3]) + float4(*(device const half4 *) (pm[r] + ic));
+
+            float m = max(max(s[r].x, s[r].y), max(s[r].z, s[r].w));
+            m = max(m, simd_shuffle_xor(m, 1));
+            m = max(m, simd_shuffle_xor(m, 8));
+            if (x == 0) {
+                sm[sgitg*M + y + 8*r] = m;
+            }
+        }
+
+        // the maxima are written, and the weights of the previous step read
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short r = 0; r < NR; ++r) {
+            float m = -INFINITY;
+            FOR_UNROLL (short i = 0; i < NSG; ++i) {
+                m = max(m, sm[i*M + y + 8*r]);
+            }
+
+            // lazy rescaling, as in kernel_flash_attn_ext_tensor
+            float ms = 1.0f;
+            if (m > Mr[r] + 8.0f) {
+                ms    = exp(Mr[r] - m);
+                Mr[r] = m;
+            }
+
+            const half4 p = (half4) exp(s[r] - Mr[r]);
+
+            *(threadgroup half4 *) (sp + (y + 8*r)*C + sgitg*16 + x) = p;
+
+            Sr[r] = Sr[r]*ms + (float) p.x + (float) p.y + (float) p.z + (float) p.w;
+
+            if (sgitg == 0 && x == 0) {
+                sr[y + 8*r] = ms;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short i = 0; i < 32; i += 4) {
+            const float ms = sr[co.get_multidimensional_index(i)[1]];
+            FOR_UNROLL (short e = 0; e < 4; ++e) {
+                co[i + e] *= ms;
+            }
+        }
+
+        for (short c = 0; c < C && ic + c < n_live; c += 32) {
+            FOR_UNROLL (short i = 0; i < 32; i += 4) {
+                const auto at = cv.get_multidimensional_index(i);
+
+                const int cell = list[ic + c + at[1]];
+
+                const half4 a = cell >= 0 ? *(device const half4 *) ((device const half *) (v + (uint64_t) cell*args.nb21) + sgitg*32 + at[0]) : half4(0.0h);
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    cv[i + e] = a[e];
+                }
+            }
+
+            auto tp = tensor(sp + c, extents<int32_t, 32, M>(), array<int, 2>({1, C}));
+
+            mm_pv.run(tp, cv, co);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short r = 0; r < NR; ++r) {
+        float t = Sr[r];
+        t += simd_shuffle_xor(t, 1);
+        t += simd_shuffle_xor(t, 8);
+        if (x == 0) {
+            sm[sgitg*M + y + 8*r] = t;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short i = 0; i < 32; i += 4) {
+        const auto at = co.get_multidimensional_index(i);
+
+        const short f = at[1];
+        const short d = at[0];
+
+        float t = 0.0f;
+        FOR_UNROLL (short g = 0; g < NSG; ++g) {
+            t += sm[g*M + f];
+        }
+
+        const float ti = t == 0.0f ? 0.0f : 1.0f/t;
+
+        const float4 o = float4(co[i], co[i + 1], co[i + 2], co[i + 3])*ti;
+
+        const int     tok = iq3*NR + f/GQA;
+        const int     h   = ikv*GQA + f%GQA;
+        const int64_t at4 = (((int64_t) tok*args.ne02 + h)*D + sgitg*32 + d)/4;
+
+        ((device float4 *) dst)[at4] = o;
+    }
+}
+
 constant int32_t FC_flash_attn_ext_rows_reduce_dv   [[function_constant(FC_FLASH_ATTN_EXT_ROWS_TENSOR + 1)]];
 constant int32_t FC_flash_attn_ext_rows_reduce_nwg  [[function_constant(FC_FLASH_ATTN_EXT_ROWS_TENSOR + 2)]];
 // the attention gate, as in kernel_flash_attn_ext_vec_reduce

@@ -1367,6 +1367,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 // the same layout: probed apart (has_tensor_i8)
                 dev->props.has_tensor_mmid = false;
                 dev->props.has_tensor_i8   = false;
+                dev->props.has_tensor_fa   = false;
                 if (dev->props.has_tensor && getenv("GGML_METAL_TENSOR_MMID_DISABLE") == NULL) {
                     const char * src_coop = "\n"
                         "#include <metal_stdlib> \n"
@@ -1397,6 +1398,23 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                         "    matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply), execution_simdgroup> mi; \n"
                         "    auto cI = mi.get_destination_cooperative_tensor<decltype(tA), decltype(tW), int32_t>(); \n"
                         "    probe_dump(cI, out, 3, l); \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tH(ta, dextents<int32_t, 2>(16, 16)); \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tX(tw, dextents<int32_t, 2>(16, 32)); \n"
+                        "    matmul2d<matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply), execution_simdgroup> mh; \n"
+                        "    auto cH = mh.get_destination_cooperative_tensor<decltype(tH), decltype(tX), int32_t>(); \n"
+                        "    probe_dump(cH, out, 8, l); \n"
+                        "    matmul2d<matmul2d_descriptor(32, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mq; \n"
+                        "    auto cQ = mq.get_left_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cK = mq.get_right_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cS = mq.get_destination_cooperative_tensor<decltype(cQ), decltype(cK), float>(); \n"
+                        "    probe_dump(cK, out, 4, l); \n"
+                        "    probe_dump(cS, out, 5, l); \n"
+                        "    matmul2d<matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mv; \n"
+                        "    auto cP = mv.get_left_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cV = mv.get_right_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cO = mv.get_destination_cooperative_tensor<decltype(cP), decltype(cV), float>(); \n"
+                        "    probe_dump(cV, out, 6, l); \n"
+                        "    probe_dump(cO, out, 7, l); \n"
                         "}";
 
                     ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_coop, false);
@@ -1404,7 +1422,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                         struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "probe_coop_layout", "probe_coop_layout", nil);
                         if (ppl.pipeline) {
                             @autoreleasepool {
-                                const size_t n = 4*32*65;
+                                const size_t n = 9*32*65;
                                 id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:n*sizeof(int32_t) options:MTLResourceStorageModeShared];
                                 id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
                                 id<MTLComputeCommandEncoder> enc = [cmd_buf computeCommandEncoder];
@@ -1438,6 +1456,30 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                                     }
                                 }
 
+                                // kernel_flash_attn_ext_rows_prompt: the keys (K, cell) and scores (cell, row) of its 32 x 16 x 32
+                                // matmul, the values and the output (column, row) of its 32 x 32 x 32 one
+                                bool ok_fa = ok;
+                                for (int l = 0; ok_fa && l < 32; ++l) {
+                                    const int m0 = (l%8)/2 + 4*(l/16);
+                                    const int kb = 4*(l%2) + 8*((l/8)%2);
+
+                                    const int32_t * K = out + (4*32 + l)*65;
+                                    const int32_t * S = out + (5*32 + l)*65;
+                                    const int32_t * V = out + (6*32 + l)*65;
+                                    const int32_t * O = out + (7*32 + l)*65;
+
+                                    ok_fa = K[0] == 16 && S[0] == 16 && V[0] == 32 && O[0] == 32;
+                                    for (int i = 0; ok_fa && i < 16; ++i) {
+                                        ok_fa = K[1 + 2*i] == kb + i%4 + 16*(i/8) && K[2 + 2*i] == m0 + 8*((i/4)%2) &&
+                                                S[1 + 2*i] == kb + i%4            && S[2 + 2*i] == m0 + 8*(i/4);
+                                    }
+                                    for (int i = 0; ok_fa && i < 32; ++i) {
+                                        const int g = i/4; // row bit 0, column bit, row bit 1
+                                        ok_fa = V[1 + 2*i] == kb + i%4 + 16*((g/2)%2) && V[2 + 2*i] == m0 + 8*(g%2) + 16*(g/4) &&
+                                                O[1 + 2*i] == V[1 + 2*i]              && O[2 + 2*i] == V[2 + 2*i];
+                                    }
+                                }
+
                                 // the int32 destination of the int8 matmul: element i of lane l at column x + 16*(i/8) + i%4,
                                 // row y + 8*((i/4)%2), x and y as m0 and kb above
                                 bool ok_i8 = ok;
@@ -1445,16 +1487,23 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                                     const int m0 = (l%8)/2 + 4*(l/16);
                                     const int kb = 4*(l%2) + 8*((l/8)%2);
 
-                                    const int32_t * I = out + (3*32 + l)*65;
+                                    // of the inner size 32, and of 16
+                                    for (int w = 3; w <= 8; w += 5) {
+                                        const int32_t * I = out + (w*32 + l)*65;
 
-                                    ok_i8 = I[0] == 16;
-                                    for (int i = 0; ok_i8 && i < 16; ++i) {
-                                        ok_i8 = I[1 + 2*i] == kb + i%4 + 16*(i/8) && I[2 + 2*i] == m0 + 8*((i/4)%2);
+                                        ok_i8 = ok_i8 && I[0] == 16;
+                                        for (int i = 0; ok_i8 && i < 16; ++i) {
+                                            ok_i8 = I[1 + 2*i] == kb + i%4 + 16*(i/8) && I[2 + 2*i] == m0 + 8*((i/4)%2);
+                                        }
                                     }
                                 }
 
                                 dev->props.has_tensor_mmid = ok;
+                                dev->props.has_tensor_fa   = ok_fa;
                                 dev->props.has_tensor_i8   = ok_i8;
+                                if (ok && !ok_fa) {
+                                    GGML_LOG_INFO("%s: 32-row matmul2d layouts differ from the expected ones - the prompt row-list attention kernel is disabled\n", __func__);
+                                }
                                 if (!ok) {
                                     GGML_LOG_INFO("%s: matmul2d cooperative tensor layout differs from the expected one - the tensor MUL_MAT_ID kernel is disabled\n", __func__);
                                 } else if (!ok_i8) {
@@ -2692,6 +2741,7 @@ static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
     dev->props.has_tensor      = false;
     dev->props.has_tensor_mmid = false;
     dev->props.has_tensor_i8   = false;
+    dev->props.has_tensor_fa   = false;
     dev->props.use_repack      = false;
 
     ggml_metal_set_tensor_mmid(false);

@@ -9,6 +9,7 @@ constant bool FC_topk_moe_cat       [[function_constant(FC_TOPK_MOE + 5)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
 constant bool FC_moe_reduce_shexp         [[function_constant(FC_MOE_REDUCE + 1)]];
+constant bool FC_moe_reduce_half          [[function_constant(FC_MOE_REDUCE + 2)]]; // the expert rows are half (kernel_moe_i8)
 
 // bitonic sort implementation following the CUDA kernels as reference
 typedef void (argsort_t)(
@@ -837,7 +838,9 @@ kernel void kernel_moe_reduce_f32(
     const int64_t base = token * (int64_t) (args.nb02/sizeof(float)) + col;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
-        sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
+        const int64_t i = base + e * args.ne00;
+        const float   x = FC_moe_reduce_half ? (float) ((device const half *) experts)[i] : experts[i];
+        sum += x * weights[token * n_expert_used + e];
     }
     if (FC_moe_reduce_shexp) {
         sum = sum + ((device const float *) (sh + token*args.nbs1))[col]*g;
