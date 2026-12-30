@@ -31585,6 +31585,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, type, {17, 7, 33, 2}, {1, 1, 33, 8}, 1, 1, 0, 0, 1, 1, true));
     }
+    // depthwise 1D (the Qwen4 n-gram conv): one channel, many batches; the last CUDA block is partly filled
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, type, type, {2057, 1, 1024, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+        test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, type, type, {70001, 1, 3, 1}, {3, 1, 1, 1}, 1, 0, 1, 0, 1, 0, false));
+    }
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {40, 6, 8, 1}, {3, 1, 8, 4}, 1, 1, 1, 1, 1, 1, true));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {40, 6, 8, 1}, {3, 1, 8, 4}, 1, 1, 1, 0, 1, 1, true));
     for (int s0 : {1, 3}) {
