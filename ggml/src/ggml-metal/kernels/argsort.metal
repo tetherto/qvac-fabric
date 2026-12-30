@@ -9,7 +9,11 @@ constant bool FC_topk_moe_cat       [[function_constant(FC_TOPK_MOE + 5)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
 constant bool FC_moe_reduce_shexp         [[function_constant(FC_MOE_REDUCE + 1)]];
-constant bool FC_moe_reduce_half          [[function_constant(FC_MOE_REDUCE + 2)]]; // the expert rows are half (kernel_moe_i8)
+constant bool FC_moe_reduce_half          [[function_constant(FC_MOE_REDUCE + 2)]]; // the expert rows are half (kernel_moe_i8), 4 columns a thread
+// half rows at half the offsets (ggml_metal_op::narrow): the shared expert's input, its output, the sum
+constant bool FC_moe_reduce_nx            [[function_constant(FC_MOE_REDUCE + 3)]];
+constant bool FC_moe_reduce_ns            [[function_constant(FC_MOE_REDUCE + 4)]];
+constant bool FC_moe_reduce_nout          [[function_constant(FC_MOE_REDUCE + 5)]];
 
 // bitonic sort implementation following the CUDA kernels as reference
 typedef void (argsort_t)(
@@ -807,10 +811,11 @@ kernel void kernel_moe_reduce_f32(
     if (FC_moe_reduce_shexp) {
         device const float4 * w4 = (device const float4 *) w_sh;
         device const float4 * x4 = (device const float4 *) (x_sh + token*args.nbx1);
+        device const half4  * xn = (device const half4  *) (x_sh + token*args.nbx1/2);
 
         float s = 0.0f;
         for (int i = tpitg.x; i < args.K/4; i += ntg.x) {
-            s += dot(w4[i], x4[i]);
+            s += dot(w4[i], FC_moe_reduce_nx ? float4(xn[i]) : x4[i]);
         }
         s = simd_sum(s);
         if (tiisg == 0) {
@@ -835,17 +840,47 @@ kernel void kernel_moe_reduce_f32(
 
     const int n_expert_used = FC_moe_reduce_n_expert_used;
 
+    if (FC_moe_reduce_half) {
+        const int64_t c4 = 4*col;
+        if (c4 >= args.ne00) {
+            return;
+        }
+
+        device const half4 * e4 = (device const half4 *) ((device const half *) experts + token*(int64_t) (args.nb02/sizeof(float)) + c4);
+
+        float4 sum4 = 0.0f;
+        FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
+            sum4 += float4(e4[e*(args.ne00/4)])*weights[token*n_expert_used + e];
+        }
+        if (FC_moe_reduce_shexp) {
+            const float4 v = FC_moe_reduce_ns ? float4(((device const half4 *) (sh + token*args.nbs1/2))[col]) :
+                                                ((device const float4 *) (sh + token*args.nbs1))[col];
+            sum4 = sum4 + v*g;
+        }
+        if (FC_moe_reduce_nout) {
+            ((device half4 *) dst)[(token*args.ne00 + c4)/4] = half4(sum4);
+        } else {
+            ((device float4 *) dst)[(token*args.ne00 + c4)/4] = sum4;
+        }
+        return;
+    }
+
     const int64_t base = token * (int64_t) (args.nb02/sizeof(float)) + col;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
         const int64_t i = base + e * args.ne00;
-        const float   x = FC_moe_reduce_half ? (float) ((device const half *) experts)[i] : experts[i];
-        sum += x * weights[token * n_expert_used + e];
+        sum += experts[i] * weights[token * n_expert_used + e];
     }
     if (FC_moe_reduce_shexp) {
-        sum = sum + ((device const float *) (sh + token*args.nbs1))[col]*g;
+        const float v = FC_moe_reduce_ns ? (float) ((device const half *) (sh + token*args.nbs1/2))[col] :
+                                           ((device const float *) (sh + token*args.nbs1))[col];
+        sum = sum + v*g;
     }
-    dst[token * args.ne00 + col] = sum;
+    if (FC_moe_reduce_nout) {
+        ((device half *) dst)[token * args.ne00 + col] = (half) sum;
+    } else {
+        dst[token * args.ne00 + col] = sum;
+    }
 }
 
 // ggml_top_k_rows_sel: the list of ggml_top_k_rows (n_group == 1) of the n_top largest scores of each row, ties to the

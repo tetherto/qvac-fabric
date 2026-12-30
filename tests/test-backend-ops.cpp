@@ -23712,6 +23712,108 @@ struct test_unary_mul_fusion : public test_case {
     }
 };
 
+// qwen4exp's dilated depthwise n-gram conv of a prompt: IM2COL + MUL_MAT + CONT + UNARY(silu), one kernel on Metal
+struct test_conv_dw_t : public test_case {
+    const int64_t C, T, n_s, K, dil;
+    const bool reader; // the conv is an output too: no fusion
+
+    mutable bool has_fusion_label = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_DW_T";
+    }
+
+    std::string vars() override { return VARS_TO_STR6(C, T, n_s, K, dil, reader); }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, "IM2COL+MUL_MAT+CONT+UNARY");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion()    override { return has_fusion_label && !reader; }
+    bool expect_no_fusion() override { return has_fusion_label &&  reader; }
+
+    // a MUL_MAT is part of the chain
+    double max_nmse_err() override { return 1e-6; }
+
+    test_conv_dw_t(int64_t C, int64_t T, int64_t n_s, int64_t K, int64_t dil, bool reader = false)
+        : C(C), T(T), n_s(n_s), K(K), dil(dil), reader(reader) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, T + (K - 1)*dil, 1, C*n_s);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, C);
+        ggml_set_name(w, "w");
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_set_name(kshape, "kshape");
+
+        ggml_tensor * im = ggml_im2col(ctx, kshape, x, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * y  = ggml_mul_mat(ctx, w, ggml_reshape_4d(ctx, im, K, T, C, n_s));
+        y = ggml_cont(ctx, ggml_permute(ctx, y, 2, 1, 0, 3));
+        if (reader) {
+            ggml_set_output(y);
+        }
+        ggml_tensor * out = ggml_silu(ctx, ggml_reshape_3d(ctx, y, C, T, n_s));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// what a prompt's projection takes into its int8 tiles on Metal's matrix units: an attention gate sigmoid(z)*x (mode "gate"),
+// or the SWIGLU between two projections (mode "glu", the up projection's rows then handed over at half width)
+struct test_mm_act_fold : public test_case {
+    const std::string mode;
+    const ggml_type   type;
+    const int64_t     D, H, T; // the projection's inputs are H heads of D values
+    const bool        swp;     // gate: operand order of the MUL, glu: the activated half
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MM_ACT_FOLD";
+    }
+
+    std::string vars() override { return VARS_TO_STR6(mode, type, D, H, T, swp); }
+
+    bool run_whole_graph() override { return true; }
+
+    // one (gate) or two (glu) MUL_MATs of 5e-4 each
+    double max_nmse_err() override { return mode == "glu" ? 1e-3 : 5e-4; }
+
+    test_mm_act_fold(std::string mode, ggml_type type, int64_t D, int64_t H, int64_t T, bool swp = false)
+        : mode(std::move(mode)), type(type), D(D), H(H), T(T), swp(swp) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_out = 512;
+
+        ggml_tensor * cur;
+        if (mode == "gate") {
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
+            ggml_set_name(x, "x");
+            ggml_tensor * z = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
+            ggml_set_name(z, "z");
+            ggml_tensor * g = ggml_sigmoid(ctx, z);
+            cur = ggml_reshape_2d(ctx, swp ? ggml_mul(ctx, x, g) : ggml_mul(ctx, g, x), D*H, T);
+        } else {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_out, T);
+            ggml_set_name(x, "x");
+            ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type, n_out, 2*D*H);
+            ggml_set_name(w_up, "w_up");
+            cur = ggml_mul_mat(ctx, w_up, x);
+            cur = swp ? ggml_swiglu_swapped(ctx, cur) : ggml_swiglu(ctx, cur);
+        }
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, D*H, n_out);
+        ggml_set_name(w, "w");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, cur);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -30888,8 +30990,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // the combine, the norm and the whole mixer (the skinny mixer path on Metal), decode to 64-token verify batches, and
     // the prompt-size path past them (a down projection in K slices at every size, partial token groups of the tail)
+    for (int64_t T : { 1, 31, 40, 1100 }) {
+        for (int64_t n_s : { 1, 3 }) {
+            test_cases.emplace_back(new test_conv_dw_t(96, T, n_s, 4, 3));
+            test_cases.emplace_back(new test_conv_dw_t(70, T, n_s, 2, 1));
+        }
+    }
+    test_cases.emplace_back(new test_conv_dw_t(96, 40, 1, 4, 3, true));
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_BF16 }) {
+        for (int64_t T : { 64, 1024, 1061 }) { // folded from 1024 rows
+            for (bool swp : { false, true }) {
+                test_cases.emplace_back(new test_mm_act_fold("gate", type, 256, 8, T, swp));
+                test_cases.emplace_back(new test_mm_act_fold("glu",  type, 128, 8, T, swp));
+            }
+        }
+    }
+
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (int64_t nt : { 1, 2, 4, 8, 9, 13, 16, 24, 31, 32, 33, 48, 57, 64, 65, 77, 128, 200, 256, 513, 2048 }) {
+            test_cases.emplace_back(new test_hc_mix_chain(t, 2048, nt));
+        }
+        // from 1024 tokens: a scale per 128 values (GGML_METAL_HC_MIX_W8_MIN), partial tiles of 32 tokens
+        for (int64_t nt : { 1024, 1031, 4096, 4129 }) {
             test_cases.emplace_back(new test_hc_mix_chain(t, 2048, nt));
         }
     }

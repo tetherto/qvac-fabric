@@ -591,7 +591,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
+            int n_nodes_chunk = 256;
+
+            // a prompt ubatch takes long enough on the GPU for the encoder to stay ahead with larger chunks, and the bf16
+            // handoffs between groups (ggml_metal_op::narrow) need their writer and readers in one command buffer. views do
+            // not count: those of a cache for several sequences are as large in a decode step, which wants the small chunks
+            for (int i = 0; i < MIN(64, gf->n_nodes); ++i) {
+                if (gf->nodes[i]->type == GGML_TYPE_F32 && gf->nodes[i]->view_src == NULL && ggml_nelements(gf->nodes[i]) >= 2048*2048) {
+                    n_nodes_chunk = 2048;
+                    break;
+                }
+            }
 
             // the GPU idles while the first chunk is encoded: commit it after a few nodes
             const int n_nodes_chunk0 = 32;

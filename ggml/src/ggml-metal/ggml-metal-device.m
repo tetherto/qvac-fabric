@@ -3097,9 +3097,28 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
     }
 }
 
+// the GPU waits for the host inputs of a graph: several threads copy the large ones (the per-layer embedding rows of a
+// 16384-token Qwen4-35B-A3B ubatch take 385 MiB)
+static void ggml_metal_memcpy(void * dst, const void * src, size_t size) {
+    const size_t n_chunk = 8;
+
+    if (size < 16u*1024*1024) {
+        memcpy(dst, src, size);
+        return;
+    }
+
+    const size_t chunk = GGML_PAD((size + n_chunk - 1)/n_chunk, 16384);
+    dispatch_apply(n_chunk, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
+        const size_t offs = i*chunk;
+        if (offs < size) {
+            memcpy((char *) dst + offs, (const char *) src + offs, MIN(chunk, size - offs));
+        }
+    });
+}
+
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (buf->is_shared) {
-        memcpy((char *) tensor->data + offset, data, size);
+        ggml_metal_memcpy((char *) tensor->data + offset, data, size);
         return;
     }
 

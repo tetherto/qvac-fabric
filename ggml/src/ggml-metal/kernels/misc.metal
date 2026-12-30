@@ -1259,6 +1259,13 @@ kernel void kernel_dsv4_hc_post_norm_f32(
 // normed row only as int8 rows (a scale per 32 values, as kernel_moe_i8_in) in kernel_hc_mix_i8's tiles, and the norm's
 // scale of each row, from which the tail makes the normed rows again: half the bytes of storing them
 constant short FC_hc_post_norm_nq [[function_constant(FC_HC_POST_NORM + 2)]];
+// the residual, and the combine, as bf16 rows from the start of the f32 tensor's memory (ggml_metal_op::narrow)
+constant bool FC_hc_post_norm_nin  [[function_constant(FC_HC_POST_NORM + 3)]];
+constant bool FC_hc_post_norm_nout [[function_constant(FC_HC_POST_NORM + 4)]];
+// a scale per 128 values (a simdgroup's), for kernel_hc_mix_w8
+constant bool FC_hc_post_norm_w8   [[function_constant(FC_HC_POST_NORM + 5)]];
+// x as half rows at half the offsets (ggml_metal_op::narrow)
+constant bool FC_hc_post_norm_xn   [[function_constant(FC_HC_POST_NORM + 6)]];
 
 kernel void kernel_dsv4_hc_post_norm_i8(
         constant ggml_metal_kargs_dsv4_hc_post & args,
@@ -1283,20 +1290,28 @@ kernel void kernel_dsv4_hc_post_norm_i8(
 
     const float pw = dsv4_hc_post_weight(args, *(device const float *) (post + ih*args.nb_p0 + it*args.nb_p1));
 
-    device const float4 * px = (device const float4 *) (x + it*args.nb_x1);
+    device const float4 * px  = (device const float4 *) (x + it*args.nb_x1);
+    device const half4  * pxn = (device const half4  *) (x + it*args.nb_x1/2);
     device const float4 * pr = (device const float4 *) (residual + ih*args.nb_r1 + it*args.nb_r2);
     device       float4 * pd = (device       float4 *) (dst + ih*args.nb_d1 + it*args.nb_d2);
     device const float4 * pw4 = (device const float4 *) (w + ih*nargs.nb_w1);
+
+    device const bfloat4 * prn = (device const bfloat4 *) (residual + (ih*args.nb_r1 + it*args.nb_r2)/2);
+    device       bfloat4 * pdn = (device       bfloat4 *) (dst      + (ih*args.nb_d1 + it*args.nb_d2)/2);
 
     float4 v[4];
     float sumsq = 0.0f;
     FOR_UNROLL (short j = 0; j < FC_hc_post_norm_nq; ++j) {
         const int i = tiitg + j*nth;
-        v[j] = px[i]*pw + pr[i];
+        v[j] = (FC_hc_post_norm_xn ? float4(pxn[i]) : px[i])*pw + (FC_hc_post_norm_nin ? float4(prn[i]) : pr[i]);
         sumsq += dot(v[j], v[j]);
     }
     FOR_UNROLL (short j = 0; j < FC_hc_post_norm_nq; ++j) {
-        pd[tiitg + j*nth] = v[j];
+        if (FC_hc_post_norm_nout) {
+            pdn[tiitg + j*nth] = bfloat4(v[j]);
+        } else {
+            pd[tiitg + j*nth] = v[j];
+        }
     }
 
     sumsq = simd_sum(sumsq);
@@ -1326,9 +1341,14 @@ kernel void kernel_dsv4_hc_post_norm_i8(
 
         float amax = max(max(fabs(a.x), fabs(a.y)), max(fabs(a.z), fabs(a.w)));
         float nonf = any((as_type<uint4>(a) & 0x7f800000u) == 0x7f800000u) ? 1.0f : 0.0f;
-        FOR_UNROLL (short s = 1; s < 8; s *= 2) {
-            amax = max(amax, simd_shuffle_xor(amax, s));
-            nonf = max(nonf, simd_shuffle_xor(nonf, s));
+        if (FC_hc_post_norm_w8) {
+            amax = simd_max(amax);
+            nonf = simd_max(nonf);
+        } else {
+            FOR_UNROLL (short s = 1; s < 8; s *= 2) {
+                amax = max(amax, simd_shuffle_xor(amax, s));
+                nonf = max(nonf, simd_shuffle_xor(nonf, s));
+            }
         }
 
         // as moe_i8_scale and moe_i8_inv_scale
@@ -1344,7 +1364,11 @@ kernel void kernel_dsv4_hc_post_norm_i8(
         const uint64_t b = (uint64_t) tile*nk + kb;
 
         act[b*256 + 128*((i/4)%2) + 4*l + (it%32)/8] = q;
-        if (i%8 == 0) {
+        if (FC_hc_post_norm_w8) {
+            if (i%32 == 0) {
+                act_s[((uint64_t) tile*(nk/4) + kb/4)*32 + 4*yy + (it%32)/8] = nonf != 0.0f ? NAN : d;
+            }
+        } else if (i%8 == 0) {
             act_s[b*32 + 4*yy + (it%32)/8] = nonf != 0.0f ? NAN : d;
         }
     }
@@ -1759,6 +1783,12 @@ kernel void kernel_pad_replicate_1d_f32(
 
 // GGML_METAL_FUSION_SHEXP_GATE: a gated shared expert added to the MoE output, one token per threadgroup:
 // dst = moe + sh*sigmoid(dot(w, x)), the gate as the SIGMOID kernel computes it
+// FC_shexp_gate_nx, _ns: x, sh as half rows at half the offsets (ggml_metal_op::narrow)
+constant bool FC_shexp_gate_nx_ [[function_constant(FC_NARROW + 0)]];
+constant bool FC_shexp_gate_ns_ [[function_constant(FC_NARROW + 1)]];
+constant bool FC_shexp_gate_nx = is_function_constant_defined(FC_shexp_gate_nx_) && FC_shexp_gate_nx_;
+constant bool FC_shexp_gate_ns = is_function_constant_defined(FC_shexp_gate_ns_) && FC_shexp_gate_ns_;
+
 kernel void kernel_shexp_gate_f32(
         constant ggml_metal_kargs_shexp_gate & args,
         device const char * w,
@@ -1776,10 +1806,11 @@ kernel void kernel_shexp_gate_f32(
 
     device const float4 * w4 = (device const float4 *) w;
     device const float4 * x4 = (device const float4 *) (x + t*args.nbx1);
+    device const half4  * xn = (device const half4  *) (x + t*args.nbx1/2);
 
     float s = 0.0f;
     for (int i = tpitg; i < args.K/4; i += ntg) {
-        s += dot(w4[i], x4[i]);
+        s += dot(w4[i], FC_shexp_gate_nx ? float4(xn[i]) : x4[i]);
     }
     s = simd_sum(s);
     if (tiisg == 0) {
@@ -1798,10 +1829,11 @@ kernel void kernel_shexp_gate_f32(
     const float g = 1 / (1 + exp(-shmem[0]));
 
     device const float4 * sh4  = (device const float4 *) (sh  + t*args.nbs1);
+    device const half4  * shn  = (device const half4  *) (sh  + t*args.nbs1/2);
     device const float4 * moe4 = (device const float4 *) (moe + t*args.nbm1);
     device       float4 * dst4 = (device       float4 *) (dst + t*args.nb1);
     for (int i = tpitg; i < args.N/4; i += ntg) {
-        dst4[i] = moe4[i] + sh4[i]*g;
+        dst4[i] = moe4[i] + (FC_shexp_gate_ns ? float4(shn[i]) : sh4[i])*g;
     }
 }
 

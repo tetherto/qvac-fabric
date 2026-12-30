@@ -80,6 +80,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_TOP_K_SEL_PAIR,  // TOP_K_ROWS x 2: the same ggml_top_k_rows_sel in two output types (qwen4exp's list and mask)
     GGML_METAL_FUSION_BIAS_SWIGLU,     // ADD + ADD + split SWIGLU
     GGML_METAL_FUSION_BIAS_HALF_RESID, // ADD + SCALE(0.5) + ADD
+    GGML_METAL_FUSION_CONV_DW_T,       // IM2COL + MUL_MAT(f32 [K, 1, C]) + CONT + UNARY(silu) (qwen4exp's dilated depthwise n-gram conv)
 } ggml_metal_fusion_id;
 
 // the most tokens of a GGML_METAL_FUSION_HC_PRE_MM group: on the scalar kernel, and on kernel_hc_pre_mm_mma (4 streams)

@@ -1885,6 +1885,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     const bool has_shared = layer.ffn_up_shexp != nullptr;
     ggml_tensor * shared = has_shared && cur->ne[1] == 1 && moe_cache && moe_cache->can_overlap(il) ? build_shared() : nullptr;
 
+    // a prompt's shared expert before the routed ones, so that its gate follows their sum (Metal adds both in one kernel)
+    ggml_tensor * shared_first = nullptr;
+    if (has_shared && !shared && !shexp_slot && !moe_x && cur->ne[1] >= 256) {
+        shared_first = build_shared();
+        ggml_build_forward_expand(gf, shared_first->src[0]);
+    }
+
     if (moe_x) {
         moe_x_id = (int32_t) n_expert;
         moe_x_il = il;
@@ -1920,7 +1927,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 
     if (has_shared) {
-        cur = ggml_add(ctx0, moe_out, shared ? shared : build_shared());
+        cur = ggml_add(ctx0, moe_out, shared ? shared : shared_first ? shared_first : build_shared());
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;

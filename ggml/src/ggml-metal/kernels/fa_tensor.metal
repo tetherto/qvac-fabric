@@ -593,6 +593,10 @@ template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk256_dv256_r2_g8")]
 template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk128_dv128_r1_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<128, 128, 1, 8>;
 template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk128_dv128_r2_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<128, 128, 2, 8>;
 
+// the output as half rows for the gate made with the projection's int8 tiles (ggml_metal_op::narrow)
+constant bool FC_fa_rows_prompt_nout_ [[function_constant(FC_NARROW + 1)]];
+constant bool FC_fa_rows_prompt_nout = is_function_constant_defined(FC_fa_rows_prompt_nout_) && FC_fa_rows_prompt_nout_;
+
 // kernel_flash_attn_ext_rows_tensor for a prompt: lists of 4 query rows, a threadgroup the 8 query heads of one KV head for
 // a whole list (32 fused rows, row j and head h at 8 j + h). After Splash's sparse chunk tile (Splash,
 // runtime/metal/kernels/common/sparse_chunk_tile.h, Apache License 2.0): a step takes 128 cells, simdgroup s scores cells
@@ -822,7 +826,11 @@ kernel void kernel_flash_attn_ext_rows_prompt(
         const int     h   = ikv*GQA + f%GQA;
         const int64_t at4 = (((int64_t) tok*args.ne02 + h)*D + sgitg*32 + d)/4;
 
-        ((device float4 *) dst)[at4] = o;
+        if (FC_fa_rows_prompt_nout) {
+            ((device half4 *) dst)[at4] = half4(o);
+        } else {
+            ((device float4 *) dst)[at4] = o;
+        }
     }
 }
 

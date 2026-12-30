@@ -245,6 +245,7 @@
 #define FC_MUL_MM_ID_GRP               3300
 #define FC_FLASH_ATTN_EXT_ROWS_TENSOR  3400
 #define FC_MOE_I8                      3500
+#define FC_NARROW                      3600 // + 0: the inputs, + 1: the output are half rows at half the offsets (ggml_metal_op::narrow)
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1068,6 +1069,16 @@ typedef struct {
     uint64_t nb1;
 } ggml_metal_kargs_mm_w8;
 
+// kernel_mm_w8_act_gate
+typedef struct {
+    int32_t  nkb;  // blocks of 32 values of a token
+    float    eps;
+    uint64_t nbx1; // head and token strides of x and z
+    uint64_t nbx2;
+    uint64_t nbz1;
+    uint64_t nbz2;
+} ggml_metal_kargs_mm_w8_gate;
+
 // the kernel_moe_w8_* passes: weights of nr rows (r32 tiles, rows nb01 and experts nb02 bytes apart) and nkb*32 inputs
 typedef struct {
     int32_t  nkb;
@@ -1519,6 +1530,14 @@ typedef struct {
     int32_t  KW;
     int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
 } ggml_metal_kargs_im2col;
+
+typedef struct {
+    int32_t  C;    // channels
+    int32_t  T;    // tokens
+    int32_t  K;    // taps
+    int32_t  dil;  // their distance in tokens
+    uint64_t nb1;  // of the padded channel rows
+} ggml_metal_kargs_conv_dw_t;
 
 typedef struct {
     int32_t  s0;
