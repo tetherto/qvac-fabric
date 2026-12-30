@@ -5946,6 +5946,20 @@ static bool wide_kv_pad_follows_graph_cache(const llama_model & model) {
 }
 #endif
 
+#ifdef LLAMA_TEST_INTERNALS
+// on by default with layers on CUDA; true without a CUDA device
+static bool graph_cache_is_on_with_cuda(struct gguf_context * metadata) {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (reg == nullptr || ggml_backend_reg_dev_count(reg) == 0) {
+        return true;
+    }
+    scoped_env_var tokens("LLAMA_GRAPH_CACHE_TOKENS", nullptr);
+    auto model = get_model(metadata, nullptr, KV_PAD_SEED, 0.1f, { ggml_backend_reg_dev_get(reg, 0) });
+    return llama_graph_cache_tokens(*model) == LLAMA_GRAPH_CACHE_TOKENS_DEFAULT &&
+           llama_wide_kv_pad_tokens(*model) == LLAMA_GRAPH_CACHE_TOKENS_DEFAULT;
+}
+#endif
+
 // a growing context rebuilds the graph of a small ubatch once per 1024 cells with the graph cache, else once per 256
 static int test_graph_cache_kv_pad() {
     init_normal_pool(KV_PAD_SEED, 0.1f);
@@ -5970,6 +5984,10 @@ static int test_graph_cache_kv_pad() {
 #ifdef LLAMA_TEST_INTERNALS
     if (!wide_kv_pad_follows_graph_cache(*model)) {
         fprintf(stderr, "%s: the wide KV padding does not follow the graph cache\n", __func__);
+        return 1;
+    }
+    if (!graph_cache_is_on_with_cuda(metadata.get())) {
+        fprintf(stderr, "%s: the graph cache is off with layers on CUDA\n", __func__);
         return 1;
     }
 #endif

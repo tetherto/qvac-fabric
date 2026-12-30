@@ -1145,7 +1145,8 @@ struct case_state_seq_max : ctx_test {
         for (const int kv_unified : { 1, 0 }) {
             const auto make = [&](uint32_t n_seq_max) {
                 ctx_opts opts;
-                opts.n_ctx         = 256*n_seq_max;
+                // unified caches of different sizes give a small ubatch different windows, which round differently
+                opts.n_ctx         = kv_unified ? 1024 : 256*n_seq_max;
                 opts.n_seq_max     = n_seq_max;
                 opts.kv_unified    = kv_unified;
                 opts.realloc_check = kv_unified != 0 || !metal;
