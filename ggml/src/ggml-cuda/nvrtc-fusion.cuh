@@ -12,15 +12,16 @@ struct ggml_cuda_nvrtc_plan;
 
 #include <vector>
 
-// an FP8 activation group with a static input scale: a generated kernel that stores src1 can also write
-// the e4m3 copy that the group's matmuls read
-struct ggml_cuda_nvrtc_fp8_sink {
+// the quantized copy of src1 that a group of matmuls reads: a generated kernel that computes src1 can also write it.
+// FP8 with a static input scale, or the Q8_1 copy of MMQ
+struct ggml_cuda_nvrtc_quant_sink {
     const ggml_tensor *              src1        = nullptr;
-    uint8_t *                        values      = nullptr; // row-major like src1
-    float *                          scale       = nullptr; // receives input_scale
+    uint8_t *                        values      = nullptr; // FP8: row-major like src1, Q8_1: blocks of block_q8_1_mmq
+    float *                          scale       = nullptr; // FP8: receives input_scale
     float                            input_scale = 0.0f;
+    int                              q8_1_layout = -1;      // >= 0: Q8_1 with this mmq_q8_1_ds_layout
     int                              min_anchor  = 0;       // first node at which the workspace is free
-    std::vector<const ggml_tensor *> matmuls;               // nodes that read the e4m3 copy
+    std::vector<const ggml_tensor *> matmuls;               // nodes that read the copy
     int                              group       = -1;
 
     // set by the plan
@@ -29,6 +30,9 @@ struct ggml_cuda_nvrtc_fp8_sink {
 };
 
 #ifdef GGML_CUDA_NVRTC_FUSION
+
+// whether a generated kernel can write the Q8_1 copy of src1 in this layout
+bool ggml_cuda_nvrtc_q8_1_sink_supported(const ggml_tensor * src1, int q8_1_layout);
 
 bool ggml_cuda_nvrtc_fusion_enabled();
 
@@ -46,7 +50,7 @@ void ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats(uint64_t * hits, uint64_t * m
 
 // build the plan for one evaluation of cgraph (before CUDA graph capture), nullptr if nothing fuses
 ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
-        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_fp8_sink> * sinks);
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_quant_sink> * sinks);
 void ggml_cuda_nvrtc_fusion_free(ggml_cuda_nvrtc_plan * plan);
 
 // true if node i is handled by the plan: its group was launched here or it is computed by a group

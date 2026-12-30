@@ -1,5 +1,6 @@
 #include "nvrtc-fusion.cuh"
 #include "l2-clip.cuh"
+#include "mmq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "token-slices.cuh"
 
@@ -195,7 +196,7 @@ struct nf_kernel {
     std::vector<uint8_t>             ins_identity;
     std::vector<int>                 store_slots;
     std::string                      name;
-    std::vector<int>                 sinks;    // FP8 sinks written by the kernel
+    std::vector<int>                 sinks;    // quantized copies written by the kernel
     std::vector<int>                 no_f32;   // stores whose F32 copy nobody reads
     unsigned   grid[3]  = { 1, 1, 1 };
     unsigned   block[3] = { 1, 1, 1 };
@@ -710,6 +711,25 @@ static __device__ __forceinline__ float wsum(float v) {
     for (int o = 16; o > 0; o >>= 1) { v += __shfl_xor_sync(0xffffffffu, v, o, 32); }
     return v;
 }
+static __device__ __forceinline__ void st_q8_1(unsigned char * p, u32 i, u32 col, u32 ncols, float v, bool sums) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32)); }
+    const float d_inv = 127.0f / amax;
+    const signed char q = roundf(v * d_inv);
+    const float d = 1.0f / d_inv;
+    unsigned char * b = p + ((u64) (i / 128u) * ncols + col) * 144u;
+    b[16u + i % 128u] = (unsigned char) q;
+    int s = q;
+    if (sums) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { s += __shfl_xor_sync(0xffffffffu, s, o, 32); }
+    }
+    if (i % 32u == 0u) {
+        unsigned short * ds = (unsigned short *) b + i % 128u / 16u;
+        if (sums) { ds[0] = f2h(d); ds[1] = f2h(d * (float) s); } else { *(float *) ds = d; }
+    }
+}
 static __device__ __forceinline__ float bsum(float v, float * sm) {
     v = wsum(v);
     const u32 w = threadIdx.x >> 5, l = threadIdx.x & 31u;
@@ -742,7 +762,7 @@ struct nf_gen {
 
     std::string body;
     std::vector<std::pair<std::string, std::string>> fp8_scales;
-    const std::vector<ggml_cuda_nvrtc_fp8_sink> * sinks = nullptr;
+    const std::vector<ggml_cuda_nvrtc_quant_sink> * sinks = nullptr;
     int         nv     = 0;
     int         indent = 1;
     bool        ok     = true;
@@ -1164,6 +1184,17 @@ struct nf_gen {
         return v;
     }
 
+    // a warp holds the 32 neighbouring values that share a scale, see ggml_cuda_nvrtc_q8_1_sink_supported
+    void emit_q8_1(const ggml_cuda_nvrtc_quant_sink & sk, int si, const std::string & byte_offset, const std::string & val) {
+        const std::string key = "q8_1" + std::to_string(si);
+        const std::string ne0 = std::to_string(sk.src1->ne[0]) + "u";
+        const std::string e   = var();
+        line("const u32 " + e + " = (u32) ((0" + byte_offset + ") >> 2);");
+        line("st_q8_1((unsigned char *) " + sink_slot("v" + key, si, 0, (uint64_t) (uintptr_t) sk.values) + ", " + e + " % " + ne0 + ", " +
+             e + " / " + ne0 + ", " + su32("n" + key, sk.src1->ne[1]) + ", " + val + ", " +
+             (sk.q8_1_layout == MMQ_Q8_1_DS_LAYOUT_DS4 ? "true" : "false") + ");");
+    }
+
     void emit_stores() {
         for (int s : K.stores) {
             const ggml_tensor * st = P.node(s);
@@ -1181,8 +1212,12 @@ struct nf_gen {
                 line(std::string("st_") + nf_type_sfx(st->type) + "(" + ptr(st) + offset(st, jd) + ", " + val + ");");
             }
             for (int si : K.sinks) {
-                const ggml_cuda_nvrtc_fp8_sink & sk = (*sinks)[si];
+                const ggml_cuda_nvrtc_quant_sink & sk = (*sinks)[si];
                 if (P.base_of(sk.src1) != s) {
+                    continue;
+                }
+                if (sk.q8_1_layout >= 0) {
+                    emit_q8_1(sk, si, offset(st, I), val);
                     continue;
                 }
                 const std::string key = "fp8" + std::to_string(si);
@@ -2313,7 +2348,7 @@ static std::vector<const ggml_tensor *> nf_canonical(const nf_graph & P, const n
 }
 
 static std::string nf_signature(const nf_graph & P, const nf_kernel & k, const std::vector<const ggml_tensor *> & canon,
-                                const std::vector<ggml_cuda_nvrtc_fp8_sink> * sinks, int device) {
+                                const std::vector<ggml_cuda_nvrtc_quant_sink> * sinks, int device) {
     struct desc {
         int32_t role, op, type, kind, taint, no_f32, view_src;
         int32_t src[GGML_MAX_SRC];
@@ -2356,8 +2391,9 @@ static std::string nf_signature(const nf_graph & P, const nf_kernel & k, const s
         sig.append((const char *) &d, sizeof(d));
     }
     for (int si : k.sinks) {
-        const int32_t b = index_of(P.node(P.base_of((*sinks)[si].src1)));
-        sig.append((const char *) &b, sizeof(b));
+        const ggml_cuda_nvrtc_quant_sink & sk = (*sinks)[si];
+        const int64_t d[4] = { index_of(P.node(P.base_of(sk.src1))), sk.q8_1_layout, sk.src1->ne[0], sk.src1->ne[1] };
+        sig.append((const char *) d, sizeof(d));
     }
     return sig;
 }
@@ -2365,13 +2401,18 @@ static std::string nf_signature(const nf_graph & P, const nf_kernel & k, const s
 static std::mutex                                        nf_cache_mutex;
 static std::unordered_map<std::string, nf_cached_kernel> nf_cache;
 
-// attach FP8 activation groups to the kernels that store their src1
-static void nf_assign_sinks(nf_graph & P, std::vector<ggml_cuda_nvrtc_fp8_sink> & sinks) {
+bool ggml_cuda_nvrtc_q8_1_sink_supported(const ggml_tensor * src1, int q8_1_layout) {
+    return (q8_1_layout == MMQ_Q8_1_DS_LAYOUT_D4 || q8_1_layout == MMQ_Q8_1_DS_LAYOUT_DS4) && src1->type == GGML_TYPE_F32 &&
+        ggml_is_matrix(src1) && ggml_is_contiguous(src1) && src1->ne[0] % MATRIX_ROW_PADDING == 0;
+}
+
+// attach quantized activation groups to the kernels that store their src1
+static void nf_assign_sinks(nf_graph & P, std::vector<ggml_cuda_nvrtc_quant_sink> & sinks) {
     static const bool keep_f32 = getenv("GGML_CUDA_NVRTC_FP8_KEEP_F32") != nullptr;
     for (int si = 0; si < (int) sinks.size(); ++si) {
-        const ggml_cuda_nvrtc_fp8_sink & sk = sinks[si];
+        const ggml_cuda_nvrtc_quant_sink & sk = sinks[si];
         const int j = P.base_of(sk.src1);
-        if (j < 0 || !P.is_store[j] || P.owner[j] < 0 || sk.input_scale <= 0.0f) {
+        if (j < 0 || !P.is_store[j] || P.owner[j] < 0 || (sk.q8_1_layout < 0 && sk.input_scale <= 0.0f)) {
             continue;
         }
         // src1 may be a reshape of the stored tensor: the element order must be the same
@@ -2382,6 +2423,10 @@ static void nf_assign_sinks(nf_graph & P, std::vector<ggml_cuda_nvrtc_fp8_sink> 
         nf_kernel & k = P.ks[P.owner[j]];
         const ggml_tensor * st = P.node(j);
         if (!k.alive || st->op == GGML_OP_CPY || st->type != GGML_TYPE_F32 || !ggml_is_contiguous(st) || k.anchor < sk.min_anchor) {
+            continue;
+        }
+        // a warp has to hold whole groups of 32 neighbouring values
+        if (sk.q8_1_layout >= 0 && st->ne[0] % 32 != 0) {
             continue;
         }
         k.sinks.push_back(si);
@@ -2418,7 +2463,7 @@ static void nf_assign_sinks(nf_graph & P, std::vector<ggml_cuda_nvrtc_fp8_sink> 
 }
 
 ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
-        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_fp8_sink> * sinks) {
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_quant_sink> * sinks) {
     if (!ggml_cuda_nvrtc_fusion_enabled() || cgraph->n_nodes == 0 || nf_small_batch(cgraph)) {
         return nullptr;
     }
@@ -2459,7 +2504,7 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
                     k.params[slot] = (uint64_t) (uintptr_t) canon[ci]->data;
                 }
                 for (const auto & ss : c.sink_slots) {
-                    const ggml_cuda_nvrtc_fp8_sink & sk = (*sinks)[k.sinks[ss[1]]];
+                    const ggml_cuda_nvrtc_quant_sink & sk = (*sinks)[k.sinks[ss[1]]];
                     if (ss[2] == 0) {
                         k.params[ss[0]] = (uint64_t) (uintptr_t) sk.values;
                     } else if (ss[2] == 1) {
@@ -2591,7 +2636,7 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
             n_no_f32 += (int) k.no_f32.size();
             n_sinks  += (int) k.sinks.size();
             for (int si : k.sinks) {
-                ggml_cuda_nvrtc_fp8_sink & sk = (*sinks)[si];
+                ggml_cuda_nvrtc_quant_sink & sk = (*sinks)[si];
                 sk.fulfilled    = true;
                 sk.src1_written = !std::binary_search(k.no_f32.begin(), k.no_f32.end(), P.base_of(sk.src1));
             }

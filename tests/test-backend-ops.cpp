@@ -1378,6 +1378,10 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
     return std::regex_search(op_name.data(), op_name.data() + op_name.size(), re);
 }
 
+static bool backend_is_of(ggml_backend_t backend, const char * reg_name) {
+    return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), reg_name) == 0;
+}
+
 // TODO: [TAG_MUL_MAT_ID_SKIP] see https://github.com/ggml-org/llama.cpp/pull/26631
 static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) {
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
@@ -9410,6 +9414,71 @@ struct test_ssm_conv_direct : public test_case {
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
+    }
+};
+
+// a matmul by quantized weights whose input an elementwise kernel computes: that kernel can write the quantized copy of the
+// input for the matmul, and leaves out the input itself if nothing else reads it
+struct test_q8_1_sink : public test_case {
+    const ggml_type type;
+    const int64_t   n_head;
+    const int64_t   n_t;
+    const bool      norm;  // the input is a row norm per head, else only pointwise
+    const bool      reader; // another node reads the input too
+
+    const int64_t head_dim = 128;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_q8_1_sink(ggml_type type, int64_t n_head, int64_t n_t, bool norm, bool reader)
+        : type(type), n_head(n_head), n_t(n_t), norm(norm), reader(reader) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q8_1_SINK";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(type, n_head, n_t, norm, reader); }
+    bool run_whole_graph() override { return true; }
+    // CUDA computes q8_0 and q4_0 in the same integers as the CPU, which quantizes the input for the K types in other blocks
+    double max_nmse_err(ggml_backend_t backend) override {
+        return (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0) && backend_is_of(backend, "CUDA") ? 1e-7 : 5e-4;
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_q8_1_sink_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    // the copy of a row is padded to 512 values, and the scales of q2_K cover 64 values
+    bool has_sink() const { return n_head * head_dim % 512 == 0 && type != GGML_TYPE_Q2_K; }
+
+    bool expect_fusion()    override { return has_counter &&  has_sink(); }
+    bool expect_no_fusion() override { return has_counter && !has_sink(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_t);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_t);
+        ggml_tensor * w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor * proj = ggml_new_tensor_2d(ctx, type, head_dim * n_head, 256);
+
+        ggml_tensor * in = ggml_mul(ctx, norm ? ggml_rms_norm(ctx, x, 1e-6f) : x, w);
+        in = ggml_mul(ctx, in, ggml_sigmoid(ctx, gate));
+        ggml_tensor * out = keep(ggml_mul_mat(ctx, proj, ggml_reshape_2d(ctx, in, head_dim * n_head, n_t)));
+        return reader ? keep(ggml_sum_rows(ctx, in)) : out;
     }
 };
 
@@ -36778,6 +36847,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_token_slices(1000, type));
     }
     test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K }) {
+        test_cases.emplace_back(new test_q8_1_sink(type, 8, 300, true,  false));
+        test_cases.emplace_back(new test_q8_1_sink(type, 8, 300, false, true));
+    }
+    test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0, 32, 1000, true, false));
+    test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0,  5,  300, true, false));
     for (int64_t n_t : { 100, 256, 1000, 1001, 4096 }) { // 1000: 8 full tiles of 125 tokens, 1001: a tile with one token
         test_cases.emplace_back(new test_mm_gdn_conv(n_t));
     }

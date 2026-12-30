@@ -6902,6 +6902,7 @@ struct ggml_cuda_cutlass_activation_plan {
         ggml_cuda_hc_norm_match             hc_norm_match; // post >= 0: the kernel of that HC_POST quantizes src1, which is not stored
         size_t                              hc_norm_offset      = 0;
         ggml_cuda_hc_norm                   hc_norm; // x is set once the kernel ran
+        bool                                src1_written        = true; // Q8_1: false if a generated kernel wrote only the copy
     };
 
     struct mlp {
@@ -6998,7 +6999,7 @@ struct ggml_cuda_cutlass_activation_plan {
     // whether src1 of a matmul exists only as its quantized copy, so that no other kernel can take the matmul
     bool src1_only_quantized(const ggml_tensor * node) const {
         const auto it = node_groups.find(node);
-        return it != node_groups.end() && groups[it->second].hc_norm.x != nullptr;
+        return it != node_groups.end() && (groups[it->second].hc_norm.x != nullptr || !groups[it->second].src1_written);
     }
 
     ggml_cuda_cutlass_result run_mlp(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
@@ -7073,23 +7074,31 @@ struct ggml_cuda_cutlass_activation_plan {
     }
 
 #ifdef GGML_CUDA_NVRTC_FUSION
-    // FP8 groups with a static input scale, for generated kernels that can write the e4m3 copy themselves
-    std::vector<ggml_cuda_nvrtc_fp8_sink> nvrtc_sinks() const {
-        std::vector<ggml_cuda_nvrtc_fp8_sink> sinks;
+    static bool is_fp8_sink(const group & g) {
+        return g.layout.type == GGML_TYPE_F8_E4M3 && g.layout.fp8_input_scale > 0.0f && g.src1->type == GGML_TYPE_F32 && ggml_is_contiguous(g.src1);
+    }
+
+    static bool is_q8_1_sink(const group & g) {
+        return g.q8_1_ds_layout >= 0 && g.hc_norm_match.post < 0 && ggml_cuda_nvrtc_q8_1_sink_supported(g.src1, g.q8_1_ds_layout);
+    }
+
+    // the groups whose quantized copy of src1 a generated kernel can write itself
+    std::vector<ggml_cuda_nvrtc_quant_sink> nvrtc_sinks() const {
+        std::vector<ggml_cuda_nvrtc_quant_sink> sinks;
         if (workspace == nullptr) {
             return sinks;
         }
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const group & g = groups[gi];
-            if (g.layout.type != GGML_TYPE_F8_E4M3 || g.layout.fp8_input_scale <= 0.0f || g.prepared ||
-                g.src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(g.src1)) {
+            if (g.prepared || (!is_fp8_sink(g) && !is_q8_1_sink(g))) {
                 continue;
             }
-            ggml_cuda_nvrtc_fp8_sink sink;
+            ggml_cuda_nvrtc_quant_sink sink;
             sink.src1        = g.src1;
             sink.values      = (uint8_t *) workspace + g.workspace_offset;
             sink.scale       = (float *) (sink.values + g.layout.offset_scales);
             sink.input_scale = g.layout.fp8_input_scale;
+            sink.q8_1_layout = g.q8_1_ds_layout;
             sink.matmuls.assign(g.nodes.begin(), g.nodes.end());
             sink.group = (int) gi;
             // an earlier group in the same workspace slot must be done before the copy is written
@@ -7103,18 +7112,26 @@ struct ggml_cuda_cutlass_activation_plan {
         return sinks;
     }
 
-    void nvrtc_mark(const std::vector<ggml_cuda_nvrtc_fp8_sink> & sinks) {
-        for (const ggml_cuda_nvrtc_fp8_sink & sink : sinks) {
+    // returns the number of Q8_1 copies among the sinks that the generated kernels write
+    int nvrtc_mark(const std::vector<ggml_cuda_nvrtc_quant_sink> & sinks) {
+        int n_q8_1 = 0;
+        for (const ggml_cuda_nvrtc_quant_sink & sink : sinks) {
             if (!sink.fulfilled) {
                 continue;
             }
             group & g = groups[sink.group];
-            g.activation = {
-                sink.values, (const uint8_t *) sink.scale, nullptr, g.layout.m, g.layout.k, g.layout.k_padded,
-                g.layout.type, sink.src1_written,
-            };
-            g.prepared = true;
+            g.prepared     = true;
+            g.src1_written = sink.src1_written;
+            if (g.q8_1_ds_layout >= 0) {
+                n_q8_1++;
+            } else {
+                g.activation = {
+                    sink.values, (const uint8_t *) sink.scale, nullptr, g.layout.m, g.layout.k, g.layout.k_padded,
+                    g.layout.type, sink.src1_written,
+                };
+            }
         }
+        return n_q8_1;
     }
 #endif
 
@@ -7451,9 +7468,9 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
     for (auto it = plan.groups.begin(); it != plan.groups.end();) {
         bool          safe = it->nodes.size() >= 2 || it->hc_norm_match.post >= 0;
 #ifdef GGML_CUDA_NVRTC_FUSION
-        // a generated kernel can write the e4m3 copy of a single FP8 matmul's input while it computes it
-        if (it->nodes.size() == 1 && it->layout.type == GGML_TYPE_F8_E4M3 && it->layout.fp8_input_scale > 0.0f &&
-            ggml_cuda_nvrtc_active()) {
+        // a generated kernel can write the quantized copy of a single matmul's input while it computes it
+        if (it->nodes.size() == 1 && ggml_cuda_nvrtc_active() &&
+            (ggml_cuda_cutlass_activation_plan::is_fp8_sink(*it) || ggml_cuda_cutlass_activation_plan::is_q8_1_sink(*it))) {
             safe = true;
         }
 #endif
@@ -7931,9 +7948,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_nvrtc_plan * nvrtc_plan = nullptr;
 #ifdef GGML_CUDA_NVRTC_FUSION
     if ((!use_cuda_graph || cuda_graph_update_required) && !concurrent_events_active && ggml_cuda_nvrtc_active()) {
-        std::vector<ggml_cuda_nvrtc_fp8_sink> sinks = activation_plan.nvrtc_sinks();
+        std::vector<ggml_cuda_nvrtc_quant_sink> sinks = activation_plan.nvrtc_sinks();
         nvrtc_plan = ggml_cuda_nvrtc_fusion_plan(*cuda_ctx, cgraph, &sinks);
-        activation_plan.nvrtc_mark(sinks);
+        cuda_ctx->q8_1_sink_count += activation_plan.nvrtc_mark(sinks);
     }
 #endif
 
@@ -9643,6 +9660,11 @@ static uint64_t ggml_backend_cuda_nvrtc_fusion_count(ggml_backend_t backend) {
     return ctx->nvrtc_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_q8_1_sink_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->q8_1_sink_count;
+}
+
 static void ggml_backend_cuda_device_graph_alloc_deps(
         ggml_backend_dev_t dev, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     GGML_UNUSED(dev);
@@ -9706,6 +9728,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // only while generated kernels replace nodes, so that tests expect them only then
     if (strcmp(name, "ggml_backend_cuda_nvrtc_fusion_count") == 0) {
         return ggml_cuda_nvrtc_active() && !ggml_cuda_nvrtc_fusion_verify() ? (void *)ggml_backend_cuda_nvrtc_fusion_count : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_cuda_q8_1_sink_count") == 0) {
+        return ggml_cuda_nvrtc_active() && !ggml_cuda_nvrtc_fusion_verify() ? (void *)ggml_backend_cuda_q8_1_sink_count : nullptr;
     }
     if (strcmp(name, GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS) == 0) {
         return (void *)ggml_backend_cuda_device_graph_alloc_deps;
