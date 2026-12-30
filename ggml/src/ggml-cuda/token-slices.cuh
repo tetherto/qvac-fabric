@@ -40,6 +40,9 @@ bool ggml_cuda_match_hc_norm(const ggml_cgraph * cgraph, const ggml_cuda_token_c
 // whether the result of the HC_POST is still in memory when the HC_PRE reads it
 bool ggml_cuda_hc_norm_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda_hc_norm_match & match);
 
+// whether the chain is only the matmul up and the gated HC_PRE pre that reads its result
+bool ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, int & up, int & pre);
+
 using ggml_cuda_compute_node_t = bool (*)(ggml_backend_cuda_context & ctx, ggml_tensor * node);
 
 // hc_norm: the normalized streams that an HC_PRE in the chain reads, if they are not in memory

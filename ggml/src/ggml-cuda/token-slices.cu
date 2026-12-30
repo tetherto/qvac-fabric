@@ -357,6 +357,14 @@ bool ggml_cuda_match_hc_norm(const ggml_cgraph * cgraph, const ggml_cuda_token_c
         find_norm_readers(cgraph, match);
 }
 
+bool ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, int & up, int & pre) {
+    up  = chain.first;
+    pre = skip_views(cgraph, up + 1, chain.last);
+    return pre == chain.last && cgraph->nodes[up]->op == GGML_OP_MUL_MAT && is_gated_hc_pre(cgraph->nodes[pre]) &&
+        chain.is_temporary(cgraph->nodes[up]) && count_reads_of_root(cgraph->nodes[pre], cgraph->nodes[up]) == 1 &&
+        root_of(cgraph->nodes[pre]->src[1]) == cgraph->nodes[up];
+}
+
 bool ggml_cuda_hc_norm_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda_hc_norm_match & match) {
     const ggml_tensor * post = cgraph->nodes[match.post];
     return std::none_of(cgraph->nodes + match.mul + 1, cgraph->nodes + match.pre + 1, [&](const ggml_tensor * node) {

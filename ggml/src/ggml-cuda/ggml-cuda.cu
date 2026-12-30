@@ -46,6 +46,7 @@
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mm-small.cuh"
 #include "ggml-cuda/mmq-cutlass.cuh"
+#include "ggml-cuda/mmq-hc-pre.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -7250,6 +7251,18 @@ static void ggml_cuda_plan_add_q8_1_node(ggml_cuda_cutlass_activation_plan & pla
     activation_group.nodes.push_back(node);
 }
 
+static bool ggml_cuda_try_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain,
+                                    const ggml_cuda_hc_norm * hc_norm) {
+    int up;
+    int pre;
+    if (!ggml_cuda_match_hc_up_pre(cgraph, chain, up, pre) ||
+        !ggml_cuda_hc_up_pre_supported(cgraph->nodes[up], cgraph->nodes[pre], hc_norm)) {
+        return false;
+    }
+    ggml_cuda_op_hc_up_pre(ctx, cgraph->nodes[up], cgraph->nodes[pre], hc_norm);
+    return true;
+}
+
 // returns the number of nodes to skip, 0 if node i starts no chain of nodes to run in slices, -1 on failure
 static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_ctx,
                                       const ggml_cgraph *                 cgraph,
@@ -7261,7 +7274,7 @@ static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_c
     }
     const ggml_cuda_hc_norm * hc_norm = activation_plan.hc_norm(chain.first, chain.last);
     const auto compute = [](ggml_backend_cuda_context & ctx, ggml_tensor * node) { return ggml_cuda_compute_forward(ctx, node); };
-    if (!activation_plan.run_hc_post_norm(*cuda_ctx, cgraph, i) &&
+    if (!activation_plan.run_hc_post_norm(*cuda_ctx, cgraph, i) && !ggml_cuda_try_hc_up_pre(*cuda_ctx, cgraph, chain, hc_norm) &&
         !ggml_cuda_run_token_chain(*cuda_ctx, cgraph, chain, hc_norm, compute)) {
         return -1;
     }
