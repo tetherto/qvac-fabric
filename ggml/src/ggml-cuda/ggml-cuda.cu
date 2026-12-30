@@ -5849,6 +5849,8 @@ static bool ggml_cuda_match_mlp_bf16(const ggml_cgraph * cgraph, int i, ggml_cud
 struct ggml_cuda_cutlass_activation_plan;
 static const ggml_cuda_cutlass_activation * ggml_cuda_activation_plan_prepare(
         ggml_cuda_cutlass_activation_plan & plan, ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+// whether the kernel for HC_POST + norm + quantize is planned for node i
+static bool ggml_cuda_activation_plan_has_hc_post_norm(const ggml_cuda_cutlass_activation_plan & plan, int i);
 static int ggml_cuda_try_fuse_mlp_bf16(ggml_backend_cuda_context *         cuda_ctx,
                                        ggml_cgraph *                       cgraph,
                                        int                                 i,
@@ -6800,7 +6802,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         return 1;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID }) &&
+        (activation_plan == nullptr || !ggml_cuda_activation_plan_has_hc_post_norm(*activation_plan, i + 3))) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
     }
@@ -6902,6 +6905,7 @@ struct ggml_cuda_cutlass_activation_plan {
         ggml_cuda_hc_norm_match             hc_norm_match; // post >= 0: the kernel of that HC_POST quantizes src1, which is not stored
         size_t                              hc_norm_offset      = 0;
         ggml_cuda_hc_norm                   hc_norm; // x is set once the kernel ran
+        bool                                post_bf16           = false; // the kernel stores the result of the HC_POST in BF16
         bool                                src1_written        = true; // Q8_1: false if a kernel wrote only the copy
         int                                 hc_up               = -1; // >= 0: the mixer kernel that starts at this node can write the Q8_1 copy
         bool                                hc_pre_private      = false; // hc_up >= 0: only the group reads the result of the mixer
@@ -6979,10 +6983,17 @@ struct ggml_cuda_cutlass_activation_plan {
         const ggml_tensor * mul    = cgraph->nodes[it->hc_norm_match.mul];
         char *              q8_1   = workspace + it->workspace_offset;
         float *             scales = (float *) (q8_1 + it->hc_norm_offset);
-        ggml_cuda_op_hc_post_norm(ctx, post, cgraph->nodes[it->hc_norm_match.norm], mul, it->nodes.front()->src[0]->type, q8_1, scales);
-        it->hc_norm  = { post, mul->src[1], scales };
+        ggml_cuda_op_hc_post_norm(ctx, post, cgraph->nodes[it->hc_norm_match.norm], mul, it->nodes.front()->src[0]->type, q8_1, scales,
+                                  is_bf16_stream(post->src[1]), it->post_bf16);
+        it->hc_norm  = { post, mul->src[1], scales, it->post_bf16 };
         it->prepared = true;
+        ctx.bf16_count += it->post_bf16;
         return true;
+    }
+
+    // whether t is the result of an HC_POST that its kernel stored in BF16
+    bool is_bf16_stream(const ggml_tensor * t) const {
+        return std::any_of(groups.begin(), groups.end(), [&](const group & g) { return g.hc_norm.x == t && g.hc_norm.x_bf16; });
     }
 
     // runs the up matmul of a mixer together with its HC_PRE, and quantizes the result if a group reads it
@@ -7239,6 +7250,10 @@ static const ggml_cuda_cutlass_activation * ggml_cuda_activation_plan_prepare(
     return plan.prepare(ctx, node);
 }
 
+static bool ggml_cuda_activation_plan_has_hc_post_norm(const ggml_cuda_cutlass_activation_plan & plan, const int i) {
+    return std::any_of(plan.groups.begin(), plan.groups.end(), [&](const auto & g) { return g.hc_norm_match.post == i; });
+}
+
 static bool ggml_cuda_mmq_src1_sharing_enabled() {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_MMQ_SRC1_SHARING") != nullptr;
     return !disabled;
@@ -7382,6 +7397,27 @@ static void ggml_cuda_plan_add_hc_copies(ggml_cuda_cutlass_activation_plan & pla
             ggml_cuda_plan_add_hc_up_pre(plan, cgraph, up, pre);
         }
         i = chain.last;
+    }
+}
+
+// whether results that only the fused kernels of this backend read may be stored in BF16, which changes their rounding
+static bool ggml_cuda_bf16_intermediates_enabled(const ggml_backend_cuda_context & ctx) {
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BF16_INTERMEDIATES");
+    return !disabled && !ggml_cuda_fusion_disabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_DGX_SPARK;
+}
+
+// Lets the kernels of the mixers store the streams in BF16. The norm in the same kernel and the residual of the next
+// mixer have to be the only readers.
+static void ggml_cuda_plan_add_bf16_streams(ggml_cuda_cutlass_activation_plan & plan, const ggml_cgraph * cgraph) {
+    const auto is_residual = [&](const ggml_tensor * t) {
+        return std::any_of(plan.groups.begin(), plan.groups.end(), [&](const auto & g) {
+            return g.hc_norm_match.post >= 0 && cgraph->nodes[g.hc_norm_match.post]->src[1] == t;
+        });
+    };
+    for (auto & g : plan.groups) {
+        const int i = g.hc_norm_match.post;
+        g.post_bf16 = i >= 0 && ggml_node_get_use_count(cgraph, i) == 2 && (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            is_residual(cgraph->nodes[i]);
     }
 }
 
@@ -7553,6 +7589,9 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
             it->first = it->hc_up;
         }
         ++it;
+    }
+    if (ggml_cuda_bf16_intermediates_enabled(*cuda_ctx)) {
+        ggml_cuda_plan_add_bf16_streams(plan, cgraph);
     }
 
     std::sort(plan.groups.begin(), plan.groups.end(),
@@ -7920,12 +7959,6 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 // below this the traffic of the expert outputs does not limit the speed
 static constexpr int64_t BF16_EXPERTS_MIN_TOKENS = 512;
-
-// whether results that only the fused kernels of this backend read may be stored in BF16, which changes their rounding
-static bool ggml_cuda_bf16_intermediates_enabled(const ggml_backend_cuda_context & ctx) {
-    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BF16_INTERMEDIATES");
-    return !disabled && !ggml_cuda_fusion_disabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_DGX_SPARK;
-}
 
 // whether node i_reader is the only reader of t, one of the nodes before it
 static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_reader, const ggml_tensor * t) {

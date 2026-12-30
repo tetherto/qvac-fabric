@@ -9840,6 +9840,94 @@ struct test_hc_token_slices : public test_case {
     }
 };
 
+// Mixers that add to the streams one after the other. A stream that only the mixer behind it and the next HC_POST read is
+// stored in BF16 on DGX Spark, the last one is an output of the graph.
+struct test_hc_bf16_streams : public test_case {
+    const int64_t   n_t;
+    const int       n_mixers;
+    const ggml_type type_up;     // Q8_0: the mixers run in one kernel, F16: in slices of tokens, F32: as a whole
+    const bool      gate_chain;  // SCALE -> SIGMOID -> SCALE computes the weights of the HC_POST
+    const bool      stream_read; // another node reads each stream too
+
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t n_lo   = 256;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_hc_bf16_streams(int64_t n_t, int n_mixers, ggml_type type_up = GGML_TYPE_Q8_0, bool gate_chain = false, bool stream_read = false)
+        : n_t(n_t), n_mixers(n_mixers), type_up(type_up), gate_chain(gate_chain), stream_read(stream_read) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_BF16_STREAMS";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(n_t, n_mixers, type_up, gate_chain, stream_read); }
+    bool run_whole_graph() override { return true; }
+    // each mixer adds the error of test_hc_token_slices. Backends that do not multiply in the integers of the CPU differ more,
+    // and there the error itself adds up, so its square grows with the square of the mixers
+    double max_nmse_err(ggml_backend_t backend) override {
+        return backend_is_of(backend, "CUDA") ? 3e-3 * n_mixers : 6e-3 * n_mixers * n_mixers;
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bf16_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool is_bf16() const { return n_t >= 1000 && n_mixers > 1 && !stream_read; }
+
+    bool expect_fusion()    override { return has_counter &&  is_bf16(); }
+    bool expect_no_fusion() override { return has_counter && !is_bf16(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    // adds the block to the streams, and mixes them into the input of the next block
+    void build_mixer(ggml_context * ctx, ggml_tensor *& block, ggml_tensor *& streams, bool last) {
+        ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_t);
+        ggml_tensor * gamma   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * down    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * hc, n_lo);
+        ggml_tensor * up      = ggml_new_tensor_2d(ctx, type_up, n_lo, n_embd * hc);
+        if (gate_chain) {
+            weights = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, weights, 0.5f)), 2.0f);
+        }
+        streams = ggml_dsv4_hc_post(ctx, block, streams, weights, nullptr);
+        if (last) {
+            keep(streams);
+        }
+        ggml_tensor * xn   = ggml_reshape_2d(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, streams, 1e-6f), gamma), n_embd * hc, n_t);
+        ggml_tensor * lo   = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, down, xn), 1.0f / hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, up, lo);
+        ggml_tensor * pre  = keep(ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f / hc));
+        block = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), pre);
+        if (stream_read) {
+            keep(ggml_sum_rows(ctx, streams));
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * block   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t);
+        ggml_tensor * streams = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_t);
+        for (int i = 0; i < n_mixers; ++i) {
+            build_mixer(ctx, block, streams, i == n_mixers - 1);
+        }
+        return verify.back();
+    }
+};
+
 // one decode step of the gated delta net conv: CONCAT(state, transpose(x)) -> SSM_CONV -> SILU, and the copy of the last 3
 // concat columns into the conv state cache, adjacent as the qwen35 graphs build it (Metal fuses them into one kernel).
 // with inplace the state is the cache row the copy writes. Verified nodes: the SiLU output and the new state.
@@ -36943,6 +37031,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_token_slices(1000, type));
     }
     test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
+    for (int64_t n_t : { 100, 1000, 2048 }) {
+        test_cases.emplace_back(new test_hc_bf16_streams(n_t, 1));
+        test_cases.emplace_back(new test_hc_bf16_streams(n_t, 3));
+    }
+    for (ggml_type type_up : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, type_up));
+    }
+    test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, false, true));
     for (int n_proj : { 1, 2 }) {
         test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, n_proj, false));
         test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, true,  GGML_TYPE_Q8_0, n_proj, true));
