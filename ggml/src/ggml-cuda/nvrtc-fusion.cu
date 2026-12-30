@@ -447,6 +447,61 @@ struct nf_graph {
         return std::binary_search(k.stores.begin(), k.stores.end(), i) || std::binary_search(k.cone.begin(), k.cone.end(), i);
     }
 
+    // true if view v of the contiguous concat c lies outside source s
+    static bool view_misses_concat_src(const ggml_tensor * v, const ggml_tensor * c, int s) {
+        if (!ggml_is_contiguous(c) || v->type != c->type) {
+            return false;
+        }
+        const int dim   = ggml_get_op_params_i32(c, 0);
+        int64_t   first = 0; // position of the view along the concat dimension
+        size_t    offs  = v->view_offs;
+        for (int d = GGML_MAX_DIMS - 1; d >= 0; --d) {
+            const int64_t i = offs / c->nb[d];
+            offs -= i * c->nb[d];
+            if ((v->nb[d] != c->nb[d] && v->ne[d] > 1) || i + v->ne[d] > c->ne[d]) {
+                return false;
+            }
+            if (d == dim) {
+                first = i;
+            }
+        }
+        const int64_t split = c->src[0]->ne[dim];
+        return offs == 0 && (s == 0 ? first >= split : first + v->ne[dim] <= split);
+    }
+
+    // true if a member of the kernel reads a part of concat m that comes from source s
+    bool reads_concat_src(const std::vector<int> & members, int m, int s) const {
+        for (int r : members) {
+            for (int rs = 0; rs < n_src(node(r)); ++rs) {
+                const ggml_tensor * v = node(r)->src[rs];
+                if (v != nullptr && base_of(v) == m && !view_misses_concat_src(v, node(m), s)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // true if input x is only a source of concats in registers, and the kernel reads none of its part of them
+    bool input_unread(const nf_kernel & k, const ggml_tensor * x) const {
+        std::vector<int> members = k.stores;
+        members.insert(members.end(), k.cone.begin(), k.cone.end());
+        bool found = false;
+        for (int m : members) {
+            for (int s = 0; s < n_src(node(m)); ++s) {
+                if (node(m)->src[s] != x) {
+                    continue;
+                }
+                const bool in_regs = std::binary_search(k.cone.begin(), k.cone.end(), m);
+                if (node(m)->op != GGML_OP_CONCAT || !in_regs || reads_concat_src(members, m, s)) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        return found;
+    }
+
     // merge the kernel storing p into kc when both cover the same index space
     bool try_merge(int ic, int ip) {
         nf_kernel & kc = ks[ic];
@@ -1688,7 +1743,9 @@ static bool nf_check_memory(const nf_graph & P, const nf_kernel & K, const std::
     }
     for (size_t i = 0; i < K.ins.size(); ++i) {
         for (size_t j = 0; j < K.stores.size(); ++j) {
-            if (nf_overlap(in[i], st[j]) && !(K.ins_identity[i] && nf_same_layout(K.ins[i], P.node(K.stores[j])))) {
+            // a conv state update stores the last columns of concat(state, x) over the state, and reads only x
+            if (nf_overlap(in[i], st[j]) && !(K.ins_identity[i] && nf_same_layout(K.ins[i], P.node(K.stores[j]))) &&
+                !P.input_unread(K, K.ins[i])) {
                 why = std::string("input ") + K.ins[i]->name + " overlaps store " + P.node(K.stores[j])->name;
                 return false;
             }
