@@ -1,4 +1,5 @@
 #include "llama-coreml-ffn.h"
+#include "../src/llama-coreml-lin.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -107,8 +108,38 @@ static void check_context_lifecycle() {
     llama_model_free(model);
 }
 
+static void check_linear_routing() {
+    check(llama_coreml_lin_use_shared_only("Apple M5 Ultra", false), "M5 Ultra full batch");
+    check(!llama_coreml_lin_use_shared_only("Apple M5 Ultra", true), "disabled Metal tensor kernels");
+    check(!llama_coreml_lin_use_shared_only("Apple M3 Ultra", false), "M3 Ultra split batch");
+    check(!llama_coreml_lin_use_shared_only("Apple M5 Max", false), "other M5 devices");
+    check(llama_coreml_lin_rows(8192, 0, 0, true) == 2048, "four shared expert tiles");
+    check(llama_coreml_lin_rows(4416, 0, 0, true) == 2048, "partial shared expert tile");
+    check(llama_coreml_lin_rows(2048, 0, 0, true) == 2048, "one shared expert tile");
+    check(llama_coreml_lin_rows(8192, 0, 1024, true) == 1024, "keep resident shared expert size");
+    check(llama_coreml_lin_rows(8192, 4096, 0, true) == 4096, "keep fixed shared expert size");
+    check(llama_coreml_lin_rows(1791, 0, 0, true) == 0, "skip short shared expert prompts");
+    check(!llama_coreml_lin_shared_fits(2049, 2048), "avoid a nearly empty second tile");
+    check(!llama_coreml_lin_shared_fits(4416, 2048), "avoid excess padding");
+    check(llama_coreml_lin_shared_fits(3072, 2048), "shared expert fill threshold");
+    check(llama_coreml_lin_shared_fits(8191, 2048), "allow a nearly full odd batch");
+
+    for (const auto & t : {std::make_pair(1791, 0), {1792, 1024}, {2048, 1024}, {2049, 2048},
+                           {4096, 2048}, {4097, 4096}, {8192, 4096}, {8193, 0}}) {
+        check(llama_coreml_lin_rows(t.first, 0, 0) == t.second, "adaptive program size");
+    }
+    check(llama_coreml_lin_rows(8192, 0, 1024) == 1024, "tile a larger prompt");
+    check(llama_coreml_lin_rows(4097, 0, 2048) == 2048, "tile an odd prompt");
+    check(llama_coreml_lin_rows(2048, 0, 4096) == 0, "skip underfilled programs");
+    check(llama_coreml_lin_rows(1791, 0, 1024) == 0, "skip a short tail");
+    check(llama_coreml_lin_rows(1793, 1024, 0) == 1024, "single export odd tail");
+    check(llama_coreml_lin_rows(2049, 1024, 1024) == 0, "single export capacity");
+    check(llama_coreml_lin_rows(2049, 2048, 0) == 0, "single export equal halves");
+}
+
 int main() {
     try {
+        check_linear_routing();
         const auto params = llama_coreml_ffn_default_params();
         check(!params.cache_dir && params.min_tokens == 256 && ((params.metal_channels == 8192 && params.n_packages == 2) ||
             (params.metal_channels == 11264 && params.n_packages == 1)), "default parameters");
