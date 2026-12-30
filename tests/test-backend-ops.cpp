@@ -5820,6 +5820,7 @@ struct test_hc_pre_epilogue : public test_case {
         ggml_set_name(xn, "xn");
         candidate = build_chain(ctx, w, lo, xn, gate_reader);
         ggml_set_name(candidate, "candidate");
+        ggml_set_output(candidate);
         if (!self_compare) {
             // the epilogue needs a compute node after the absorbed DSV4_HC_PRE
             ggml_tensor * consumer = ggml_scale(ctx, candidate, 2.0f);
@@ -9601,6 +9602,72 @@ struct test_qwen35_elementwise : public test_case {
     }
 };
 
+// a residual update and the hyper-connection mixer after it, which DGX Spark runs in slices of tokens. The inject matmul
+// reads the normalized streams right after the mixer (late: behind an op that ends the chain, so they have to be stored).
+struct test_hc_token_slices : public test_case {
+    const int64_t n_t;
+
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t n_lo   = 256;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_hc_token_slices(int64_t n_t) : n_t(n_t) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_TOKEN_SLICES";
+    }
+
+    std::string vars() override { return VARS_TO_STR1(n_t); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 3e-3; } // two q8_0 matmuls, as in test_hc_pre_mm
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_token_chain_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    // the residual streams and the gate (32 KiB per token each) have to exceed the cache
+    bool is_sliced() const { return n_t >= 1000; }
+
+    bool expect_fusion()    override { return has_counter &&  is_sliced(); }
+    bool expect_no_fusion() override { return has_counter && !is_sliced(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * block    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t);
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_t);
+        ggml_tensor * scatter  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_t);
+        ggml_tensor * gamma    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * down     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * hc, n_lo);
+        ggml_tensor * up       = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd * hc);
+        ggml_tensor * inject   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * hc, hc);
+
+        ggml_tensor * x    = keep(ggml_dsv4_hc_post(ctx, block, residual, scatter, nullptr));
+        ggml_tensor * xn   = ggml_reshape_2d(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma), n_embd * hc, n_t);
+        ggml_tensor * lo   = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, down, xn), 1.0f / hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, up, lo);
+        keep(ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f / hc));
+        keep(ggml_mul_mat(ctx, inject, xn));
+        return verify.back();
+    }
+};
+
 // one decode step of the gated delta net conv: CONCAT(state, transpose(x)) -> SSM_CONV -> SILU, and the copy of the last 3
 // concat columns into the conv state cache, adjacent as the qwen35 graphs build it (Metal fuses them into one kernel).
 // with inplace the state is the cache row the copy writes. Verified nodes: the SiLU output and the new state.
@@ -9837,6 +9904,7 @@ struct test_hc_pre_mm : public test_case {
 
     bool expect_fusion()    override { return has_fusion_label && n_t <= max_fused(); }
     bool expect_no_fusion() override { return has_fusion_label && n_t >  max_fused(); }
+    bool serial_test()      override { return true; } // all workers share the fusion counter
 
     // the CPU rounds the activations of the bf16/q8_0 projection to the weight type, as for MUL_MAT (with the down
     // projection, twice). Vulkan sums a q8_0 mat-mul of more than 8 tokens in f16 on devices without cooperative
@@ -9927,6 +9995,7 @@ struct test_hc_mix_chain : public test_case {
 
         ggml_tensor * comb = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
         ggml_set_name(comb, "comb");
+        ggml_set_output(comb);
 
         ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
         ggml_set_name(w_norm, "w_norm");
@@ -36597,6 +36666,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen35_elementwise(5, 200, n_t, 3, GGML_TYPE_F16));
         test_cases.emplace_back(new test_qwen35_elementwise(5, 200, n_t, 3, GGML_TYPE_BF16));
         test_cases.emplace_back(new test_qwen35_elementwise(10, 2048, n_t));
+    }
+    for (int64_t n_t : { 100, 1000, 2048 }) { // 1000: the last slice is a short one
+        test_cases.emplace_back(new test_hc_token_slices(n_t));
     }
     for (int64_t n_t : { 1, 2, 3, 64 }) {
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t));

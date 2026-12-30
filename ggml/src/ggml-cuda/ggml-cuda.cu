@@ -52,6 +52,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mmid-back.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
+#include "ggml-cuda/token-slices.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -5851,6 +5852,20 @@ static int ggml_cuda_try_fuse_mlp_bf16(ggml_backend_cuda_context *         cuda_
                                        int                                 i,
                                        ggml_cuda_cutlass_activation_plan & activation_plan);
 
+// returns the number of nodes to skip, 0 if node i starts no chain of nodes to run in slices, -1 on failure
+static int ggml_cuda_try_token_slices(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_cuda_token_chain chain;
+    if (!ggml_cuda_match_token_chain(cgraph, i, chain) || !ggml_cuda_token_chain_memory_ok(cgraph, chain)) {
+        return 0;
+    }
+    const auto compute = [](ggml_backend_cuda_context & ctx, ggml_tensor * node) { return ggml_cuda_compute_forward(ctx, node); };
+    if (!ggml_cuda_run_token_chain(*cuda_ctx, cgraph, chain, compute)) {
+        return -1;
+    }
+    cuda_ctx->token_chain_count++;
+    return chain.last - chain.first;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
 
@@ -5873,6 +5888,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
+    }
+
+    const int sliced_nodes = ggml_cuda_try_token_slices(cuda_ctx, cgraph, i);
+    if (sliced_nodes != 0) {
+        return sliced_nodes;
     }
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -7864,6 +7884,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
+    ggml_cuda_set_device(cuda_ctx->device);
+
 #ifdef GGML_CUDA_NVRTC_FUSION
     if (params != nullptr && ggml_cuda_nvrtc_active()) {
         ggml_cuda_nvrtc_fusion_add_alloc_deps(cgraph, params->add_alloc_dep, params->user_data);
@@ -7886,7 +7908,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!disable_fusion) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
-        ggml_cuda_set_device(cuda_ctx->device);
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_token_chain chain;
+            if (ggml_cuda_match_token_chain(cgraph, i, chain)) {
+                add_alloc_deps(chain.first, chain.last);
+                i = chain.last;
+            }
+        }
         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
                 continue;
@@ -9461,6 +9489,11 @@ static bool ggml_backend_cuda_device_supports_async_upload(
 #endif
 }
 
+static uint64_t ggml_backend_cuda_token_chain_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->token_chain_count;
+}
+
 static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->mlp_fusion_count;
@@ -9519,6 +9552,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_dev_supports_async_upload") == 0) {
         return (void *)ggml_backend_cuda_device_supports_async_upload;
+    }
+    // only where chains run in slices, so that tests expect them only there
+    if (strcmp(name, "ggml_backend_cuda_token_chain_count") == 0) {
+        const auto & info = ggml_cuda_info();
+        return info.device_count > 0 && info.devices[0].cc == GGML_CUDA_CC_DGX_SPARK ? (void *)ggml_backend_cuda_token_chain_count : nullptr;
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;

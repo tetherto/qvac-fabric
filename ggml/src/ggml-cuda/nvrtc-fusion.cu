@@ -1,6 +1,7 @@
 #include "nvrtc-fusion.cuh"
 #include "l2-clip.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "token-slices.cuh"
 
 #ifdef GGML_CUDA_NVRTC_FUSION
 
@@ -278,6 +279,18 @@ struct nf_graph {
                     kind[i + k] = NF_NONE;
                 }
                 i += m.n_nodes - 1;
+            }
+        }
+        // same for the nodes that run in slices of tokens, which keep their results in the cache
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_token_chain chain;
+            if (ggml_cuda_match_token_chain(g, i, chain)) {
+                for (int k = chain.first; k <= chain.last; ++k) {
+                    if (kind[k] != NF_VIEW) {
+                        kind[k] = NF_NONE;
+                    }
+                }
+                i = chain.last;
             }
         }
         // same for the MoE reduction: it reads the expert outputs once, two generated kernels store and read them again
