@@ -1718,6 +1718,14 @@ static int32_t ggml_backend_metal_fa_rows_sg(ggml_backend_dev_t dev, const struc
     return n_grp;
 }
 
+// whether this device runs an op like this LIGHTNING_INDEXER, for OP_LIGHTNING_INDEXER_FH_MIN_BATCH (64) tokens or more,
+// with its mask given as a range of keys per token (an I32 mask), reached via proc_address
+static bool ggml_backend_metal_li_ranges(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    GGML_UNUSED(dev);
+
+    return op->op == GGML_OP_LIGHTNING_INDEXER && ggml_metal_op_lightning_indexer_mm_ok(op);
+}
+
 // the token counts (ubatch rows) for which this device runs GGML_OP_MUL_MAT_ID_X, reached via proc_address: llama builds
 // the op only inside this range, the one ggml_metal_op_moe_sp_x_supported and the fusion read (GGML_METAL_MOE_SP_MIN,
 // _MAX). false where the device never runs it (no tensor MUL_MAT_ID kernels, GGML_METAL_MOE_SP=0, fusion disabled)
@@ -1882,6 +1890,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_enable_conv_1d_mm") == 0) {
         return (void *)ggml_backend_metal_enable_conv_1d_mm;
+    }
+    if (strcmp(name, "ggml_backend_metal_li_ranges") == 0) {
+        return (void *)ggml_backend_metal_li_ranges;
     }
     if (strcmp(name, "ggml_backend_metal_fa_rows_prompt") == 0) {
         return (void *)ggml_backend_metal_fa_rows_prompt;

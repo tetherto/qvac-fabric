@@ -632,7 +632,6 @@ kernel void kernel_flash_attn_ext_rows_prompt(
     threadgroup half  * sq = (threadgroup half  *) shmem;  // [M, D] queries
     threadgroup half  * sp = sq + M*D;                      // [M, C] weights
     threadgroup float * sm = (threadgroup float *) (sp + M*C); // [NSG, M] row maxima, then row sums
-    threadgroup float * sr = sm + NSG*M;                    // [M] rescale of the output rows
 
     // the queries with the scale folded in
     for (short i = tiitg; i < M*D/4; i += NT) {
@@ -762,29 +761,31 @@ kernel void kernel_flash_attn_ext_rows_prompt(
 
             Sr[r] = Sr[r]*ms + (float) p.x + (float) p.y + (float) p.z + (float) p.w;
 
-            if (sgitg == 0 && x == 0) {
-                sr[y + 8*r] = ms;
+            // the lane's output rows are the same y + 8 r: elements 4 (g + 2 h) .. of co are row y + 8 (g&1) + 16 (g>>1)
+            // (g in 0, 1, 4, 5 for r) and columns x + 16 h
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                const short e0 = 4*((r & 1) + 4*(r >> 1) + 2*h);
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    co[e0 + e] *= ms;
+                }
             }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        FOR_UNROLL (short i = 0; i < 32; i += 4) {
-            const float ms = sr[co.get_multidimensional_index(i)[1]];
-            FOR_UNROLL (short e = 0; e < 4; ++e) {
-                co[i + e] *= ms;
-            }
-        }
-
         for (short c = 0; c < C && ic + c < n_live; c += 32) {
-            FOR_UNROLL (short i = 0; i < 32; i += 4) {
-                const auto at = cv.get_multidimensional_index(i);
+            // cv has the layout of co, its rows the cells
+            FOR_UNROLL (short r = 0; r < 4; ++r) {
+                const int cell = list[ic + c + y + 8*r];
 
-                const int cell = list[ic + c + at[1]];
+                device const half * vp = (device const half *) (v + (uint64_t) max(cell, 0)*args.nb21) + sgitg*32 + x;
 
-                const half4 a = cell >= 0 ? *(device const half4 *) ((device const half *) (v + (uint64_t) cell*args.nb21) + sgitg*32 + at[0]) : half4(0.0h);
-                FOR_UNROLL (short e = 0; e < 4; ++e) {
-                    cv[i + e] = a[e];
+                FOR_UNROLL (short h = 0; h < 2; ++h) {
+                    const half4 a = cell >= 0 ? *(device const half4 *) (vp + 16*h) : half4(0.0h);
+                    const short e0 = 4*((r & 1) + 4*(r >> 1) + 2*h);
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        cv[e0 + e] = a[e];
+                    }
                 }
             }
 
@@ -894,5 +895,226 @@ kernel void kernel_flash_attn_ext_rows_reduce(
         ((device float4 *) out)[(int64_t) rid*DV4 + tiitg] = (1/(1 + exp(-gate4[tiitg])))*o;
     }
 }
+
+// the lightning indexer of few heads (NH of 2, 4 or 8) for prompt-size batches on the matrix units. A simdgroup keeps 16
+// query rows (16/NH tokens) in the left operand's registers and walks NB blocks of 32 keys, which the products read from
+// the buffer: with no threadgroup memory the simdgroups never wait for each other. the layout of the (16, 32, 32)
+// product, which the device checks at init (has_tensor_mmid): with x = 4 bit0 + 8 bit3 and y = bits 1-2 + 4 bit4 of the
+// lane, the destination element 8 h + 4 c + e is key x + 16 h + e of row y + 8 c, so the heads of a token are lanes that
+// differ in bits 1, 2 and 4. operands rounded to half, as in kernel_lightning_indexer.
+// a block of keys that no token of the simdgroup sees gets -inf without the products, see kernel_lightning_indexer_fh
+// grid: (keys/(NB*32), tokens/(16/NH), streams), 1 simdgroup
+constant short FC_lightning_indexer_mm_nh   [[function_constant(FC_LIGHTNING_INDEXER_MM + 0)]];
+constant bool  FC_lightning_indexer_mm_rows [[function_constant(FC_LIGHTNING_INDEXER_MM + 1)]];
+constant bool  FC_lightning_indexer_mm_rng  [[function_constant(FC_LIGHTNING_INDEXER_MM + 2)]]; // m: the keys [begin, end) of a token
+constant short FC_lightning_indexer_mm_nb   [[function_constant(FC_LIGHTNING_INDEXER_MM + 3)]]; // NB, at most OP_LIGHTNING_INDEXER_MM_NB
+
+// K4: four keys' values, rounded to half
+template<typename K4>
+kernel void kernel_lightning_indexer_mm(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        device const char * krows,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr short DK = OP_LIGHTNING_INDEXER_DK;
+
+    const short NB = FC_lightning_indexer_mm_nb;
+    const short NH = FC_lightning_indexer_mm_nh;
+    const short NT = 16/NH;
+
+    const int i_stream = tgpig.z;
+    const int i_batch  = tgpig.y*NT;
+
+    q   += i_stream*args.nbq3;
+    k   += FC_lightning_indexer_mm_rows ? 0 : i_stream*args.nbk3;
+    w   += i_stream*args.nbw3;
+    m   += (i_stream % args.mask_ne3)*args.nbm3;
+    dst += i_stream*args.nb3;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto cL0 = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cL1 = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cL2 = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cL3 = mm.get_left_input_cooperative_tensor<half, half, float>();
+
+    const short x = 4*(tiisg%2) + 8*((tiisg/8)%2);
+    const short y = (tiisg%8)/2 + 4*(tiisg/16);
+
+    // the tokens of rows y and y + 8, and the row's head
+    const short h0 = y%NH;
+    const int   t0 = i_batch + y/NH;
+    const short h1 = (y + 8)%NH;
+    const int   t1 = i_batch + (y + 8)/NH;
+
+    const bool ok0 = t0 < args.n_batch;
+    const bool ok1 = t1 < args.n_batch;
+
+    device const half  * m0 = (device const half  *) (m   + (ok0 ? t0 : i_batch)*args.nbm1);
+    device const half  * m1 = (device const half  *) (m   + (ok1 ? t1 : i_batch)*args.nbm1);
+    device       float * d0 = (device       float *) (dst + (ok0 ? t0 : i_batch)*args.nb1);
+    device       float * d1 = (device       float *) (dst + (ok1 ? t1 : i_batch)*args.nb1);
+
+    const int2 r0 = FC_lightning_indexer_mm_rng && ok0 ? *(device const int2 *) m0 : int2(0);
+    const int2 r1 = FC_lightning_indexer_mm_rng && ok1 ? *(device const int2 *) m1 : int2(0);
+
+    float w0 = 0.0f;
+    float w1 = 0.0f;
+
+    bool loaded = false;
+
+    for (short ib = 0; ib < NB; ++ib) {
+        const int i_kv = (tgpig.x*NB + ib)*32;
+        if (i_kv >= args.n_kv) {
+            break;
+        }
+        const bool full = i_kv + 32 <= args.n_kv;
+
+        // the mask of the scores that the lane stores
+        half4 v0[2] = { half4(-INFINITY), half4(-INFINITY) };
+        half4 v1[2] = { half4(-INFINITY), half4(-INFINITY) };
+        if (h0 == 0) {
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                const int ik = i_kv + x + 16*h;
+                if (FC_lightning_indexer_mm_rng) {
+                    const int4 i4 = ik + int4(0, 1, 2, 3);
+                    v0[h] = select(half4(-INFINITY), half4(0.0h), i4 >= r0.x && i4 < r0.y);
+                    v1[h] = select(half4(-INFINITY), half4(0.0h), i4 >= r1.x && i4 < r1.y);
+                } else if (full) {
+                    v0[h] = ok0 ? half4(*(device const packed_half4 *) (m0 + ik)) : v0[h];
+                    v1[h] = ok1 ? half4(*(device const packed_half4 *) (m1 + ik)) : v1[h];
+                } else {
+                    for (short e = 0; e < 4 && ik + e < args.n_kv; ++e) {
+                        v0[h][e] = ok0 ? m0[ik + e] : v0[h][e];
+                        v1[h][e] = ok1 ? m1[ik + e] : v1[h][e];
+                    }
+                }
+            }
+        }
+
+        const bool seen = simd_any(any(max(max(v0[0], v0[1]), max(v1[0], v1[1])) > half4(-INFINITY)));
+
+        float4 s0[2] = { float4(0.0f), float4(0.0f) };
+        float4 s1[2] = { float4(0.0f), float4(0.0f) };
+
+        if (seen) {
+            if (!loaded) {
+                loaded = true;
+
+                device const float4 * p0 = (device const float4 *) (q + (ok0 ? t0 : i_batch)*args.nbq2 + h0*args.nbq1) + x/4;
+                device const float4 * p1 = (device const float4 *) (q + (ok1 ? t1 : i_batch)*args.nbq2 + h1*args.nbq1) + x/4;
+
+                // left element 8 s + 4 c + e: K x + 16 s + e of row y + 8 c
+#define LI_MM_LOAD_Q(cL, ik) \
+                FOR_UNROLL (short s = 0; s < 2; ++s) { \
+                    const half4 a = (half4) p0[8*(ik) + 4*s]; \
+                    const half4 b = (half4) p1[8*(ik) + 4*s]; \
+                    FOR_UNROLL (short e = 0; e < 4; ++e) { \
+                        cL[8*s + 0 + e] = a[e]; \
+                        cL[8*s + 4 + e] = b[e]; \
+                    } \
+                }
+                LI_MM_LOAD_Q(cL0, 0)
+                LI_MM_LOAD_Q(cL1, 1)
+                LI_MM_LOAD_Q(cL2, 2)
+                LI_MM_LOAD_Q(cL3, 3)
+#undef LI_MM_LOAD_Q
+
+                w0 = ok0 ? ((device const float *) (w + t0*args.nbw1))[h0] : 0.0f;
+                w1 = ok1 ? ((device const float *) (w + t1*args.nbw1))[h1] : 0.0f;
+            }
+
+            auto cR = mm.get_right_input_cooperative_tensor<half, half, float>();
+            auto cT = mm.get_destination_cooperative_tensor<decltype(cL0), decltype(cR), float>();
+
+            FOR_UNROLL (short i = 0; i < 16; ++i) {
+                cT[i] = 0.0f;
+            }
+
+            // right element 16 s + 4 j + e: K x + 16 s + e of key y + 8 j
+            device const K4 * pk[4];
+            bool              pv[4];
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const int r = i_kv + y + 8*j;
+                pv[j] = r < args.n_kv;
+
+                const uint64_t row = FC_lightning_indexer_mm_rows ? ((device const int32_t *) krows)[pv[j] ? r : i_kv] : pv[j] ? r : i_kv;
+                pk[j] = (device const K4 *) (k + row*args.nbk2) + x/4;
+            }
+
+#define LI_MM_RUN(cL, ik) \
+            FOR_UNROLL (short s = 0; s < 2; ++s) { \
+                FOR_UNROLL (short j = 0; j < 4; ++j) { \
+                    const half4 v = (half4) pk[j][8*(ik) + 4*s]; \
+                    FOR_UNROLL (short e = 0; e < 4; ++e) { \
+                        cR[16*s + 4*j + e] = v[e]; \
+                    } \
+                } \
+            } \
+            mm.run(cL, cR, cT);
+            LI_MM_RUN(cL0, 0)
+            LI_MM_RUN(cL1, 1)
+            LI_MM_RUN(cL2, 2)
+            LI_MM_RUN(cL3, 3)
+#undef LI_MM_RUN
+
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                s0[h] = max(float4(cT[8*h + 0], cT[8*h + 1], cT[8*h + 2], cT[8*h + 3]), 0.0f)*w0;
+                s1[h] = max(float4(cT[8*h + 4], cT[8*h + 5], cT[8*h + 6], cT[8*h + 7]), 0.0f)*w1;
+
+                s0[h] += simd_shuffle_xor(s0[h], 2);
+                s1[h] += simd_shuffle_xor(s1[h], 2);
+                if (NH >= 4) {
+                    s0[h] += simd_shuffle_xor(s0[h], 4);
+                    s1[h] += simd_shuffle_xor(s1[h], 4);
+                }
+                if (NH >= 8) {
+                    s0[h] += simd_shuffle_xor(s0[h], 16);
+                    s1[h] += simd_shuffle_xor(s1[h], 16);
+                }
+            }
+        }
+
+        if (h0 == 0) {
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                const int ik = i_kv + x + 16*h;
+
+                s0[h] += float4(v0[h]);
+                s1[h] += float4(v1[h]);
+
+                // four keys at a time, the last block's one by one
+                if (full) {
+                    if (ok0) {
+                        *(device packed_float4 *) (d0 + ik) = s0[h];
+                    }
+                    if (ok1) {
+                        *(device packed_float4 *) (d1 + ik) = s1[h];
+                    }
+                } else {
+                    for (short e = 0; e < 4 && ik + e < args.n_kv; ++e) {
+                        if (ok0) {
+                            d0[ik + e] = s0[h][e];
+                        }
+                        if (ok1) {
+                            d1[ik + e] = s1[h][e];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_mm<half4>) kernel_lightning_indexer_mm_t;
+
+template [[host_name("kernel_lightning_indexer_mm_f16")]] kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<half4>;
+template [[host_name("kernel_lightning_indexer_mm_f32")]] kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<float4>;
 
 #endif // GGML_METAL_HAS_TENSOR

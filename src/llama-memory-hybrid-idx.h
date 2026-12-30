@@ -243,7 +243,11 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, uint32_t n_kv_graph = 0,
-                         ggml_tensor * dense_top_k = nullptr, ggml_tensor * tree_aux = nullptr) const;
+                         ggml_tensor * dense_top_k = nullptr, ggml_tensor * tree_aux = nullptr,
+                         ggml_tensor * pool_rng = nullptr, const int32_t * mask_rows = nullptr) const;
+
+    // pool_rng (I32 [2, n_tokens], can be null): the list entries [begin, end) of the pools each token of a ubatch of one
+    // sequence sees; pool_mask then has the rows of the tokens mask_rows only (all pools hidden without mask_rows)
 
     // the tree on the device (llama_ubatch::tree_dev): every tree row holds a pool slot, whose members, visibility, tail
     // and position the graph derives from the device's tree with tree_aux (I32 [kpool_tree_aux_size(n_tokens)]):

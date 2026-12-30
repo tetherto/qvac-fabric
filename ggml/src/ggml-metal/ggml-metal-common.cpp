@@ -186,6 +186,41 @@ bool ggml_metal_gdn_blocks_ok(const struct ggml_tensor * op) {
         k->nb[1] % 16 == 0 && k->nb[2] % 16 == 0 && k->nb[3] % 16 == 0;
 }
 
+bool ggml_metal_op_lightning_indexer_mm_ok(const struct ggml_tensor * op) {
+    // GGML_METAL_LI_MM=0: kernel_lightning_indexer_fh
+    static const bool enabled = getenv("GGML_METAL_LI_MM") == nullptr || atoi(getenv("GGML_METAL_LI_MM")) != 0;
+
+    const int64_t nh = op->src[0]->ne[1];
+
+    const bool ok_k = op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32;
+
+    return enabled && ggml_metal_has_tensor_mmid() && ok_k && (nh == 2 || nh == 4 || nh == 8);
+}
+
+bool ggml_metal_op_lightning_indexer_use_mm(const struct ggml_tensor * op) {
+    // the fewest tokens of a batch (GGML_METAL_LI_MM_MIN): decode-size ones too, which the op splits finer
+    static const int64_t n_min = getenv("GGML_METAL_LI_MM_MIN") ? atoi(getenv("GGML_METAL_LI_MM_MIN")) : 1;
+
+    return ggml_metal_op_lightning_indexer_mm_ok(op) && op->src[0]->ne[2] >= n_min;
+}
+
+int32_t ggml_metal_op_lightning_indexer_mm_nb(const struct ggml_tensor * op) {
+    // GGML_METAL_LI_MM_NB: the blocks of every threadgroup
+    static const int32_t nb_env = getenv("GGML_METAL_LI_MM_NB") ? atoi(getenv("GGML_METAL_LI_MM_NB")) : 0;
+    if (nb_env > 0) {
+        return nb_env;
+    }
+
+    const int64_t n_kv = op->src[4] ? op->src[4]->ne[0] : op->src[1]->ne[2];
+    const int64_t nt   = 16/op->src[0]->ne[1];
+    const int64_t n    = (n_kv + 31)/32*((op->src[0]->ne[2] + nt - 1)/nt)*op->src[0]->ne[3];
+
+    // decode-size batches: a simdgroup a block, or few of them run and the longest sets the time. On an M5 Ultra, 8 tokens
+    // of 4 heads over 16384 keys: 6.8 us with 1 block each, 9.7 with 2, 17.6 with 8; 32 tokens over 65536 keys: 52.5 with
+    // 1, 44.7 with 16
+    return n <= 4096 ? 1 : OP_LIGHTNING_INDEXER_MM_NB;
+}
+
 // the blocks of the scratch: a ragged batch's seqs start at block tok_off/16 + the seq's index
 static int64_t ggml_metal_gdn_blocks_n(const struct ggml_tensor * op) {
     const int64_t B = GGML_METAL_GDN_BLOCK;

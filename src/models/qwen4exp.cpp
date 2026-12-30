@@ -769,12 +769,16 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
+        if (attn_rows) {
+            set_input_attn_rows(ubatch);
+        }
         // with the tree on the device the host fills the inputs the graph derives the used tables from
         mctx->set_input_kpool(pool_cells, h(pool_idxs_h, pool_idxs), h(pool_mask_h, pool_mask), h(tail_idxs_h, tail_idxs),
                               nullptr, h(new_pool_idxs_h, new_pool_idxs), new_pool_rep,
-                              ubatch, h(new_pool_pos_h, new_pool_pos), n_kv, dense_top_k, tree_aux);
-        if (attn_rows) {
-            set_input_attn_rows(ubatch);
+                              ubatch, h(new_pool_pos_h, new_pool_pos), n_kv, dense_top_k, tree_aux,
+                              ranges ? pool_rng : nullptr, attn_rows ? (const int32_t *) attn_rows->data : nullptr);
+        if (!ranges) {
+            memset(pool_rng->data, 0, ggml_nbytes(pool_rng)); // no op reads it
         }
     }
 
@@ -812,7 +816,8 @@ public:
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        res &= pool_rng->ne[1]   == params.ubatch.n_tokens;
+        res &= ranges            == use_ranges(params.cparams, params.ubatch, mctx, n_group_cur);
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv, the lists of a whole-cache view do not (graph_n_kv)
         res &= n_kv              == graph_n_kv(params.cparams, idx, n_group_cur);
@@ -853,6 +858,15 @@ public:
         return dense ? llama_qsa_visible_cells(mctx->get_n_kpool_seq_max(), kpool, n_sel, n_kv) : n_sel;
     }
 
+    // the visible pools of each token as a range of the list (pool_rng) instead of a mask row: a prompt-size ubatch of one
+    // sequence, whose pools are listed in order. the mask then has the rows of attn_rows only. The reserve of a cache for
+    // more sequences plans the mask, which their shared ubatches take
+    static bool use_ranges(const llama_cparams & cparams, const llama_ubatch & ubatch, const llama_memory_hybrid_idx_context * mctx, uint32_t n_group) {
+        return cparams.fused_lid_rng && n_group > 1 && ubatch.n_tokens >= 64 && ubatch.n_seqs_unq == 1 &&
+            !ubatch.tree_dev && ubatch.tree_parent == nullptr && cparams.cb_eval == nullptr &&
+            (cparams.n_seq_max == 1 || mctx->get_n_kpool_seq_max() != UINT32_MAX);
+    }
+
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
     // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
     // size, so the prompt-size reserve graph covers them all
@@ -863,8 +877,8 @@ public:
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
     // sequences of a unified cache cost nothing
     // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per
-    // kv_rows_grp_n tokens: 8, the query tile of the flash attention kernels, or on Metal 2 (matrix-unit kernel) or 4
-    // (simdgroup-matrix kernel of M1-M4)
+    // kv_rows_grp_n tokens: 8, the query tile of the flash attention kernels, or on Metal 4 or 2 (matrix-unit kernels) or
+    // 4 (simdgroup-matrix kernel of M1-M4)
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
     // without fused_kv_rows_grp (a Metal device whose backend runs the lists on neither row-list kernel) the
@@ -890,7 +904,8 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens], with ranges [n_pool, rows of attn_rows] below 64 rows, else one unused row
+    ggml_tensor * pool_rng      = nullptr; // I32 [2, n_tokens]    list entries [begin, end) of the visible blocks, see use_ranges
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -920,6 +935,7 @@ public:
     bool     dense = false;  // see is_dense
     uint32_t n_visible = 0;  // see count_visible
     int64_t  n_outputs = 0; // of the graph that built attn_rows
+    bool     ranges = false; // see use_ranges
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -937,23 +953,28 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    inp->n_group    = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->ranges     = llm_graph_input_kpool::use_ranges(cparams, ubatch, mctx_hyb, inp->n_group);
+    // the two inputs are in every graph, so that its shape does not depend on ranges
+    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, !inp->ranges ? n_tokens : n_outputs < 64 ? std::max<int64_t>(n_outputs, 1) : 1);
+    inp->pool_rng   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
     ggml_set_input(inp->pool_mask);
+    ggml_set_input(inp->pool_rng);
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
+    ggml_build_forward_expand(gf, inp->pool_rng);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
     inp->n_kv  = llm_graph_input_kpool::graph_n_kv(cparams, mctx_idx, inp->n_group);
     inp->n_top_pool = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
     inp->dense = llm_graph_input_kpool::is_dense(cparams, sched_per_shape, mctx_hyb, inp->n_group, inp->n_top_pool);
@@ -1041,7 +1062,7 @@ llama_model_qwen4exp::graph::qsa_query llama_model_qwen4exp::graph::build_qsa_qu
         ggml_tensor *           inp_pos,
         ggml_tensor *           out_ids) {
     if (out_ids == nullptr) {
-        return { cur, inp_pos, inp_kpool->pool_mask, inp_kpool->tail_idxs, inp_kpool->dense_top_k };
+        return { cur, inp_pos, inp_kpool->ranges ? inp_kpool->pool_rng : inp_kpool->pool_mask, inp_kpool->tail_idxs, inp_kpool->dense_top_k };
     }
 
     // the positions are stored one section of n_tokens after another
@@ -1051,13 +1072,21 @@ llama_model_qwen4exp::graph::qsa_query llama_model_qwen4exp::graph::build_qsa_qu
     pos = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, pos)), n_pos*out_ids->ne[0]);
     ggml_build_forward_expand(gf, pos); // built ahead of the query norm, so the norm and the rotation stay adjacent for fusion
 
+    ggml_tensor * dense_top_k = inp_kpool->dense_top_k ? ggml_get_rows(ctx0, inp_kpool->dense_top_k, out_ids) : nullptr;
+
+    // as many operations as below, so that the graph's shape does not depend on n_outputs
+    if (inp_kpool->ranges && n_outputs >= 64) {
+        ggml_tensor * rng = ggml_cont(ctx0, ggml_get_rows(ctx0, inp_kpool->pool_rng, out_ids));
+        return { ggml_get_rows(ctx0, cur, out_ids), pos, rng, ggml_get_rows(ctx0, inp_kpool->tail_idxs, out_ids), dense_top_k };
+    }
+
     // get_rows widens an f16 mask to f32, the indexer scores with f16 masks
-    ggml_tensor * pool_mask = ggml_get_rows(ctx0, inp_kpool->pool_mask, out_ids);
+    // with ranges the mask input has the rows of out_ids already (a cast in place of the gather keeps the graph's shape)
+    ggml_tensor * pool_mask = inp_kpool->ranges ? ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32) :
+                                                  ggml_get_rows(ctx0, inp_kpool->pool_mask, out_ids);
     if (inp_kpool->pool_mask->type == GGML_TYPE_F16) {
         pool_mask = ggml_cast(ctx0, pool_mask, GGML_TYPE_F16);
     }
-
-    ggml_tensor * dense_top_k = inp_kpool->dense_top_k ? ggml_get_rows(ctx0, inp_kpool->dense_top_k, out_ids) : nullptr;
 
     return { ggml_get_rows(ctx0, cur, out_ids), pos, pool_mask, ggml_get_rows(ctx0, inp_kpool->tail_idxs, out_ids), dense_top_k };
 }

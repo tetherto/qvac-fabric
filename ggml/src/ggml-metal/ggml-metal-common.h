@@ -77,6 +77,13 @@ bool ggml_metal_gdn_scan_ok(const struct ggml_tensor * op, bool has_tensor);
 // takes the op
 size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tensor);
 
+// whether kernel_lightning_indexer_mm takes the LIGHTNING_INDEXER op, the only kernel that reads a mask of key ranges
+bool ggml_metal_op_lightning_indexer_use_mm(const struct ggml_tensor * op);
+// the blocks of 32 keys that a threadgroup of it takes
+int32_t ggml_metal_op_lightning_indexer_mm_nb(const struct ggml_tensor * op);
+// the same for an op of any number of tokens: whether the kernel takes its types and heads
+bool ggml_metal_op_lightning_indexer_mm_ok (const struct ggml_tensor * op);
+
 // the deferred GDN prompt scan in blocks of 16 tokens on the matrix units (kernel_gdn_blocks_scan): whether it takes the
 // op's prompt-size seqs, and the bytes of its scratch (the half keys and queries, the half values, then the solves), 0 when it does not
 bool   ggml_metal_gdn_blocks_ok     (const struct ggml_tensor * op);

@@ -541,6 +541,8 @@ llama_context::llama_context(
         cparams.qsa_lists_reserve = -1;
         cparams.kv_rows_grp_n     = 8;
         cparams.kv_view_all       = false;
+        cparams.fused_lid_rng     = false;
+        cparams.auto_flidg        = true;
 
         // a one-sequence cache has a single stream like a unified one. qwen4exp attends only through the QSA row
         // lists, which read the selected cells instead of the whole cache, so it takes them there too. a dense model
@@ -1048,6 +1050,33 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused Lightning Indexer support:\n", func);
         resolve(llm_fused_op_lid_probe, cparams.fused_lid);
         cparams.auto_flid = false;
+    }
+
+    if (cparams.auto_flidg) {
+        // the visible pools of a prompt's tokens as ranges where every device takes them: a mask of 16384 tokens and 16384
+        // pools has 512 MiB, which the CPU fills, the scheduler copies and each layer reads. LLAMA_LID_RANGES=0 keeps it
+        static const bool lid_rng = !getenv("LLAMA_LID_RANGES") || atoi(getenv("LLAMA_LID_RANGES")) != 0;
+        int n_lid = 0;
+        int n_rng = 0;
+        for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+            if (node.op != LLM_FUSED_OP_LIGHTNING_INDEXER || node.tensor->op != GGML_OP_LIGHTNING_INDEXER) {
+                continue;
+            }
+            ggml_backend_t     backend = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+            ggml_backend_dev_t dev     = backend ? ggml_backend_get_device(backend) : nullptr;
+            ggml_backend_reg_t reg     = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+
+            using li_ranges_t = bool (*)(ggml_backend_dev_t, const ggml_tensor *);
+            auto * li_ranges = reg ? (li_ranges_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_li_ranges") : nullptr;
+
+            n_lid++;
+            n_rng += li_ranges != nullptr && li_ranges(dev, node.tensor);
+        }
+        cparams.fused_lid_rng = lid_rng && n_lid > 0 && n_rng == n_lid;
+        if (cparams.fused_lid_rng) {
+            LLAMA_LOG_INFO("%s: Lightning Indexer masks as ranges for prompts of one sequence\n", func);
+        }
+        cparams.auto_flidg = false;
     }
 
     if (cparams.auto_fhc) {

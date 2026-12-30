@@ -5920,8 +5920,8 @@ static bool htp_kparams_solve_lightning_indexer(
     const struct ggml_tensor * op,
     struct htp_lid_kernel_params * kparams
 ) {
-    // no K row list (ggml_lightning_indexer_rows): the kernel reads K row by row
-    if (op->src[4] != nullptr) {
+    // no K row list (ggml_lightning_indexer_rows): the kernel reads K row by row. no I32 mask of [begin, end) key ranges
+    if (op->src[4] != nullptr || op->src[3]->type != GGML_TYPE_F16) {
         return false;
     }
 

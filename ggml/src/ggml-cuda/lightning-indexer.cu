@@ -694,6 +694,11 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         return false;
     }
 
+    // the I32 mask of [begin, end) key ranges is not implemented
+    if (m->type != GGML_TYPE_F16) {
+        return false;
+    }
+
     if (neq1 != 64 && neq1 != 32 && neq1 != 4) {
         return false;
     }

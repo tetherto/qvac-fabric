@@ -240,11 +240,14 @@
 #define FC_HC_PRE_MM                   2800
 #define FC_TOP_K_ROWS                  2900
 #define FC_LIGHTNING_INDEXER_ROWS      3000
+// apart from FC_LIGHTNING_INDEXER, whose index another kernel of the same library takes
+#define FC_LIGHTNING_INDEXER_MM        3700
 #define FC_MUL_MM_SK                   3100
 #define FC_HC_POST_NORM                3200
 #define FC_MUL_MM_ID_GRP               3300
 #define FC_FLASH_ATTN_EXT_ROWS_TENSOR  3400
 #define FC_MOE_I8                      3500
+#define FC_TOP_K_SAMPLED               3900
 #define FC_NARROW                      3600 // + 0: the inputs, + 1: the output are half rows at half the offsets (ggml_metal_op::narrow)
 
 // op-specific constants
@@ -271,6 +274,8 @@
 #define OP_LIGHTNING_INDEXER_NBPTG   8
 // kernel_lightning_indexer_fh: keys of a threadgroup
 #define OP_LIGHTNING_INDEXER_FH_NK  64
+// kernel_lightning_indexer_mm: the most blocks of 32 keys of a threadgroup
+#define OP_LIGHTNING_INDEXER_MM_NB  16
 // kernel_lightning_indexer_fh: the fewest tokens of a batch it takes, the prompt-size ubatches of a QSA model (its
 // decode-size ubatches have at most 64 tokens, qwen4exp's sel_group)
 #define OP_LIGHTNING_INDEXER_FH_MIN_BATCH 64
@@ -2329,6 +2334,10 @@ typedef struct {
 
 // GGML_OP_TOP_K_ROWS (ggml_top_k_rows): one threadgroup per group of n_group rows, the picks sorted in threadgroup memory
 #define OP_TOP_K_ROWS_N_SORT_MAX 4096
+// kernel_top_k_rows_bits: the most words of its bitmap
+#define OP_TOP_K_ROWS_BITS_MAX   7168
+// kernel_top_k_f32_i32: threadgroup memory of the select (histogram, candidates, sums)
+#define OP_TOP_K_SELECT_SMEM     20992
 // kernel_top_k_rows_sel: chunks of 1024 picks of a row (65536 picks)
 #define OP_TOP_K_ROWS_SEL_CHUNKS 64
 

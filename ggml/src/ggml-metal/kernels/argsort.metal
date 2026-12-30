@@ -470,13 +470,396 @@ inline uint ggml_top_k_row_index(constant ggml_metal_kargs_top_k & args, uint i0
     return i01 + args.ne01*i02 + args.ne01*args.ne02*i03;
 }
 
+// the radix select of a whole row (kernel_top_k_f32_i32), as Splash's block selection does it (github.com/incoai/splash,
+// Apache-2.0): 11 bits a pass from the top, the threshold bin of the first pass goes to threadgroup memory when it holds
+// at most TOP_K_SELECT_CAND keys, the later passes read it there, and the passes end once a bin holds just the keys that
+// are still wanted. The kept columns are written as ggml_top_k_radix_select does: the ones above the threshold, then
+// the tied ones (the lowest of a simdgroup's run first)
+constant constexpr uint TOP_K_SELECT_BINS = 2048;
+constant constexpr uint TOP_K_SELECT_CAND = 1920;
+
+// the candidates of the sampled select: keys and columns
+constant constexpr uint TOP_K_SAMPLE_CAND = 1536;
+
+constant bool FC_top_k_sampled [[function_constant(FC_TOP_K_SAMPLED + 0)]];
+
+static_assert((TOP_K_SELECT_BINS + TOP_K_SELECT_CAND)*4 + 512 <= OP_TOP_K_SELECT_SMEM, "scratch of the select");
+static_assert((TOP_K_SELECT_BINS + 2*TOP_K_SAMPLE_CAND)*4 + 512 <= OP_TOP_K_SELECT_SMEM, "scratch of the sampled select");
+
+// the bin of the wanted-th largest of the values counted in histo: every thread sums a run of bins from the top.
+// sums: a value per simdgroup. res: the bin, how many of it are still wanted, whether that is all of it, its count; not
+// written when the histogram holds fewer than wanted
+inline void ggml_top_k_find_bin(
+        threadgroup atomic_uint * histo,
+        uint bins,
+        uint wanted,
+        threadgroup uint * sums,
+        threadgroup uint * res,
+        uint tid,
+        uint ntg_x) {
+    const uint lane = tid & 31u;
+    const uint wg   = tid >> 5u;
+    const uint per  = (bins + ntg_x - 1)/ntg_x;
+
+    uint local = 0;
+    for (uint j = 0; j < per; ++j) {
+        const uint below = tid*per + j;
+        local += below < bins ? atomic_load_explicit(&histo[bins - 1 - below], memory_order_relaxed) : 0u;
+    }
+    const uint pre = simd_prefix_exclusive_sum(local);
+    if (lane == 31) {
+        sums[wg] = pre + local;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint above = pre;
+    for (uint g = 0; g < wg; ++g) {
+        above += sums[g];
+    }
+    if (above < wanted && above + local >= wanted) {
+        for (uint j = 0; j < per; ++j) {
+            const uint below = tid*per + j;
+            const uint c = below < bins ? atomic_load_explicit(&histo[bins - 1 - below], memory_order_relaxed) : 0u;
+            if (above + c >= wanted) {
+                res[0] = bins - 1 - below;
+                res[1] = wanted - above;
+                res[2] = c == wanted - above;
+                res[3] = c;
+                break;
+            }
+            above += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// the same select from a sample: every n-th score gives a threshold with about 1.5 k scores at or above it, one pass over
+// the row gathers those in threadgroup memory, and the select runs there. false, with nothing written, when the row has
+// fewer than k or more than TOP_K_SAMPLE_CAND of them. the same columns as ggml_top_k_select_row (of the tied ones the
+// lowest), in another order
+inline bool ggml_top_k_select_sampled(
+        ggml_top_k_row src,
+        uint ncols,
+        uint top_k,
+        device int32_t * dst_row,
+        threadgroup atomic_uint * histo,
+        uint tid,
+        uint ntg_x) {
+    threadgroup uint        * candk = (threadgroup uint *) (histo + TOP_K_SELECT_BINS);
+    threadgroup uint        * candc = candk + TOP_K_SAMPLE_CAND;
+    threadgroup uint        * sums  = candc + TOP_K_SAMPLE_CAND; // [2*32]
+    threadgroup uint        * res   = sums + 64;                 // [4]
+    threadgroup atomic_uint * n_cnd = (threadgroup atomic_uint *) (res + 4);
+
+    constexpr uint BINS = 1024;
+
+    const uint lane = tid & 31u;
+    const uint wg   = tid >> 5u;
+    const uint nw   = ntg_x >> 5u;
+
+    const uint stride = max(1u, ncols/4096);
+    const uint target = (top_k + top_k/2 + 64 + stride - 1)/stride;
+
+    // the range of the sample, then its histogram
+    float lo = INFINITY;
+    float hi = -INFINITY;
+    for (uint i = tid*stride; i < ncols; i += ntg_x*stride) {
+        const float v = src.row[src.base + i];
+        if (isfinite(v)) {
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    }
+    lo = simd_min(lo);
+    hi = simd_max(hi);
+    if (lane == 0) {
+        sums[2*wg + 0] = as_type<uint>(lo);
+        sums[2*wg + 1] = as_type<uint>(hi);
+    }
+    for (uint i = tid; i < BINS; i += ntg_x) {
+        atomic_store_explicit(&histo[i], 0u, memory_order_relaxed);
+    }
+    if (tid == 0) {
+        res[0] = BINS; // fewer than target in the sample
+        atomic_store_explicit(n_cnd, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint g = 0; g < nw; ++g) {
+        lo = min(lo, as_type<float>(sums[2*g + 0]));
+        hi = max(hi, as_type<float>(sums[2*g + 1]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!(hi > lo)) {
+        return false;
+    }
+
+    const float scale = BINS/(hi - lo);
+    for (uint i = tid*stride; i < ncols; i += ntg_x*stride) {
+        const float v = src.row[src.base + i];
+        if (isfinite(v)) {
+            atomic_fetch_add_explicit(&histo[min(BINS - 1, (uint) ((v - lo)*scale))], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ggml_top_k_find_bin(histo, BINS, target, sums, res, tid, ntg_x);
+
+    // the row's keys at or above the threshold: every finite one if the sample has too few
+    const uint kmin = ggml_top_k_f2ui(res[0] == BINS ? -FLT_MAX : lo + res[0]/scale);
+    for (uint i = tid; i < ncols; i += ntg_x) {
+        const uint key = src.key(i);
+        if (key >= kmin) {
+            const uint pos = atomic_fetch_add_explicit(n_cnd, 1u, memory_order_relaxed);
+            if (pos < TOP_K_SAMPLE_CAND) {
+                candk[pos] = key;
+                candc[pos] = i;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n = atomic_load_explicit(n_cnd, memory_order_relaxed);
+    if (n < top_k || n > TOP_K_SAMPLE_CAND) {
+        return false;
+    }
+
+    // radix passes over the bits in which the keys differ, then, with more tied keys than wanted, over the inverted columns
+    uint kdiff;
+    {
+        uint a = 0xFFFFFFFFu;
+        uint b = 0;
+        for (uint i = tid; i < n; i += ntg_x) {
+            a = min(a, candk[i]);
+            b = max(b, candk[i]);
+        }
+        a = simd_min(a);
+        b = simd_max(b);
+        if (lane == 0) {
+            sums[2*wg + 0] = a;
+            sums[2*wg + 1] = b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = 0; g < nw; ++g) {
+            a = min(a, sums[2*g + 0]);
+            b = max(b, sums[2*g + 1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kdiff = a ^ b;
+    }
+
+    bool cols   = false; // the passes are over the columns of the keys tied at ktie
+    uint ktie   = 0;
+    uint wanted = top_k;
+    bool all    = n == top_k;
+
+    int  high   = 32 - (int) clz(kdiff);
+    uint pmask  = high < 32 ? 0xFFFFFFFFu << high : 0u;
+    uint prefix = candk[0] & pmask;
+
+    while (!all) {
+        if (high == 0) {
+            cols   = true;
+            ktie   = prefix;
+            high   = 32 - (int) clz(ncols - 1);
+            pmask  = 0xFFFFFFFFu << high;
+            prefix = pmask;
+        }
+
+        const uint width = min(11, high);
+        const uint shift = high - width;
+        const uint bins  = 1u << width;
+
+        for (uint i = tid; i < bins; i += ntg_x) {
+            atomic_store_explicit(&histo[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < n; i += ntg_x) {
+            const uint val = cols ? ~candc[i] : candk[i];
+            if ((val & pmask) == prefix && (!cols || candk[i] == ktie)) {
+                atomic_fetch_add_explicit(&histo[(val >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ggml_top_k_find_bin(histo, bins, wanted, sums, res, tid, ntg_x);
+
+        prefix |= res[0] << shift;
+        pmask  |= (bins - 1) << shift;
+        wanted  = res[1];
+        all     = res[2] != 0;
+        high    = shift;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // the kept candidates
+#define TOP_K_KEEP(i) \
+    (n == top_k || (cols ? candk[i] > ktie || (candk[i] == ktie && (~candc[i] & pmask) >= prefix) : (candk[i] & pmask) >= prefix))
+
+    uint nk = 0;
+    for (uint i = tid; i < n; i += ntg_x) {
+        nk += TOP_K_KEEP(i) ? 1u : 0u;
+    }
+    uint pos = simd_prefix_exclusive_sum(nk);
+    if (lane == 31) {
+        sums[wg] = pos + nk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0; g < wg; ++g) {
+        pos += sums[g];
+    }
+    for (uint i = tid; i < n; i += ntg_x) {
+        if (TOP_K_KEEP(i)) {
+            dst_row[pos++] = src.column(candc[i]);
+        }
+    }
+#undef TOP_K_KEEP
+
+    return true;
+}
+
+inline void ggml_top_k_select_row(
+        ggml_top_k_row src,
+        uint ncols,
+        uint top_k,
+        device int32_t * dst_row,
+        threadgroup atomic_uint * histo,
+        uint tid,
+        uint ntg_x) {
+    threadgroup uint        * cand  = (threadgroup uint *) (histo + TOP_K_SELECT_BINS);
+    threadgroup uint        * sums  = cand + TOP_K_SELECT_CAND; // [2*32], a pair per simdgroup
+    threadgroup uint        * res   = sums + 64;                // bin, still wanted, all of the bin, keys of the bin
+    threadgroup atomic_uint * n_cnd = (threadgroup atomic_uint *) (res + 4);
+
+    const uint lane = tid & 31u;
+    const uint wg   = tid >> 5u;
+    const uint nw   = ntg_x >> 5u;
+
+    uint prefix = 0;
+    uint pmask  = 0;
+    uint wanted = top_k;
+
+    bool gathered = false;
+    bool all      = false;
+
+    for (int high = 32; high > 0 && !all; high -= 11) {
+        const uint width = min(11, high);
+        const uint shift = high - width;
+        const uint bins  = 1u << width;
+
+        for (uint i = tid; i < bins; i += ntg_x) {
+            atomic_store_explicit(&histo[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gathered) {
+            const uint n = atomic_load_explicit(n_cnd, memory_order_relaxed);
+            for (uint i = tid; i < n; i += ntg_x) {
+                const uint key = cand[i];
+                if ((key & pmask) == prefix) {
+                    atomic_fetch_add_explicit(&histo[(key >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+                }
+            }
+        } else {
+            for (uint i = tid; i < ncols; i += ntg_x) {
+                const uint key = src.key(i);
+                if ((key & pmask) == prefix) {
+                    atomic_fetch_add_explicit(&histo[(key >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ggml_top_k_find_bin(histo, bins, wanted, sums, res, tid, ntg_x);
+
+        prefix |= res[0] << shift;
+        pmask  |= (bins - 1) << shift;
+        wanted  = res[1];
+        all     = res[2] != 0;
+
+        const bool gather = high == 32 && !all && res[3] <= TOP_K_SELECT_CAND;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gather) {
+            if (tid == 0) {
+                atomic_store_explicit(n_cnd, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < ncols; i += ntg_x) {
+                const uint key = src.key(i);
+                if ((key & pmask) == prefix) {
+                    cand[atomic_fetch_add_explicit(n_cnd, 1u, memory_order_relaxed)] = key;
+                }
+            }
+            gathered = true;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // the compaction: a run of columns per simdgroup, its lanes interleaved
+    const uint per_w = (ncols + nw - 1)/nw;
+    const uint wlo   = min(wg*per_w, ncols);
+    const uint whi   = min(wlo + per_w, ncols);
+
+    uint ca = 0;
+    uint ct = 0;
+    for (uint i = wlo + lane; i < whi; i += 32u) {
+        const uint key = src.key(i) & pmask;
+        ca += key >  prefix ? 1u : 0u;
+        ct += key == prefix ? 1u : 0u;
+    }
+
+    const uint wca = simd_sum(ca);
+    const uint wct = simd_sum(ct);
+    if (lane == 0) {
+        sums[2*wg + 0] = wca;
+        sums[2*wg + 1] = wct;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the keys above the threshold are the ones no longer wanted
+    uint oa = 0;
+    uint ot = top_k - wanted;
+    for (uint g = 0; g < wg; ++g) {
+        oa += sums[2*g + 0];
+        ot += sums[2*g + 1];
+    }
+
+    uint pa = oa + simd_prefix_exclusive_sum(ca);
+
+    if (all) {
+        uint pt = ot + simd_prefix_exclusive_sum(ct);
+        for (uint i = wlo + lane; i < whi; i += 32u) {
+            const uint key = src.key(i) & pmask;
+            if (key > prefix) {
+                dst_row[pa++] = src.column(i);
+            } else if (key == prefix) {
+                dst_row[pt++] = src.column(i);
+            }
+        }
+    } else {
+        // more tied keys than wanted: they are ranked in column order, the lowest are kept
+        for (uint i = wlo; i < whi; i += 32u) {
+            const uint ii  = i + lane;
+            const uint key = ii < whi ? src.key(ii) & pmask : 0u;
+            const bool t   = ii < whi && key == prefix;
+            const uint pos = ot + simd_prefix_exclusive_sum((uint) t);
+            if (ii < whi && key > prefix) {
+                dst_row[pa++] = src.column(ii);
+            } else if (t && pos < top_k) {
+                dst_row[pos] = src.column(ii);
+            }
+            ot += simd_sum((uint) t);
+        }
+    }
+}
+
 kernel void kernel_top_k_f32_i32(
         constant   ggml_metal_kargs_top_k & args,
         device   const char * src0,
         device      int32_t * dst,
         threadgroup atomic_uint * histo     [[threadgroup(0)]],
-        threadgroup        uint * sh_bucket [[threadgroup(1)]],
-        threadgroup        uint * sh_above  [[threadgroup(2)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -484,7 +867,17 @@ kernel void kernel_top_k_f32_i32(
 
     device int32_t * dst_row = dst + args.top_k*ggml_top_k_row_index(args, tgpig[0], tgpig[1], tgpig[2]);
 
-    ggml_top_k_radix_select<ggml_top_k_row, false>(src, args.ne00, args.top_k, dst_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
+    const uint ncols = args.ne00;
+    const uint top_k = args.top_k;
+
+    // the sample pays off when the row is long next to its candidates
+    if (FC_top_k_sampled && ncols >= 4096 && 6*top_k <= ncols && 2*top_k + 128 <= TOP_K_SAMPLE_CAND &&
+            ggml_top_k_select_sampled(src, ncols, top_k, dst_row, histo, tpitg.x, ntg.x)) {
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ggml_top_k_select_row(src, ncols, top_k, dst_row, histo, tpitg.x, ntg.x);
 }
 
 // chunked top-k, pass 1: the top_k columns of each chunk of a row (the last chunk also takes the remainder)
@@ -1176,6 +1569,143 @@ kernel void kernel_top_k_rows_sel(
 // then padding; cells out of [0, n_kv) are -1. a mask entry is 0 where the row sees the cell, else -inf
 // the key that pads the sort of kernel_top_k_rows
 constant int TKR_PAD = 0x7fffffff;
+
+// the lists of groups of 2, 4 or 8 rows (kernel_top_k_rows with n_group > 1, same output) without the sort: the picks
+// set G bits each, the rows that keep them, in a bitmap in threadgroup memory, and its runs are written in index order.
+// n_sort holds the words of the bitmap
+kernel void kernel_top_k_rows_bits(
+        constant ggml_metal_kargs_top_k_rows & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup  atomic_uint * bits [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const int g   = tgpig.x;
+    const int i2  = tgpig.y;
+    const int i3  = tgpig.z;
+    const int ntg = ntg3.x;
+
+    const int G      = args.n_group;
+    const int W      = args.n_sort;
+    const int PPW    = 32/G; // picks of a word
+    const int n_top  = args.n_top;
+    const int n_blk  = args.n_blk;
+    const int n_pick = args.n_pick;
+
+    threadgroup int * tot = (threadgroup int *) (bits + W); // [33] simdgroup totals, then the live picks of the group
+
+    for (int i = tiitg; i < W; i += ntg) {
+        atomic_store_explicit(&bits[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int j = 0; j < G; ++j) {
+        const int i1 = g*G + j;
+        if (i1 >= args.ne1) {
+            break;
+        }
+        device const int   * pt = (device const int   *) (top_k + i1*args.nbt1 + i2*args.nbt2 + i3*args.nbt3);
+        device const float * ps = (device const float *) (score + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3);
+
+        for (int k = tiitg; k < n_top; k += ntg) {
+            const int p = pt[k];
+            if (p >= 0 && p < n_pick && (args.nbs1 == 0 || ps[p] > -INFINITY)) {
+                atomic_fetch_or_explicit(&bits[p/PPW], 1u << ((p%PPW)*G + j), memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // a thread's run of words, and the live picks before it
+    const int per = (W + ntg - 1)/ntg;
+    const int w0  = min((int) tiitg*per, W);
+    const int w1  = min(w0 + per, W);
+
+    // the lowest bit of every pick that some row keeps
+    const uint low = G == 2 ? 0x55555555u : G == 4 ? 0x11111111u : 0x01010101u;
+
+    auto heads = [&](uint w) -> uint {
+        if (G >= 8) {
+            w |= w >> 4;
+        }
+        if (G >= 4) {
+            w |= w >> 2;
+        }
+        w |= w >> 1;
+        return w & low;
+    };
+
+    int cnt = 0;
+    for (int w = w0; w < w1; ++w) {
+        cnt += popcount(heads(atomic_load_explicit(&bits[w], memory_order_relaxed)));
+    }
+
+    const int pre = simd_prefix_exclusive_sum(cnt);
+    if (tiisg == 31) {
+        tot[sgitg] = pre + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int o = pre;
+    int n = 0;
+    for (int s = 0; s < (ntg + 31)/32; ++s) {
+        o += s < sgitg ? tot[s] : 0;
+        n += tot[s];
+    }
+
+    const int rows = args.out_type == 0 ? 1 : G;
+
+    // a list entry of the group's output row r
+    auto store = [&](int r, int e, int c, bool keep) {
+        device char * row = dst + (uint64_t) (g*rows + r)*args.nb1 + (uint64_t) i2*args.nb2 + (uint64_t) i3*args.nb3;
+        if (args.out_type == 0) {
+            ((device int *) row)[e] = c;
+        } else if (args.out_type == 1) {
+            ((device half *) row)[e] = keep ? half(0.0f) : half(-INFINITY);
+        } else {
+            ((device float *) row)[e] = keep ? 0.0f : -INFINITY;
+        }
+    };
+
+    for (int w = w0; w < w1; ++w) {
+        const uint v = atomic_load_explicit(&bits[w], memory_order_relaxed);
+        for (uint h = heads(v); h != 0; h &= h - 1, ++o) {
+            const int b0 = ctz(h);
+            const int p  = w*PPW + b0/G;
+            for (int b = 0; b < n_blk; ++b) {
+                int c = args.nbb1 != 0 ? *((device const int *) (blocks + (uint64_t) p*args.nbb1) + b) : p;
+                c = c >= 0 && c < args.n_kv ? c : -1;
+                for (int r = 0; r < rows; ++r) {
+                    store(r, o*n_blk + b, c, c >= 0 && ((v >> (b0 + r)) & 1u));
+                }
+            }
+        }
+    }
+
+    // the extra cells of each row, seen by that row only, then the padding
+    const int e0 = n*n_blk;
+    for (int e = e0 + tiitg; e < args.n_res; e += ntg) {
+        int c = -1;
+        int j = -1;
+        if (args.n_extra > 0 && e < e0 + G*args.n_extra) {
+            j = (e - e0) / args.n_extra;
+            const int i1 = g*G + j;
+            if (i1 < args.ne1) {
+                c = *((device const int *) (extra + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) + (e - e0) % args.n_extra);
+                c = c >= 0 && c < args.n_kv ? c : -1;
+            }
+        }
+        for (int r = 0; r < rows; ++r) {
+            store(r, e, c, c >= 0 && r == j);
+        }
+    }
+}
 
 kernel void kernel_top_k_rows(
         constant ggml_metal_kargs_top_k_rows & args,
