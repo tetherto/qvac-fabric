@@ -33272,6 +33272,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, 300, 2048, { 1, 1 }, { 1, 1 }));
     }
 
+    // More src1 than fits into the L2 cache of an integrated GPU: CUDA walks the column tiles in bands, the last one partial.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1000, 7000, 2048, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 16, 8, false, 256, 1100, 2048));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 1100, 256, 2048,
+        true, 16, 8, false, false, true, false, {1, 1}));
+
     add_dense_q8_projection_cases(test_cases, {33, 100, 512, 513, 2048});
     // Qwen4-35B-A3B BF16 weights at prefill widths, an unaligned K tail, and the range edges of the f16 route
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {8192, 256}, {512, 2048}, {64, 2048}, {67, 200}}) {
