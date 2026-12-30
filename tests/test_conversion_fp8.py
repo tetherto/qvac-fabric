@@ -158,6 +158,40 @@ class TestFP8Conversion(unittest.TestCase):
                 table = gguf.dequantize(np.fromfile(path / "table.bin", dtype=np.uint8).reshape(len(expected), -1), qtype)
                 np.testing.assert_allclose(table, expected, atol=np.abs(expected).max() / 127)
 
+    def test_quantized_checkpoint_merges_plain_weights(self):
+        hidden, streams, rank = 32, 4, 8
+        hc = "model.language_model.layers.0.attn_hyper_connection."
+        gdn = "model.language_model.layers.0.linear_attn."
+        down = torch.randn(rank, streams * hidden)
+        inject = torch.randn(streams, streams * hidden)
+        beta, alpha = torch.randn(2, hidden), torch.randn(2, hidden)
+        hparams = {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "num_hidden_layers": 2,
+            "mtp_num_hidden_layers": 1,
+            "hidden_size": hidden,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 4,
+            "linear_value_head_dim": 4,
+        }
+        tensors = {
+            hc + "input_mix_weight_down.weight": down,
+            hc + "block_inject_weight.weight": inject,
+            gdn + "in_proj_b.weight": beta.to(torch.float8_e4m3fn),
+            gdn + "in_proj_b.weight_scale": torch.tensor([0.5]),
+            gdn + "in_proj_a.weight": alpha,
+        }
+        result = self.convert(Qwen4ExpTextModel, tensors, ftype=gguf.LlamaFileType.ALL_F32, hparams_override=hparams, fp8_as_q8=True)
+        merged = result["blk.0.hc_attn_down_inject.weight"][1]
+        np.testing.assert_array_equal(merged, torch.cat([down, inject]).numpy())
+        # the scaled weight stays on its own, and so does the one it would merge with
+        self.assertIn("blk.0.ssm_beta.weight", result)
+        self.assertIn("blk.0.ssm_alpha.weight", result)
+        self.assertNotIn("blk.0.ssm_beta_alpha_cat.weight", result)
+
     def test_mixed_compressed_fp8_block_scale(self):
         name = "model.layers.0.self_attn.q_proj.weight"
         scale = torch.tensor([[0.25, 0.5], [1.0, 2.0]])

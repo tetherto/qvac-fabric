@@ -498,11 +498,17 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
+        self._scaled_weights: set[str] = set()
+
+    # GGUF names of the weights that come with a scale of their own, which a merged weight cannot hold
+    def _find_scaled_weights(self) -> set[str]:
+        scales = (name.rpartition("_scale")[0] for name in self.model_tensors if name.endswith((".weight_scale", ".weight_scale_inv")))
+        names = (self.tensor_map.get_name(name, try_suffixes=(".weight",)) for name in scales)
+        return {name for name in names if name is not None}
 
     # caches one half of a merged weight until the other half arrives, then yields [a | b]
     def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        # a pre-quantized checkpoint carries per-tensor scales, which one merged weight cannot hold
-        if not self._SHARED_INPUT_MERGES or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
+        if not self._SHARED_INPUT_MERGES or bid is None or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
             yield (new_name, data)
             return
 
@@ -514,6 +520,7 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
 
         match = next(((merged, parts.index(part)) for merged, parts, linear_only in self._SHARED_INPUT_MERGES
                       if merged in gguf.MODEL_TENSORS[self.model_arch]
+                      and not any(self.format_tensor_name(part, bid) in self._scaled_weights for part in parts)
                       for part in parts
                       if (is_linear or not linear_only) and self.match_model_tensor_name(new_name, part, bid)), None)
         if match is None:
@@ -528,6 +535,7 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
             yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
 
     def prepare_tensors(self):
+        self._scaled_weights = self._find_scaled_weights()
         super().prepare_tensors()
         if self._merge_parts:
             raise ValueError(f"merged weights missing a half: {sorted((bid, t.name) for bid, t in self._merge_parts)}")
