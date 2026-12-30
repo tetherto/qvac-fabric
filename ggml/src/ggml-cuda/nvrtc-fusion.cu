@@ -1,5 +1,6 @@
 #include "nvrtc-fusion.cuh"
 #include "l2-clip.cuh"
+#include "moe-weighted-reduction.cuh"
 
 #ifdef GGML_CUDA_NVRTC_FUSION
 
@@ -277,6 +278,18 @@ struct nf_graph {
                     kind[i + k] = NF_NONE;
                 }
                 i += m.n_nodes - 1;
+            }
+        }
+        // same for the MoE reduction: it reads the expert outputs once, two generated kernels store and read them again
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_moe_weighted_reduction_match m;
+            if (ggml_cuda_match_moe_weighted_reduction(g, i, m)) {
+                for (int k = 0; k < m.node_count; ++k) {
+                    if (kind[i + k] != NF_VIEW) {
+                        kind[i + k] = NF_NONE;
+                    }
+                }
+                i += m.node_count - 1;
             }
         }
         for (int i = 0; i < n; ++i) {

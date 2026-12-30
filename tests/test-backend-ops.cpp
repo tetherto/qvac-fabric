@@ -9440,7 +9440,11 @@ struct test_qwen35_elementwise : public test_case {
         return counter != nullptr ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return has_fusion_counter; }
+    // pattern 10 has its own kernel
+    bool fuses() const { return pattern != 10; }
+
+    bool expect_fusion()    override { return has_fusion_counter &&  fuses(); }
+    bool expect_no_fusion() override { return has_fusion_counter && !fuses(); }
 
     double max_nmse_err() override {
         // f16 copies round at ~5e-4, which puts the unfused path right at 1e-7 for some inputs
@@ -9554,6 +9558,17 @@ struct test_qwen35_elementwise : public test_case {
                 ggml_tensor * h = ggml_cpy(ctx, x, ggml_new_tensor_2d(ctx, type, ne0, n_t));
                 ggml_tensor * f = ggml_cpy(ctx, h, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, n_t));
                 out = ggml_sub(ctx, f, x);
+            } break;
+            case 10: {
+                // router weighted sum of the expert outputs
+                const int64_t n_used = 8;
+                ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, n_used, n_t);
+                ggml_tensor * router  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_t);
+                ggml_tensor * scaled  = ggml_mul(ctx, experts, router);
+                for (int64_t i = 0; i < n_used; ++i) {
+                    ggml_tensor * expert = ggml_view_2d(ctx, scaled, ne0, n_t, scaled->nb[2], i * scaled->nb[1]);
+                    out = i == 0 ? expert : ggml_add(ctx, out, expert);
+                }
             } break;
             default: {
                 // mixed types with broadcasting, stored as another type
@@ -36567,6 +36582,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen35_elementwise(4, 384, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(5, 200, n_t, 3, GGML_TYPE_F16));
         test_cases.emplace_back(new test_qwen35_elementwise(5, 200, n_t, 3, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_qwen35_elementwise(10, 2048, n_t));
     }
     for (int64_t n_t : { 64, 512 }) {
         test_cases.emplace_back(new test_qwen35_elementwise(6, 5120, n_t));
