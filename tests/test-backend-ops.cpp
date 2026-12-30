@@ -23378,6 +23378,8 @@ struct test_mul_mat_fusion : public test_case {
     const bool skip; // set some ids to a negative value (only for use_id)
     const bool stacked;  // single [k, 2*n, n_mats] matmul split into gate/up views (only for use_id)
 
+    ggml_tensor * dense_input = nullptr;
+
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t m, int64_t n, int64_t k,
                         bool use_id = false, int n_mats = 1, int n_used = 1, bool b = false, bool with_bias = false, bool with_gate = true,
                         bool with_lane_scale = false, std::array<int64_t, 2> batch_dims = {4, 2}, bool skip = false, bool stacked = false)
@@ -23449,6 +23451,8 @@ struct test_mul_mat_fusion : public test_case {
             ggml_tensor * cur  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
             ggml_tensor * gate = with_gate ? ggml_new_tensor(ctx, type, 4, ne0.data()) : nullptr;
             ggml_tensor * up   = ggml_new_tensor(ctx, type, 4, ne0.data());
+
+            dense_input = cur;
 
             auto build_lane_up = [&]() {
                 ggml_tensor * ffn_up = ggml_mul_mat(ctx, up, cur);
@@ -23559,6 +23563,17 @@ struct test_mul_mat_fusion : public test_case {
         if (!use_id) {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
                 init_tensor_uniform(t);
+            }
+
+            // With only eight outputs, SwiGLU can amplify CPU Q8_0 activation rounding beyond the NMSE bound.
+            // Give both mat-vec paths the same activation values for the long PTQ1_0 reduction.
+            if (type == GGML_TYPE_PTQ1_0 && glu_op == GGML_GLU_OP_SWIGLU && m == 1 && n == 8 && k == 196608) {
+                const auto * q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
+                auto x = tensor_to_float(dense_input);
+                std::vector<uint8_t> packed(ggml_row_size(GGML_TYPE_Q8_0, x.size()));
+                q8->from_float_ref(x.data(), packed.data(), x.size());
+                q8->to_float(packed.data(), x.data(), x.size());
+                ggml_backend_tensor_set(dense_input, x.data(), 0, ggml_nbytes(dense_input));
             }
         } else {
             init_mul_mat_id_tensors(ctx, n_mats, skip);
@@ -33387,6 +33402,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 4, 2, false, 70, n, 2048));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 4, 2, false, 70, n, 2048));
     }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 1, 32, 2048,
+        false, 1, 1, false, false, true, false, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 1, 8, 196608,
         false, 1, 1, false, false, true, false, {1, 1}));
     // PQ2_0 at prefill widths: the model loader places weights by asking for a 512-column mul_mat
