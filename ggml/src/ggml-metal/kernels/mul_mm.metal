@@ -3436,6 +3436,10 @@ template [[host_name("kernel_hc_pre_mm_big_q8_0_f4")]] kernel hc_pre_mm_big_t ke
 constant bool FC_moe_i8_out_half_ [[function_constant(FC_MOE_I8 + 0)]];
 constant bool FC_moe_i8_out_half = is_function_constant_defined(FC_moe_i8_out_half_) && FC_moe_i8_out_half_;
 
+// kernel_moe_i8_in: the 32-value blocks under one scale (1, or 4 for kernel_moe_w8_gu)
+constant short FC_moe_i8_wg_ [[function_constant(FC_MOE_I8 + 1)]];
+constant short FC_moe_i8_wg = is_function_constant_defined(FC_moe_i8_wg_) ? FC_moe_i8_wg_ : 1;
+
 constant constexpr short MOE_I8_ACT = MOE_I8_NP*32; // activations [64][32] int8
 constant constexpr short MOE_I8_W   = 4*32*32;      // weights [4 simdgroups][32 rows][32] int8
 constant constexpr short MOE_I8_SA  = MOE_I8_NP*4;  // activation scales [64] float
@@ -3528,12 +3532,30 @@ kernel void kernel_moe_i8_in(
     nonf = max(nonf, simd_shuffle_xor(nonf, 1));
     nonf = max(nonf, simd_shuffle_xor(nonf, 2));
 
+    // a group of 128 values: each of its blocks gets the scale
+    if (FC_moe_i8_wg == 4) {
+        amax = max(amax, simd_shuffle_xor(amax, 4));
+        amax = max(amax, simd_shuffle_xor(amax, 8));
+        nonf = max(nonf, simd_shuffle_xor(nonf, 4));
+        nonf = max(nonf, simd_shuffle_xor(nonf, 8));
+    }
+
     const float d  = moe_i8_scale(amax, nonf);
     const float id = moe_i8_inv_scale(amax, nonf);
 
     device char * q = dq + (uint64_t) tgpig.y*args.ne10 + i;
-    *((device char4 *) (q))     = id > 0.0f ? char4(rint(a*id)) : char4(0);
-    *((device char4 *) (q + 4)) = id > 0.0f ? char4(rint(b*id)) : char4(0);
+    const char4 qa = id > 0.0f ? char4(rint(a*id)) : char4(0);
+    const char4 qb = id > 0.0f ? char4(rint(b*id)) : char4(0);
+    if (FC_moe_i8_wg == 4) {
+        // the words x and x + 16 of a block side by side
+        device char4 * o = (device char4 *) (q - i % 32);
+        const short c = (i % 32)/4;
+        o[2*(c % 4) + c/4]             = qa;
+        o[2*((c + 1) % 4) + (c + 1)/4] = qb;
+    } else {
+        *((device char4 *) (q))     = qa;
+        *((device char4 *) (q + 4)) = qb;
+    }
     if (tiitg % 4 == 0) {
         ds[(uint64_t) tgpig.y*(args.ne10/32) + i/32] = d;
     }
@@ -4089,6 +4111,598 @@ typedef decltype(kernel_mul_mm_i8_q8_0<false>) kernel_mul_mm_i8_q8_0_t;
 
 template [[host_name("kernel_mul_mm_i8_q8_0")]]     kernel kernel_mul_mm_i8_q8_0_t kernel_mul_mm_i8_q8_0<false>;
 template [[host_name("kernel_mul_mm_i8_q8_0_r32")]] kernel kernel_mul_mm_i8_q8_0_t kernel_mul_mm_i8_q8_0<true>;
+
+// dense q8_0 mat-mul of a large prompt with a scale per group of MM_W8_G blocks instead of one a block
+// (ggml_metal_op_mul_mat_w8): kernel_mm_w8_pack rescales the weights to the largest scale of their group and
+// kernel_mm_w8_act quantizes the src1 rows, both into the tiles whose words kernel_mm_w8 loads straight into its
+// registers. The int32 sums become floats once a group, and no operand is staged in threadgroup memory
+#define MM_W8_G GGML_METAL_MM_W8_G
+
+// lane of the word x..x + 3 (x < 16) of row y (< 8) of a 16x32 operand tile
+static inline short mm_w8_lane(short x, short y) {
+    return ((x >> 2) & 1) | ((y & 3) << 1) | (((x >> 3) & 1) << 3) | ((y >> 2) << 4);
+}
+
+// threadgroup (x: group, y: row): 4 values a thread. A strip of 32 rows: per block 128 uint2, 32 (row/8) + lane the words
+// at x and x + 16; the scales [strip][group][32]
+kernel void kernel_mm_w8_pack(
+        constant ggml_metal_kargs_mm_w8 & args,
+        device const char  * src0,
+        device       uint  * w,
+        device       float * ws,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    static_assert(MM_W8_G == 4, "a simdgroup takes a group");
+
+    const int   g  = tgpig.x;
+    const int   r  = tgpig.y;
+    const short kb = tiitg/8;
+    const short v  = 4*(tiitg%8);
+    const int   k  = g*MM_W8_G + kb;
+
+    device const char * b = src0 + (uint64_t) r*args.nb01 + (uint64_t) k*34;
+
+    const float d = *(device const half *) b;
+    const float m = simd_max(fabs(d));
+    const char4 q = char4(*(device const packed_char4 *) (b + 2 + v));
+
+    const char4 o = m > 0.0f ? char4(rint(float4(q)*(d/m))) : char4(0);
+
+    const uint64_t strip = r/32;
+    const short    rr    = r%32;
+
+    w[((strip*args.nkb + k)*128 + 32*(rr/8) + mm_w8_lane(v%16, rr%8))*2 + v/16] = as_type<uint>(o);
+    if (tiitg == 0) {
+        ws[(strip*(args.nkb/MM_W8_G) + g)*32 + rr] = m;
+    }
+}
+
+// threadgroup (x: 8 groups, y: token): 4 values a thread, a group a simdgroup. A tile of 32 tokens: per block 64 uint4,
+// 32 half + lane, word token/8; the scales [tile][group][4 (token%8) + token/8]
+kernel void kernel_mm_w8_act(
+        constant ggml_metal_kargs_mm_w8 & args,
+        device const char  * src1,
+        device       uint  * act,
+        device       float * act_s,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int g = tgpig.x*8 + sgitg;
+    const int t = tgpig.y;
+    if (g*MM_W8_G >= args.nkb) {
+        return;
+    }
+
+    const float4 x = ((device const float4 *) (src1 + (uint64_t) t*args.nb11))[g*32 + tiisg];
+
+    const float amax = simd_max(max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w))));
+    const float nonf = simd_max(moe_i8_nonfinite(x));
+    const float id   = moe_i8_inv_scale(amax, nonf);
+
+    const char4 q = id > 0.0f ? char4(rint(x*id)) : char4(0);
+
+    const uint64_t tile = t/32;
+    const short    tt   = t%32;
+    const int      k    = g*MM_W8_G + tiisg/8;
+    const short    v    = 4*(tiisg%8);
+
+    act[((tile*args.nkb + k)*64 + 32*(v/16) + mm_w8_lane(v%16, tt%8))*4 + tt/8] = as_type<uint>(q);
+    if (tiisg == 0) {
+        act_s[(tile*(args.nkb/MM_W8_G) + g)*32 + 4*(tt%8) + tt/8] = moe_i8_scale(amax, nonf);
+    }
+}
+
+// a simdgroup takes 32 tokens x 32 rows; threadgroup (x: token tile of a walk, y: 128 rows, z: walks of args.walk tiles)
+kernel void kernel_mm_w8(
+        constant ggml_metal_kargs_mm_w8 & args,
+        device const uint2  * w,
+        device const float  * ws,
+        device const uint4  * act,
+        device const float4 * act_s,
+        device       char   * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int tile  = tgpig.z*args.walk + tgpig.x;
+    const int strip = tgpig.y*4 + sgitg;
+    const int nk    = args.nkb;
+    const int ng    = nk/MM_W8_G;
+
+    if (tile*32 >= args.ne11) {
+        return;
+    }
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto ca = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto cw = mm.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto c0 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+    auto c1 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+
+    const short x = 4*(tiisg & 1) + 8*((tiisg >> 3) & 1);
+    const short y = ((tiisg >> 1) & 3) + 4*((tiisg >> 4) & 1);
+
+    w     += (uint64_t) strip*nk*128 + tiisg;
+    ws    += (uint64_t) strip*ng*32  + x;
+    act   += (uint64_t) tile*nk*64   + tiisg;
+    act_s += (uint64_t) tile*ng*8    + y;
+
+    float acc[2][16];
+    FOR_UNROLL (short i = 0; i < 16; ++i) {
+        acc[0][i] = 0.0f;
+        acc[1][i] = 0.0f;
+        c0[i] = 0;
+        c1[i] = 0;
+    }
+
+    for (int g = 0; g < ng; ++g) {
+        for (short b = 0; b < MM_W8_G; ++b) {
+            const int k = g*MM_W8_G + b;
+
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const uint2 v = w[k*128 + 32*j];
+                hc_i8_put(cw,      4*j, v.x);
+                hc_i8_put(cw, 16 + 4*j, v.y);
+            }
+
+            const uint4 a0 = act[k*64];
+            const uint4 a1 = act[k*64 + 32];
+
+            hc_i8_put(ca, 0, a0.x); hc_i8_put(ca, 4, a0.y); hc_i8_put(ca, 8, a1.x); hc_i8_put(ca, 12, a1.y);
+            mm.run(ca, cw, c0);
+            hc_i8_put(ca, 0, a0.z); hc_i8_put(ca, 4, a0.w); hc_i8_put(ca, 8, a1.z); hc_i8_put(ca, 12, a1.w);
+            mm.run(ca, cw, c1);
+        }
+
+        const float4 sa  = act_s[g*8];
+        const float4 sw0 = *(device const float4 *) (ws + g*32);
+        const float4 sw1 = *(device const float4 *) (ws + g*32 + 16);
+
+        FOR_UNROLL (short i = 0; i < 16; ++i) {
+            const float sw = i >> 3 ? sw1[i & 3] : sw0[i & 3];
+            acc[0][i] = fma(sa[    ((i >> 2) & 1)]*sw, float(c0[i]), acc[0][i]);
+            acc[1][i] = fma(sa[2 + ((i >> 2) & 1)]*sw, float(c1[i]), acc[1][i]);
+            c0[i] = 0;
+            c1[i] = 0;
+        }
+    }
+
+    FOR_UNROLL (short f = 0; f < 2; ++f) {
+        FOR_UNROLL (short c = 0; c < 2; ++c) {
+            const int t = tile*32 + 16*f + y + 8*c;
+            if (t < args.ne11) {
+                device float * o = (device float *) (dst + (uint64_t) t*args.nb1) + strip*32 + x;
+                FOR_UNROLL (short h = 0; h < 2; ++h) {
+                    *(device float4 *) (o + 16*h) = float4(acc[f][8*h + 4*c], acc[f][8*h + 4*c + 1], acc[f][8*h + 4*c + 2], acc[f][8*h + 4*c + 3]);
+                }
+            }
+        }
+    }
+}
+
+// the MoE experts of a large prompt in the same way (ggml_metal_op_moe_w8): kernel_moe_w8_pack makes the r32 tiles of a
+// weight tensor's experts int8 tiles of kernel_mm_w8's layout, a scale per row and 128 inputs, once an op;
+// kernel_moe_w8_gu runs gate, up and silu(gate)*up over a tile of up to 32 expert-sorted pairs and writes the GLU rows
+// quantized per 128 columns into the tile's activation words, kernel_moe_w8_dn the down projection
+//
+// threadgroup (x: super-block of 256 inputs, y: 32-row strip of all the experts)
+template<short WT>
+kernel void kernel_moe_w8_pack(
+        constant ggml_metal_kargs_moe_w8 & args,
+        device const char  * src0,
+        device       uint  * w,
+        device       float * ws,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort lane[[thread_index_in_threadgroup]]) {
+    constexpr bool KQ   = WT == MOE_I8_Q4_K || WT == MOE_I8_Q5_K;
+    constexpr bool Q6   = WT == MOE_I8_Q6_K;
+    constexpr bool IQ   = WT == MOE_I8_W_IQ4_XS;
+    constexpr int  TB   = WT == MOE_I8_Q4_K ? GGML_METAL_R32_TILE_Q4_K : WT == MOE_I8_Q5_K ? GGML_METAL_R32_TILE_Q5_K :
+                          Q6 ? GGML_METAL_R32_TILE_Q6_K : IQ ? GGML_METAL_R32_TILE_IQ4_XS : 8*GGML_METAL_R32_TILE_Q8_0;
+    constexpr int  HEAD = WT == MOE_I8_Q5_K ? GGML_METAL_R32_Q5_K_HEAD : GGML_METAL_R32_Q4_K_HEAD;
+
+    // the largest magnitude of the values before their scale
+    constexpr float VM = WT == MOE_I8_Q4_K ? 15.0f : WT == MOE_I8_Q5_K ? 31.0f : Q6 ? 32.0f : 127.0f;
+
+    const int strips = args.nr/32;
+    const int ex     = tgpig.y/strips;
+    const int st     = tgpig.y%strips;
+
+    device const char * tl = src0 + (uint64_t) ex*args.nb02 + (uint64_t) st*32*args.nb01 + (uint64_t) tgpig.x*TB;
+
+    // the lane's rows m0 + 8 t; its values: 8 at 8 kc, or (q6_K, iq4_xs) 4 at 4 kc and at 4 kc + 16
+    const short m0 = (lane % 8)/2 + 4*(lane/16);
+    const short kc = (lane % 2) + 2*((lane/8) % 2);
+
+    // the scales of the first and last 16 inputs and the min of row t, sub-block j
+    float3 sc[4][8];
+    FOR_UNROLL (short t = 0; t < 4; ++t) {
+        const short m = m0 + 8*t;
+        if (KQ) {
+            const uint4 h = *((device const uint4 *) (tl + HEAD + GGML_METAL_R32_KQ_HEAD_SIZE*m));
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                const float2 p = moe_i8_scale_min(h, j);
+                sc[t][j] = float3(p.x, p.x, p.y);
+            }
+        } else if (Q6) {
+            const float d = *((device const half *) (tl + GGML_METAL_R32_Q6_K_D + 2*m));
+            device const char * p = tl + GGML_METAL_R32_Q6_K_SC + 16*m;
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                sc[t][j] = float3(d*p[2*j], d*p[2*j + 1], 0.0f);
+            }
+        } else if (IQ) {
+            const uint2 h = *((device const uint2 *) (tl + GGML_METAL_R32_IQ4_XS_HEAD + 8*m));
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                const int ls = (int) (((h.y >> 4*j) & 0xF) | (((h.x >> (16 + 2*j)) & 3) << 4));
+                sc[t][j] = float3(float2(float(as_type<half2>(h.x).x)*(ls - 32)), 0.0f);
+            }
+        } else {
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                sc[t][j] = float3(float2(*((device const half *) (tl + j*GGML_METAL_R32_TILE_Q8_0 + 1024) + 4*(m % 8) + m/8)), 0.0f);
+            }
+        }
+    }
+
+    const uint64_t strip = tgpig.y;
+    const int      nkb   = args.nkb;
+
+    FOR_UNROLL (short g = 0; g < 8/MM_W8_G; ++g) {
+        float4 gi;
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            float mx = 0.0f;
+            FOR_UNROLL (short j = 0; j < MM_W8_G; ++j) {
+                const float3 p = sc[t][g*MM_W8_G + j];
+                mx = max(mx, KQ ? max(fabs(p.z), fabs(p.x*VM - p.z)) : VM*max(fabs(p.x), fabs(p.y)));
+            }
+            gi[t] = mx > 0.0f ? 127.0f/mx : 0.0f;
+            if (kc == 0) {
+                ws[(strip*(nkb/MM_W8_G) + tgpig.x*(8/MM_W8_G) + g)*32 + m0 + 8*t] = mx*(1.0f/127.0f);
+            }
+        }
+
+        FOR_UNROLL (short jj = 0; jj < MM_W8_G; ++jj) {
+            const short j = g*MM_W8_G + jj;
+
+            uint4 q0, q1 = 0;
+            if (KQ) {
+                device const uint4 * tu = (device const uint4 *) (tl + GGML_METAL_R32_KQ_UNIT*(j/2) + GGML_METAL_R32_KQ_LANE*lane);
+                const uint sh = 4*(j % 2);
+                q0 = (tu[0] >> sh) & 0x0F0F0F0F;
+                q1 = (tu[1] >> sh) & 0x0F0F0F0F;
+                if (WT == MOE_I8_Q5_K) {
+                    device const uint4 * th = (device const uint4 *) (tl + GGML_METAL_R32_KQ_QH + GGML_METAL_R32_KQ_LANE*lane);
+                    q0 |= ((th[0] >> (uint) j) & 0x01010101) << 4;
+                    q1 |= ((th[1] >> (uint) j) & 0x01010101) << 4;
+                }
+            } else if (Q6) {
+                const short n = j/4, i = j%4;
+                device const uint4 * tu = (device const uint4 *) (tl + GGML_METAL_R32_KQ_UNIT*(2*n + i%2) + GGML_METAL_R32_KQ_LANE*lane);
+                device const uint4 * th = (device const uint4 *) (tl + GGML_METAL_R32_Q6_K_QH + GGML_METAL_R32_KQ_UNIT*n + GGML_METAL_R32_KQ_LANE*lane);
+                const uint sl = 4*(i/2), sh = 2*i;
+                q0 = ((tu[0] >> sl) & 0x0F0F0F0F) | (((th[0] >> sh) & 0x03030303) << 4);
+                q1 = ((tu[1] >> sl) & 0x0F0F0F0F) | (((th[1] >> sh) & 0x03030303) << 4);
+                q0 = ((q0 | 0x80808080) - 0x20202020) ^ 0x80808080;
+                q1 = ((q1 | 0x80808080) - 0x20202020) ^ 0x80808080;
+            } else if (IQ) {
+                const uint4 q  = *((device const uint4 *) (tl + GGML_METAL_R32_IQ4_XS_SUB*j + 16*lane));
+                const uint4 lo = q & 0x0F0F0F0F, hi = (q >> 4) & 0x0F0F0F0F;
+                q0 = uint4(moe_i8_iq4(lo.x), moe_i8_iq4(hi.x), moe_i8_iq4(lo.y), moe_i8_iq4(hi.y));
+                q1 = uint4(moe_i8_iq4(lo.z), moe_i8_iq4(hi.z), moe_i8_iq4(lo.w), moe_i8_iq4(hi.w));
+            } else {
+                device const uint4 * tu = (device const uint4 *) (tl + j*GGML_METAL_R32_TILE_Q8_0 + 32*lane);
+                q0 = tu[0];
+                q1 = tu[1];
+            }
+
+            const uint v[4][2] = { { q0.x, q0.y }, { q0.z, q0.w }, { q1.x, q1.y }, { q1.z, q1.w } };
+
+            constexpr bool F16 = Q6 || IQ;
+            const short c0 = (F16 ? 4 : 8)*kc;
+            const short c1 = c0 + (F16 ? 16 : 4);
+
+            device uint * o = w + (strip*nkb + tgpig.x*8 + j)*256;
+            FOR_UNROLL (short t = 0; t < 4; ++t) {
+                const half3 p = half3(sc[t][j]*gi[t]);
+                const half4 r0 = clamp(rint(half4(as_type<char4>(v[t][0]))*p.x - p.z), -127.0h, 127.0h);
+                const half4 r1 = clamp(rint(half4(as_type<char4>(v[t][1]))*p.y - p.z), -127.0h, 127.0h);
+                o[(32*t + mm_w8_lane(c0 % 16, m0))*2 + c0/16] = as_type<uint>(char4(r0));
+                o[(32*t + mm_w8_lane(c1 % 16, m0))*2 + c1/16] = as_type<uint>(char4(r1));
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_moe_w8_pack<MOE_I8_Q8_0>) kernel_moe_w8_pack_t;
+
+template [[host_name("kernel_moe_w8_pack_q8_0")]]   kernel kernel_moe_w8_pack_t kernel_moe_w8_pack<MOE_I8_Q8_0>;
+template [[host_name("kernel_moe_w8_pack_q4_K")]]   kernel kernel_moe_w8_pack_t kernel_moe_w8_pack<MOE_I8_Q4_K>;
+template [[host_name("kernel_moe_w8_pack_q5_K")]]   kernel kernel_moe_w8_pack_t kernel_moe_w8_pack<MOE_I8_Q5_K>;
+template [[host_name("kernel_moe_w8_pack_q6_K")]]   kernel kernel_moe_w8_pack_t kernel_moe_w8_pack<MOE_I8_Q6_K>;
+template [[host_name("kernel_moe_w8_pack_iq4_xs")]] kernel kernel_moe_w8_pack_t kernel_moe_w8_pack<MOE_I8_W_IQ4_XS>;
+
+// threadgroup (x: 128 GLU columns, z: tile): simdgroups 0-3 the gate's columns, 4-7 the up's (both in one simdgroup ran out of
+// registers); the gate simdgroups park silu(gate) in the threadgroup memory
+kernel void kernel_moe_w8_gu(
+        constant ggml_metal_kargs_moe_w8 & args,
+        device const uint32_t * tpe,
+        device const int32_t  * ents,
+        device const uint2    * act,    // int8 [token][nkb][4]: the values x.. and x + 16.. of x = 4 i
+        device const float    * act_s,  // [token][nkb]
+        device const uint2    * wg,
+        device const float    * wgs,
+        device const uint2    * wu,
+        device const float    * wus,
+        device       uint4    * glu,
+        device       float4   * glu_s,
+        threadgroup  float4   * smem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    if (tgpig.z >= tpe[0]) {
+        return;
+    }
+
+    const int ex    = (int) tpe[1 + 3*tgpig.z];
+    const int first = (int) tpe[1 + 3*tgpig.z + 1];
+    const int np    = (int) tpe[1 + 3*tgpig.z + 2];
+
+    const int nk = args.nkb;
+    const int ng = nk/MM_W8_G;
+
+    const bool     up    = sgitg >= 4;
+    const int      col   = tgpig.x*4 + (sgitg & 3);
+    const uint64_t strip = (uint64_t) ex*(args.nr/32) + col;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto ca = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto cw = mm.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto c0 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+    auto c1 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+
+    const short x = 4*(tiisg & 1) + 8*((tiisg >> 3) & 1);
+    const short y = ((tiisg >> 1) & 3) + 4*((tiisg >> 4) & 1);
+
+    device const uint2 * w  = (up ? wu  : wg)  + strip*nk*128 + tiisg;
+    device const float * ws = (up ? wus : wgs) + strip*ng*32  + x;
+
+    // the tokens of the lane's rows y + 8 r; rows past the last pair repeat it
+    device const uint2 * pa[4];
+    device const float * ps[4];
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        const int tok = ents[first + min((int) (y + 8*r), np - 1)]/args.ne20;
+        pa[r] = act   + (uint64_t) tok*nk*4 + x/4;
+        ps[r] = act_s + (uint64_t) tok*nk;
+    }
+    const bool two = np > 16;
+
+    float acc[2][16];
+    FOR_UNROLL (short i = 0; i < 16; ++i) {
+        acc[0][i] = 0.0f;
+        acc[1][i] = 0.0f;
+        c0[i] = 0;
+        c1[i] = 0;
+    }
+
+    for (int g = 0; g < ng; ++g) {
+        for (short b = 0; b < MM_W8_G; ++b) {
+            const int k = g*MM_W8_G + b;
+
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const uint2 v = w[k*128 + 32*j];
+                hc_i8_put(cw,      4*j, v.x);
+                hc_i8_put(cw, 16 + 4*j, v.y);
+            }
+
+            FOR_UNROLL (short r = 0; r < 2; ++r) {
+                const uint2 a = pa[r][k*4];
+                hc_i8_put(ca, 4*r,     a.x);
+                hc_i8_put(ca, 4*r + 8, a.y);
+            }
+            mm.run(ca, cw, c0);
+            if (two) {
+                FOR_UNROLL (short r = 0; r < 2; ++r) {
+                    const uint2 a = pa[r + 2][k*4];
+                    hc_i8_put(ca, 4*r,     a.x);
+                    hc_i8_put(ca, 4*r + 8, a.y);
+                }
+                mm.run(ca, cw, c1);
+            }
+        }
+
+        float4 sa;
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            sa[r] = ps[r][g*MM_W8_G];
+        }
+        const float4 sw0 = *(device const float4 *) (ws + g*32);
+        const float4 sw1 = *(device const float4 *) (ws + g*32 + 16);
+
+        FOR_UNROLL (short i = 0; i < 16; ++i) {
+            const float sw = i >> 3 ? sw1[i & 3] : sw0[i & 3];
+            acc[0][i] = fma(sa[    ((i >> 2) & 1)]*sw, float(c0[i]), acc[0][i]);
+            acc[1][i] = fma(sa[2 + ((i >> 2) & 1)]*sw, float(c1[i]), acc[1][i]);
+            c0[i] = 0;
+            c1[i] = 0;
+        }
+    }
+
+    // v[r][h]: row y + 8 r, columns x + 16 h ..
+    float4 v[4][2];
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        FOR_UNROLL (short h = 0; h < 2; ++h) {
+            const short i = 8*h + 4*(r & 1);
+            v[r][h] = float4(acc[r >> 1][i], acc[r >> 1][i + 1], acc[r >> 1][i + 2], acc[r >> 1][i + 3]);
+        }
+    }
+
+    // [4 simdgroups][8 words][32 lanes] of silu(gate), then [4][8] of the row maxima
+    if (!up) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                smem[(sgitg*8 + 2*r + h)*32 + tiisg] = v[r][h]/(1.0f + exp(-v[r][h]));
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short sg = sgitg & 3;
+    float4 amax = 0.0f;
+    if (up) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            float nonf = 0.0f;
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                v[r][h] *= smem[(sg*8 + 2*r + h)*32 + tiisg];
+                const float4 a = fabs(v[r][h]);
+                amax[r] = max(amax[r], max(max(a.x, a.y), max(a.z, a.w)));
+                nonf    = max(nonf, moe_i8_nonfinite(v[r][h]));
+            }
+            amax[r] = nonf != 0.0f ? INFINITY : amax[r]; // max() drops NaNs
+        }
+
+        // the largest value of a row's 128 columns: the 4 lanes of a row, then the 4 simdgroups
+        amax = max(amax, simd_shuffle_xor(amax, 1));
+        amax = max(amax, simd_shuffle_xor(amax, 8));
+        if (x == 0) {
+            smem[4*8*32 + sg*8 + y] = amax;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!up) {
+        return;
+    }
+
+    threadgroup const float4 * ma = smem + 4*8*32 + y;
+    amax = max(max(ma[0], ma[8]), max(ma[16], ma[24]));
+
+    float4 d, id;
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        const float nonf = moe_i8_nonfinite(amax[r]);
+        d [r] = moe_i8_scale    (amax[r], nonf);
+        id[r] = moe_i8_inv_scale(amax[r], nonf);
+    }
+
+    const int gk = args.nr/32; // the blocks of the GLU rows
+    FOR_UNROLL (short h = 0; h < 2; ++h) {
+        uint4 q;
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            q[r] = id[r] > 0.0f ? as_type<uint>(char4(rint(v[r][h]*id[r]))) : 0u;
+        }
+        glu[((uint64_t) tgpig.z*gk + col)*64 + 32*h + tiisg] = q;
+    }
+    if (sg == 0 && x == 0) {
+        glu_s[((uint64_t) tgpig.z*(gk/MM_W8_G) + tgpig.x)*8 + y] = d;
+    }
+}
+
+// threadgroup (x: 128 output columns, z: tile)
+kernel void kernel_moe_w8_dn(
+        constant ggml_metal_kargs_moe_w8 & args,
+        device const uint32_t * tpe,
+        device const int32_t  * ents,
+        device const uint4    * act,
+        device const float4   * act_s,
+        device const uint2    * w,
+        device const float    * ws,
+        device       char     * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    if (tgpig.z >= tpe[0]) {
+        return;
+    }
+
+    const int ex    = (int) tpe[1 + 3*tgpig.z];
+    const int first = (int) tpe[1 + 3*tgpig.z + 1];
+    const int np    = (int) tpe[1 + 3*tgpig.z + 2];
+
+    const int nk = args.nkb;
+    const int ng = nk/MM_W8_G;
+
+    const int      col   = tgpig.x*4 + sgitg;
+    const uint64_t strip = (uint64_t) ex*(args.nr/32) + col;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto ca = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto cw = mm.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto c0 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+    auto c1 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+
+    const short x = 4*(tiisg & 1) + 8*((tiisg >> 3) & 1);
+    const short y = ((tiisg >> 1) & 3) + 4*((tiisg >> 4) & 1);
+
+    w     += strip*nk*128 + tiisg;
+    ws    += strip*ng*32  + x;
+    act   += (uint64_t) tgpig.z*nk*64 + tiisg;
+    act_s += (uint64_t) tgpig.z*ng*8  + y;
+
+    const bool two = np > 16;
+
+    float acc[2][16];
+    FOR_UNROLL (short i = 0; i < 16; ++i) {
+        acc[0][i] = 0.0f;
+        acc[1][i] = 0.0f;
+        c0[i] = 0;
+        c1[i] = 0;
+    }
+
+    for (int g = 0; g < ng; ++g) {
+        for (short b = 0; b < MM_W8_G; ++b) {
+            const int k = g*MM_W8_G + b;
+
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const uint2 v = w[k*128 + 32*j];
+                hc_i8_put(cw,      4*j, v.x);
+                hc_i8_put(cw, 16 + 4*j, v.y);
+            }
+
+            const uint4 a0 = act[k*64];
+            const uint4 a1 = act[k*64 + 32];
+
+            hc_i8_put(ca, 0, a0.x); hc_i8_put(ca, 4, a0.y); hc_i8_put(ca, 8, a1.x); hc_i8_put(ca, 12, a1.y);
+            mm.run(ca, cw, c0);
+            if (two) {
+                hc_i8_put(ca, 0, a0.z); hc_i8_put(ca, 4, a0.w); hc_i8_put(ca, 8, a1.z); hc_i8_put(ca, 12, a1.w);
+                mm.run(ca, cw, c1);
+            }
+        }
+
+        const float4 sa  = act_s[g*8];
+        const float4 sw0 = *(device const float4 *) (ws + g*32);
+        const float4 sw1 = *(device const float4 *) (ws + g*32 + 16);
+
+        FOR_UNROLL (short i = 0; i < 16; ++i) {
+            const float sw = i >> 3 ? sw1[i & 3] : sw0[i & 3];
+            acc[0][i] = fma(sa[    ((i >> 2) & 1)]*sw, float(c0[i]), acc[0][i]);
+            acc[1][i] = fma(sa[2 + ((i >> 2) & 1)]*sw, float(c1[i]), acc[1][i]);
+            c0[i] = 0;
+            c1[i] = 0;
+        }
+    }
+
+    // the pair's dst row: entry id token*ne20 + slot of a contiguous [ne0][ne20][tokens] dst
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        const int p = y + 8*r;
+        if (p < np) {
+            const uint64_t o = (uint64_t) ents[first + p]*args.nr + col*32 + x;
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                const short  i = 8*h + 4*(r & 1);
+                const float4 v = float4(acc[r >> 1][i], acc[r >> 1][i + 1], acc[r >> 1][i + 2], acc[r >> 1][i + 3]);
+                if (FC_moe_i8_out_half) {
+                    *(device half4 *) ((device half *) dst + o + 16*h) = half4(select(v, clamp(v, -65504.0f, 65504.0f), fabs(v) < INFINITY));
+                } else {
+                    *(device float4 *) ((device float *) dst + o + 16*h) = v;
+                }
+            }
+        }
+    }
+}
 
 typedef decltype(kernel_moe_i8<true, MOE_I8_Q8_0>) kernel_moe_i8_t;
 
