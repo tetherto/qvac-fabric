@@ -9602,10 +9602,13 @@ struct test_qwen35_elementwise : public test_case {
     }
 };
 
-// a residual update and the hyper-connection mixer after it, which DGX Spark runs in slices of tokens. The inject matmul
-// reads the normalized streams right after the mixer (late: behind an op that ends the chain, so they have to be stored).
+// a residual update and the hyper-connection mixer after it. DGX Spark runs the update with the norm and the quantization
+// of its result in one kernel if only the mixer and the inject matmul read the normalized streams, the rest in slices of tokens.
 struct test_hc_token_slices : public test_case {
-    const int64_t n_t;
+    const int64_t   n_t;
+    const ggml_type type;      // of the down and inject weights
+    const bool      norm_read; // the normalized streams are an output of the graph too
+    const ggml_type type_up;   // F32: too large for slices, so the mixer runs as a whole
 
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
@@ -9614,16 +9617,17 @@ struct test_hc_token_slices : public test_case {
     std::vector<ggml_tensor *> verify;
     mutable bool has_counter = false;
 
-    test_hc_token_slices(int64_t n_t) : n_t(n_t) {}
+    test_hc_token_slices(int64_t n_t, ggml_type type = GGML_TYPE_Q8_0, bool norm_read = false, ggml_type type_up = GGML_TYPE_Q8_0)
+        : n_t(n_t), type(type), norm_read(norm_read), type_up(type_up) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "HC_TOKEN_SLICES";
     }
 
-    std::string vars() override { return VARS_TO_STR1(n_t); }
+    std::string vars() override { return VARS_TO_STR4(n_t, type, norm_read, type_up); }
     bool run_whole_graph() override { return true; }
-    double max_nmse_err() override { return 3e-3; } // two q8_0 matmuls, as in test_hc_pre_mm
+    double max_nmse_err() override { return 3e-3; } // two quantized matmuls, as in test_hc_pre_mm
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -9653,12 +9657,15 @@ struct test_hc_token_slices : public test_case {
         ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_t);
         ggml_tensor * scatter  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_t);
         ggml_tensor * gamma    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
-        ggml_tensor * down     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * hc, n_lo);
-        ggml_tensor * up       = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd * hc);
-        ggml_tensor * inject   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * hc, hc);
+        ggml_tensor * down     = ggml_new_tensor_2d(ctx, type, n_embd * hc, n_lo);
+        ggml_tensor * up       = ggml_new_tensor_2d(ctx, type_up, n_lo, n_embd * hc);
+        ggml_tensor * inject   = ggml_new_tensor_2d(ctx, type, n_embd * hc, hc);
 
         ggml_tensor * x    = keep(ggml_dsv4_hc_post(ctx, block, residual, scatter, nullptr));
         ggml_tensor * xn   = ggml_reshape_2d(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma), n_embd * hc, n_t);
+        if (norm_read) {
+            keep(ggml_scale(ctx, xn, 2.0f));
+        }
         ggml_tensor * lo   = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, down, xn), 1.0f / hc));
         ggml_tensor * gate = ggml_mul_mat(ctx, up, lo);
         keep(ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
@@ -36675,7 +36682,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t n_t : { 100, 1000, 2048 }) { // 1000: the last slice is a short one
         test_cases.emplace_back(new test_hc_token_slices(n_t));
+        test_cases.emplace_back(new test_hc_token_slices(n_t, GGML_TYPE_Q8_0, true));
     }
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) { // the other layouts of the Q8_1 scales
+        test_cases.emplace_back(new test_hc_token_slices(1000, type));
+    }
+    test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
     for (int64_t n_t : { 1, 2, 3, 64 }) {
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t, 2));

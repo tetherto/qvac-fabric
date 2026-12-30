@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "dsv4-hc.cuh"
 
 #include <vector>
 
@@ -23,7 +24,25 @@ bool ggml_cuda_match_token_chain(const ggml_cgraph * cgraph, int first, ggml_cud
 // whether the slices can run one after the other in the memory that the nodes were given
 bool ggml_cuda_token_chain_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain);
 
+// HC_POST -> RMS_NORM -> MUL by gamma whose result only matmuls and one gated HC_PRE read, so that it need not be stored
+struct ggml_cuda_hc_norm_match {
+    int post = -1; // nodes of the graph
+    int norm = -1;
+    int mul  = -1;
+    int pre  = -1;
+
+    std::vector<const ggml_tensor *> matmuls;
+};
+
+// the match in a chain that starts with the HC_POST
+bool ggml_cuda_match_hc_norm(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, ggml_cuda_hc_norm_match & match);
+
+// whether the result of the HC_POST is still in memory when the HC_PRE reads it
+bool ggml_cuda_hc_norm_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda_hc_norm_match & match);
+
 using ggml_cuda_compute_node_t = bool (*)(ggml_backend_cuda_context & ctx, ggml_tensor * node);
 
+// hc_norm: the normalized streams that an HC_PRE in the chain reads, if they are not in memory
 bool ggml_cuda_run_token_chain(
-        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, ggml_cuda_compute_node_t compute);
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain,
+        const ggml_cuda_hc_norm * hc_norm, ggml_cuda_compute_node_t compute);

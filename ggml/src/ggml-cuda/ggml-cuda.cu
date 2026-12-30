@@ -5852,19 +5852,10 @@ static int ggml_cuda_try_fuse_mlp_bf16(ggml_backend_cuda_context *         cuda_
                                        int                                 i,
                                        ggml_cuda_cutlass_activation_plan & activation_plan);
 
-// returns the number of nodes to skip, 0 if node i starts no chain of nodes to run in slices, -1 on failure
-static int ggml_cuda_try_token_slices(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
-    ggml_cuda_token_chain chain;
-    if (!ggml_cuda_match_token_chain(cgraph, i, chain) || !ggml_cuda_token_chain_memory_ok(cgraph, chain)) {
-        return 0;
-    }
-    const auto compute = [](ggml_backend_cuda_context & ctx, ggml_tensor * node) { return ggml_cuda_compute_forward(ctx, node); };
-    if (!ggml_cuda_run_token_chain(*cuda_ctx, cgraph, chain, compute)) {
-        return -1;
-    }
-    cuda_ctx->token_chain_count++;
-    return chain.last - chain.first;
-}
+static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_ctx,
+                                      const ggml_cgraph *                 cgraph,
+                                      int                                 i,
+                                      ggml_cuda_cutlass_activation_plan & activation_plan);
 
 // try and fuse nodes and return the number of nodes to skip
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
@@ -5890,7 +5881,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         return 0;
     }
 
-    const int sliced_nodes = ggml_cuda_try_token_slices(cuda_ctx, cgraph, i);
+    const int sliced_nodes = ggml_cuda_try_token_slices(cuda_ctx, cgraph, i, *activation_plan);
     if (sliced_nodes != 0) {
         return sliced_nodes;
     }
@@ -6906,6 +6897,9 @@ struct ggml_cuda_cutlass_activation_plan {
         ggml_cuda_cutlass_activation        activation = {};
         int                                 q8_1_ds_layout      = -1; // >= 0: dense MMQ Q8_1 group, prepared by its first matmul
         ggml_cuda_mmq_shared_src1           q8_1_src1;
+        ggml_cuda_hc_norm_match             hc_norm_match; // post >= 0: the kernel of that HC_POST quantizes src1, which is not stored
+        size_t                              hc_norm_offset      = 0;
+        ggml_cuda_hc_norm                   hc_norm; // x is set once the kernel ran
     };
 
     struct mlp {
@@ -6968,6 +6962,41 @@ struct ggml_cuda_cutlass_activation_plan {
         activation_group.q8_1_src1 = {
             workspace + activation_group.workspace_offset, activation_group.workspace_size, &activation_group.prepared };
         return &activation_group.q8_1_src1;
+    }
+
+    // runs the HC_POST at node i together with the norm and the quantization of its result
+    bool run_hc_post_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+        const auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.hc_norm_match.post == i; });
+        if (it == groups.end() || workspace == nullptr) {
+            return false;
+        }
+        ggml_tensor *       post   = cgraph->nodes[it->hc_norm_match.post];
+        const ggml_tensor * mul    = cgraph->nodes[it->hc_norm_match.mul];
+        char *              q8_1   = workspace + it->workspace_offset;
+        float *             scales = (float *) (q8_1 + it->hc_norm_offset);
+        ggml_cuda_op_hc_post_norm(ctx, post, cgraph->nodes[it->hc_norm_match.norm], mul, it->nodes.front()->src[0]->type, q8_1, scales);
+        it->hc_norm  = { post, mul->src[1], scales };
+        it->prepared = true;
+        return true;
+    }
+
+    // the group whose src1 is not in memory and is read by one of the nodes [first, last]
+    const group * find_hc_norm(int first, int last) const {
+        const auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
+            return g.hc_norm.x != nullptr && g.hc_norm_match.pre >= first && g.hc_norm_match.pre <= last;
+        });
+        return it == groups.end() ? nullptr : &*it;
+    }
+
+    const ggml_cuda_hc_norm * hc_norm(int first, int last) const {
+        const group * g = find_hc_norm(first, last);
+        return g != nullptr ? &g->hc_norm : nullptr;
+    }
+
+    // whether src1 of a matmul exists only as its quantized copy, so that no other kernel can take the matmul
+    bool src1_only_quantized(const ggml_tensor * node) const {
+        const auto it = node_groups.find(node);
+        return it != node_groups.end() && groups[it->second].hc_norm.x != nullptr;
     }
 
     ggml_cuda_cutlass_result run_mlp(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
@@ -7221,6 +7250,56 @@ static void ggml_cuda_plan_add_q8_1_node(ggml_cuda_cutlass_activation_plan & pla
     activation_group.nodes.push_back(node);
 }
 
+// returns the number of nodes to skip, 0 if node i starts no chain of nodes to run in slices, -1 on failure
+static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_ctx,
+                                      const ggml_cgraph *                 cgraph,
+                                      int                                 i,
+                                      ggml_cuda_cutlass_activation_plan & activation_plan) {
+    ggml_cuda_token_chain chain;
+    if (!ggml_cuda_match_token_chain(cgraph, i, chain) || !ggml_cuda_token_chain_memory_ok(cgraph, chain)) {
+        return 0;
+    }
+    const ggml_cuda_hc_norm * hc_norm = activation_plan.hc_norm(chain.first, chain.last);
+    const auto compute = [](ggml_backend_cuda_context & ctx, ggml_tensor * node) { return ggml_cuda_compute_forward(ctx, node); };
+    if (!activation_plan.run_hc_post_norm(*cuda_ctx, cgraph, i) &&
+        !ggml_cuda_run_token_chain(*cuda_ctx, cgraph, chain, hc_norm, compute)) {
+        return -1;
+    }
+    cuda_ctx->token_chain_count++;
+    return chain.last - chain.first;
+}
+
+// whether the matmuls that read the normalized streams are the ones that read the Q8_1 copy of the group
+static bool ggml_cuda_is_group_of_hc_norm(const ggml_cuda_cutlass_activation_plan::group & g, const ggml_cuda_hc_norm_match & match) {
+    return g.q8_1_ds_layout >= 0 && ggml_is_matrix(g.src1) && std::equal(g.nodes.begin(), g.nodes.end(), match.matmuls.begin(), match.matmuls.end());
+}
+
+static void ggml_cuda_plan_add_hc_norm(ggml_cuda_cutlass_activation_plan & plan, const ggml_cgraph * cgraph, const ggml_cuda_hc_norm_match & match) {
+    const auto it = std::find_if(plan.groups.begin(), plan.groups.end(),
+                                 [&](const auto & g) { return ggml_cuda_is_group_of_hc_norm(g, match); });
+    const size_t nbytes_scales = ggml_nrows(cgraph->nodes[match.post]) * sizeof(float);
+    if (it != plan.groups.end() && ggml_cuda_append_aligned_workspace(it->workspace_size, nbytes_scales, it->hc_norm_offset)) {
+        it->hc_norm_match = match;
+        it->last          = std::max(it->last, match.pre);
+    }
+}
+
+// lets the kernel of an HC_POST quantize the normalized streams for a Q8_1 group if nothing else reads them from memory
+static void ggml_cuda_plan_add_hc_norms(ggml_cuda_cutlass_activation_plan & plan, const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_token_chain chain;
+        if (!ggml_cuda_match_token_chain(cgraph, i, chain)) {
+            continue;
+        }
+        ggml_cuda_hc_norm_match match;
+        if (ggml_cuda_match_hc_norm(cgraph, chain, match) && ggml_cuda_token_chain_memory_ok(cgraph, chain) &&
+            ggml_cuda_hc_norm_memory_ok(cgraph, match)) {
+            ggml_cuda_plan_add_hc_norm(plan, cgraph, match);
+        }
+        i = chain.last;
+    }
+}
+
 static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan(ggml_backend_cuda_context * cuda_ctx,
                                                                                  ggml_cgraph *               cgraph,
                                                                                  bool concurrent_events_active) {
@@ -7330,9 +7409,12 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
     if (plan.groups.empty()) {
         return plan;
     }
+    if (!concurrent_events_active) {
+        ggml_cuda_plan_add_hc_norms(plan, cgraph);
+    }
 
     for (auto it = plan.groups.begin(); it != plan.groups.end();) {
-        bool          safe = it->nodes.size() >= 2;
+        bool          safe = it->nodes.size() >= 2 || it->hc_norm_match.post >= 0;
 #ifdef GGML_CUDA_NVRTC_FUSION
         // a generated kernel can write the e4m3 copy of a single FP8 matmul's input while it computes it
         if (it->nodes.size() == 1 && it->layout.type == GGML_TYPE_F8_E4M3 && it->layout.fp8_input_scale > 0.0f &&
@@ -7378,6 +7460,9 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
         if (location.event != nullptr) {
             it->first = location.fork;
             it->last  = location.join;
+        }
+        if (it->hc_norm_match.post >= 0) {
+            it->first = it->hc_norm_match.post;
         }
         ++it;
     }
@@ -7626,7 +7711,12 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context *    
                 }
 #endif
 
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, fuse_graph, i, &activation_plan);
+                if (const ggml_cuda_hc_norm * hc_norm = node->op == GGML_OP_DSV4_HC_PRE ? activation_plan.hc_norm(i, i) : nullptr) {
+                    ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, hc_norm);
+                    continue;
+                }
+
+                int nodes_to_skip = activation_plan.src1_only_quantized(node) ? 0 : ggml_cuda_try_fuse(cuda_ctx, fuse_graph, i, &activation_plan);
 
                 if (nodes_to_skip < 0) {
                     GGML_LOG_ERROR("%s: fusion failed %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -7912,6 +8002,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_cuda_token_chain chain;
             if (ggml_cuda_match_token_chain(cgraph, i, chain)) {
                 add_alloc_deps(chain.first, chain.last);
+                ggml_cuda_hc_norm_match match;
+                if (ggml_cuda_match_hc_norm(cgraph, chain, match)) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[match.post], cgraph->nodes[match.pre]);
+                }
                 i = chain.last;
             }
         }
