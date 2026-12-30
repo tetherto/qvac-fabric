@@ -175,6 +175,26 @@ static void check_file(testing & t, const std::filesystem::path & path, bool use
     }
 }
 
+static void check_read_past_end(testing & t, const std::filesystem::path & path, bool use_direct_io) {
+    llama_file_disk file(path.string().c_str(), "rb", use_direct_io);
+    if (use_direct_io && !file.has_direct_io()) {
+        t.skip("direct I/O is unavailable for the test file");
+        return;
+    }
+
+    std::vector<uint8_t> buffer(32);
+    for (const size_t available : { size_t(31), size_t(0) }) {
+        file.seek(test_file_size - available, SEEK_SET);
+        bool thrown = false;
+        try {
+            file.read_raw(buffer.data(), buffer.size());
+        } catch (const std::runtime_error &) {
+            thrown = true;
+        }
+        t.assert_true("a read past the end of the file throws", thrown);
+    }
+}
+
 static void check_direct_io_fallback(testing & t, const std::filesystem::path & path) {
     llama_file_disk file(path.string().c_str(), "rb", true);
     if (!file.has_direct_io()) {
@@ -294,6 +314,8 @@ int main() {
 
     t.test("llama_file.buffered", [&] (testing & t) { check_file(t, test_file.path, false); });
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
+    t.test("llama_file.buffered_past_end", [&] (testing & t) { check_read_past_end(t, test_file.path, false); });
+    t.test("llama_file.direct_past_end", [&] (testing & t) { check_read_past_end(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
 #if defined(__ANDROID__)
