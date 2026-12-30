@@ -1,20 +1,39 @@
 #include "mmq-hc-pre.cuh"
 #include "mma.cuh"
 #include "quantize.cuh"
+#include "quantize-mmq-q8_1.cuh"
+
+#include <type_traits>
 
 static constexpr ggml_prec HC_PREC     = GGML_PREC_Q8;
 static constexpr int       HC_J        = 64; // tokens per block
 static constexpr int       HC_NTHREADS = 256;
 static constexpr int       HC_I        = 128; // values of n_embd per block
 
+// Writes the values of a tile as Q8_1 for MMQ with Q8_0 weights, and as F32 if dst is set. One warp per token.
+static __device__ __forceinline__ void hc_pre_write_q8_1(
+        const float (* s)[HC_I], float * __restrict__ dst, block_q8_1_mmq * __restrict__ q8_1, const int n_embd, const int n_tokens, const int token0, const int embd0) {
+    constexpr mmq_q8_1_ds_layout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    const int i = 4*threadIdx.x;
+    for (int token = token0 + threadIdx.y; token < min(token0 + HC_J, n_tokens); token += HC_NTHREADS/WARP_SIZE) {
+        const float * v = s[token - token0] + i;
+        const float4  x = make_float4(v[0], v[1], v[2], v[3]);
+        if (dst != nullptr) {
+            *(float4 *) (dst + (int64_t) token*n_embd + embd0 + i) = x;
+        }
+        mmq_q8_1_store<ds_layout>(q8_1[(int64_t) embd0/HC_I*n_tokens + token], i, mmq_q8_1_quantize<ds_layout>(x));
+    }
+}
+
 // A block computes the same rows of all streams one after the other, so that the gates and the sums stay in registers.
 // It asks for the values of a stream before the matmul of the gate, so that they arrive in the meantime.
 // normalize: x is multiplied by norm_scales and gamma first, see ggml_cuda_hc_norm
-template <ggml_type type, bool normalize>
+// quantize: the result is also written to q8_1, and to dst only if dst is set
+template <ggml_type type, bool normalize, bool quantize>
 __launch_bounds__(HC_NTHREADS, 1)
 static __global__ void mul_mat_q_hc_pre(
         const char * __restrict__ w, const int * __restrict__ y, const float * __restrict__ x, const float * __restrict__ norm_scales,
-        const float * __restrict__ gamma, float * __restrict__ dst, const int n_embd, const int hc, const int n_tokens,
+        const float * __restrict__ gamma, float * __restrict__ dst, block_q8_1_mmq * __restrict__ q8_1, const int n_embd, const int hc, const int n_tokens,
         const int blocks_per_row, const int stride_row_w, const float scale) {
 #ifdef TURING_MMA_AVAILABLE
     static_assert(ggml_cuda_mmq_get_nthreads(type, HC_J, false, HC_PREC) == HC_NTHREADS && ggml_cuda_mmq_get_I(type, HC_J, false, HC_PREC) == HC_I,
@@ -51,13 +70,24 @@ static __global__ void mul_mat_q_hc_pre(
         });
     }
 
+    if constexpr (quantize) {
+        // the tiles are done, so their shared memory can hold the result
+        extern __shared__ int data_mul_mat_q[];
+        float (* s)[HC_I] = (float (*)[HC_I]) data_mul_mat_q;
+        mul_mat_q_for_each_output<type, HC_J, HC_PREC>([&](const int c, const int i, const int j) {
+            s[j][i] = scale * sums[c];
+        });
+        __syncthreads();
+        hc_pre_write_q8_1(s, dst, q8_1, n_embd, n_tokens, token0, embd0);
+        return;
+    }
     mul_mat_q_for_each_output<type, HC_J, HC_PREC>([&](const int c, const int i, const int j) {
         if (token0 + j < n_tokens) {
             dst[(int64_t) (token0 + j)*n_embd + embd0 + i] = scale * sums[c];
         }
     });
 #else
-    GGML_UNUSED_VARS(w, y, x, norm_scales, gamma, dst, n_embd, hc, n_tokens, blocks_per_row, stride_row_w, scale);
+    GGML_UNUSED_VARS(w, y, x, norm_scales, gamma, dst, q8_1, n_embd, hc, n_tokens, blocks_per_row, stride_row_w, scale);
     NO_DEVICE_CODE;
 #endif // TURING_MMA_AVAILABLE
 }
@@ -89,16 +119,17 @@ static size_t get_nbytes_shared(const int cc) {
     return mmq_get_nbytes_shared(config, cc);
 }
 
-template <bool normalize, typename... Args>
+template <bool normalize, bool quantize, typename... Args>
 static void launch_hc_up_pre(const dim3 grid, const int cc, cudaStream_t stream, Args... args) {
-    const size_t nbytes_shared = get_nbytes_shared(cc);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_hc_pre<GGML_TYPE_Q8_0, normalize>), nbytes_shared);
-    mul_mat_q_hc_pre<GGML_TYPE_Q8_0, normalize><<<grid, dim3(WARP_SIZE, HC_NTHREADS/WARP_SIZE, 1), nbytes_shared, stream>>>(args...);
+    const size_t nbytes_shared = std::max(get_nbytes_shared(cc), quantize ? HC_J*HC_I*sizeof(float) : 0);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_hc_pre<GGML_TYPE_Q8_0, normalize, quantize>), nbytes_shared);
+    mul_mat_q_hc_pre<GGML_TYPE_Q8_0, normalize, quantize><<<grid, dim3(WARP_SIZE, HC_NTHREADS/WARP_SIZE, 1), nbytes_shared, stream>>>(args...);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_op_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * pre, const ggml_cuda_hc_norm * norm) {
-    GGML_ASSERT(ggml_cuda_hc_up_pre_supported(up, pre, norm));
+void ggml_cuda_op_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * pre, const ggml_cuda_hc_norm * norm,
+        void * q8_1, const bool only_q8_1) {
+    GGML_ASSERT(ggml_cuda_hc_up_pre_supported(up, pre, norm) && (q8_1 != nullptr || !only_q8_1));
     const ggml_tensor * w  = up->src[0];
     const ggml_tensor * lo = up->src[1];
     const ggml_tensor * x  = norm != nullptr ? norm->x : pre->src[0];
@@ -113,10 +144,24 @@ void ggml_cuda_op_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor *
     quantize_mmq_q8_1_cuda((const float *) lo->data, nullptr, lo_q8_1.ptr, w->type, lo->ne[0], lo_stride, lo_stride*n_tokens, lo_stride*n_tokens,
                            n_lo, n_tokens, 1, 1, ctx.stream());
 
-    const auto launch = norm != nullptr ? launch_hc_up_pre<true,  const char *, const int *, const float *, const float *, const float *, float *, int, int, int, int, int, float>
-                                        : launch_hc_up_pre<false, const char *, const int *, const float *, const float *, const float *, float *, int, int, int, int, int, float>;
-    launch(dim3((n_tokens + HC_J - 1) / HC_J, n_embd / HC_I, 1), ggml_cuda_info().devices[ctx.device].cc, ctx.stream(),
-           (const char *) w->data, (const int *) lo_q8_1.ptr, (const float *) x->data, norm != nullptr ? norm->scales : nullptr,
-           norm != nullptr ? (const float *) norm->gamma->data : nullptr, (float *) pre->data, (int) n_embd, (int) x->ne[1], (int) n_tokens,
-           (int) (w->ne[0] / ggml_blck_size(w->type)), (int) (w->nb[1] / ggml_type_size(w->type)), ggml_get_op_params_f32(pre, 0));
+    const auto launch = [&](auto normalize, auto quantize) {
+        launch_hc_up_pre<decltype(normalize)::value, decltype(quantize)::value>(
+            dim3((n_tokens + HC_J - 1) / HC_J, n_embd / HC_I, 1), ggml_cuda_info().devices[ctx.device].cc, ctx.stream(),
+            (const char *) w->data, (const int *) lo_q8_1.ptr, (const float *) x->data, norm != nullptr ? norm->scales : nullptr,
+            norm != nullptr ? (const float *) norm->gamma->data : nullptr, only_q8_1 ? nullptr : (float *) pre->data, (block_q8_1_mmq *) q8_1,
+            (int) n_embd, (int) x->ne[1], (int) n_tokens, (int) (w->ne[0] / ggml_blck_size(w->type)), (int) (w->nb[1] / ggml_type_size(w->type)),
+            ggml_get_op_params_f32(pre, 0));
+    };
+    const auto launch_normalize = [&](auto normalize) {
+        if (q8_1 != nullptr) {
+            launch(normalize, std::true_type{});
+        } else {
+            launch(normalize, std::false_type{});
+        }
+    };
+    if (norm != nullptr) {
+        launch_normalize(std::true_type{});
+    } else {
+        launch_normalize(std::false_type{});
+    }
 }

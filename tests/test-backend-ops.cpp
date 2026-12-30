@@ -9678,6 +9678,8 @@ struct test_hc_token_slices : public test_case {
     const ggml_type type;      // of the down and inject weights
     const bool      norm_read; // the normalized streams are an output of the graph too
     const ggml_type type_up;   // F32: too large for slices, so the mixer runs as a whole
+    const int       n_proj;    // matmuls that read the result of the mixer: its kernel writes the quantized copy for them
+    const bool      pre_read;  // the result of the mixer is an output of the graph too
 
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
@@ -9686,22 +9688,24 @@ struct test_hc_token_slices : public test_case {
     std::vector<ggml_tensor *> verify;
     mutable bool has_counter = false;
 
-    test_hc_token_slices(int64_t n_t, ggml_type type = GGML_TYPE_Q8_0, bool norm_read = false, ggml_type type_up = GGML_TYPE_Q8_0)
-        : n_t(n_t), type(type), norm_read(norm_read), type_up(type_up) {}
+    test_hc_token_slices(int64_t n_t, ggml_type type = GGML_TYPE_Q8_0, bool norm_read = false, ggml_type type_up = GGML_TYPE_Q8_0,
+            int n_proj = 0, bool pre_read = true)
+        : n_t(n_t), type(type), norm_read(norm_read), type_up(type_up), n_proj(n_proj), pre_read(pre_read) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "HC_TOKEN_SLICES";
     }
 
-    std::string vars() override { return VARS_TO_STR4(n_t, type, norm_read, type_up); }
+    std::string vars() override { return VARS_TO_STR6(n_t, type, norm_read, type_up, n_proj, pre_read); }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 3e-3; } // two quantized matmuls, as in test_hc_pre_mm
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_token_chain_count");
-        has_counter = counter != nullptr;
+        const bool has_slices = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_token_chain_count") != nullptr;
+        const auto counter    = backend_proc<backend_counter_fn>(backend, n_proj > 0 ? "ggml_backend_cuda_q8_1_sink_count" : "ggml_backend_cuda_token_chain_count");
+        has_counter = has_slices && counter != nullptr;
         return has_counter ? counter(backend) : 0;
     }
 
@@ -9737,8 +9741,14 @@ struct test_hc_token_slices : public test_case {
         }
         ggml_tensor * lo   = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, down, xn), 1.0f / hc));
         ggml_tensor * gate = ggml_mul_mat(ctx, up, lo);
-        keep(ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
-                ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f / hc));
+        ggml_tensor * pre = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f / hc);
+        if (pre_read) {
+            keep(pre);
+        }
+        for (int i = 0; i < n_proj; ++i) {
+            keep(ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, 256), pre));
+        }
         keep(ggml_mul_mat(ctx, inject, xn));
         return verify.back();
     }
@@ -36847,6 +36857,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_token_slices(1000, type));
     }
     test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
+    for (int n_proj : { 1, 2 }) {
+        test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, n_proj, false));
+        test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, true,  GGML_TYPE_Q8_0, n_proj, true));
+    }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K }) {
         test_cases.emplace_back(new test_q8_1_sink(type, 8, 300, true,  false));
         test_cases.emplace_back(new test_q8_1_sink(type, 8, 300, false, true));

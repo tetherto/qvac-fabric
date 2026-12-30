@@ -43,6 +43,9 @@ bool ggml_cuda_hc_norm_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda_hc_
 // whether the chain is only the matmul up and the gated HC_PRE pre that reads its result
 bool ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, int & up, int & pre);
 
+// whether nothing but these matmuls reads the values of node i, all as src1
+bool ggml_cuda_only_matmuls_read(const ggml_cgraph * cgraph, int i, const std::vector<ggml_tensor *> & matmuls);
+
 using ggml_cuda_compute_node_t = bool (*)(ggml_backend_cuda_context & ctx, ggml_tensor * node);
 
 // hc_norm: the normalized streams that an HC_PRE in the chain reads, if they are not in memory

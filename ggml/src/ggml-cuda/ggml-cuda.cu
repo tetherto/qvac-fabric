@@ -6902,7 +6902,9 @@ struct ggml_cuda_cutlass_activation_plan {
         ggml_cuda_hc_norm_match             hc_norm_match; // post >= 0: the kernel of that HC_POST quantizes src1, which is not stored
         size_t                              hc_norm_offset      = 0;
         ggml_cuda_hc_norm                   hc_norm; // x is set once the kernel ran
-        bool                                src1_written        = true; // Q8_1: false if a generated kernel wrote only the copy
+        bool                                src1_written        = true; // Q8_1: false if a kernel wrote only the copy
+        int                                 hc_up               = -1; // >= 0: the mixer kernel that starts at this node can write the Q8_1 copy
+        bool                                hc_pre_private      = false; // hc_up >= 0: only the group reads the result of the mixer
     };
 
     struct mlp {
@@ -6981,6 +6983,18 @@ struct ggml_cuda_cutlass_activation_plan {
         it->hc_norm  = { post, mul->src[1], scales };
         it->prepared = true;
         return true;
+    }
+
+    // runs the up matmul of a mixer together with its HC_PRE, and quantizes the result if a group reads it
+    void run_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int up, int pre, const ggml_cuda_hc_norm * norm) {
+        const auto it   = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.hc_up == up; });
+        const bool copy = it != groups.end() && workspace != nullptr;
+        ggml_cuda_op_hc_up_pre(ctx, cgraph->nodes[up], cgraph->nodes[pre], norm, copy ? workspace + it->workspace_offset : nullptr, copy && it->hc_pre_private);
+        if (copy) {
+            it->prepared     = true;
+            it->src1_written = !it->hc_pre_private;
+            ctx.q8_1_sink_count++;
+        }
     }
 
     // the group whose src1 is not in memory and is read by one of the nodes [first, last]
@@ -7270,14 +7284,14 @@ static void ggml_cuda_plan_add_q8_1_node(ggml_cuda_cutlass_activation_plan & pla
 }
 
 static bool ggml_cuda_try_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain,
-                                    const ggml_cuda_hc_norm * hc_norm) {
+                                    const ggml_cuda_hc_norm * hc_norm, ggml_cuda_cutlass_activation_plan & activation_plan) {
     int up;
     int pre;
     if (!ggml_cuda_match_hc_up_pre(cgraph, chain, up, pre) ||
         !ggml_cuda_hc_up_pre_supported(cgraph->nodes[up], cgraph->nodes[pre], hc_norm)) {
         return false;
     }
-    ggml_cuda_op_hc_up_pre(ctx, cgraph->nodes[up], cgraph->nodes[pre], hc_norm);
+    activation_plan.run_hc_up_pre(ctx, cgraph, up, pre, hc_norm);
     return true;
 }
 
@@ -7292,7 +7306,7 @@ static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_c
     }
     const ggml_cuda_hc_norm * hc_norm = activation_plan.hc_norm(chain.first, chain.last);
     const auto compute = [](ggml_backend_cuda_context & ctx, ggml_tensor * node) { return ggml_cuda_compute_forward(ctx, node); };
-    if (!activation_plan.run_hc_post_norm(*cuda_ctx, cgraph, i) && !ggml_cuda_try_hc_up_pre(*cuda_ctx, cgraph, chain, hc_norm) &&
+    if (!activation_plan.run_hc_post_norm(*cuda_ctx, cgraph, i) && !ggml_cuda_try_hc_up_pre(*cuda_ctx, cgraph, chain, hc_norm, activation_plan) &&
         !ggml_cuda_run_token_chain(*cuda_ctx, cgraph, chain, hc_norm, compute)) {
         return -1;
     }
@@ -7336,8 +7350,22 @@ static void ggml_cuda_plan_add_hc_norm(ggml_cuda_cutlass_activation_plan & plan,
     }
 }
 
-// lets the kernel of an HC_POST quantize the normalized streams for a Q8_1 group if nothing else reads them from memory
-static void ggml_cuda_plan_add_hc_norms(ggml_cuda_cutlass_activation_plan & plan, const ggml_cgraph * cgraph) {
+// lets the kernel of a mixer quantize its result for the Q8_1 group that reads it
+static void ggml_cuda_plan_add_hc_up_pre(ggml_cuda_cutlass_activation_plan & plan, const ggml_cgraph * cgraph, const int up, const int pre) {
+    const ggml_tensor * result = cgraph->nodes[pre];
+    const auto it = std::find_if(plan.groups.begin(), plan.groups.end(), [&](const auto & g) {
+        return g.q8_1_ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 && (g.src1 == result || (g.src1->view_src == result && g.src1->view_offs == 0)) &&
+            ggml_is_matrix(g.src1) && ggml_is_contiguous(g.src1) && ggml_are_same_shape(g.src1, result) && result->ne[0] % MATRIX_ROW_PADDING == 0;
+    });
+    if (it != plan.groups.end()) {
+        it->hc_up          = up;
+        it->hc_pre_private = ggml_cuda_only_matmuls_read(cgraph, pre, it->nodes);
+    }
+}
+
+// lets the kernels of the mixers quantize what the Q8_1 groups read: the normalized streams, if nothing else reads them from
+// memory, and the result of the mixer
+static void ggml_cuda_plan_add_hc_copies(ggml_cuda_cutlass_activation_plan & plan, const ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_token_chain chain;
         if (!ggml_cuda_match_token_chain(cgraph, i, chain)) {
@@ -7347,6 +7375,11 @@ static void ggml_cuda_plan_add_hc_norms(ggml_cuda_cutlass_activation_plan & plan
         if (ggml_cuda_match_hc_norm(cgraph, chain, match) && ggml_cuda_token_chain_memory_ok(cgraph, chain) &&
             ggml_cuda_hc_norm_memory_ok(cgraph, match)) {
             ggml_cuda_plan_add_hc_norm(plan, cgraph, match);
+        }
+        int up;
+        int pre;
+        if (ggml_cuda_match_hc_up_pre(cgraph, chain, up, pre)) {
+            ggml_cuda_plan_add_hc_up_pre(plan, cgraph, up, pre);
         }
         i = chain.last;
     }
@@ -7462,11 +7495,11 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
         return plan;
     }
     if (!concurrent_events_active) {
-        ggml_cuda_plan_add_hc_norms(plan, cgraph);
+        ggml_cuda_plan_add_hc_copies(plan, cgraph);
     }
 
     for (auto it = plan.groups.begin(); it != plan.groups.end();) {
-        bool          safe = it->nodes.size() >= 2 || it->hc_norm_match.post >= 0;
+        bool          safe = it->nodes.size() >= 2 || it->hc_norm_match.post >= 0 || it->hc_up >= 0;
 #ifdef GGML_CUDA_NVRTC_FUSION
         // a generated kernel can write the quantized copy of a single matmul's input while it computes it
         if (it->nodes.size() == 1 && ggml_cuda_nvrtc_active() &&
@@ -7515,6 +7548,9 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
         }
         if (it->hc_norm_match.post >= 0) {
             it->first = it->hc_norm_match.post;
+        }
+        if (it->hc_up >= 0) {
+            it->first = it->hc_up;
         }
         ++it;
     }
@@ -9655,14 +9691,14 @@ static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
 }
 
 #ifdef GGML_CUDA_NVRTC_FUSION
-static uint64_t ggml_backend_cuda_nvrtc_fusion_count(ggml_backend_t backend) {
-    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
-    return ctx->nvrtc_fusion_count;
-}
-
 static uint64_t ggml_backend_cuda_q8_1_sink_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->q8_1_sink_count;
+}
+
+static uint64_t ggml_backend_cuda_nvrtc_fusion_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->nvrtc_fusion_count;
 }
 
 static void ggml_backend_cuda_device_graph_alloc_deps(

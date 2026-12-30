@@ -372,6 +372,28 @@ bool ggml_cuda_hc_norm_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda_hc_
     });
 }
 
+bool ggml_cuda_only_matmuls_read(const ggml_cgraph * cgraph, const int i, const std::vector<ggml_tensor *> & matmuls) {
+    const ggml_tensor * t = cgraph->nodes[i];
+    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    int n_pending = ggml_node_get_use_count(cgraph, i);
+    for (int j = i + 1; j < cgraph->n_nodes && n_pending > 0; ++j) {
+        const ggml_tensor * node    = cgraph->nodes[j];
+        const int           n_reads = count_reads_of_root(node, t);
+        if (n_reads == 0) {
+            continue;
+        }
+        const bool is_matmul = n_reads == 1 && node->op == GGML_OP_MUL_MAT && root_of(node->src[1]) == t &&
+            std::find(matmuls.begin(), matmuls.end(), node) != matmuls.end();
+        if (!is_matmul && (!is_view(node) || (node->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            return false;
+        }
+        n_pending += (is_view(node) ? ggml_node_get_use_count(cgraph, j) : 0) - n_reads;
+    }
+    return n_pending == 0;
+}
+
 struct sliced_node {
     ggml_tensor                           node;
     std::array<ggml_tensor, GGML_MAX_SRC> src;
