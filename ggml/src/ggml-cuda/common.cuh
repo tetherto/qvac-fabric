@@ -1613,6 +1613,7 @@ struct ggml_backend_cuda_context {
     uint64_t bf16_count = 0; // F32 results that a kernel stored in BF16
     ggml_cuda_cell_lists cell_lists;
     uint64_t cell_lists_count = 0; // lists of cells written together with their mask
+    uint64_t topk_moe_count   = 0; // routings of the experts run in one kernel
     uint64_t moe_shared_count = 0; // weighted sums of experts that also add the shared expert
 
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens

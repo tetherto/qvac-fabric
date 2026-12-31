@@ -3,6 +3,7 @@
 #include "l2-clip.cuh"
 #include "mmq.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "topk-moe.cuh"
 #include "token-slices.cuh"
 
 #ifdef GGML_CUDA_NVRTC_FUSION
@@ -315,6 +316,18 @@ struct nf_graph {
                     }
                 }
                 i += count - 1;
+            }
+        }
+        // same for the routing of the experts, which would sort the scores of all experts otherwise
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_topk_moe_match m;
+            if (ggml_cuda_match_topk_moe(g, i, m)) {
+                for (int k = 0; k < m.node_count; ++k) {
+                    if (kind[i + k] != NF_VIEW) {
+                        kind[i + k] = NF_NONE;
+                    }
+                }
+                i += m.node_count - 1;
             }
         }
         for (int i = 0; i < n; ++i) {

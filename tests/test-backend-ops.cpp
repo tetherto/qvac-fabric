@@ -23049,6 +23049,26 @@ struct test_topk_moe : public test_case {
     }
 };
 
+// a routing of many tokens that CUDA runs in one kernel, also when it generates kernels for the rest of the graph
+struct test_topk_moe_fused : public test_topk_moe {
+    mutable bool has_counter = false;
+
+    using test_topk_moe::test_topk_moe;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TOPK_MOE_FUSED";
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_topk_moe_count");
+        has_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_counter; }
+};
+
 struct test_moe_reduce : public test_case {
     const int64_t n_embd;
     const int64_t n_expert_used;
@@ -37258,6 +37278,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+    for (MoeGatingFunc gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID}) {
+        test_cases.emplace_back(new test_topk_moe_fused({256, 600, 1, 1}, 8, true, false, gate));
+        test_cases.emplace_back(new test_topk_moe_fused({ 32,  64, 1, 1}, 4, true, false, gate));
     }
 
     // the sum is adjusted with an additive bias instead of a lower clamp (DeepSeek-V4.1, Inkling 2)

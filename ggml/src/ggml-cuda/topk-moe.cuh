@@ -18,6 +18,18 @@ struct ggml_cuda_topk_moe_args {
     int  n_group_used{};
 };
 
+struct ggml_cuda_topk_moe_match {
+    ggml_cuda_topk_moe_args args;
+    int                     node_count   = 0;
+    int                     out_nodes[2] = {}; // the ids and the weights
+    const ggml_tensor *     clamp        = nullptr;
+    const ggml_tensor *     scale        = nullptr;
+    const ggml_tensor *     bias         = nullptr;
+};
+
+// the routing of the experts that starts at node i and runs in one kernel, if the memory of the nodes allows it
+bool ggml_cuda_match_topk_moe(const ggml_cgraph * cgraph, int i, ggml_cuda_topk_moe_match & match);
+
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             logits,
                            ggml_tensor *                   weights,
