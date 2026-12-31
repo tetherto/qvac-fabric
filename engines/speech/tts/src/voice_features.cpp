@@ -5,12 +5,13 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #define DR_WAV_IMPLEMENTATION
-#include "dr_wav.h"
+#include "wav_decode.h"
 
 // ============================================================================
 // WAV I/O
@@ -25,29 +26,12 @@ bool wav_load(const std::string & path,
         fprintf(stderr, "wav_load: failed to open %s\n", path.c_str());
         return false;
     }
-    out_sr = (int)wav.sampleRate;
-
-    std::vector<float> interleaved(wav.totalPCMFrameCount * wav.channels);
-    drwav_uint64 frames = drwav_read_pcm_frames_f32(&wav, wav.totalPCMFrameCount, interleaved.data());
-    if (frames != wav.totalPCMFrameCount) {
-        fprintf(stderr, "wav_load: short read (%llu / %llu)\n",
-                (unsigned long long)frames, (unsigned long long)wav.totalPCMFrameCount);
+    std::unique_ptr<drwav, decltype(&drwav_uninit)> cleanup(&wav, drwav_uninit);
+    if (!tts_wav::decode_mono(wav, out_samples)) {
+        fprintf(stderr, "wav_load: invalid or truncated audio in %s\n", path.c_str());
+        return false;
     }
-
-    // Down-mix to mono.
-    out_samples.resize(frames);
-    if (wav.channels == 1) {
-        std::memcpy(out_samples.data(), interleaved.data(), frames * sizeof(float));
-    } else {
-        const int ch = (int)wav.channels;
-        for (drwav_uint64 i = 0; i < frames; ++i) {
-            float acc = 0.0f;
-            for (int c = 0; c < ch; ++c) acc += interleaved[i * ch + c];
-            out_samples[i] = acc / (float)ch;
-        }
-    }
-
-    drwav_uninit(&wav);
+    out_sr = static_cast<int>(wav.sampleRate);
     return true;
 }
 
