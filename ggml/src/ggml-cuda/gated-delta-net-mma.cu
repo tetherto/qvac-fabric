@@ -150,22 +150,22 @@ struct acc_factor {
     }
 };
 
-// c[i] += a * (16 columns of rows row + 8 * i of B from column k on), B_BF16: B has no residual
-template <int TILES, bool TB, bool B_BF16, int R, int C>
+// c[i] += a * (16 columns of rows row + 8 * i of B from column k on), RESIDUALS: with what the rounding of the factors to BF16 lost
+template <int TILES, bool TB, bool RESIDUALS, int R, int C>
 __device__ __forceinline__ void multiply(acc * c, const acc_factor & a, const matrix<R, C> & b, int row, int k) {
     b_tile bh[TILES], bl[TILES];
 #pragma unroll
     for (int i = 0; i < TILES; ++i) {
         bh[i] = load<b_tile, TB>(b, row + 8 * i, k, false);
-        if constexpr (!B_BF16) {
+        if constexpr (RESIDUALS) {
             bl[i] = load<b_tile, TB>(b, row + 8 * i, k, true);
         }
     }
+    if constexpr (RESIDUALS) {
 #pragma unroll
-    for (int i = 0; i < TILES; ++i) {
-        mma(c[i], a.lo, bh[i]);
-    }
-    if constexpr (!B_BF16) {
+        for (int i = 0; i < TILES; ++i) {
+            mma(c[i], a.lo, bh[i]);
+        }
 #pragma unroll
         for (int i = 0; i < TILES; ++i) {
             mma(c[i], a.hi, bl[i]);
@@ -199,7 +199,8 @@ template <int C> __device__ __forceinline__ void invert(shared_head<C> & s) {
 }
 
 // The part of a head that one warp computes: 16 value columns from v0 on. Their state stays in registers, and so do the
-// products of the values. The warps share only q, k and the products between tokens. BF16: q, k and v are stored in BF16.
+// products of the values. The warps share only q, k and the products between tokens.
+// BF16: q, k and v are stored in BF16, and the other factors of the products are rounded to it. The state itself stays F32.
 template <int C, bool BF16> struct head_part {
     static constexpr int WARPS = 8;
     static constexpr int TILES = C / 8; // of 16 value columns x 8 tokens
@@ -379,8 +380,8 @@ template <int C, bool BF16> struct head_part {
 #pragma unroll
         for (int j = 0; j < D / 16; ++j) {
             const acc_factor f(state + 2 * j);
-            multiply<TILES, false, BF16>(qs, f, s.q[buffer], 0, 16 * j);
-            multiply<TILES, false, BF16>(ks, f, s.k[buffer], 0, 16 * j);
+            multiply<TILES, false, !BF16>(qs, f, s.q[buffer], 0, 16 * j);
+            multiply<TILES, false, !BF16>(ks, f, s.k[buffer], 0, 16 * j);
         }
     }
 
@@ -402,7 +403,7 @@ template <int C, bool BF16> struct head_part {
     __device__ __forceinline__ void solve(acc * solved, const acc * values) const {
 #pragma unroll
         for (int j = 0; j < C / 16; ++j) {
-            multiply<TILES, false, false>(solved, acc_factor(values + 2 * j), s.inverse, 0, 16 * j);
+            multiply<TILES, false, !BF16>(solved, acc_factor(values + 2 * j), s.inverse, 0, 16 * j);
         }
     }
 
@@ -410,7 +411,7 @@ template <int C, bool BF16> struct head_part {
     __device__ __forceinline__ void write_output(acc * qs, const acc * solved, int64_t t0, int valid) const {
 #pragma unroll
         for (int j = 0; j < C / 16; ++j) {
-            multiply<TILES, false, false>(qs, acc_factor(solved + 2 * j), s.p, 0, 16 * j);
+            multiply<TILES, false, !BF16>(qs, acc_factor(solved + 2 * j), s.p, 0, 16 * j);
         }
 #pragma unroll
         for (int j = 0; j < TILES; ++j) {
@@ -446,7 +447,7 @@ template <int C, bool BF16> struct head_part {
             const acc_factor f(solved + 2 * j);
 #pragma unroll
             for (int d = 0; d < D; d += 32) {
-                multiply<4, true, BF16>(state + d / 8, f, s.k[buffer], d, 16 * j);
+                multiply<4, true, !BF16>(state + d / 8, f, s.k[buffer], d, 16 * j);
             }
         }
     }
