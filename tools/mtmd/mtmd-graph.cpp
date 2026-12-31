@@ -606,6 +606,10 @@ ggml_tensor * mtmd_graph::build_ffn(
 
     if (down) {
         cur = build_mm(down, cur);
+        if (proj_type == PROJECTOR_TYPE_LIGHTONOCR) {
+            // some ffn_down outputs exceed the f16 range (CUDA cuBLAS gives inf/nan)
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+        }
     }
 
     if (down_b) {
