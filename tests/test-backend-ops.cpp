@@ -14820,12 +14820,12 @@ struct test_mul_mat_prec_f32 : public test_mul_mat {
     }
 };
 
-// F16 x F32 with GGML_PREC_F32 accumulation: outputs above the F16 range must stay finite
+// F16 x F32 with GGML_PREC_BF16 accumulation: outputs above the F16 range must stay finite
 struct test_mul_mat_f16_range : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
 
     std::string vars() override {
-        return "acc=f32,f16_range," + test_mul_mat::vars();
+        return "acc=bf16,f16_range," + test_mul_mat::vars();
     }
 
     // all-positive data so that the dot products of k ~ 4096 exceed 65504
@@ -14838,7 +14838,7 @@ struct test_mul_mat_f16_range : public test_mul_mat {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * out = test_mul_mat::build_graph(ctx);
-        GGML_ASSERT(ggml_prec_set_acc(out, GGML_PREC_F32));
+        GGML_ASSERT(ggml_prec_set_acc(out, GGML_PREC_BF16));
         return out;
     }
 };
