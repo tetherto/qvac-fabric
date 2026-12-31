@@ -35983,6 +35983,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // around the widths at which the CUDA selection holds more keys per thread, takes more threads or gives up
+    for (int64_t n : {128, 256, 512, 1024, 2048, 3072, 4096, 8192, 12288, 16384}) {
+        for (int64_t cols : {n, n + 1}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 3, 1, 1}, cols/3));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 3, 1, 1}, cols/3, true));
+        }
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {3000, 5, 1, 1}, 3000));
     // the Qwen4 QSA indexer at d16384 and d32768: 512 of the pools of each token of a 512-token ubatch
     for (int64_t n_pool : {4288, 8448}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, 512, 1, 1}, 512));

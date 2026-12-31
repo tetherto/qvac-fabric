@@ -37,6 +37,15 @@ using namespace cub;
 #    endif  // CCCL >= 3.4.3
 #endif      // GGML_CUDA_USE_CUB
 
+// widest row whose keys one block holds in registers, 0 disables
+#ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT
+#    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#        define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT 0
+#    else
+#        define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT 16384
+#    endif
+#endif // GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT
+
 // max rows for the per-row DeviceTopK / CUB argsort path before switching to radix / bitonic
 #ifndef GGML_CUDA_TOP_K_NROWS_THRESHOLD
 #    ifdef CUB_TOP_K_AVAILABLE
@@ -296,6 +305,126 @@ static void top_k_radix_cuda(
     }
 }
 
+// the sum of value over all threads of the block
+template <int nwarps>
+static __device__ __forceinline__ int top_k_block_sum(int value, int * __restrict__ warp_sums) {
+    value = warp_reduce_sum<WARP_SIZE>(value);
+    if constexpr (nwarps == 1) {
+        return value;
+    }
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) {
+        warp_sums[threadIdx.x / WARP_SIZE] = value;
+    }
+    __syncthreads();
+    const int total = warp_reduce_sum<WARP_SIZE>(lane < nwarps ? warp_sums[lane] : 0);
+    __syncthreads();
+    return total;
+}
+
+// the sum of value over the threads of the block before this one
+template <int nwarps>
+static __device__ __forceinline__ uint32_t top_k_block_sum_before(const uint32_t value, uint32_t * __restrict__ warp_sums) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    uint32_t sum = value;
+#pragma unroll
+    for (int offset = 1; offset < WARP_SIZE; offset *= 2) {
+        const uint32_t before = ggml_cuda_shfl_up(sum, offset, WARP_SIZE);
+        sum += lane >= offset ? before : 0;
+    }
+    if (lane == WARP_SIZE - 1) {
+        warp_sums[warp] = sum;
+    }
+    __syncthreads();
+    sum -= value;
+    for (int w = 0; w < warp; ++w) {
+        sum += warp_sums[w];
+    }
+    return sum;
+}
+
+// the largest key that at least k keys of the row reach: the k-th largest key, found bit by bit
+template <int nwarps, int nkeys>
+static __device__ __forceinline__ uint32_t top_k_threshold(const uint32_t (&keys)[nkeys], const int k, int * __restrict__ warp_sums) {
+    uint32_t threshold = 0;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint32_t candidate = threshold | (1U << bit);
+        int count = 0;
+#pragma unroll
+        for (int i = 0; i < nkeys; ++i) {
+            count += keys[i] >= candidate;
+        }
+        if (top_k_block_sum<nwarps>(count, warp_sums) >= k) {
+            threshold = candidate;
+        }
+    }
+    return threshold;
+}
+
+// one block per row, each thread keeps the keys of a contiguous part of the row in registers
+// writes the columns above the threshold, then the lowest columns at the threshold, both in column order
+template <int nwarps, int nkeys>
+static __global__ void top_k_select_kernel(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+    __shared__ int warp_sums[nwarps];
+
+    const int     thread_cols = (ncols + nwarps*WARP_SIZE - 1) / (nwarps*WARP_SIZE);
+    const int     col_begin   = threadIdx.x * thread_cols;
+    const float * row_src     = src + (size_t) blockIdx.x * ncols;
+    int *         row_dst     = dst + (size_t) blockIdx.x * k;
+
+    // no key of a value is 0, so the search does not count the slots without a column
+    uint32_t keys[nkeys];
+#pragma unroll
+    for (int i = 0; i < nkeys; ++i) {
+        const int col = col_begin + i;
+        keys[i] = i < thread_cols && col < ncols ? max(top_k_float_to_ordered(row_src[col]), 1U) : 0;
+    }
+
+    const uint32_t threshold = top_k_threshold<nwarps>(keys, k, warp_sums);
+
+    // the upper half counts the keys above the threshold, the lower half those at the threshold
+    uint32_t counts = 0;
+#pragma unroll
+    for (int i = 0; i < nkeys; ++i) {
+        counts += keys[i] > threshold ? 1U << 16 : keys[i] == threshold ? 1U : 0U;
+    }
+    const int      n_above = top_k_block_sum<nwarps>(counts >> 16, warp_sums);
+    const uint32_t before  = top_k_block_sum_before<nwarps>(counts, (uint32_t *) warp_sums);
+
+    int pos_above = before >> 16;
+    int pos_at    = n_above + (before & 0xFFFF);
+#pragma unroll
+    for (int i = 0; i < nkeys; ++i) {
+        if (keys[i] > threshold) {
+            row_dst[pos_above++] = col_begin + i;
+        } else if (keys[i] == threshold && pos_at < k) {
+            row_dst[pos_at++] = col_begin + i;
+        }
+    }
+}
+
+template <int nwarps, int nkeys>
+static bool top_k_try_select(const float * src, int * dst, const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+    if (ncols > nwarps*WARP_SIZE*nkeys) {
+        return false;
+    }
+    static_assert(nwarps*WARP_SIZE*nkeys < 1 << 16, "the counts do not fit in 16 bits");
+    top_k_select_kernel<nwarps, nkeys><<<(int) nrows, nwarps*WARP_SIZE, 0, stream>>>(src, dst, ncols, k);
+    return true;
+}
+
+static void top_k_select_cuda(const float * src, int * dst, const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+    const bool launched =
+        top_k_try_select< 1,  4>(src, dst, ncols, nrows, k, stream) || top_k_try_select< 4,  2>(src, dst, ncols, nrows, k, stream) ||
+        top_k_try_select< 4,  4>(src, dst, ncols, nrows, k, stream) ||
+        top_k_try_select< 4,  8>(src, dst, ncols, nrows, k, stream) || top_k_try_select< 4, 16>(src, dst, ncols, nrows, k, stream) ||
+        top_k_try_select< 4, 24>(src, dst, ncols, nrows, k, stream) || top_k_try_select< 4, 32>(src, dst, ncols, nrows, k, stream) ||
+        top_k_try_select<16, 16>(src, dst, ncols, nrows, k, stream) || top_k_try_select<16, 24>(src, dst, ncols, nrows, k, stream) ||
+        top_k_try_select<16, 32>(src, dst, ncols, nrows, k, stream);
+    GGML_ASSERT(launched);
+}
+
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
@@ -351,6 +480,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
                                   ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS &&
                                   nrows <= ggml_cuda_info().devices[device].nsm;
+
+    if (ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT && nrows <= INT_MAX) {
+        top_k_select_cuda(src0_d, dst_d, ncols, nrows, k, stream);
+        return;
+    }
 
     if (bitonic_short || bitonic_few_rows) {
         // the padded row must fit in shared memory
