@@ -21,18 +21,29 @@ bool wav_load(const std::string & path,
               std::vector<float> & out_samples,
               int & out_sr)
 {
+    return wav_load_limited(path, out_samples, out_sr, 0) == wav_load_result::ok;
+}
+
+wav_load_result wav_load_limited(const std::string & path,
+                                 std::vector<float> & out_samples,
+                                 int & out_sr,
+                                 uint32_t max_seconds)
+{
     drwav wav;
     if (!drwav_init_file(&wav, path.c_str(), nullptr)) {
         fprintf(stderr, "wav_load: failed to open %s\n", path.c_str());
-        return false;
+        return wav_load_result::invalid;
     }
     std::unique_ptr<drwav, decltype(&drwav_uninit)> cleanup(&wav, drwav_uninit);
+    if (max_seconds && wav.totalPCMFrameCount > uint64_t(max_seconds) * wav.sampleRate) {
+        return wav_load_result::too_long;
+    }
     if (!tts_wav::decode_mono(wav, out_samples)) {
         fprintf(stderr, "wav_load: invalid or truncated audio in %s\n", path.c_str());
-        return false;
+        return wav_load_result::invalid;
     }
     out_sr = static_cast<int>(wav.sampleRate);
-    return true;
+    return wav_load_result::ok;
 }
 
 // ============================================================================
