@@ -302,7 +302,9 @@ void ggml_cuda_mul_mat_q(
     {
         int64_t ncols_opt = ne11;
         if (ids) {
-            ncols_opt = ggml_cuda_mmq_expert_ncols(ne12, ids->ne[0], ne02, prec_src1);
+            // The columns of a tile belong to one expert: a narrow tile that covers ncols_opt in several steps has no advantage.
+            const int J_max = ggml_cuda_mmq_get_J_best(src0->type, INT_MAX, fallback, cc, smpbo, prec_src1);
+            ncols_opt = std::min<int64_t>(ggml_cuda_mmq_expert_ncols(ne12, ids->ne[0], ne02, prec_src1), J_max);
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);

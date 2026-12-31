@@ -1006,6 +1006,36 @@ static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles(
     ggml_cuda_mmq_prefetch_rows<1, nbytes_y, nthreads>([&](const int) { return (const char *) ((const block_q8_1_mmq *) y + ncols_y); });
 }
 
+// DGX Spark has 48 SMs. The block with this distance in the order of the blocks starts about when the current one ends.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+static constexpr __device__ int ggml_cuda_mmq_next_block() {
+    return 48*ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1);
+}
+
+// Prefetches the first step of the row tile it of tile_spec[jt]. The loads of a new block otherwise wait for the DRAM of DGX Spark.
+// Wide tiles with integer math wait for the math instead.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_expert_tile(
+        const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y,
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int jt, const int it,
+        const int nrows_x, const int stride_row_x, const int stride_channel_x, const int ncols_y) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+    constexpr bool waits_for_dram = prec_src1 == GGML_PREC_Q4 || J <= 64;
+    constexpr int  I              = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+    constexpr int  I_dst          = has_fusion ? I/2 : I;
+
+    const ggml_cuda_mm_id_tile_spec tile = tile_spec[jt];
+    if (!waits_for_dram || tile.col_low == tile.col_high) {
+        return;
+    }
+    ggml_cuda_mmq_prefetch_tiles<type, J, fallback, prec_src1, has_fusion>(
+        x, x_gate, tile.expert*stride_channel_x + it*I_dst*stride_row_x, y + tile.col_low*(sizeof(block_q8_1_mmq)/sizeof(int)),
+        stride_row_x, ncols_y, nrows_x - it*I_dst - 1);
+#else
+    GGML_UNUSED_VARS(x, x_gate, y, tile_spec, jt, it, nrows_x, stride_row_x, stride_channel_x, ncols_y);
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+}
+
 // Adds the product of a tile of x and a tile of y over the blocks [kb0_start, kb0_stop) of K to sum, the accumulators of the
 // outputs that this thread owns. has_fusion: x and x_gate are the up and gate weights.
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
@@ -1260,6 +1290,13 @@ static __global__ void mul_mat_q(
                 return;
             }
 
+            const int next    = blockIdx.x + gridDim.x*(blockIdx.y + gridDim.y*blockIdx.z) + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
+            const int next_jt = next / (gridDim.x*gridDim.y) * gridDim.x + next % gridDim.x;
+            if (next_jt < int(ntj.z)) {
+                ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, has_fusion>(
+                    x, x_gate, y, tile_spec, next_jt, next / gridDim.x % gridDim.y, nrows_x, stride_row_x, stride_channel_x, ncols_y);
+            }
+
             // __syncthreads(); // There is no previous tile that could cause a race condition.
 #pragma unroll
             for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
@@ -1338,6 +1375,14 @@ static __global__ void mul_mat_q(
                 kb0_stop  = min(blocks_per_ne00.z, uint32_t(kbc_stop - kbc));
 
                 continue;
+            }
+
+            const uint32_t next = blockIdx.x + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
+            if (gridDim.x == nsamples_y.z*nchannels_y.z*ntj.z*nti && next < gridDim.x) { // one block per tile
+                int next_jt, next_zt, next_wt, next_it;
+                mmq_get_tile_coords(next, ntj, nchannels_y, nsamples_y, ntiles_per_col, band, next_jt, next_zt, next_wt, next_it);
+                ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, false>(
+                    x, x_gate, y, tile_spec, next_jt, next_it, nrows_x, stride_row_x, stride_channel_x, ncols_y);
             }
 
             __syncthreads();
