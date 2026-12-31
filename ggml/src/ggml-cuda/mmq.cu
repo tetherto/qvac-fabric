@@ -348,7 +348,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ntj, J_best, fusion_device, dst->type == GGML_TYPE_BF16};
+            ntj, J_best, fusion_device, dst->type == GGML_TYPE_BF16 || ctx.bf16_results.write(dst)};
         ctx.bf16_count += args.dst_bf16;
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;

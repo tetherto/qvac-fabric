@@ -20,7 +20,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
 // HC_POST -> RMS_NORM -> MUL by gamma in one kernel. It stores dst of the HC_POST, the Q8_1 copy of the normalized streams
 // for MMQ with weights of type weight_type, and the scales of the norm, but not the normalized streams.
-// residual_bf16, post_bf16: how the streams before and after the HC_POST are stored
+// x_bf16, residual_bf16, post_bf16: how the input of the HC_POST and the streams before and after it are stored
 bool ggml_cuda_hc_post_norm_supported(const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul);
 void ggml_cuda_op_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul,
-        ggml_type weight_type, void * q8_1, float * scales, bool residual_bf16 = false, bool post_bf16 = false);
+        ggml_type weight_type, void * q8_1, float * scales, bool x_bf16 = false, bool residual_bf16 = false, bool post_bf16 = false);

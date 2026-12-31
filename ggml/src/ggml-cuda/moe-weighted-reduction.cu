@@ -1,4 +1,5 @@
 #include "moe-weighted-reduction.cuh"
+#include "f32-values.cuh"
 #include "convert.cuh"
 #include "ggml-impl.h"
 
@@ -237,9 +238,9 @@ template <typename T>
 static __global__ void moe_weighted_reduction(const T * __restrict__     experts,
                                               const float * __restrict__ expert_scale,
                                               const float * __restrict__ weights,
-                                              const float * __restrict__ shared,
+                                              const ggml_cuda_f32_values shared,
                                               const float * __restrict__ shared_gate,
-                                              float * __restrict__       dst,
+                                              const ggml_cuda_f32_values dst,
                                               const int64_t              n_embd,
                                               const int                  n_expert_used,
                                               const int                  blocks_per_token) {
@@ -260,16 +261,20 @@ static __global__ void moe_weighted_reduction(const T * __restrict__     experts
         sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
     }
     if (shared_gate != nullptr) {
-        sum += shared[token * n_embd + col] * (1.0f / (1.0f + expf(-shared_gate[token])));
-    } else if (shared != nullptr) {
-        sum += shared[token * n_embd + col];
+        sum += shared.load(token * n_embd + col) * (1.0f / (1.0f + expf(-shared_gate[token])));
+    } else if (shared.data != nullptr) {
+        sum += shared.load(token * n_embd + col);
     }
-    dst[token * n_embd + col] = sum;
+    dst.store(token * n_embd + col, sum);
 }
 
 static const float * f32_data(const ggml_tensor * t) {
     GGML_ASSERT(t == nullptr || (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)));
     return t != nullptr ? (const float *) t->data : nullptr;
+}
+
+static ggml_cuda_f32_values values_of(const ggml_tensor * t, const bool bf16) {
+    return { const_cast<float *>(f32_data(t)), bf16 };
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_weighted_reduction_match & sum,
@@ -284,10 +289,14 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx, const 
     const int64_t n_tokens         = experts->ne[2] * experts->ne[3];
     const int     blocks_per_token = (n_embd + threads - 1) / threads;
 
+    const ggml_cuda_f32_values shared_out = shared != nullptr ? values_of(shared->out, ctx.bf16_results.read(shared->out)) : ggml_cuda_f32_values{};
+    const ggml_cuda_f32_values result     = values_of(dst, ctx.bf16_results.write(dst));
+    ctx.bf16_count += result.bf16;
+
     const auto launch = [&](const auto * experts_data) {
         moe_weighted_reduction<<<n_tokens * blocks_per_token, threads, 0, ctx.stream()>>>(
-            experts_data, f32_data(sum.expert_scale), f32_data(sum.weights), f32_data(shared != nullptr ? shared->out : nullptr),
-            f32_data(shared != nullptr ? shared->gate : nullptr), const_cast<float *>(f32_data(dst)), n_embd, n_expert_used, blocks_per_token);
+            experts_data, f32_data(sum.expert_scale), f32_data(sum.weights), shared_out,
+            f32_data(shared != nullptr ? shared->gate : nullptr), result, n_embd, n_expert_used, blocks_per_token);
     };
     if (ctx.bf16_results.read(experts)) {
         launch((const nv_bfloat16 *) experts->data);

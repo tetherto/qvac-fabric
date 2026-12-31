@@ -9918,11 +9918,14 @@ struct test_hc_token_slices : public test_case {
 // Mixers that add to the streams one after the other. A stream that only the mixer behind it and the next HC_POST read is
 // stored in BF16 on DGX Spark, the last one is an output of the graph.
 struct test_hc_bf16_streams : public test_case {
+    enum block_kind { BLOCK_F32, BLOCK_Q8_0, BLOCK_EXPERTS }; // a matmul, or the sum of experts and a shared expert
+
     const int64_t   n_t;
     const int       n_mixers;
     const ggml_type type_up;     // Q8_0: the mixers run in one kernel, F16: in slices of tokens, F32: as a whole
     const bool      gate_chain;  // SCALE -> SIGMOID -> SCALE computes the weights of the HC_POST
     const bool      stream_read; // another node reads each stream too
+    const block_kind kind;       // what computes the input of the next mixer
 
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
@@ -9931,15 +9934,19 @@ struct test_hc_bf16_streams : public test_case {
     std::vector<ggml_tensor *> verify;
     mutable bool has_counter = false;
 
-    test_hc_bf16_streams(int64_t n_t, int n_mixers, ggml_type type_up = GGML_TYPE_Q8_0, bool gate_chain = false, bool stream_read = false)
-        : n_t(n_t), n_mixers(n_mixers), type_up(type_up), gate_chain(gate_chain), stream_read(stream_read) {}
+    test_hc_bf16_streams(int64_t n_t, int n_mixers, ggml_type type_up = GGML_TYPE_Q8_0, bool gate_chain = false, bool stream_read = false,
+            block_kind kind = BLOCK_F32)
+        : n_t(n_t), n_mixers(n_mixers), type_up(type_up), gate_chain(gate_chain), stream_read(stream_read), kind(kind) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "HC_BF16_STREAMS";
     }
 
-    std::string vars() override { return VARS_TO_STR5(n_t, n_mixers, type_up, gate_chain, stream_read); }
+    std::string vars() override {
+        static const char * const names[] = { "f32", "q8_0", "experts" };
+        return VARS_TO_STR5(n_t, n_mixers, type_up, gate_chain, stream_read) + ",block=" + names[kind];
+    }
     bool run_whole_graph() override { return true; }
     // each mixer adds the error of test_hc_token_slices. Backends that do not multiply in the integers of the CPU differ more,
     // and there the error itself adds up, so its square grows with the square of the mixers
@@ -9954,10 +9961,11 @@ struct test_hc_bf16_streams : public test_case {
         return has_counter ? counter(backend) : 0;
     }
 
-    bool is_bf16() const { return n_t >= 1000 && n_mixers > 1 && !stream_read; }
-
-    bool expect_fusion()    override { return has_counter &&  is_bf16(); }
-    bool expect_no_fusion() override { return has_counter && !is_bf16(); }
+    // between two mixers: the streams, the output of a quantized block, and that of the shared expert
+    int expected_fusion_delta() override {
+        const int n_block = kind == BLOCK_EXPERTS ? 2 : kind == BLOCK_Q8_0 ? 1 : 0;
+        return !has_counter ? -1 : n_t >= 1000 ? (n_mixers - 1) * (!stream_read + n_block) : 0;
+    }
 
     ggml_tensor * keep(ggml_tensor * t) {
         if (gf) {
@@ -9966,6 +9974,19 @@ struct test_hc_bf16_streams : public test_case {
         ggml_set_output(t);
         verify.push_back(t);
         return t;
+    }
+
+    // the weighted sum of the experts and the shared expert, which is computed first
+    ggml_tensor * build_experts(ggml_context * ctx, ggml_tensor * shared) {
+        const int64_t n_used = 3;
+        if (gf) {
+            ggml_build_forward_expand(gf, shared);
+        }
+        ggml_tensor * weighted = ggml_mul(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, n_t),
+                ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_t));
+        const auto expert = [&](int64_t i) { return ggml_view_2d(ctx, weighted, n_embd, n_t, weighted->nb[2], i * weighted->nb[1]); };
+        ggml_tensor * sum = ggml_add(ctx, ggml_add(ctx, expert(0), expert(1)), expert(2));
+        return ggml_add(ctx, sum, ggml_mul(ctx, shared, ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_t))));
     }
 
     // adds the block to the streams, and mixes them into the input of the next block
@@ -9986,7 +10007,10 @@ struct test_hc_bf16_streams : public test_case {
         ggml_tensor * gate = ggml_mul_mat(ctx, up, lo);
         ggml_tensor * pre  = keep(ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
                 ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f / hc));
-        block = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), pre);
+        block = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, kind == BLOCK_F32 ? GGML_TYPE_F32 : GGML_TYPE_Q8_0, n_embd, n_embd), pre);
+        if (kind == BLOCK_EXPERTS) {
+            block = build_experts(ctx, block);
+        }
         if (stream_read) {
             keep(ggml_sum_rows(ctx, streams));
         }
@@ -37230,6 +37254,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, false, true));
+    for (auto kind : { test_hc_bf16_streams::BLOCK_Q8_0, test_hc_bf16_streams::BLOCK_EXPERTS }) {
+        test_cases.emplace_back(new test_hc_bf16_streams(100,  3, GGML_TYPE_Q8_0, false, false, kind));
+        test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, false, false, kind));
+        test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, false, true,  kind));
+    }
     for (int n_proj : { 1, 2 }) {
         test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, n_proj, false));
         test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, true,  GGML_TYPE_Q8_0, n_proj, true));

@@ -6997,7 +6997,7 @@ struct ggml_cuda_cutlass_activation_plan {
         char *              q8_1   = workspace + it->workspace_offset;
         float *             scales = (float *) (q8_1 + it->hc_norm_offset);
         ggml_cuda_op_hc_post_norm(ctx, post, cgraph->nodes[it->hc_norm_match.norm], mul, it->nodes.front()->src[0]->type, q8_1, scales,
-                                  is_bf16_stream(post->src[1]), it->post_bf16);
+                                  ctx.bf16_results.read(post->src[0]), is_bf16_stream(post->src[1]), it->post_bf16);
         it->hc_norm  = { post, mul->src[1], scales, it->post_bf16 };
         it->prepared = true;
         ctx.bf16_count += it->post_bf16;
@@ -8050,40 +8050,71 @@ static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_rea
     return false;
 }
 
-// the fused weighted sum that starts at node i reads the outputs of the experts, whichever matmul or scale writes them
-static const ggml_tensor * ggml_cuda_bf16_input_of_weighted_sum(const ggml_cgraph * cgraph, const int i) {
+// a tensor that a kernel can also read in BF16, and the node that reads it
+struct ggml_cuda_bf16_read {
+    const ggml_tensor * t;
+    int                 reader;
+};
+
+// the fused weighted sum that starts at node i reads the outputs of the experts, whichever matmul or scale writes them, and
+// the output of the shared expert
+static std::vector<ggml_cuda_bf16_read> ggml_cuda_bf16_reads_of_weighted_sum(const ggml_cgraph * cgraph, const int i) {
     ggml_cuda_moe_weighted_reduction_match match;
-    if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-        return nullptr;
+    if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, match) ||
+        match.experts->ne[2]*match.experts->ne[3] < BF16_RESULTS_MIN_TOKENS) {
+        return {};
     }
-    const int i_dst = i + match.node_count - 1;
-    return ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &i_dst, 1) ? match.experts : nullptr;
+    const auto memory_ok = [&](const int node_count) {
+        const int i_dst = i + node_count - 1;
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, &i_dst, 1);
+    };
+    ggml_cuda_moe_shared_expert shared;
+    if (ggml_cuda_match_moe_shared_expert(cgraph, i, match, shared) && memory_ok(match.node_count + shared.node_count)) {
+        const int i_gate_or_add = i + match.node_count + (shared.gate != nullptr ? 1 : 0);
+        return { { match.experts, i }, { shared.out, i_gate_or_add } };
+    }
+    return memory_ok(match.node_count) ? std::vector<ggml_cuda_bf16_read>{ { match.experts, i } } : std::vector<ggml_cuda_bf16_read>{};
 }
 
 // the matmul of the experts at node i quantizes its input to 4 bits
 static const ggml_tensor * ggml_cuda_bf16_input_of_experts(const ggml_cgraph * cgraph, const int i, const int cc) {
     const ggml_tensor * node = cgraph->nodes[i];
-    if (!ggml_cuda_mmq_id_can_read_bf16(node, cc) || ggml_cuda_should_use_mmq_few(node->src[0], node->src[1], node->src[2], cc) ||
+    if (node->ne[2] < BF16_RESULTS_MIN_TOKENS || !ggml_cuda_mmq_id_can_read_bf16(node, cc) || ggml_cuda_should_use_mmq_few(node->src[0], node->src[1], node->src[2], cc) ||
         !ggml_cuda_should_use_mmq(node->src[0]->type, cc, node->ne[2], node->src[0]->ne[2])) {
         return nullptr;
     }
     return node->src[1];
 }
 
-// a result of the experts that node i reads and can read in BF16
-static const ggml_tensor * ggml_cuda_bf16_input_of_moe(const ggml_cgraph * cgraph, const int i, const int cc) {
-    const ggml_tensor * t = ggml_cuda_bf16_input_of_weighted_sum(cgraph, i);
-    if (t == nullptr) {
-        t = ggml_cuda_bf16_input_of_experts(cgraph, i, cc);
+static std::vector<ggml_cuda_bf16_read> ggml_cuda_bf16_reads(const ggml_cgraph * cgraph, const int i, const int device) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_GATED_DELTA_NET_DEFERRED) {
+        return { { ggml_cuda_gdn_deferred_bf16_input(node, device), i } };
     }
-    return t != nullptr && t->ne[2]*t->ne[3] >= BF16_RESULTS_MIN_TOKENS ? t : nullptr;
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        return { { ggml_cuda_bf16_input_of_experts(cgraph, i, ggml_cuda_info().devices[device].cc), i } };
+    }
+    return ggml_cuda_bf16_reads_of_weighted_sum(cgraph, i);
 }
 
-static const ggml_tensor * ggml_cuda_bf16_input(const ggml_cgraph * cgraph, const int i, const int device) {
-    if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET_DEFERRED) {
-        return ggml_cuda_gdn_deferred_bf16_input(cgraph->nodes[i], device);
+// the mixers that the plan runs with the norm behind them
+static std::vector<ggml_cuda_bf16_read> ggml_cuda_bf16_reads_of_mixers(const ggml_cgraph * cgraph, const ggml_cuda_cutlass_activation_plan & plan) {
+    std::vector<ggml_cuda_bf16_read> reads;
+    for (const auto & g : plan.groups) {
+        const int i = g.hc_norm_match.post;
+        if (i >= 0 && plan.workspace != nullptr && cgraph->nodes[i]->ne[2] >= BF16_RESULTS_MIN_TOKENS) {
+            reads.push_back({ cgraph->nodes[i]->src[0], i });
+        }
     }
-    return ggml_cuda_bf16_input_of_moe(cgraph, i, ggml_cuda_info().devices[device].cc);
+    return reads;
+}
+
+static void ggml_cuda_allow_bf16_reads(ggml_cuda_bf16_results & results, const ggml_cgraph * cgraph, const std::vector<ggml_cuda_bf16_read> & reads) {
+    for (const ggml_cuda_bf16_read & read : reads) {
+        if (read.t != nullptr && ggml_cuda_is_only_reader(cgraph, read.reader, read.t)) {
+            results.allowed.insert({ read.t, { 0, ggml_nbytes(read.t) } });
+        }
+    }
 }
 
 #ifdef GGML_CUDA_NVRTC_FUSION
@@ -8139,18 +8170,16 @@ static void ggml_cuda_allow_nvrtc_bf16_inputs(ggml_cuda_bf16_results & results, 
 
 // DGX Spark: kernels that write or read large results run at the speed of the memory
 static void ggml_cuda_allow_bf16_results(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const bool concurrent_events_active,
-                                         const std::vector<ggml_cuda_nvrtc_bf16_input> & nvrtc_inputs) {
+                                         const ggml_cuda_cutlass_activation_plan & plan, const std::vector<ggml_cuda_nvrtc_bf16_input> & nvrtc_inputs) {
     ctx.bf16_results.allowed.clear();
     ctx.bf16_results.written.clear();
     if (concurrent_events_active || !ggml_cuda_bf16_intermediates_enabled(ctx)) {
         return;
     }
     ggml_cuda_allow_nvrtc_bf16_inputs(ctx.bf16_results, nvrtc_inputs);
+    ggml_cuda_allow_bf16_reads(ctx.bf16_results, cgraph, ggml_cuda_bf16_reads_of_mixers(cgraph, plan));
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * t = ggml_cuda_bf16_input(cgraph, i, ctx.device);
-        if (t != nullptr && ggml_cuda_is_only_reader(cgraph, i, t)) {
-            ctx.bf16_results.allowed.insert({ t, { 0, ggml_nbytes(t) } });
-        }
+        ggml_cuda_allow_bf16_reads(ctx.bf16_results, cgraph, ggml_cuda_bf16_reads(cgraph, i, ctx.device));
     }
 }
 
@@ -8229,7 +8258,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif
 
     if (!use_cuda_graph || cuda_graph_update_required) {
-        ggml_cuda_allow_bf16_results(*cuda_ctx, cgraph, concurrent_events_active, nvrtc_bf16_inputs);
+        ggml_cuda_allow_bf16_results(*cuda_ctx, cgraph, concurrent_events_active, activation_plan, nvrtc_bf16_inputs);
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {
