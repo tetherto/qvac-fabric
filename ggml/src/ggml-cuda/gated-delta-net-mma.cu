@@ -253,6 +253,9 @@ template <int C, bool BF16> struct head_part {
     }
 
     __device__ __forceinline__ void store_state() const {
+        if (a.state_out == nullptr) {
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < D / 8; ++j) {
 #pragma unroll
@@ -746,7 +749,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         const int ti = warp + j * WARPS, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
 #pragma unroll
         for (int i = 0; i < acc::ne; ++i) {
-            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+            if (a.state_out != nullptr) {
+                a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+            }
         }
     }
 #else
@@ -793,13 +798,18 @@ static bool is_aligned(const ggml_cuda_gdn_mma_args & a) {
     return ((uintptr_t) a.q.data | (uintptr_t) a.k.data) % nbytes == 0 && (a.sq1 | a.sq2 | a.sq3) % 4 == 0;
 }
 
+// measured on DGX Spark and an RTX 5090: 32 tokens take 0.6 of the time of the sequential kernel
+static int64_t min_tokens(int cc) {
+    return cc >= GGML_CUDA_CC_BLACKWELL && GGML_CUDA_CC_IS_NVIDIA(cc) ? 32 : 64;
+}
+
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    const auto & info = ggml_cuda_info().devices[device];
+    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < min_tokens(info.cc) ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
-    const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (!GGML_CUDA_CC_IS_RDNA3_5(info.cc) || a.n_tokens < 2048) {
         return gdn_path::ar;
@@ -839,9 +849,6 @@ bool ggml_cuda_gdn_mma_supports_bf16(int device, const ggml_cuda_gdn_mma_args & 
 }
 
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream) {
-    if (!a.state_out) {
-        return false;
-    }
     const auto path = select_gdn_mma_path(device, a);
     GGML_ASSERT(!(a.q.bf16 || a.dst.bf16) || path == gdn_path::whole_head);
     if (path == gdn_path::ar) {

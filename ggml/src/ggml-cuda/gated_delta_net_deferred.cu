@@ -37,7 +37,7 @@ static __device__ __forceinline__ float gdn_activate_beta(const float beta) {
 
 // gated delta net with a deferred state commit, see ggml_gated_delta_net_deferred. one warp per state column, as in
 // gated_delta_net_cuda and with the same arithmetic: replay the pending recorded rows into the base, then run the
-// block, writing the new base when the block reaches it and recording the last R rows.
+// block, writing the new base when the block reaches it and recording the last n_record rows.
 // the base may be written in place: each warp reads its column before writing it and no other warp touches it.
 // without replay the state already has the pending rows; a block of no tokens only stores the replayed base.
 // q, k and v are stored in type T.
@@ -47,7 +47,7 @@ gated_delta_net_deferred_cuda(
         const T * q, const T * k, const T * v, const float * g, const float * beta,
         const float * state, float * rec, const int32_t * rec_idx, const float * dt, const float * a,
         const ggml_cuda_f32_values attn_out, float * base_out,
-        int64_t H, int64_t H_k, int64_t n_tokens, int K, bool replay, int64_t s_attn,
+        int64_t H, int64_t H_k, int64_t n_tokens, int K, int n_record, bool replay, int64_t s_attn,
         int64_t sq1, int64_t sq2, int64_t sq3,
         int64_t sk1, int64_t sk2, int64_t sk3,
         int64_t sv1, int64_t sv2, int64_t sv3,
@@ -128,8 +128,7 @@ gated_delta_net_deferred_cuda(
         step(k_reg, rec_in[rec_v + (p * H + h) * S_v + col], g_p, g_p[0], rec_in[rec_b + p * H + h]);
     }
 
-    const int R      = min((int) n_tokens, K);
-    const int t_base = (int) n_tokens - R;
+    const int t_base = (int) n_tokens - min((int) n_tokens, n_record);
 
     float * base = base_out + (seq * H + h) * S_v * S_v + col * S_v;
     ggml_cuda_f32_values attn = attn_out + (seq * s_attn + h * S_v);
@@ -220,6 +219,9 @@ gated_delta_net_deferred_cuda(
         }
         attn = attn + S_v * H;
     }
+    if (n_tokens > 0 && t_base == n_tokens) {
+        store_base();
+    }
 }
 
 template <bool KDA, typename T>
@@ -227,7 +229,7 @@ static void launch_gated_delta_net_deferred(int64_t S_v, dim3 grid, dim3 block, 
         const void * q, const void * k, const void * v, const float * g, const float * beta,
         const float * state, float * rec, const int32_t * rec_idx, const float * dt, const float * a,
         ggml_cuda_f32_values attn_out, float * base_out,
-        int64_t H, int64_t H_k, int64_t n_tokens, int K, bool replay, int64_t s_attn,
+        int64_t H, int64_t H_k, int64_t n_tokens, int K, int n_record, bool replay, int64_t s_attn,
         int64_t sq1, int64_t sq2, int64_t sq3, int64_t sk1, int64_t sk2, int64_t sk3,
         int64_t sv1, int64_t sv2, int64_t sv3, int64_t sg1, int64_t sg2, int64_t sg3,
         int64_t sb1, int64_t sb2, int64_t sb3, int64_t ss1, int64_t ss2, int64_t ss3,
@@ -236,7 +238,7 @@ static void launch_gated_delta_net_deferred(int64_t S_v, dim3 grid, dim3 block, 
 #define GDN_DEFERRED_LAUNCH(SV)                                                                                          \
     ggml_cuda_kernel_launch(gated_delta_net_deferred_cuda<SV, KDA, T>, params, (const T *) q, (const T *) k,             \
         (const T *) v, g, beta, state, rec, rec_idx, dt, a,                                                              \
-        attn_out, base_out, H, H_k, n_tokens, K, replay, s_attn, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3,            \
+        attn_out, base_out, H, H_k, n_tokens, K, n_record, replay, s_attn, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3,  \
         sg1, sg2, sg3,                                                                                                   \
         sb1, sb2, sb3, ss1, ss2, ss3, s_rec, rec_v, rec_g, rec_b, hk_magic, scale)
     switch (S_v) {
@@ -249,7 +251,32 @@ static void launch_gated_delta_net_deferred(int64_t S_v, dim3 grid, dim3 block, 
 #undef GDN_DEFERRED_LAUNCH
 }
 
-// the activated gates of the first n_tokens tokens as [H, n_tokens, n_seqs], for the tensor core kernel
+// records k, v and the activated gates of a block, one block of threads per head and token
+template <typename T>
+static __global__ void gdn_record_cuda(
+        const T * k, const T * v, const float * g, const float * beta, const float * dt, const float * a, float * rec, const int32_t * rec_idx,
+        int64_t H, int64_t H_k, int64_t sk1, int64_t sk2, int64_t sk3, int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sg1, int64_t sg2, int64_t sg3, int64_t sb1, int64_t sb2, int64_t sb3, int64_t s_rec, int64_t rec_v, int64_t rec_g, int64_t rec_b) {
+    const int64_t h   = blockIdx.x;
+    const int64_t t   = blockIdx.y;
+    const int64_t seq = blockIdx.z;
+    const int64_t S_v = blockDim.x;
+    const int64_t i   = threadIdx.x;
+
+    float * out = rec + rec_idx[3 * seq + 2] * s_rec;
+    if (h < H_k) {
+        out[(t * H_k + h) * S_v + i] = ggml_cuda_cast<float>(k[seq * sk3 + t * sk2 + h * sk1 + i]);
+    }
+    out[rec_v + (t * H + h) * S_v + i] = ggml_cuda_cast<float>(v[seq * sv3 + t * sv2 + h * sv1 + i]);
+    if (i == 0) {
+        const float g_val    = g   [seq * sg3 + t * sg2 + h * sg1];
+        const float beta_val = beta[seq * sb3 + t * sb2 + h * sb1];
+        out[rec_g + t * H + h] = dt ? gdn_activate_gate(g_val, dt[h], a[h]) : g_val;
+        out[rec_b + t * H + h] = dt ? gdn_activate_beta(beta_val) : beta_val;
+    }
+}
+
+// the activated gates of n_tokens tokens as [H, n_tokens, n_seqs], for the tensor core kernel
 static __global__ void gdn_gates_cuda(
         const float * g, const float * beta, const float * dt, const float * a, float * g_out, float * beta_out,
         int64_t H, int64_t n_tokens, int64_t n_seqs,
@@ -268,10 +295,10 @@ static __global__ void gdn_gates_cuda(
     beta_out[i] = dt ? gdn_activate_beta(beta_val) : beta_val;
 }
 
-// the first n_tokens tokens of a block as a plain gated delta net from the state in base to the state in base
+// the tokens [first, first + n_tokens) of a block as a plain gated delta net from the state in base to state_out
 // qkv_bf16, out_bf16: q, k and v or the output are stored in BF16
 static ggml_cuda_gdn_mma_args gdn_deferred_mma_args(
-        const ggml_tensor * dst, float * base, int64_t n_tokens, bool qkv_bf16, bool out_bf16) {
+        const ggml_tensor * dst, const float * base, float * state_out, int64_t first, int64_t n_tokens, bool qkv_bf16, bool out_bf16) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
@@ -282,12 +309,12 @@ static ggml_cuda_gdn_mma_args gdn_deferred_mma_args(
     const size_t  fs  = sizeof(float);
 
     ggml_cuda_gdn_mma_args args = {};
-    args.q         = ggml_cuda_f32_values_of(q, qkv_bf16);
-    args.k         = ggml_cuda_f32_values_of(k, qkv_bf16);
-    args.v         = ggml_cuda_f32_values_of(v, qkv_bf16);
+    args.q         = ggml_cuda_f32_values_of(q, qkv_bf16) + first * (q->nb[2] / fs);
+    args.k         = ggml_cuda_f32_values_of(k, qkv_bf16) + first * (k->nb[2] / fs);
+    args.v         = ggml_cuda_f32_values_of(v, qkv_bf16) + first * (v->nb[2] / fs);
     args.state     = base;
-    args.dst       = { dst->data, out_bf16 };
-    args.state_out = base;
+    args.dst       = ggml_cuda_f32_values{ dst->data, out_bf16 } + first * S_v * H;
+    args.state_out = state_out;
     args.H         = H;
     args.H_k       = q->ne[1];
     args.n_tokens  = n_tokens;
@@ -308,7 +335,8 @@ static ggml_cuda_gdn_mma_args gdn_deferred_mma_args(
     return args;
 }
 
-static void gdn_deferred_run_mma(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, ggml_cuda_gdn_mma_args args) {
+// args: the tokens from first on
+static void gdn_deferred_run_mma(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, ggml_cuda_gdn_mma_args args, int64_t first) {
     const ggml_tensor * g    = dst->src[3];
     const ggml_tensor * beta = dst->src[4];
     const ggml_tensor * dt   = dst->src[8];
@@ -323,7 +351,7 @@ static void gdn_deferred_run_mma(ggml_backend_cuda_context & ctx, const ggml_ten
 
     constexpr int block_size = 256;
     gdn_gates_cuda<<<(n + block_size - 1) / block_size, block_size, 0, ctx.stream()>>>(
-        (const float *) g->data, (const float *) beta->data,
+        (const float *) g->data + first * (g->nb[2] / fs), (const float *) beta->data + first * (beta->nb[2] / fs),
         dt ? (const float *) dt->data : nullptr, a ? (const float *) a->data : nullptr,
         gates.get(), gates.get() + n, args.H, args.n_tokens, args.n_seqs,
         g->nb[1] / fs, g->nb[2] / fs, g->nb[3] / fs, beta->nb[1] / fs, beta->nb[2] / fs, beta->nb[3] / fs);
@@ -339,7 +367,7 @@ static int64_t gdn_deferred_n_head(const ggml_tensor * dst) {
 }
 
 static bool gdn_deferred_supports_bf16(const ggml_tensor * dst, int device, bool qkv_bf16, bool out_bf16) {
-    return ggml_cuda_gdn_mma_supports_bf16(device, gdn_deferred_mma_args(dst, nullptr, gdn_deferred_n_head(dst), qkv_bf16, out_bf16));
+    return ggml_cuda_gdn_mma_supports_bf16(device, gdn_deferred_mma_args(dst, nullptr, nullptr, 0, gdn_deferred_n_head(dst), qkv_bf16, out_bf16));
 }
 
 const ggml_tensor * ggml_cuda_gdn_deferred_bf16_input(const ggml_tensor * dst, int device) {
@@ -407,14 +435,14 @@ void ggml_cuda_op_gated_delta_net_deferred(ggml_backend_cuda_context & ctx, ggml
                          launch_gated_delta_net_deferred<false, float>;
 
     // runs the tokens [first, first + count): from the pending rows replayed on state, else from the base that is already up to date
-    auto run = [&](int64_t first, int64_t count, bool replay) {
+    auto run = [&](int64_t first, int64_t count, int n_record, bool replay) {
         auto from_first = [&](const ggml_tensor * t) { return (const float *) ((const char *) t->data + first * t->nb[2]); };
         launch(S_v, grid, block, ctx.stream(),
             (q_d + first * (q->nb[2] / fs)).data, (k_d + first * (k->nb[2] / fs)).data, (v_d + first * (v->nb[2] / fs)).data,
             from_first(g), from_first(beta),
             replay ? (const float *) state->data : base_out, (float *) rec->data, (const int32_t *) idx->data,
             dt ? (const float *) dt->data : nullptr, a ? (const float *) a->data : nullptr,
-            attn_out + first * S_v * H, base_out, H, H_k, count, K, replay, S_v * H * n_tokens,
+            attn_out + first * S_v * H, base_out, H, H_k, count, K, n_record, replay, S_v * H * n_tokens,
             q->nb[1] / fs, q->nb[2] / fs, q->nb[3] / fs, k->nb[1] / fs, k->nb[2] / fs, k->nb[3] / fs,
             v->nb[1] / fs, v->nb[2] / fs, v->nb[3] / fs, g->nb[1] / fs, g->nb[2] / fs, g->nb[3] / fs,
             beta->nb[1] / fs, beta->nb[2] / fs, beta->nb[3] / fs,
@@ -422,16 +450,46 @@ void ggml_cuda_op_gated_delta_net_deferred(ggml_backend_cuda_context & ctx, ggml
             rec->nb[1] / fs, rec_v, rec_g, rec_b, init_fastdiv_values(H_k), 1.0f / sqrtf((float) S_v));
     };
 
-    // only the last K tokens are recorded: a long block (a prompt) runs the ones before them on tensor cores
-    const int64_t                n_head = gdn_deferred_n_head(dst);
-    const ggml_cuda_gdn_mma_args head   = gdn_deferred_mma_args(dst, base_out, n_head, bf16, attn_out.bf16);
-    if (ggml_cuda_gdn_mma_supported(ctx.device, head)) {
-        run(0, 0, /*replay =*/ true);
-        gdn_deferred_run_mma(ctx, dst, head);
-        run(n_head, n_tokens - n_head, /*replay =*/ false);
+    auto record = [&](int64_t first, int64_t count) {
+        const auto launch_record = [&](auto type) {
+            using T = decltype(type);
+            gdn_record_cuda<T><<<dim3(H, count, n_seqs), S_v, 0, ctx.stream()>>>(
+                (const T *) (k_d + first * (k->nb[2] / fs)).data, (const T *) (v_d + first * (v->nb[2] / fs)).data,
+                (const float *) g->data + first * (g->nb[2] / fs), (const float *) beta->data + first * (beta->nb[2] / fs),
+                dt ? (const float *) dt->data : nullptr, a ? (const float *) a->data : nullptr, (float *) rec->data, (const int32_t *) idx->data,
+                H, H_k, k->nb[1] / fs, k->nb[2] / fs, k->nb[3] / fs, v->nb[1] / fs, v->nb[2] / fs, v->nb[3] / fs,
+                g->nb[1] / fs, g->nb[2] / fs, g->nb[3] / fs, beta->nb[1] / fs, beta->nb[2] / fs, beta->nb[3] / fs,
+                rec->nb[1] / fs, rec_v, rec_g, rec_b);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (bf16) {
+            launch_record(nv_bfloat16{});
+        } else {
+            launch_record(float{});
+        }
+    };
+
+    // only the last K tokens are recorded, the base is the state in front of them. Both parts run on tensor cores if they are long enough.
+    const int64_t                n_head      = gdn_deferred_n_head(dst);
+    const int64_t                n_tail      = n_tokens - n_head;
+    const ggml_cuda_gdn_mma_args head        = gdn_deferred_mma_args(dst, base_out, base_out, 0, n_head, bf16, attn_out.bf16);
+    const ggml_cuda_gdn_mma_args tail        = gdn_deferred_mma_args(dst, base_out, nullptr, n_head, n_tail, bf16, attn_out.bf16);
+    const bool                   head_on_mma = ggml_cuda_gdn_mma_supported(ctx.device, head);
+    const bool                   tail_on_mma = ggml_cuda_gdn_mma_supported(ctx.device, tail);
+    if (!head_on_mma && !tail_on_mma) {
+        run(0, n_tokens, K, /*replay =*/ true);
         return;
     }
-    run(0, n_tokens, /*replay =*/ true);
+    run(0, head_on_mma ? 0 : n_head, /*n_record =*/ 0, /*replay =*/ true);
+    if (head_on_mma) {
+        gdn_deferred_run_mma(ctx, dst, head, 0);
+    }
+    if (tail_on_mma) {
+        record(n_head, n_tail);
+        gdn_deferred_run_mma(ctx, dst, tail, n_head);
+    } else {
+        run(n_head, n_tail, K, /*replay =*/ false);
+    }
 }
 
 // causal depthwise conv (d_conv = 4) + SiLU with a deferred conv-state commit, see ggml_gdn_conv_deferred. one block per

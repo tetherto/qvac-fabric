@@ -43,5 +43,5 @@ bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & args
 // whether the kernel for a block of this shape can also read q, k and v and write dst in BF16
 bool ggml_cuda_gdn_mma_supports_bf16(int device, const ggml_cuda_gdn_mma_args & args);
 
-// state_out may be state
+// state_out may be state, or nullptr if nothing reads the state after the last token
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);

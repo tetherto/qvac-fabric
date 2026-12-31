@@ -551,6 +551,7 @@ int main() {
         { 128, 2,  6, 2, 8,   1 },
         { 128, 4, 12, 1, 16,  1 },
         { 128, 16, 48, 1, 9,  1 }, // qwen3.5 27B linear-attention layer, draft block 8
+        { 128, 16, 32, 2, 64, 1 }, // Qwen4-35B-A3B with drafts of 63 copied tokens
     };
 
     bool ok = true;
@@ -581,11 +582,13 @@ int main() {
                 ok = false;
             }
         }
-        for (const int n_prompt : { 100, 512, 515, 1030 }) {
+        for (const int n_prompt : { 40, 100, 512, 515, 1030 }) {
             for (const int n_seqs : { 1, 2 }) {
-                if (!run_gated_prompt(backend, n_prompt, n_seqs, n_seqs == 1 ? 8 : 5, 7)) {
-                    printf("  prompt of %d FAILED\n", n_prompt);
-                    ok = false;
+                for (const int K : { n_seqs == 1 ? 8 : 5, 64 }) {
+                    if (!run_gated_prompt(backend, n_prompt, n_seqs, K, 7)) {
+                        printf("  prompt of %d FAILED\n", n_prompt);
+                        ok = false;
+                    }
                 }
             }
         }
