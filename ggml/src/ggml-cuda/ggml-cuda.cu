@@ -3318,6 +3318,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(
     return use_mul_mat_vec_q;
 }
 
+static bool ggml_cuda_is_repacked(const ggml_tensor * weight) {
+    return weight->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(weight->buffer));
+}
+
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
@@ -3351,11 +3355,8 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
         return false;
     }
     // the fused MMVQ kernel reads canonical blocks: repacked weights take the unfused path
-    const auto is_repacked = [](const ggml_tensor * w) {
-        return w->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(w->buffer));
-    };
-    if (is_repacked(up->src[0]) || is_repacked(gate->src[0]) ||
-            is_repacked(shared_up->src[0]) || is_repacked(shared_gate->src[0])) {
+    if (ggml_cuda_is_repacked(up->src[0]) || ggml_cuda_is_repacked(gate->src[0]) ||
+            ggml_cuda_is_repacked(shared_up->src[0]) || ggml_cuda_is_repacked(shared_gate->src[0])) {
         return false;
     }
     const ggml_tensor * input = up->src[1];
@@ -3465,10 +3466,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
             ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
     };
     // Repacked weights are only read through the canonical fallback, never by the fused MMQ loader.
-    const auto is_repacked = [](const ggml_tensor * x) {
-        return x->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(x->buffer));
-    };
-    if (is_repacked(up->src[0]) || is_repacked(gate->src[0])) {
+    if (ggml_cuda_is_repacked(up->src[0]) || ggml_cuda_is_repacked(gate->src[0])) {
         return false;
     }
     const int device = ggml_cuda_get_device();
@@ -6692,7 +6690,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                 const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                                ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                                src0->view_src;
-                if (!use_mmvq && !bad_padding_clear &&
+                if (!use_mmvq && !bad_padding_clear && !ggml_cuda_is_repacked(src0) &&
                         ggml_cuda_should_use_mmq(src0->type, cc, ncols, /*n_experts =*/ is_id ? src0->ne[2] : 0)) {
                     fusion_data.prec_src1 = ggml_prec_get_src(mm_node, 1);
                     ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);

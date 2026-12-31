@@ -14269,6 +14269,26 @@ struct test_bf16_mul_mat_upload : public test_repacked_mul_mat {
     }
 };
 
+// repacked weight with its scale as a separate MUL, as in NVFP4 checkpoints: a fusion of the two must know the repacked layout
+struct test_repacked_mul_mat_scale : public test_repacked_mul_mat {
+    using test_repacked_mul_mat::test_repacked_mul_mat;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_REPACKED_SCALE";
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(scale, "scale");
+        return ggml_mul(ctx, test_repacked_mul_mat::build_graph(ctx, ctx_weights), scale);
+    }
+};
+
 struct test_cutlass_mul_mat : public test_repacked_mul_mat {
     const bool unaligned_input;
     ggml_tensor * pair_output = nullptr;
@@ -34711,6 +34731,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 6170, 13, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_repacked_mul_mat(GGML_TYPE_NVFP4, 6170, 13, 2048));
     test_cases.emplace_back(new test_repacked_mul_mat(GGML_TYPE_NVFP4, 6170, 21, 4608));
+    for (int64_t n : {1, 8, 16, 20, 24, 62, 130}) { // mat-vec, few-row MMQ, CUTLASS
+        test_cases.emplace_back(new test_repacked_mul_mat_scale(GGML_TYPE_NVFP4, 1000, n, 4608));
+    }
     // K not a multiple of 256 in 16 byte aligned rows: the few-row MMQ must decline these views
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, 8, 2080, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304));
