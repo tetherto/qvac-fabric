@@ -70,6 +70,48 @@ static void fill_unit_rows(std::vector<float> & x, int S, std::mt19937 & rng) {
     }
 }
 
+struct gdn_inputs {
+    ggml_tensor * q;
+    ggml_tensor * k;
+    ggml_tensor * v;
+    ggml_tensor * g;
+    ggml_tensor * beta;
+};
+
+// [S, H, n_tokens, n_seqs] and the states after each of the last K tokens, the newest first
+struct gdn_outputs {
+    ggml_tensor * attn;
+    ggml_tensor * states;
+};
+
+static ggml_tensor * tokens_of(ggml_context * ctx, ggml_tensor * x, int64_t first, int64_t count) {
+    return ggml_cont(ctx, ggml_view_4d(ctx, x, x->ne[0], x->ne[1], count, x->ne[3], x->nb[1], x->nb[2], x->nb[3], first * x->nb[2]));
+}
+
+static gdn_inputs tokens_of(ggml_context * ctx, const gdn_inputs & in, int64_t first, int64_t count) {
+    return { tokens_of(ctx, in.q, first, count), tokens_of(ctx, in.k, first, count), tokens_of(ctx, in.v, first, count),
+             tokens_of(ctx, in.g, first, count), tokens_of(ctx, in.beta, first, count) };
+}
+
+static gdn_outputs run_block(ggml_context * ctx, const gdn_inputs & in, ggml_tensor * state, int K) {
+    const ggml_tensor * v      = in.v;
+    const int64_t       n_attn = ggml_nelements(v);
+    ggml_tensor *       out    = ggml_gated_delta_net(ctx, in.q, in.k, in.v, in.g, in.beta, state, K);
+    return { ggml_view_4d(ctx, out, v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0),
+             ggml_view_1d(ctx, out, ggml_nelements(state) * K, n_attn * ggml_element_size(out)) };
+}
+
+// ggml_gated_delta_net only has to keep the states of a block of up to K tokens, so a longer one runs in two parts
+static gdn_outputs run_reference(ggml_context * ctx, const gdn_inputs & in, ggml_tensor * state, int K) {
+    const int64_t n_tokens = in.v->ne[2];
+    if (n_tokens <= K) {
+        return run_block(ctx, in, state, K);
+    }
+    const gdn_outputs head = run_block(ctx, tokens_of(ctx, in, 0, n_tokens - K), state, 1);
+    const gdn_outputs tail = run_block(ctx, tokens_of(ctx, in, n_tokens - K, K), ggml_reshape(ctx, head.states, state), K);
+    return { ggml_concat(ctx, head.attn, tail.attn, 2), tail.states };
+}
+
 static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uint32_t seed, bool append) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
@@ -99,7 +141,7 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
         const int T = block_size(rng, cycle, K, append);
         const std::vector<bool> appended = fits_behind_pending(pending, T, K, append);
 
-        ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(ip);
 
         ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, T, n_seqs);
@@ -112,18 +154,18 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
         ggml_tensor * rc   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rec, 2 * n_seqs);
         ggml_tensor * idx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n_seqs);
 
-        ggml_tensor * out_a = ggml_gated_delta_net(ctx, q, k, v, g, beta, st_a, K);
+        const gdn_outputs reference = run_reference(ctx, { q, k, v, g, beta }, st_a, K);
         ggml_tensor * out_b = ggml_gated_delta_net_deferred(ctx, q, k, v, g, beta, st_b, rc, idx, nullptr, nullptr, K);
         ggml_gdn_deferred_set_append(out_b, append);
 
-        if (!ggml_backend_supports_op(backend, out_a) || !ggml_backend_supports_op(backend, out_b)) {
+        if (!ggml_backend_supports_op(backend, reference.states->view_src) || !ggml_backend_supports_op(backend, out_b)) {
             ggml_free(ctx);
             printf("  S=%3d H_k=%d H=%2d seqs=%d K=%d G=%3d append=%d: not supported, skipped\n", S, H_k, H, n_seqs, K, G, append);
             return true;
         }
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, out_a);
+        ggml_build_forward_expand(gf, reference.attn);
         ggml_build_forward_expand(gf, out_b);
 
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -165,8 +207,9 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
             return false;
         }
 
-        std::vector<float> ra(ggml_nelements(out_a)), rb(ggml_nelements(out_b));
-        ggml_backend_tensor_get(out_a, ra.data(), 0, ggml_nbytes(out_a));
+        std::vector<float> ra(ggml_nelements(reference.attn)), states(ggml_nelements(reference.states)), rb(ggml_nelements(out_b));
+        ggml_backend_tensor_get(reference.attn,   ra.data(),     0, ggml_nbytes(reference.attn));
+        ggml_backend_tensor_get(reference.states, states.data(), 0, ggml_nbytes(reference.states));
         ggml_backend_tensor_get(out_b, rb.data(), 0, ggml_nbytes(out_b));
 
         const int64_t n_attn = (int64_t) S * H * T * n_seqs;
@@ -184,7 +227,7 @@ static bool run_cfg(ggml_backend_t backend, const gdn_cfg & c, int n_cycles, uin
             const int r = (int) (rng() % std::min(T, K));
             const size_t n_seq_state = (size_t) S * S * H;
             memcpy(state_true.data() + s * n_seq_state,
-                   ra.data() + n_attn + (size_t) r * n_state + s * n_seq_state, n_seq_state * sizeof(float));
+                   states.data() + (size_t) r * n_state + s * n_seq_state, n_seq_state * sizeof(float));
             const size_t base_off = s * n_seq_state;
             if (appended[s] && memcmp(base.data() + base_off, rb.data() + n_attn + base_off, n_seq_state * sizeof(float)) != 0) {
                 fprintf(stderr, "  cycle %d (T = %d): an appended block changed the base of seq %d\n", cycle, T, s);
@@ -407,7 +450,9 @@ struct gated_layer {
         ggml_tensor * gate = ggml_sigmoid(ctx, z);
         ggml_build_forward_expand(gf, gate);
         ggml_tensor * y = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), gamma), gate);
-        ggml_build_forward_expand(gf, ggml_scale(ctx, y, 1.0f));
+        // read behind y, which a backend need not write if it fuses the scale
+        ggml_tensor * normalized = ggml_scale(ctx, y, 1.0f);
+        ggml_build_forward_expand(gf, normalized);
 
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
         std::vector<float> res;
@@ -422,7 +467,7 @@ struct gated_layer {
             ggml_backend_tensor_set(idx, rec_idx.data(), 0, ggml_nbytes(idx));
             if (ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS) {
                 res.resize(n_attn);
-                ggml_backend_tensor_get(y, res.data(), 0, ggml_nbytes(y));
+                ggml_backend_tensor_get(normalized, res.data(), 0, ggml_nbytes(normalized));
                 ggml_backend_tensor_get(st, state.data(), 0, ggml_nbytes(st));
                 ggml_backend_tensor_get(rc, rec.data(), 0, ggml_nbytes(rc));
             }
@@ -460,6 +505,12 @@ static double max_abs_diff(const std::vector<float> & x, const std::vector<float
     return d;
 }
 
+// CUDA stores the outputs of a prompt in BF16 on DGX Spark if only the gated norm reads them
+static double max_prompt_diff(ggml_backend_t backend) {
+    const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+    return strcmp(name, "CUDA") == 0 ? 1e-2 : 1e-3;
+}
+
 // A prompt followed by a short block that replays the rows the prompt recorded, both against ggml_gated_delta_net:
 // backends may run the prompt and its norm in one kernel, which has to leave the same base and rows as the op.
 static bool run_gated_prompt(ggml_backend_t backend, int n_prompt, int n_seqs, int K, uint32_t seed) {
@@ -469,7 +520,7 @@ static bool run_gated_prompt(ggml_backend_t backend, int n_prompt, int n_seqs, i
     plain.state = std::vector<float>((size_t) gated_layer::S * gated_layer::S * plain.H() * n_seqs, 0.01f);
     deferred.state = plain.state;
 
-    double diff = 0.0;
+    std::vector<double>  diffs;
     std::vector<int32_t> pending(n_seqs, 0), half(n_seqs, 0);
     for (const int T : { n_prompt, 3 }) {
         deferred.rec_idx = make_rec_idx(pending, half, std::vector<bool>(n_seqs, false));
@@ -480,12 +531,12 @@ static bool run_gated_prompt(ggml_backend_t backend, int n_prompt, int n_seqs, i
             printf("  prompt of %d: not supported, skipped\n", n_prompt);
             return true;
         }
-        diff = std::max(diff, max_abs_diff(ya, yb));
+        diffs.push_back(max_abs_diff(ya, yb));
         std::fill(pending.begin(), pending.end(), std::min(T, K));
         std::fill(half.begin(), half.end(), 1);
     }
-    printf("  prompt of %d, seqs=%d K=%d: max diff %g\n", n_prompt, n_seqs, K, diff);
-    return diff < 1e-3;
+    printf("  prompt of %d, seqs=%d K=%d: max diff %g, after it %g\n", n_prompt, n_seqs, K, diffs[0], diffs[1]);
+    return diffs[0] < max_prompt_diff(backend) && diffs[1] < 1e-3;
 }
 
 int main() {

@@ -11648,6 +11648,15 @@ struct test_gated_delta_net_deferred : public test_case {
     }
 
     bool run_whole_graph() override { return fuse_cache || norm_gate; }
+
+    // CUDA stores the output in BF16 on DGX Spark if only the gated norm reads it
+    double max_nmse_err(ggml_backend_t backend) override {
+        if (norm_gate && backend_is_of(backend, "CUDA")) {
+            return std::max(test_case::max_nmse_err(backend), 5e-6);
+        }
+        return test_case::max_nmse_err(backend);
+    }
+
     std::vector<ggml_tensor *> fusion_test_nodes() override {
         if (!layer_outs.empty()) {
             return layer_outs;
