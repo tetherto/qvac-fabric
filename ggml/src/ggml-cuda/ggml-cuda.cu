@@ -6181,6 +6181,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
             if (!ggml_are_same_layout(cgraph->nodes[i + n_fuse]->src[1], cgraph->nodes[i + n_fuse + 1]->src[1])) {
                 break;
             }
+            // the kernel of the expert sum takes its MULs
+            ggml_cuda_moe_weighted_reduction_match sum;
+            if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + n_fuse + 1, sum)) {
+                break;
+            }
         }
 
         n_fuse++;
