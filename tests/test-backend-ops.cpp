@@ -38749,6 +38749,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1024, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 8192, 1, 2)); // PP of Qwen4-35B-A3B
     // QSA attention of Qwen4-35B-A3B (16 q heads over 2 KV heads of 256): each verify token attends to its own list of
     // selected cells (pools of 4 consecutive cells), 8 and 32 verify rows
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512,  1, 8,  GGML_TYPE_F16, 4));
