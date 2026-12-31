@@ -5862,6 +5862,8 @@ static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_c
                                       ggml_cuda_cutlass_activation_plan & activation_plan);
 
 // try and fuse nodes and return the number of nodes to skip
+static int ggml_cuda_try_cell_lists(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
 
 // Whether one elementwise kernel can compute the chain of n ADDs or MULs from node i on. The memory of an input may be reused for
@@ -5891,6 +5893,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_TOP_K_ROWS) {
+        return ggml_cuda_try_cell_lists(*cuda_ctx, cgraph, i);
+    }
 #ifdef GGML_CUDA_H3_FLASH_ATTN
     if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_SCALE) {
         const int skipped = ggml_cuda_try_h3_flash_attn_fusion(*cuda_ctx, cgraph, i);
@@ -8160,6 +8165,75 @@ static std::vector<ggml_cuda_nvrtc_bf16_input> ggml_cuda_find_nvrtc_bf16_inputs(
 }
 #endif
 
+static int ggml_cuda_next_op(const ggml_cgraph * cgraph, int i) {
+    do {
+        ++i;
+    } while (i < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[i]));
+    return i;
+}
+
+// whether node i is an attention over the lists of cells in list with this mask, in the shape that takes the lengths of the lists
+static bool ggml_cuda_is_attention_over_lists(const ggml_cgraph * cgraph, const int i, const ggml_tensor * list, const ggml_tensor * mask) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_FLASH_ATTN_EXT || node->src[5] != list || node->src[3] == nullptr || node->src[3]->view_src != mask) {
+        return false;
+    }
+    return node->src[3]->ne[1] == ggml_get_op_params_i32(mask, 1) && node->src[3]->ne[2] == 1 && node->src[3]->ne[3] == ggml_nrows(list) &&
+        list->ne[0] % FATTN_KQ_STRIDE == 0;
+}
+
+// the lists of cells and the mask at node i and the next one, if only one attention reads them
+static bool ggml_cuda_match_cell_lists(const ggml_cgraph * cgraph, const int i, ggml_cuda_cell_lists::results & results) {
+    const int j = ggml_cuda_next_op(cgraph, i);
+    if (j >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_TOP_K_ROWS || cgraph->nodes[j]->op != GGML_OP_TOP_K_ROWS) {
+        return false;
+    }
+    const bool list_first = cgraph->nodes[i]->type == GGML_TYPE_I32;
+    results = { cgraph->nodes[list_first ? i : j], cgraph->nodes[list_first ? j : i] };
+    const ggml_tensor * list = results.list;
+    const ggml_tensor * mask = results.mask;
+    const bool same_picks = std::equal(list->src, list->src + GGML_MAX_SRC, mask->src) && list->ne[0] == mask->ne[0] &&
+        ggml_get_op_params_i32(list, 0) == ggml_get_op_params_i32(mask, 0) && ggml_get_op_params_i32(list, 1) == ggml_get_op_params_i32(mask, 1);
+    if (list->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F16 || !same_picks || ggml_get_op_params_i32(list, 1) <= 1) {
+        return false;
+    }
+    int reader = j + 1;
+    while (reader < cgraph->n_nodes && !ggml_cuda_is_attention_over_lists(cgraph, reader, list, mask)) {
+        ++reader;
+    }
+    const int outputs[] = { i, j };
+    return reader < cgraph->n_nodes && ggml_cuda_is_only_reader(cgraph, reader, list) && ggml_cuda_is_only_reader(cgraph, reader, mask) &&
+        ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, outputs, 2);
+}
+
+// returns the largest number of lists of one pair
+static int64_t ggml_cuda_plan_cell_lists(ggml_cuda_cell_lists & cell_lists, const ggml_cgraph * cgraph, const bool concurrent_events_active) {
+    cell_lists.planned.clear();
+    cell_lists.written = nullptr;
+    const bool enabled = !concurrent_events_active && !ggml_cuda_fusion_disabled();
+    int64_t    n_lists = 0;
+    for (int i = 0; enabled && i < cgraph->n_nodes; ++i) {
+        ggml_cuda_cell_lists::results results;
+        if (ggml_cuda_match_cell_lists(cgraph, i, results)) {
+            cell_lists.planned.insert({ cgraph->nodes[i], results });
+            n_lists = std::max(n_lists, ggml_nrows(results.list));
+        }
+    }
+    return n_lists;
+}
+
+static int ggml_cuda_try_cell_lists(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    const auto it = ctx.cell_lists.planned.find(cgraph->nodes[i]);
+    if (it == ctx.cell_lists.planned.end()) {
+        return 0;
+    }
+    GGML_ASSERT(ctx.cell_lists.written == nullptr);
+    ggml_cuda_op_top_k_rows_with_mask(ctx, it->second.list, it->second.mask, ctx.cell_lists.lengths, FATTN_KQ_STRIDE);
+    ctx.cell_lists.written = it->second.mask;
+    ctx.cell_lists_count++;
+    return ggml_cuda_next_op(cgraph, i) - i;
+}
+
 static void ggml_cuda_allow_nvrtc_bf16_inputs(ggml_cuda_bf16_results & results, const std::vector<ggml_cuda_nvrtc_bf16_input> & inputs) {
     for (const ggml_cuda_nvrtc_bf16_input & in : inputs) {
         if (in.accepted) {
@@ -8261,6 +8335,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_allow_bf16_results(*cuda_ctx, cgraph, concurrent_events_active, activation_plan, nvrtc_bf16_inputs);
     }
 
+    // allocated before the nodes are evaluated and freed after, the pool frees in reverse order
+    ggml_cuda_pool_alloc<int32_t> cell_list_lengths(cuda_ctx->pool());
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        const int64_t n_lists = ggml_cuda_plan_cell_lists(cuda_ctx->cell_lists, cgraph, concurrent_events_active);
+        cuda_ctx->cell_lists.lengths = n_lists > 0 ? cell_list_lengths.alloc(n_lists) : nullptr;
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -8277,6 +8358,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_nvrtc_fusion_free(nvrtc_plan);
 #endif
     GGML_ASSERT(!evaluated || cuda_ctx->bf16_results.written.empty());
+    GGML_ASSERT(!evaluated || cuda_ctx->cell_lists.written == nullptr);
     if (!evaluated) {
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) {
@@ -9978,6 +10060,11 @@ static uint64_t ggml_backend_cuda_bf16_count(ggml_backend_t backend) {
     return ctx->bf16_count;
 }
 
+static uint64_t ggml_backend_cuda_cell_lists_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->cell_lists_count;
+}
+
 #ifdef GGML_CUDA_NVRTC_FUSION
 static uint64_t ggml_backend_cuda_q8_1_sink_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
@@ -10052,6 +10139,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_shared_count") == 0) {
         return (void *)ggml_backend_cuda_moe_shared_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_cell_lists_count") == 0) {
+        return (void *)ggml_backend_cuda_cell_lists_count;
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;

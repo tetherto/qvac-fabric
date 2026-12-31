@@ -28913,6 +28913,85 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// The lists of cells of grouped rows, their mask and the attention that reads both. CUDA writes list and mask in one pass and
+// gives the length of each list to the attention.
+struct test_flash_attn_ext_cell_lists : public test_top_k_mask {
+    static constexpr int64_t step = 256; // cells per step of the CUDA attention
+    static constexpr int64_t hs = 256, nh = 2;
+
+    const int64_t gqa;
+    const int64_t n_group;
+    const int64_t n_pad;      // added to a whole number of steps
+    const bool    list_first; // the order of the two nodes
+    const bool    list_read;  // another node reads the list
+    mutable bool  has_counter = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT_CELL_LISTS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR11(n_kv, n_blk, n_pick, n_top, n_extra, nb, gqa, n_group, n_pad, list_first, list_read);
+    }
+
+    bool   run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    double max_err() override { return max_nmse_err(); }
+    double err(const float * a, const float * b, size_t n) override { return nmse(a, b, n); }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_cell_lists_count");
+        has_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool fuses() const { return n_pad == 0 && !list_read; }
+    bool expect_fusion() override { return has_counter && fuses(); }
+    bool expect_no_fusion() override { return has_counter && !fuses(); }
+
+    test_flash_attn_ext_cell_lists(int64_t n_kv, int64_t n_top, int64_t nb, int64_t gqa = 8, int64_t n_group = 8, int64_t n_pad = 0,
+                                   bool list_first = false, bool list_read = false)
+        : test_top_k_mask(GGML_TYPE_F16, n_kv, 4, n_kv/4, n_top, 3, true, nb, 1, 1, true), gqa(gqa), n_group(n_group), n_pad(n_pad),
+          list_first(list_first), list_read(list_read) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * top_k  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, nb);
+        ggml_tensor * score  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pick, nb);
+        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+        ggml_tensor * extra  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, nb);
+        ggml_set_name(top_k,  "top_k");
+        ggml_set_name(score,  "score");
+        ggml_set_name(blocks, "blocks");
+        ggml_set_name(extra,  "extra");
+
+        const int64_t n_lists = (nb + n_group - 1)/n_group;
+        const int64_t n_res   = GGML_PAD(n_group*(n_top*n_blk + n_extra), step) + n_pad;
+
+        ggml_tensor * list = ggml_top_k_rows(ctx, top_k, score, blocks, extra, n_kv, n_res, n_group, GGML_TYPE_I32);
+        ggml_tensor * mask = ggml_top_k_rows(ctx, top_k, score, blocks, extra, n_kv, n_res, n_group, GGML_TYPE_F16);
+        ggml_build_forward_expand(gf, list_first ? list : mask);
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, n_group, nh*gqa, n_lists);
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, n_kv, nh);
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, n_kv, nh);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, ggml_reshape_4d(ctx, mask, n_res, n_group, 1, n_lists), list,
+                1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        // the rows that complete the last group see no cells, their result is undefined
+        out = ggml_cont(ctx, ggml_view_3d(ctx, out, hs, nh*gqa, nb, out->nb[1], out->nb[2], 0));
+        if (list_read) {
+            out = ggml_add(ctx, out, ggml_sum(ctx, ggml_cast(ctx, list, GGML_TYPE_F32)));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_TOP_K_ROWS without top_k (ggml_top_k_rows_sel): the op selects the n_top largest scores of each row itself,
 // ties to the lower pick. ties: scores in steps of 1/8, so many rows have ties at the n_top-th score
 struct test_top_k_rows_sel : public test_top_k_rows {
@@ -31956,6 +32035,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
     }
+    // lists with a long padding, a partial last group, groups that need several tiles of the attention kernel
+    test_cases.emplace_back(new test_flash_attn_ext_cell_lists(8192, 128, 64));
+    test_cases.emplace_back(new test_flash_attn_ext_cell_lists(8192, 128, 21));
+    test_cases.emplace_back(new test_flash_attn_ext_cell_lists(8192, 128, 32, 4, 8, 0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_cell_lists(4096,  32, 64, 8, 32));
+    test_cases.emplace_back(new test_flash_attn_ext_cell_lists(4096,  32, 24, 1, 4));
+    // not combined: a list that ends within a step, a list with a second reader
+    test_cases.emplace_back(new test_flash_attn_ext_cell_lists(4096,  32, 24, 8, 8, 16));
+    test_cases.emplace_back(new test_flash_attn_ext_cell_lists(4096,  32, 24, 8, 8, 0, false, true));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

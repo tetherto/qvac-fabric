@@ -1455,7 +1455,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             (K_h2, tile_K, min(nbatch_K2, DKQ/2), stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
     }
 
-    // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
+    // kb0_start is < kb0_stop or the start of a masked step, so the last iter can be executed unconditionally.
     if constexpr (ncols2 == 1 || use_sparse) {
         constexpr bool oob_check = true;
         for (; kb0 < kb0_stop-1; ++kb0) {
@@ -2047,7 +2047,8 @@ static __global__ void flash_attn_ext_f16(
         if (use_sparse) {
             kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
         } else if (KV_max) {
-            kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+            kb0_stop  = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+            kb0_start = kb0_start < max(kb0_stop, 1) ? kb0_start : iter_k - 1; // behind the end: one masked step
         }
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
@@ -2097,7 +2098,8 @@ static __global__ void flash_attn_ext_f16(
     if (use_sparse) {
         kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
     } else if (KV_max) {
-        kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+        kb0_stop  = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+        kb0_start = kb0_start < max(kb0_stop, 1) ? kb0_start : iter_k - 1; // behind the end: one masked step
     }
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.

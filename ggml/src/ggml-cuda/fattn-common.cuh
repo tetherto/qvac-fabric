@@ -2,11 +2,11 @@
 
 #include "common.cuh"
 #include "convert.cuh"
+#include "fattn.cuh"
 #include "vecdotq.cuh"
 
 #include <cstdint>
 
-#define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 
@@ -774,6 +774,15 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// every tile of the queries of a slice reads the same list of cells
+static __global__ void flash_attn_list_lengths_to_KV_max(const int * lengths, int * KV_max, const int n_lists, const int ntiles_x) {
+    ggml_cuda_pdl_sync();
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n_lists*ntiles_x) {
+        KV_max[i] = lengths[i / ntiles_x];
+    }
+}
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
@@ -1171,7 +1180,16 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
-    if (scan_mask) {
+    const int * list_lengths = kv_rows ? ctx.cell_lists.read(mask) : nullptr;
+    if (list_lengths != nullptr && ntiles_x > 1) {
+        const int ne_KV_max = ntiles_x*Q->ne[3];
+        KV_max.alloc(ne_KV_max);
+        const dim3 block_dim_lengths(WARP_SIZE, 1, 1);
+        const dim3 blocks_num_lengths((ne_KV_max + WARP_SIZE - 1) / WARP_SIZE, 1, 1);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_lengths, block_dim_lengths, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_list_lengths_to_KV_max, launch_params, list_lengths, KV_max.ptr, (int) Q->ne[3], ntiles_x);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (list_lengths == nullptr && scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1316,7 +1334,7 @@ void launch_fattn(
         V_data,
         mask ? ((const char *) mask->data) : nullptr,
         sinks ? ((const char *) sinks->data) : nullptr,
-        KV_max.ptr,
+        list_lengths != nullptr && ntiles_x == 1 ? list_lengths : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,

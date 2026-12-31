@@ -1571,6 +1571,27 @@ struct ggml_cuda_bf16_results {
     }
 };
 
+// Lists of cells for ggml_flash_attn_ext_rows that one kernel writes together with their masks. The kernel knows where each list
+// ends: it writes only the last step of the padding, and the attention does not search the mask for the end.
+struct ggml_cuda_cell_lists {
+    struct results {
+        ggml_tensor * list;
+        ggml_tensor * mask;
+    };
+    std::unordered_map<const ggml_tensor *, results> planned; // by the first of the two nodes
+    int32_t *           lengths = nullptr;                    // cells per list, in whole steps of the attention
+    const ggml_tensor * written = nullptr;                    // the mask that lengths belongs to
+
+    // called by the only reader of mask, the result or a view of it: the lengths of its lists, or nullptr
+    const int32_t * read(const ggml_tensor * mask) {
+        if (written == nullptr || (mask != written && mask->view_src != written)) {
+            return nullptr;
+        }
+        written = nullptr;
+        return lengths;
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1590,6 +1611,8 @@ struct ggml_backend_cuda_context {
     uint64_t mlp_fusion_count = 0;
     ggml_cuda_bf16_results bf16_results;
     uint64_t bf16_count = 0; // F32 results that a kernel stored in BF16
+    ggml_cuda_cell_lists cell_lists;
+    uint64_t cell_lists_count = 0; // lists of cells written together with their mask
     uint64_t moe_shared_count = 0; // weighted sums of experts that also add the shared expert
 
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens

@@ -1,4 +1,9 @@
+#pragma once
+
 #include "common.cuh"
+
+// the attention skips masked cells in steps of this size
+#define FATTN_KQ_STRIDE 256
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
