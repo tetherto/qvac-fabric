@@ -3247,8 +3247,13 @@ static int load_from_gguf_impl(const std::string & gguf_path,
     }
 
     out_model.mel_cfg.sample_rate = get_u32(g, "parakeet.preproc.sample_rate", 16000);
-    out_model.mel_cfg.n_fft       = get_u32(g, "parakeet.preproc.n_fft",       512);
-    out_model.mel_cfg.win_length  = get_u32(g, "parakeet.preproc.win_length",  400);
+    const uint32_t fft_size = get_u32(g, "parakeet.preproc.n_fft", 512);
+    const uint32_t window_size = get_u32(g, "parakeet.preproc.win_length", 400);
+    if (fft_size > std::numeric_limits<int>::max() || window_size == 0 || window_size > fft_size) {
+        throw std::runtime_error("parakeet: expected 0 < win_length <= n_fft within int range");
+    }
+    out_model.mel_cfg.n_fft       = static_cast<int>(fft_size);
+    out_model.mel_cfg.win_length  = static_cast<int>(window_size);
     out_model.mel_cfg.hop_length  = get_u32(g, "parakeet.preproc.hop_length",  160);
     out_model.mel_cfg.n_mels      = get_u32(g, "parakeet.preproc.n_mels",      80);
     out_model.mel_cfg.preemph     = get_f32(g, "parakeet.preproc.preemph",     0.97f);
@@ -3314,6 +3319,9 @@ static int load_from_gguf_impl(const std::string & gguf_path,
 
     out_model.mel_filterbank = require_tensor(impl->ctx, "preproc.mel_filterbank");
     out_model.window         = require_tensor(impl->ctx, "preproc.window");
+    if (ggml_nelements(out_model.window) != out_model.mel_cfg.win_length) {
+        throw std::runtime_error("parakeet: preproc.window size does not match win_length");
+    }
 
     if (!measure) {  // reads tensor data; a metadata-only model never runs the mel front-end
         out_model.mel_cfg.filterbank = read_filterbank_to_vector(out_model.mel_filterbank);

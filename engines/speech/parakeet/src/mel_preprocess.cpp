@@ -325,7 +325,15 @@ void fill_padded_span(const float * __restrict samples, int n_samples, const Mel
     fill_padded_tail(samples, n_samples, cfg, pad, interior_end, end, dst + (interior_end - base));
 }
 
+bool valid_window(const MelConfig & cfg) {
+    return cfg.win_length > 0 && cfg.win_length <= cfg.n_fft &&
+           cfg.window.size() == static_cast<size_t>(cfg.win_length);
+}
+
 std::vector<float> make_padded_window(const std::vector<float> & hann400, int n_fft) {
+    if (n_fft <= 0 || hann400.empty() || hann400.size() > static_cast<size_t>(n_fft)) {
+        throw std::invalid_argument("mel: invalid window for FFT size");
+    }
     const int win_length = static_cast<int>(hann400.size());
     const int pad_total  = n_fft - win_length;
     const int pad_left   = pad_total / 2;
@@ -426,9 +434,9 @@ int compute_log_mel_impl(const float        * samples,
                            cfg.filterbank.size(), cfg.n_mels * (cfg.n_fft / 2 + 1));
         return 2;
     }
-    if (static_cast<int>(cfg.window.size()) != cfg.win_length) {
-        PARAKEET_LOG_ERROR("mel: unexpected window size (%zu != %d)\n",
-                           cfg.window.size(), cfg.win_length);
+    if (!valid_window(cfg)) {
+        PARAKEET_LOG_ERROR("mel: invalid window (size=%zu win_length=%d n_fft=%d)\n",
+                           cfg.window.size(), cfg.win_length, cfg.n_fft);
         return 3;
     }
 
@@ -676,8 +684,7 @@ int append_log_mel(
     if (config.filterbank.size() !=
             static_cast<size_t>(
                 config.n_mels * (config.n_fft / 2 + 1)) ||
-        static_cast<int>(config.window.size()) !=
-            config.win_length) {
+        !valid_window(config)) {
         return 4;
     }
     if (n_samples > 0) {
