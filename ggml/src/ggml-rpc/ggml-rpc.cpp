@@ -2906,6 +2906,12 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_co
     return true;
 }
 
+static bool rpc_local_only_op(uint32_t op) {
+    return op == GGML_OP_FARTHEST_POINT_SAMPLE || op == GGML_OP_SSM_CONV_RAGGED ||
+           op == GGML_OP_GATED_DELTA_NET_RAGGED || op == GGML_OP_GATED_DELTA_NET_DEFERRED ||
+           op == GGML_OP_GDN_CONV_DEFERRED;
+}
+
 ggml_tensor * rpc_server::create_node(uint64_t id,
                                       struct ggml_context * ctx,
                                       const std::unordered_map<uint64_t, const rpc_tensor*> & tensor_ptrs,
@@ -2919,10 +2925,6 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
         return nullptr;
     }
     const rpc_tensor * tensor = it_ptr->second;
-    if (tensor->op == GGML_OP_FARTHEST_POINT_SAMPLE) {
-        LOG_ERROR("[%s] farthest point sampling is local only\n", __func__);
-        return nullptr;
-    }
 
     struct ggml_tensor * result = deserialize_tensor(ctx, tensor);
     if (result == nullptr) {
@@ -3011,6 +3013,16 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const rpc_tensor * tensors = (const rpc_tensor *)src;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
+    std::unordered_map<uint64_t, const rpc_tensor*> tensor_ptrs;
+    tensor_ptrs.reserve(n_tensors);
+    for (uint32_t i = 0; i < n_tensors; i++) {
+        if (rpc_local_only_op(tensors[i].op)) {
+            LOG_ERROR("[%s] %s is local only\n", __func__, ggml_op_name((ggml_op) tensors[i].op));
+            return false;
+        }
+        tensor_ptrs.emplace(tensors[i].id, &tensors[i]);
+    }
+
     // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
     if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
         LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
@@ -3034,11 +3046,6 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     ggml_context * ctx = ctx_ptr.get();
     struct ggml_cgraph * graph = ggml_new_graph_custom(ctx, n_nodes, false);
     graph->n_nodes = n_nodes;
-    std::unordered_map<uint64_t, const rpc_tensor*> tensor_ptrs;
-    tensor_ptrs.reserve(n_tensors);
-    for (uint32_t i = 0; i < n_tensors; i++) {
-        tensor_ptrs.emplace(tensors[i].id, &tensors[i]);
-    }
     std::unordered_map<uint64_t, ggml_tensor*> tensor_map;
     tensor_map.reserve(n_nodes);
     // the compute itself is asynchronous, so building the graph is the only server-side cost
@@ -4082,10 +4089,8 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         return false; // a shared expert in the routed pass (ggml_mul_mat_id_x): CPU and Metal (fused only)
     }
     return op->op != GGML_OP_MUL_MAT_CONVROT && op->op != GGML_OP_CONVROT &&
-           op->op != GGML_OP_SSM_CONV_RAGGED && op->op != GGML_OP_GATED_DELTA_NET_RAGGED &&
-           op->op != GGML_OP_GATED_DELTA_NET_DEFERRED && op->op != GGML_OP_GDN_CONV_DEFERRED &&
+           !rpc_local_only_op(op->op) &&
            op->op != GGML_OP_ROPE_FLUX && op->op != GGML_OP_TOP_K_ROWS &&
-           op->op != GGML_OP_FARTHEST_POINT_SAMPLE &&
            (op->op != GGML_OP_FLASH_ATTN_EXT || !ggml_flash_attn_ext_has_indexed_bias(op));
 }
 

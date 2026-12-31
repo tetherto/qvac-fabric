@@ -150,11 +150,17 @@ static bool check_partial_backend_ops_not_offered(ggml_backend_dev_t device) {
     ggml_tensor * scales      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, rows, 1);
     ggml_tensor * rope_input  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d_head, n_head, length, 1);
     ggml_tensor * rope_pe     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 2, 2, d_head/2, length);
-    const std::vector<ggml_tensor *> ops = {
+    std::vector<ggml_tensor *> ops = {
         ggml_mul_mat_convrot(ctx.get(), activations, weights, scales, group_size),
         ggml_convrot(ctx.get(), activations, group_size),
         ggml_rope_flux(ctx.get(), rope_input, rope_pe),
     };
+    for (auto op : { GGML_OP_SSM_CONV_RAGGED, GGML_OP_GATED_DELTA_NET_RAGGED,
+                     GGML_OP_GATED_DELTA_NET_DEFERRED, GGML_OP_GDN_CONV_DEFERRED }) {
+        ggml_tensor * node = ggml_dup_tensor(ctx.get(), activations);
+        node->op = op;
+        ops.push_back(node);
+    }
     return !any_op_offered(device, ops);
 }
 

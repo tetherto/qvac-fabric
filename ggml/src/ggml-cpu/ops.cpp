@@ -13642,6 +13642,110 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     }
 }
 
+static bool valid_seq_offsets(const ggml_tensor * offsets, int64_t n_seqs, int64_t n_tokens) {
+    if (!offsets->data || offsets->type != GGML_TYPE_I32 || !ggml_is_contiguous(offsets) ||
+            ggml_nelements(offsets) != n_seqs + 1) {
+        return false;
+    }
+    const auto * off = (const int32_t *) offsets->data;
+    if (off[0] != 0 || off[n_seqs] != n_tokens) {
+        return false;
+    }
+    for (int64_t s = 0; s < n_seqs; ++s) {
+        if (off[s] > off[s + 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_validate_recurrent_inputs(const ggml_tensor * dst, uint8_t * row_usage) {
+    const auto & src = dst->src;
+    if (dst->op == GGML_OP_SSM_CONV_RAGGED) {
+        return valid_seq_offsets(src[3], src[1]->ne[2], src[0]->ne[1]);
+    }
+    if (dst->op == GGML_OP_GATED_DELTA_NET_RAGGED) {
+        return valid_seq_offsets(src[6], src[5]->ne[3], src[2]->ne[2]);
+    }
+
+    const bool conv = dst->op == GGML_OP_GDN_CONV_DEFERRED;
+    const ggml_tensor * rec = conv ? src[2] : src[6];
+    const ggml_tensor * idx = conv ? src[3] : src[7];
+    const int64_t K        = ggml_get_op_params_i32(dst, 0);
+    const bool ragged      = ggml_get_op_params_i32(dst, conv ? 4 : 2) != 0;
+    const int64_t n_tokens = conv ? src[0]->ne[1] : src[2]->ne[2];
+    const int64_t n_seqs   = ggml_nrows(idx);
+    const int64_t width    = idx->ne[0];
+    const int64_t fields   = width - (ragged ? 2 : 0);
+    const bool tree        = fields != 3;
+    if (K < 1 || (tree && fields != 3 + 2*K) || !idx->data ||
+            idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(idx)) {
+        return false;
+    }
+    if (conv) {
+        const int64_t C = src[0]->ne[0];
+        const int64_t n_norm = ggml_get_op_params_i32(dst, 1);
+        const int64_t head_dim = ggml_get_op_params_i32(dst, 2);
+        if (head_dim <= 0 || C % head_dim != 0 || n_norm < 0 || n_norm > C / head_dim ||
+                src[0]->ne[2] != (ragged ? 1 : n_seqs) || rec->ne[0] != (K + src[1]->ne[0] - 1) * C) {
+            return false;
+        }
+    } else if (src[5]->ne[3] != n_seqs || src[2]->ne[3] != (ragged ? 1 : n_seqs) ||
+               rec->ne[0] != ggml_gated_delta_net_rec_size(src[1]->ne[0], src[1]->ne[1],
+                   src[2]->ne[0], src[2]->ne[1], src[3]->ne[0], K)) {
+        return false;
+    }
+
+    const auto * rows = (const int32_t *) idx->data;
+    if (rec->ne[1] < 1) {
+        return false;
+    }
+    memset(row_usage, 0, rec->ne[1]);
+    int64_t end = 0;
+    for (int64_t s = 0; s < n_seqs; ++s) {
+        const int32_t * row = rows + s * width;
+        const int64_t pending = row[0];
+        const int64_t count   = ragged ? row[fields + 1] : n_tokens;
+        if (pending < 0 || pending > K || row[1] < 0 || row[1] >= rec->ne[1] ||
+                row[2] < 0 || row[2] >= rec->ne[1] || count <= 0) {
+            return false;
+        }
+        if (ragged) {
+            if (row[fields] < end || row[fields] > n_tokens - count) {
+                return false;
+            }
+            end = row[fields] + count;
+        }
+        // Shared reads are allowed, but writes must be exclusive to this sequence.
+        enum { READ_ROW = 1, WRITE_ROW = 2 };
+        if (row_usage[row[1]] == WRITE_ROW || row_usage[row[2]] != 0) {
+            return false;
+        }
+        row_usage[row[1]] = READ_ROW;
+        row_usage[row[2]] = WRITE_ROW;
+        if (tree) {
+            for (int64_t p = 0; p < pending; ++p) {
+                if (row[3 + p] < 0 || row[3 + p] >= K) {
+                    return false;
+                }
+            }
+            for (int64_t t = 0; count <= K && t < count; ++t) {
+                const int32_t parent = row[3 + K + t];
+                if (parent < -1 || parent >= t) {
+                    return false;
+                }
+            }
+        }
+        if (row[1] == row[2]) {
+            const int64_t first = tree && pending ? (int64_t) row[3 + pending - 1] + 1 : pending;
+            if (!ggml_gdn_deferred_can_append(dst) || first > K - count) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ggml_compute_forward_gated_delta_net_deferred
 static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
     const ggml_compute_params * params,
