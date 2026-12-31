@@ -14820,6 +14820,29 @@ struct test_mul_mat_prec_f32 : public test_mul_mat {
     }
 };
 
+// F16 x F32 with GGML_PREC_F32 accumulation: outputs above the F16 range must stay finite
+struct test_mul_mat_f16_range : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return "acc=f32,f16_range," + test_mul_mat::vars();
+    }
+
+    // all-positive data so that the dot products of k ~ 4096 exceed 65504
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const bool is_a = strcmp(t->name, "a") == 0;
+            init_tensor_uniform(t, is_a ? 0.5f : 15.0f, is_a ? 1.5f : 25.0f);
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        GGML_ASSERT(ggml_prec_set_acc(out, GGML_PREC_F32));
+        return out;
+    }
+};
+
 // src1 precision F16 keeps the activations off Vulkan's q8_1 mat-vec, so 9-16 columns must not take it
 struct test_mul_mat_src1_f16 : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
@@ -32850,6 +32873,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_prec_f32(GGML_TYPE_F32, GGML_TYPE_F32, 256, 300, 1024, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_prec_f32(GGML_TYPE_F32, GGML_TYPE_F32, 64,  48,  256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 384));
     test_cases.emplace_back(new test_mul_mat_prec_f32(GGML_TYPE_F32, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}, {0, 1, 2, 3}, 40));
+    // ffn_down of the LightOnOCR vision encoder
+    test_cases.emplace_back(new test_mul_mat_f16_range(GGML_TYPE_F16, GGML_TYPE_F32, 1024, 936, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_f16_range(GGML_TYPE_F16, GGML_TYPE_F32, 64,   48,  4096, {1, 1}, {1, 1}));
 
     // shapes the 9-16 column q8_1 mat-vec takes on RADV RDNA3 (all three) and UMA NVIDIA (Q6_K)
     test_cases.emplace_back(new test_mul_mat_src1_f16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512,  12, 256, {1, 1}, {1, 1}));
