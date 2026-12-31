@@ -15,6 +15,7 @@
 #include <sstream>
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <fstream>
 #include <random>
 
@@ -615,6 +616,15 @@ enum projector_type {
     PROJECTOR_TYPE_UNKNOWN,
 };
 
+static inline bool mtmd_projector_supports_rope(projector_type proj, llama_rope_type rope) {
+    return proj != PROJECTOR_TYPE_QWEN3VL || rope == LLAMA_ROPE_TYPE_MROPE || rope == LLAMA_ROPE_TYPE_IMROPE;
+}
+
+static inline bool mtmd_image_output_matches(size_t elements, int width, int rows, size_t tiles) {
+    return width > 0 && rows > 0 && tiles > 0 && elements % width == 0 &&
+           elements / width % rows == 0 && elements / width / rows == tiles;
+}
+
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MLP,               "mlp" },
     { PROJECTOR_TYPE_LDP,               "ldp" },
@@ -1069,6 +1079,21 @@ static void mtmd_log_internal(enum ggml_log_level level, const char * format, ..
 #define LOG_WRN(...) mtmd_log_internal(GGML_LOG_LEVEL_WARN,  __VA_ARGS__)
 #define LOG_ERR(...) mtmd_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 #define LOG_CNT(...) mtmd_log_internal(GGML_LOG_LEVEL_CONT,  __VA_ARGS__)
+
+template<typename Encode>
+static int32_t mtmd_encode_output(std::mutex & mutex, std::vector<float> & output, Encode encode) {
+    std::lock_guard<std::mutex> lock(mutex);
+    int32_t status = 1;
+    try {
+        status = encode();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+    }
+    if (status != 0) {
+        output.clear();
+    }
+    return status;
+}
 
 //
 // cpp wrappers

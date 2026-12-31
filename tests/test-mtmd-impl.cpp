@@ -1,5 +1,7 @@
 #include "testing.h"
 
+#include <thread>
+
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -56,6 +58,53 @@ struct test_registry {
     static void name(testing & t);                                    \
     static const test_registry test_registry_ ## name(#name, &name);  \
     static void name(testing & t)
+
+MAKE_TEST(test_qwen3vl_image_output) {
+    for (auto rope : { LLAMA_ROPE_TYPE_NONE, LLAMA_ROPE_TYPE_NORM, LLAMA_ROPE_TYPE_NEOX }) {
+        t.assert_true("reject incompatible decoder", !mtmd_projector_supports_rope(PROJECTOR_TYPE_QWEN3VL, rope));
+        t.assert_true("ordinary projector", mtmd_projector_supports_rope(PROJECTOR_TYPE_MLP, rope));
+    }
+    for (auto rope : { LLAMA_ROPE_TYPE_MROPE, LLAMA_ROPE_TYPE_IMROPE }) {
+        t.assert_true("compatible decoder", mtmd_projector_supports_rope(PROJECTOR_TYPE_QWEN3VL, rope));
+    }
+
+    const int width = 8;
+    const int rows = 6;
+    for (size_t tiles : { 1u, 2u, 3u, 4u }) {
+        const size_t count = width * rows * tiles;
+        t.assert_true("exact grid", mtmd_image_output_matches(count, width, rows, tiles));
+        t.assert_true("short output", !mtmd_image_output_matches(count - 1, width, rows, tiles));
+        t.assert_true("extra row", !mtmd_image_output_matches(count + width, width, rows, tiles));
+        if (tiles > 1) {
+            t.assert_true("tile count applied twice", !mtmd_image_output_matches(count * tiles, width, rows, tiles));
+        }
+    }
+    t.assert_true("empty grid", !mtmd_image_output_matches(0, width, rows, 0));
+    t.assert_true("empty tile", !mtmd_image_output_matches(0, width, 0, 1));
+    t.assert_true("invalid width", !mtmd_image_output_matches(0, 0, rows, 1));
+}
+
+MAKE_TEST(test_image_output_reuse) {
+    std::mutex mutex;
+    std::vector<float> a(12, 1.0f), b(12, 2.0f);
+    const auto encode = [&](std::vector<float> & out, float value, size_t tiles) {
+        return mtmd_encode_output(mutex, out, [&] {
+            out.resize(12);
+            if (!mtmd_image_output_matches(out.size(), 2, 3, tiles)) {
+                return 1;
+            }
+            std::fill(out.begin(), out.end(), value);
+            return 0;
+        });
+    };
+    t.assert_true("failed encode cleared", encode(a, 3, 1) != 0 && a.empty());
+    t.assert_true("reuse after failure", encode(a, 4, 2) == 0 && a == std::vector<float>(12, 4));
+    std::thread first([&] { encode(a, 5, 2); });
+    std::thread second([&] { encode(b, 6, 1); });
+    first.join();
+    second.join();
+    t.assert_true("independent batch outputs", a == std::vector<float>(12, 5) && b.empty());
+}
 
 MAKE_TEST(test_audio_alignment_across_chunks) {
     const float first_ctc[] = { 10, 0, 0, 0, 0, 10 };

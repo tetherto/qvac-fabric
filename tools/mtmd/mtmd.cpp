@@ -685,7 +685,7 @@ struct mtmd_context {
     const int n_embd_text = -1; // -1 means llm context not provided, skip checking this
     const llama_vocab * vocab = nullptr; // can be nullptr if text_model is not provided
     const llama_model * text_model = nullptr; // for the token embeddings of mtmd_audio_stream
-    mtmd_pos_type pos_type;
+    mtmd_pos_type pos_type = MTMD_POS_TYPE_NORMAL;
 
     // these are not token, but strings used to mark the beginning and end of image/audio embeddings
     std::string img_beg;
@@ -810,6 +810,12 @@ struct mtmd_context {
                 ? ggml_backend_dev_buffer_type(dev)
                 : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
             models = mtmd_model_load(mmproj_fname, model_params, buft);
+            if (models.v && text_model && !mtmd_projector_supports_rope(models.v->proj_type, llama_model_rope_type(text_model))) {
+                throw std::runtime_error("qwen3vl_merger requires a matching text model with M-RoPE or interleaved M-RoPE");
+            }
+            if (models.v && !text_model && models.v->proj_type == PROJECTOR_TYPE_QWEN3VL) {
+                pos_type = MTMD_POS_TYPE_MROPE;
+            }
 
             // soprano and pocket-tts without voice cloning have no encoder
             if (!models.v && !models.a && !models.gen_a) {
@@ -2565,9 +2571,13 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
         return 1;
     }
 
-    int n_embd_out = ctx->n_embd_out();
-    auto n_tokens_out = image_tokens->n_tokens();
-    out_embd.resize((size_t)n_embd_out * n_tokens_out);
+    const int64_t n_embd_out = ctx->n_embd_out();
+    const auto n_tokens_out = image_tokens->n_tokens();
+    if (n_embd_out <= 0 || n_tokens_out == 0 || n_tokens_out > out_embd.max_size() / n_embd_out) {
+        LOG_ERR("%s: invalid image embedding dimensions\n", __func__);
+        return 1;
+    }
+    out_embd.resize((size_t) n_embd_out * n_tokens_out);
 
     if (image_tokens->is_placeholder()) {
         LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
@@ -2808,28 +2818,19 @@ bool mtmd_qwen3tts_encode_reference(mtmd_context * ctx, const mtmd_input_chunk *
 }
 
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
-    // this is the non-batching version
-    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
-    try {
+    return mtmd_encode_output(ctx->compute_mutex, ctx->out_embd, [&] {
         return mtmd_encode_chunk_impl(ctx, chunk, ctx->out_embd);
-    } catch (const std::exception & e) {
-        LOG_ERR("%s: error: %s\n", __func__, e.what());
-        return 1;
-    }
+    });
 }
 
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
-    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
-    try {
+    return mtmd_encode_output(ctx->compute_mutex, ctx->out_embd, [&] {
         return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
-    } catch (const std::exception & e) {
-        LOG_ERR("%s: error: %s\n", __func__, e.what());
-        return 1;
-    }
+    });
 }
 
 float * mtmd_get_output_embd(mtmd_context * ctx) {
-    return ctx->out_embd.data();
+    return ctx->out_embd.empty() ? nullptr : ctx->out_embd.data();
 }
 
 //
@@ -3911,13 +3912,9 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
-    std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
-    try {
+    return mtmd_encode_output(batch->ctx->compute_mutex, batch->output_embd, [&] {
         return mtmd_batch_encode_impl(batch);
-    } catch (const std::exception & e) {
-        LOG_ERR("%s: error: %s\n", __func__, e.what());
-        return 1;
-    }
+    });
 }
 
 float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
