@@ -7967,7 +7967,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 #endif // USE_CUDA_GRAPH
 
 // below this the traffic of the results does not limit the speed
-static constexpr int64_t BF16_RESULTS_MIN_TOKENS = 512;
+static constexpr int64_t BF16_RESULTS_MIN_TOKENS = 32;
 
 static int ggml_cuda_count_reads(const ggml_tensor * node, const ggml_tensor * t) {
     return (int) std::count_if(node->src, node->src + GGML_MAX_SRC, [&](const ggml_tensor * src) {

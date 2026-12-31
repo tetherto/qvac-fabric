@@ -9518,7 +9518,7 @@ struct test_moe_bf16_experts : public test_case {
         return has_counter ? counter(backend) : 0;
     }
 
-    bool is_bf16() const { return n_t >= 512 && (!reader || (gate_up && type == GGML_TYPE_NVFP4)); }
+    bool is_bf16() const { return n_t >= 32 && (!reader || (gate_up && type == GGML_TYPE_NVFP4)); }
 
     bool expect_fusion()    override { return has_counter &&  is_bf16(); }
     bool expect_no_fusion() override { return has_counter && !is_bf16(); }
@@ -9833,7 +9833,8 @@ struct test_qwen35_elementwise : public test_case {
 };
 
 // a residual update and the hyper-connection mixer after it. DGX Spark runs the update with the norm and the quantization
-// of its result in one kernel if only the mixer and the inject matmul read the normalized streams, the rest in slices of tokens.
+// of its result in one kernel if only the mixer and the inject matmul read the normalized streams, the rest in slices of tokens
+// if the streams exceed the cache.
 struct test_hc_token_slices : public test_case {
     const int64_t   n_t;
     const ggml_type type;      // of the down and inject weights
@@ -9870,11 +9871,10 @@ struct test_hc_token_slices : public test_case {
         return has_counter ? counter(backend) : 0;
     }
 
-    // the residual streams and the gate (32 KiB per token each) have to exceed the cache
-    bool is_sliced() const { return n_t >= 1000; }
+    bool is_fused() const { return n_t >= 32; }
 
-    bool expect_fusion()    override { return has_counter &&  is_sliced(); }
-    bool expect_no_fusion() override { return has_counter && !is_sliced(); }
+    bool expect_fusion()    override { return has_counter &&  is_fused(); }
+    bool expect_no_fusion() override { return has_counter && !is_fused(); }
 
     ggml_tensor * keep(ggml_tensor * t) {
         if (gf) {
@@ -9964,7 +9964,7 @@ struct test_hc_bf16_streams : public test_case {
     // between two mixers: the streams, the output of a quantized block, and that of the shared expert
     int expected_fusion_delta() override {
         const int n_block = kind == BLOCK_EXPERTS ? 2 : kind == BLOCK_Q8_0 ? 1 : 0;
-        return !has_counter ? -1 : n_t >= 1000 ? (n_mixers - 1) * (!stream_read + n_block) : 0;
+        return !has_counter ? -1 : n_t >= 32 ? (n_mixers - 1) * (!stream_read + n_block) : 0;
     }
 
     ggml_tensor * keep(ggml_tensor * t) {
@@ -37363,19 +37363,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen35_elementwise(5, 200, n_t, 3, GGML_TYPE_BF16));
         test_cases.emplace_back(new test_qwen35_elementwise(10, 2048, n_t));
     }
-    for (int64_t n_t : { 100, 1000, 2048 }) { // 1000: the last slice is a short one
+    for (int64_t n_t : { 31, 32, 100, 500, 1000, 2048 }) { // 1000: the last slice is a short one
         test_cases.emplace_back(new test_hc_token_slices(n_t));
         test_cases.emplace_back(new test_hc_token_slices(n_t, GGML_TYPE_Q8_0, true));
     }
     for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) { // the other layouts of the Q8_1 scales
         test_cases.emplace_back(new test_hc_token_slices(1000, type));
     }
-    test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
-    for (int64_t n_t : { 100, 1000, 2048 }) {
+    for (int64_t n_t : { 100, 1000 }) {
+        test_cases.emplace_back(new test_hc_token_slices(n_t, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
+    }
+    for (int64_t n_t : { 31, 32, 100, 500, 1000, 2048 }) {
         test_cases.emplace_back(new test_hc_bf16_streams(n_t, 1));
         test_cases.emplace_back(new test_hc_bf16_streams(n_t, 3));
     }
     for (ggml_type type_up : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_hc_bf16_streams(100,  3, type_up));
         test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, type_up));
     }
     test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, true));
@@ -37385,9 +37388,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, false, false, kind));
         test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, false, true,  kind));
     }
-    for (int n_proj : { 1, 2 }) {
-        test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, n_proj, false));
-        test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, true,  GGML_TYPE_Q8_0, n_proj, true));
+    for (int64_t n_t : { 100, 1000 }) {
+        for (int n_proj : { 1, 2 }) {
+            test_cases.emplace_back(new test_hc_token_slices(n_t, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, n_proj, false));
+            test_cases.emplace_back(new test_hc_token_slices(n_t, GGML_TYPE_Q8_0, true,  GGML_TYPE_Q8_0, n_proj, true));
+        }
     }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K }) {
         test_cases.emplace_back(new test_q8_1_sink(type, 8, 300, true,  false));
@@ -37404,6 +37409,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_NVFP4 }) {
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 31));
         test_cases.emplace_back(new test_moe_bf16_experts(type, 64));
         test_cases.emplace_back(new test_moe_bf16_experts(type, 600));
         test_cases.emplace_back(new test_moe_bf16_experts(type, 2048));

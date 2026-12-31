@@ -11,14 +11,14 @@ struct ggml_cuda_token_chain {
     int     first    = 0;
     int     last     = 0;
     int64_t n_tokens = 0;
-    int64_t slice    = 0; // tokens per slice
+    int64_t slice    = 0; // tokens per slice, all of them if only a kernel for the whole chain pays
 
     std::vector<const ggml_tensor *> temporary; // read only inside the chain: all slices share the memory of the first
 
     bool is_temporary(const ggml_tensor * t) const;
 };
 
-// the chain that starts at node first, if running it in slices pays on this device
+// the chain that starts at node first, if running it in slices or with the kernel of a mixer pays on this device
 bool ggml_cuda_match_token_chain(const ggml_cgraph * cgraph, int first, ggml_cuda_token_chain & chain);
 
 // whether the slices can run one after the other in the memory that the nodes were given
