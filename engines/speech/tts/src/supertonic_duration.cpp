@@ -1,4 +1,5 @@
 #include "supertonic_internal.h"
+#include "host_tensor.h"
 
 #include "ggml-alloc.h"
 
@@ -32,8 +33,7 @@ f32_tensor read_f32(const supertonic_model & m, const std::string & source_name)
     ggml_tensor * t = require_source_tensor(m, source_name);
     f32_tensor out;
     for (int i = 0; i < 4; ++i) out.ne[i] = t->ne[i];
-    out.data.resize((size_t) ggml_nelements(t));
-    ggml_backend_tensor_get(t, out.data.data(), 0, ggml_nbytes(t));
+    tts_cpp::read_host_tensor(t, out.data);
     return out;
 }
 
@@ -57,8 +57,7 @@ f32_tensor cached_read_f32(const supertonic_model & m, const std::string & sourc
     for (int i = 0; i < 4; ++i) out.ne[i] = t->ne[i];
     auto & entry = m.scalar_weight_cache[source_name]; // emplace empty on miss
     if (entry.empty()) {
-        entry.resize((size_t) ggml_nelements(t));
-        ggml_backend_tensor_get(t, entry.data(), 0, ggml_nbytes(t));
+        tts_cpp::read_host_tensor(t, entry);
     }
     out.data = entry; // one host memcpy; saved sync dwarfs it
     return out;

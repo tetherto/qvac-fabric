@@ -1,4 +1,5 @@
 #include "supertonic_internal.h"
+#include "host_tensor.h"
 
 #include "coreml_windows.h"
 #include "fit_price.h"
@@ -50,8 +51,7 @@ struct f32_tensor {
 f32_tensor read_f32_tensor(ggml_tensor * t) {
     f32_tensor out;
     for (int i = 0; i < 4; ++i) out.ne[i] = t->ne[i];
-    out.data.resize((size_t) ggml_nelements(t));
-    ggml_backend_tensor_get(t, out.data.data(), 0, ggml_nbytes(t));
+    tts_cpp::read_host_tensor(t, out.data);
     return out;
 }
 
