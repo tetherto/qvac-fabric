@@ -88,7 +88,7 @@ MAKE_TEST(test_image_output_reuse) {
     std::mutex mutex;
     std::vector<float> a(12, 1.0f), b(12, 2.0f);
     const auto encode = [&](std::vector<float> & out, float value, size_t tiles) {
-        return mtmd_encode_output(mutex, out, [&] {
+        return mtmd_encode_output(mutex, out, [](const char *) {}, [&] {
             out.resize(12);
             if (!mtmd_image_output_matches(out.size(), 2, 3, tiles)) {
                 return 1;

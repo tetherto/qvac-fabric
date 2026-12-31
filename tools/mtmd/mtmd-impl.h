@@ -1081,13 +1081,14 @@ static void mtmd_log_internal(enum ggml_log_level level, const char * format, ..
 #define LOG_CNT(...) mtmd_log_internal(GGML_LOG_LEVEL_CONT,  __VA_ARGS__)
 
 template<typename Encode>
-static int32_t mtmd_encode_output(std::mutex & mutex, std::vector<float> & output, Encode encode) {
+static int32_t mtmd_encode_output(std::mutex & mutex, std::vector<float> & output,
+                                  void (*log_error)(const char *), Encode encode) {
     std::lock_guard<std::mutex> lock(mutex);
     int32_t status = 1;
     try {
         status = encode();
     } catch (const std::exception & e) {
-        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        log_error(e.what());
     }
     if (status != 0) {
         output.clear();

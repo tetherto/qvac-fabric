@@ -810,10 +810,11 @@ struct mtmd_context {
                 ? ggml_backend_dev_buffer_type(dev)
                 : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
             models = mtmd_model_load(mmproj_fname, model_params, buft);
-            if (models.v && text_model && !mtmd_projector_supports_rope(models.v->proj_type, llama_model_rope_type(text_model))) {
-                throw std::runtime_error("qwen3vl_merger requires a matching text model with M-RoPE or interleaved M-RoPE");
-            }
-            if (models.v && !text_model && models.v->proj_type == PROJECTOR_TYPE_QWEN3VL) {
+            if (models.v && models.v->proj_type == PROJECTOR_TYPE_QWEN3VL) {
+                // A vocabulary-only model supplies tokens, but no decoder geometry.
+                if (n_embd_text > 0 && !mtmd_projector_supports_rope(models.v->proj_type, llama_model_rope_type(text_model))) {
+                    throw std::runtime_error("qwen3vl_merger requires a matching text model with M-RoPE or interleaved M-RoPE");
+                }
                 pos_type = MTMD_POS_TYPE_MROPE;
             }
 
@@ -2817,14 +2818,18 @@ bool mtmd_qwen3tts_encode_reference(mtmd_context * ctx, const mtmd_input_chunk *
     }
 }
 
+static void mtmd_log_encode_error(const char * error) {
+    LOG_ERR("mtmd: encode error: %s\n", error);
+}
+
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
-    return mtmd_encode_output(ctx->compute_mutex, ctx->out_embd, [&] {
+    return mtmd_encode_output(ctx->compute_mutex, ctx->out_embd, mtmd_log_encode_error, [&] {
         return mtmd_encode_chunk_impl(ctx, chunk, ctx->out_embd);
     });
 }
 
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
-    return mtmd_encode_output(ctx->compute_mutex, ctx->out_embd, [&] {
+    return mtmd_encode_output(ctx->compute_mutex, ctx->out_embd, mtmd_log_encode_error, [&] {
         return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
     });
 }
@@ -3912,7 +3917,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
-    return mtmd_encode_output(batch->ctx->compute_mutex, batch->output_embd, [&] {
+    return mtmd_encode_output(batch->ctx->compute_mutex, batch->output_embd, mtmd_log_encode_error, [&] {
         return mtmd_batch_encode_impl(batch);
     });
 }
