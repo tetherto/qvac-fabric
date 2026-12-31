@@ -1533,6 +1533,10 @@ static int op_ssm_scan_f32(struct htp_ops_context * octx) {
         return HTP_STATUS_OK;
     }
 
+    if (kparams->n_hvx == 0 || kparams->n_hvx > octx->ctx->n_hvx) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
     const uint32_t n_hvx         = MIN((uint32_t) kparams->n_hvx, nunits);
     const uint32_t units_per_hvx = octx->ctx->mdev.count > 1
         ? (nunits < kparams->n_hvx ? 1U : fastdiv(nunits + n_hvx - 1, &kparams->div_n_hvx))
@@ -1550,6 +1554,15 @@ static int op_ssm_scan_f32(struct htp_ops_context * octx) {
         &scctx.layout, kparams->d_state, kparams->row_tile, kparams->token_tile, kparams->n_hvx,
         kparams->kernel_type == HTP_SSM_SCAN_KERNEL_HMX
     );
+
+    // Workers use the host stride but address tiles using the DSP layout.
+    if (kparams->vtcm_per_hvx != scctx.layout.bytes_per_hvx ||
+        kparams->vtcm_size != scctx.layout.total_bytes) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (scctx.layout.total_bytes > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
 
     octx->n_hvx                 = n_hvx;
     octx->src0_spad.data         = octx->ctx->vtcm_base;
