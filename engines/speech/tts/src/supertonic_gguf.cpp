@@ -2110,6 +2110,13 @@ static void bind_vocoder_weights(supertonic_model & model) {
     v.final_norm_b = require_source_tensor(model, "vocoder:tts.ae.decoder.final_norm.norm.bias");
     v.final_norm_running_mean = require_source_tensor(model, "vocoder:tts.ae.decoder.final_norm.norm.running_mean");
     v.final_norm_running_var = require_source_tensor(model, "vocoder:tts.ae.decoder.final_norm.norm.running_var");
+    // Both estimation and loading depend on the 512-channel normalization.
+    for (const auto * tensor : {v.final_norm_g, v.final_norm_b,
+                                v.final_norm_running_mean, v.final_norm_running_var}) {
+        if (host_tensor_count<float>(tensor) != 512) {
+            throw std::runtime_error("vocoder final_norm.* size mismatch (expected 512 each)");
+        }
+    }
     v.head1_w = require_source_tensor(model, "vocoder:tts.ae.decoder.head.layer1.net.weight");
     v.head1_b = require_source_tensor(model, "vocoder:tts.ae.decoder.head.layer1.net.bias");
     v.head_prelu = require_source_tensor(model, "vocoder:node:/decoder/head/act/PRelu#1");
@@ -2786,11 +2793,6 @@ static bool load_supertonic_gguf_impl(const std::string & path,
             read_host_tensor(model.vocoder.final_norm_b, beta);
             read_host_tensor(model.vocoder.final_norm_running_mean, mean);
             read_host_tensor(model.vocoder.final_norm_running_var,  var);
-            if (gamma.size() != 512 || beta.size() != 512 ||
-                mean.size() != 512  || var.size()  != 512) {
-                throw std::runtime_error(
-                    "vocoder final_norm.* size mismatch (expected 512 each)");
-            }
             std::vector<float> bn_scale_pre(512), bn_shift_pre(512);
             for (int c = 0; c < 512; ++c) {
                 bn_scale_pre[c] = gamma[c] / std::sqrt(var[c] + 1e-5f);
