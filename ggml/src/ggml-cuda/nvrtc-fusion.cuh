@@ -29,6 +29,15 @@ struct ggml_cuda_nvrtc_quant_sink {
     bool src1_written = true;
 };
 
+// an F32 input that may be stored in BF16, see ggml_cuda_bf16_results
+struct ggml_cuda_nvrtc_bf16_input {
+    const ggml_tensor * x;      // as the node reads it
+    int                 reader; // the only node that reads it
+
+    // set by the plan: a generated kernel reads x and asks how it is stored
+    bool accepted = false;
+};
+
 #ifdef GGML_CUDA_NVRTC_FUSION
 
 // whether a generated kernel can write the Q8_1 copy of src1 in this layout
@@ -50,7 +59,8 @@ void ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats(uint64_t * hits, uint64_t * m
 
 // build the plan for one evaluation of cgraph (before CUDA graph capture), nullptr if nothing fuses
 ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
-        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_quant_sink> * sinks);
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_quant_sink> * sinks,
+        std::vector<ggml_cuda_nvrtc_bf16_input> * bf16_inputs);
 void ggml_cuda_nvrtc_fusion_free(ggml_cuda_nvrtc_plan * plan);
 
 // true if node i is handled by the plan: its group was launched here or it is computed by a group

@@ -11844,20 +11844,22 @@ struct test_mm_gdn_conv : public test_case {
 struct test_gdn_bf16 : public test_case {
     const int64_t n_t;
     const bool    conv_read; // another node reads q, k and v: they stay in F32
+    const bool    raw_gates; // the raw gates are rows of the matmul too: z stays in F32
 
     const int64_t n_embd = 256, S = 128, H_k = 16, H = 32, K = 8;
 
     std::vector<ggml_tensor *> verify;
     mutable bool has_counter = false;
+    mutable bool has_nvrtc   = false;
 
-    test_gdn_bf16(int64_t n_t, bool conv_read = false) : n_t(n_t), conv_read(conv_read) {}
+    test_gdn_bf16(int64_t n_t, bool conv_read = false, bool raw_gates = false) : n_t(n_t), conv_read(conv_read), raw_gates(raw_gates) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "GDN_BF16";
     }
 
-    std::string vars() override { return VARS_TO_STR2(n_t, conv_read); }
+    std::string vars() override { return VARS_TO_STR3(n_t, conv_read, raw_gates); }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 2e-3; } // a q8_0 matmul, then the norm of its small values
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
@@ -11865,13 +11867,16 @@ struct test_gdn_bf16 : public test_case {
     uint64_t fusion_count(ggml_backend_t backend) override {
         const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bf16_count");
         has_counter = counter != nullptr;
+        has_nvrtc   = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_nvrtc_fusion_count") != nullptr;
         return has_counter ? counter(backend) : 0;
     }
 
-    bool is_bf16() const { return n_t >= 256 && !conv_read; }
-
-    bool expect_fusion()    override { return has_counter &&  is_bf16(); }
-    bool expect_no_fusion() override { return has_counter && !is_bf16(); }
+    // q, k and v in one tensor, and if a generated kernel computes the gated norm its two inputs: the output of the gated
+    // delta net, also for a small batch, and z
+    int expected_fusion_delta() override {
+        const bool fused = n_t >= 256;
+        return !has_counter ? -1 : (fused && !conv_read) + (has_nvrtc ? 1 + (fused && !raw_gates) : 0);
+    }
 
     ggml_tensor * keep(ggml_tensor * t) {
         if (gf) {
@@ -11896,7 +11901,7 @@ struct test_gdn_bf16 : public test_case {
             return ggml_view_3d(ctx, t, dim, n, n_t, dim * es, t->nb[1], first * es);
         };
         ggml_tensor * idx = new_named(ctx, "rec_idx", GGML_TYPE_I32, 3, 1);
-        ggml_tensor * mm  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_qkv + S * H + 2 * H),
+        ggml_tensor * mm  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_qkv + S * H + (raw_gates ? 2 * H : 0)),
                 ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t));
         ggml_tensor * qkv = ggml_gdn_conv_deferred(ctx, ggml_view_2d(ctx, mm, n_qkv, n_t, mm->nb[1], 0), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_qkv),
                 ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + 3) * n_qkv, 2), idx, K, 2 * H_k, S, 1e-6f);
@@ -11904,8 +11909,10 @@ struct test_gdn_bf16 : public test_case {
             keep(ggml_scale(ctx, qkv, 2.0f));
         }
 
+        ggml_tensor * gates   = raw_gates ? mm : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * H, n_t);
+        const int64_t i_gates = raw_gates ? n_qkv + S * H : 0;
         ggml_tensor * out = ggml_gated_delta_net_deferred(ctx, heads(qkv, S, H_k, 0), heads(qkv, S, H_k, H_k * S), heads(qkv, S, H, 2 * H_k * S),
-                heads(mm, 1, H, n_qkv + S * H), heads(mm, 1, H, n_qkv + S * H + H), ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, 1),
+                heads(gates, 1, H, i_gates), heads(gates, 1, H, i_gates + H), ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, 1),
                 new_named(ctx, "rec", GGML_TYPE_F32, ggml_gated_delta_net_rec_size(S, H_k, S, H, 1, K), 2), idx,
                 ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), new_named(ctx, "a", GGML_TYPE_F32, H, 1), K);
 
@@ -37252,6 +37259,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_bf16(n_t));
     }
     test_cases.emplace_back(new test_gdn_bf16(1001, true));
+    test_cases.emplace_back(new test_gdn_bf16(1001, false, true));
     for (int64_t n_t : { 1, 2, 3, 64 }) {
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t, 2));

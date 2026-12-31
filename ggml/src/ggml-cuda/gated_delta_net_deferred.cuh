@@ -9,3 +9,6 @@ void ggml_cuda_op_gdn_conv_deferred(ggml_backend_cuda_context & ctx, ggml_tensor
 
 // the tensor that holds q, k and v of the GATED_DELTA_NET_DEFERRED dst if its kernels can also read them in BF16, else null
 const ggml_tensor * ggml_cuda_gdn_deferred_bf16_input(const ggml_tensor * dst, int device);
+
+// the size in F32 of the outputs at the start of dst if the kernels can also write them in BF16, else 0
+size_t ggml_cuda_gdn_deferred_bf16_output_nbytes(const ggml_tensor * dst, int device);

@@ -396,7 +396,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
         (const float *) g->data,
         (const float *) beta->data,
         (const float *) state->data,
-        (float *) dst->data,
+        { dst->data, false },
         nullptr,
         H,
         q->ne[1],
@@ -567,7 +567,7 @@ void ggml_cuda_op_gated_delta_net_ragged(ggml_backend_cuda_context & ctx, ggml_t
         ggml_cuda_gdn_mma_args args = {
             { src_q->data, false }, { src_k->data, false }, { src_v->data, false },
             (const float *) src_g->data, (const float *) src_beta->data, (const float *) src_state->data,
-            dst_d, state_d,
+            { dst_d, false }, state_d,
             H, src_q->ne[1], n_tokens, n_seqs, 1,
             sq1, sq2, 0, sv1, sv2, 0, sb1, sb2, 0, 0,
             scale,

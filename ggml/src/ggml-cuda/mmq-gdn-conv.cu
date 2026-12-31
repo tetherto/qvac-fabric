@@ -252,6 +252,10 @@ int ggml_cuda_match_mm_gdn_conv(const ggml_cgraph * cgraph, const int i_mm, cons
     return reads_alone(cgraph, i_mm, i_conv, cgraph->nodes[i_conv]->src[0]->ne[0]) ? i_conv : -1;
 }
 
+ggml_cuda_bf16_results::part ggml_cuda_mm_gdn_conv_gate(const ggml_tensor * mm, const int64_t n_channels) {
+    return { n_channels*mm->nb[0], ggml_nbytes(mm) };
+}
+
 static void quantize_src1(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_cuda_mmq_shared_src1 & copy) {
     const ggml_tensor * x = mm->src[1];
     if (*copy.quantized) {
@@ -268,6 +272,10 @@ static void quantize_src1(ggml_backend_cuda_context & ctx, const ggml_tensor * m
 static void mul_mat_rows_from(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const int64_t first_row, const ggml_cuda_mmq_shared_src1 & src1) {
     ggml_tensor w   = *mm->src[0];
     ggml_tensor dst = *mm;
+    if (ctx.bf16_results.write(mm, ggml_cuda_mm_gdn_conv_gate(mm, first_row))) {
+        dst.type = GGML_TYPE_BF16;
+        std::transform(mm->nb, mm->nb + GGML_MAX_DIMS, dst.nb, [](const size_t nb) { return nb/2; });
+    }
     w.ne[1]   -= first_row;
     w.data     = (char *) w.data + first_row*w.nb[1];
     dst.ne[0] -= first_row;

@@ -1540,24 +1540,34 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
-// Results of the matmuls of a MoE whose only reader can read BF16. The matmul may store them in BF16 to save half of the
+// F32 results whose only reader can read BF16. The kernel that computes them may store them in BF16 to save half of the
 // memory traffic, and the reader asks how they are stored.
 struct ggml_cuda_bf16_results {
-    std::unordered_set<const ggml_tensor *> allowed;
-    std::unordered_set<const ggml_tensor *> written;
+    // the bytes of the result, in F32, that may be stored in BF16: other nodes may read the rest
+    struct part {
+        size_t begin;
+        size_t end;
+    };
+    std::unordered_map<const ggml_tensor *, part> allowed;
+    std::unordered_set<const ggml_tensor *>       written;
 
-    // called by the kernel that writes t: whether it has to write BF16
-    bool write(const ggml_tensor * t) {
-        if (allowed.count(t) == 0) {
+    // called by the kernel that writes this part of t: whether it has to write BF16
+    bool write(const ggml_tensor * t, const part & p) {
+        const auto it = allowed.find(t);
+        if (it == allowed.end() || it->second.begin != p.begin || it->second.end != p.end) {
             return false;
         }
         written.insert(t);
         return true;
     }
 
-    // called by the only reader of t: whether t is stored in BF16
+    bool write(const ggml_tensor * t) {
+        return write(t, { 0, ggml_nbytes(t) });
+    }
+
+    // called by the only reader of t, a result or a view of its part: whether it is stored in BF16
     bool read(const ggml_tensor * t) {
-        return written.erase(t) != 0;
+        return written.erase(t->view_src != nullptr ? t->view_src : t) != 0;
     }
 };
 

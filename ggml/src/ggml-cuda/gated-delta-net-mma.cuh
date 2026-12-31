@@ -12,7 +12,7 @@ struct ggml_cuda_gdn_mma_args {
     const float * g;
     const float * beta;
     const float * state;
-    float *       dst;
+    ggml_cuda_f32_values dst;
     float *       state_out;
 
     int64_t H;
@@ -40,8 +40,8 @@ struct ggml_cuda_gdn_mma_args {
 // whether ggml_cuda_gdn_mma_launch runs a block of this shape
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & args);
 
-// whether the kernel for a block of this shape can also read q, k and v in BF16
-bool ggml_cuda_gdn_mma_can_read_bf16(int device, const ggml_cuda_gdn_mma_args & args);
+// whether the kernel for a block of this shape can also read q, k and v and write dst in BF16
+bool ggml_cuda_gdn_mma_supports_bf16(int device, const ggml_cuda_gdn_mma_args & args);
 
 // state_out may be state
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);

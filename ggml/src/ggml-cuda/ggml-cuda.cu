@@ -7979,21 +7979,61 @@ static int ggml_cuda_count_reads(const ggml_tensor * node, const ggml_tensor * t
     });
 }
 
-// whether only node i_reader reads the result t of node i, directly or through views
-static bool ggml_cuda_only_node_reads(const ggml_cgraph * cgraph, const int i, const int i_reader) {
-    const ggml_tensor * t         = cgraph->nodes[i];
-    int                 n_pending = ggml_node_get_use_count(cgraph, i);
-    for (int j = i + 1; j <= i_reader; ++j) {
+// the bytes that t covers in the tensor that it is or views
+static ggml_cuda_bf16_results::part ggml_cuda_part_of(const ggml_tensor * t) {
+    const size_t begin = t->view_src != nullptr ? t->view_offs : 0;
+    return { begin, begin + ggml_nbytes(t) };
+}
+
+// the bytes that t covers in each row of nb_row bytes
+static ggml_cuda_bf16_results::part ggml_cuda_columns_of(const ggml_tensor * t, const size_t nb_row) {
+    const size_t begin = ggml_cuda_part_of(t).begin % nb_row;
+    size_t       end   = begin + ggml_element_size(t);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        end += t->nb[d] % nb_row != 0 ? (t->ne[d] - 1)*t->nb[d] : 0;
+    }
+    return { begin, end };
+}
+
+static bool ggml_cuda_parts_overlap(const ggml_cuda_bf16_results::part & a, const ggml_cuda_bf16_results::part & b) {
+    return a.begin < b.end && b.begin < a.end;
+}
+
+// whether a and b, both the tensor t or views of it, share bytes
+static bool ggml_cuda_views_overlap(const ggml_tensor * t, const ggml_tensor * a, const ggml_tensor * b) {
+    const auto columns_a = ggml_cuda_columns_of(a, t->nb[1]);
+    const auto columns_b = ggml_cuda_columns_of(b, t->nb[1]);
+    const bool in_row    = columns_a.end <= t->nb[1] && columns_b.end <= t->nb[1];
+    return ggml_cuda_parts_overlap(ggml_cuda_part_of(a), ggml_cuda_part_of(b)) && (!in_row || ggml_cuda_parts_overlap(columns_a, columns_b));
+}
+
+// whether node reads bytes of x, the tensor t or a view of it
+static bool ggml_cuda_reads_part(const ggml_tensor * node, const ggml_tensor * t, const ggml_tensor * x) {
+    return std::any_of(node->src, node->src + GGML_MAX_SRC, [&](const ggml_tensor * src) {
+        return src != nullptr && (src == t || src->view_src == t) && ggml_cuda_views_overlap(t, src, x);
+    });
+}
+
+// whether only node i_reader reads the part x of the result of node i, x: the result or a view of it
+static bool ggml_cuda_only_node_reads(const ggml_cgraph * cgraph, const int i, const ggml_tensor * x, const int i_reader) {
+    const ggml_tensor * t = cgraph->nodes[i];
+    if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || t->view_src != nullptr) {
+        return false;
+    }
+    int n_pending = ggml_node_get_use_count(cgraph, i);
+    for (int j = i + 1; j < cgraph->n_nodes && n_pending > 0; ++j) {
         const ggml_tensor * node    = cgraph->nodes[j];
         const int           n_reads = ggml_cuda_count_reads(node, t);
         if (n_reads == 0) {
             continue;
         }
-        if (j != i_reader) {
-            if (!ggml_cuda_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        if (ggml_cuda_is_view_or_noop(node)) {
+            if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
                 return false;
             }
             n_pending += ggml_node_get_use_count(cgraph, j);
+        } else if (j != i_reader && ggml_cuda_reads_part(node, t, x)) {
+            return false;
         }
         n_pending -= n_reads;
     }
@@ -8004,7 +8044,7 @@ static bool ggml_cuda_only_node_reads(const ggml_cgraph * cgraph, const int i, c
 static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_reader, const ggml_tensor * t) {
     for (int i = i_reader - 1; i >= 0; --i) {
         if (cgraph->nodes[i] == t) {
-            return (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && t->view_src == nullptr && ggml_cuda_only_node_reads(cgraph, i, i_reader);
+            return ggml_cuda_only_node_reads(cgraph, i, t, i_reader);
         }
     }
     return false;
@@ -8046,17 +8086,70 @@ static const ggml_tensor * ggml_cuda_bf16_input(const ggml_cgraph * cgraph, cons
     return ggml_cuda_bf16_input_of_moe(cgraph, i, ggml_cuda_info().devices[device].cc);
 }
 
+#ifdef GGML_CUDA_NVRTC_FUSION
+// the part of the result of node i that its kernel can also write in BF16, empty if there is none
+static ggml_cuda_bf16_results::part ggml_cuda_bf16_output(const ggml_cgraph * cgraph, const int i, const int device) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_GATED_DELTA_NET_DEFERRED) {
+        return { 0, ggml_cuda_gdn_deferred_bf16_output_nbytes(node, device) };
+    }
+    const int i_conv = node->op == GGML_OP_MUL_MAT ? ggml_cuda_match_mm_gdn_conv(cgraph, i, device) : -1;
+    return i_conv < 0 ? ggml_cuda_bf16_results::part{ 0, 0 } : ggml_cuda_mm_gdn_conv_gate(node, cgraph->nodes[i_conv]->ne[0]);
+}
+
+// the view of t with exactly this part that node reads, or nullptr
+static const ggml_tensor * ggml_cuda_find_read_of_part(const ggml_tensor * node, const ggml_tensor * t, const ggml_cuda_bf16_results::part & part) {
+    const auto it = std::find_if(node->src, node->src + GGML_MAX_SRC, [&](const ggml_tensor * src) {
+        return src != nullptr && (src == t || src->view_src == t) && ggml_cuda_part_of(src).begin == part.begin && ggml_cuda_part_of(src).end == part.end;
+    });
+    return it == node->src + GGML_MAX_SRC ? nullptr : *it;
+}
+
+static void ggml_cuda_add_bf16_input(std::vector<ggml_cuda_nvrtc_bf16_input> & inputs, const ggml_cgraph * cgraph, const int i, const int device) {
+    const ggml_cuda_bf16_results::part part = ggml_cuda_bf16_output(cgraph, i, device);
+    for (int j = i + 1; part.begin < part.end && j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        const ggml_tensor * x    = ggml_cuda_is_view_or_noop(node) ? nullptr : ggml_cuda_find_read_of_part(node, cgraph->nodes[i], part);
+        if (x != nullptr) {
+            if (ggml_cuda_only_node_reads(cgraph, i, x, j)) {
+                inputs.push_back({ x, j });
+            }
+            return;
+        }
+    }
+}
+
+// the inputs that the generated kernels may find in BF16
+static std::vector<ggml_cuda_nvrtc_bf16_input> ggml_cuda_find_nvrtc_bf16_inputs(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    std::vector<ggml_cuda_nvrtc_bf16_input> inputs;
+    for (int i = 0; ggml_cuda_bf16_intermediates_enabled(ctx) && i < cgraph->n_nodes; ++i) {
+        ggml_cuda_add_bf16_input(inputs, cgraph, i, ctx.device);
+    }
+    return inputs;
+}
+#endif
+
+static void ggml_cuda_allow_nvrtc_bf16_inputs(ggml_cuda_bf16_results & results, const std::vector<ggml_cuda_nvrtc_bf16_input> & inputs) {
+    for (const ggml_cuda_nvrtc_bf16_input & in : inputs) {
+        if (in.accepted) {
+            results.allowed.insert({ in.x->view_src != nullptr ? in.x->view_src : in.x, ggml_cuda_part_of(in.x) });
+        }
+    }
+}
+
 // DGX Spark: kernels that write or read large results run at the speed of the memory
-static void ggml_cuda_allow_bf16_results(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+static void ggml_cuda_allow_bf16_results(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const bool concurrent_events_active,
+                                         const std::vector<ggml_cuda_nvrtc_bf16_input> & nvrtc_inputs) {
     ctx.bf16_results.allowed.clear();
     ctx.bf16_results.written.clear();
-    if (!ggml_cuda_bf16_intermediates_enabled(ctx)) {
+    if (concurrent_events_active || !ggml_cuda_bf16_intermediates_enabled(ctx)) {
         return;
     }
+    ggml_cuda_allow_nvrtc_bf16_inputs(ctx.bf16_results, nvrtc_inputs);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * t = ggml_cuda_bf16_input(cgraph, i, ctx.device);
         if (t != nullptr && ggml_cuda_is_only_reader(cgraph, i, t)) {
-            ctx.bf16_results.allowed.insert(t);
+            ctx.bf16_results.allowed.insert({ t, { 0, ggml_nbytes(t) } });
         }
     }
 }
@@ -8125,16 +8218,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif
 
     ggml_cuda_nvrtc_plan * nvrtc_plan = nullptr;
+    std::vector<ggml_cuda_nvrtc_bf16_input> nvrtc_bf16_inputs;
 #ifdef GGML_CUDA_NVRTC_FUSION
     if ((!use_cuda_graph || cuda_graph_update_required) && !concurrent_events_active && ggml_cuda_nvrtc_active()) {
         std::vector<ggml_cuda_nvrtc_quant_sink> sinks = activation_plan.nvrtc_sinks();
-        nvrtc_plan = ggml_cuda_nvrtc_fusion_plan(*cuda_ctx, cgraph, &sinks);
+        nvrtc_bf16_inputs = ggml_cuda_find_nvrtc_bf16_inputs(*cuda_ctx, cgraph);
+        nvrtc_plan = ggml_cuda_nvrtc_fusion_plan(*cuda_ctx, cgraph, &sinks, &nvrtc_bf16_inputs);
         cuda_ctx->q8_1_sink_count += activation_plan.nvrtc_mark(sinks);
     }
 #endif
 
-    if ((!use_cuda_graph || cuda_graph_update_required) && !concurrent_events_active) {
-        ggml_cuda_allow_bf16_results(*cuda_ctx, cgraph);
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        ggml_cuda_allow_bf16_results(*cuda_ctx, cgraph, concurrent_events_active, nvrtc_bf16_inputs);
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {

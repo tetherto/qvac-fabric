@@ -221,7 +221,7 @@ template <int C, bool BF16> struct head_part {
     const value * v = (const value *) a.v.data;
 
     int64_t soff, n_tok, qoff, voff, goff;
-    float * out;
+    ggml_cuda_f32_values out;
 
     acc state[D / 8];
 
@@ -239,7 +239,7 @@ template <int C, bool BF16> struct head_part {
         qoff  = (a.seq_off ? t_beg * a.sq2 : (seq / a.rq3) * a.sq3) + (h % a.H_k) * a.sq1;
         voff  = (a.seq_off ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
         goff  = (a.seq_off ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
-        out   = a.dst + (a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0;
+        out   = a.dst + ((a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0);
     }
 
     __device__ __forceinline__ void load_state() {
@@ -415,7 +415,7 @@ template <int C, bool BF16> struct head_part {
             for (int i = 0; i < acc::ne; ++i) {
                 const int t = 8 * j + acc::get_j(i);
                 if (t < valid) {
-                    out[(t0 + t) * a.H * D + acc::get_i(i)] = a.scale * qs[j].x[i];
+                    out.store((t0 + t) * a.H * D + acc::get_i(i), a.scale * qs[j].x[i]);
                 }
             }
         }
@@ -526,7 +526,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                                                                      : (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
     const int64_t                                  voff  = (a.seq_off ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
     const int64_t                                  goff  = (a.seq_off ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
-    float *                                        out   = a.dst + (a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0;
+    float *                                        out   = (float *) a.dst.data + (a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0;
     constexpr int                                  STATE_TILES = (D / 16) * (V / N);
     constexpr int                                  PER_WARP    = STATE_TILES / WARPS;
     static_assert(STATE_TILES % WARPS == 0, "state must divide across warps");
@@ -834,7 +834,7 @@ bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & a) {
     return select_gdn_mma_path(device, a) != gdn_path::ar;
 }
 
-bool ggml_cuda_gdn_mma_can_read_bf16(int device, const ggml_cuda_gdn_mma_args & a) {
+bool ggml_cuda_gdn_mma_supports_bf16(int device, const ggml_cuda_gdn_mma_args & a) {
     return select_gdn_mma_path(device, a) == gdn_path::whole_head;
 }
 
@@ -843,7 +843,7 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
         return false;
     }
     const auto path = select_gdn_mma_path(device, a);
-    GGML_ASSERT(!a.q.bf16 || path == gdn_path::whole_head);
+    GGML_ASSERT(!(a.q.bf16 || a.dst.bf16) || path == gdn_path::whole_head);
     if (path == gdn_path::ar) {
         return false;
     }
