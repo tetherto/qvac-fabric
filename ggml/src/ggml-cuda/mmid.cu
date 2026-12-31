@@ -24,6 +24,27 @@ template <int n> struct mm_ids_pow2 { static constexpr int value = 2*mm_ids_pow2
 template <>      struct mm_ids_pow2<1> { static constexpr int value = 1; };
 template <>      struct mm_ids_pow2<0> { static constexpr int value = 1; };
 
+// Writes the tiles of an expert that owns the compact columns [col_first, col_stop).
+static __device__ __forceinline__ void write_tile_specs(
+        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int expert, const int col_first, const int col_stop, const int n_cols,
+        const uint3 tile_width) {
+    int col_low  = col_first;
+    int col_high = min(col_first + int(tile_width.z), col_stop);
+
+    // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
+    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
+            = {expert, col_low, col_high, /*padding =*/ 0};
+
+        col_low  = col_high;
+        col_high = min(col_high + int(tile_width.z), col_stop);
+    }
+
+    // Finally, at most one extra tile_spec between the seams per expert.
+    tile_spec[fastdiv(n_cols + tile_width.z - 1, tile_width) + expert]
+        = {expert, col_low, col_high, /*padding =*/ 0};
+}
+
 // Helper function for mul_mat_id, converts ids to a more convenient format.
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
@@ -118,25 +139,9 @@ static __global__ void mm_ids_helper(
         }
     }
 
-    if (threadIdx.x != 0) {
-        return;
+    if (threadIdx.x == 0) {
+        write_tile_specs(tile_spec, expert, nex_prev, nex_prev + it_compact, n_tokens*n_expert_used, tile_width);
     }
-
-    int col_low  = nex_prev;
-    int col_high = nex_prev + min(int(tile_width.z), it_compact);
-
-    // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
-    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
-            = {expert, col_low, col_high, /*padding =*/ 0};
-
-        col_low  = col_high;
-        col_high = min(col_high + int(tile_width.z), nex_prev + it_compact);
-    }
-
-    // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
-        = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
 template <int n_expert_used_template>
@@ -163,11 +168,147 @@ static void launch_mm_ids_helper(
         (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse);
 }
 
+// The same result as mm_ids_helper by a counting sort, for many tokens: it reads the ids twice and not once per expert.
+// A chunk is one block of threads with one id each. counts and offsets: [n_chunks, n_experts]
+static constexpr int MM_IDS_SORT_THREADS         = 256;
+static constexpr int MM_IDS_SORT_MIN_TOKENS      = 512;
+static constexpr int MM_IDS_SORT_MAX_EXPERT_USED = 32;
+static constexpr int MM_IDS_SCAN_THREADS         = 1024;
+
+static __device__ __forceinline__ int read_id(
+        const int32_t * __restrict__ ids, const int si1, const int n_tokens, const int n_expert_used, const int it, const int iex) {
+    return iex < n_expert_used && it < n_tokens ? ids[(int64_t) it*si1 + iex] : -1;
+}
+
+static __global__ void mm_ids_count(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ counts, const int n_experts, const int n_chunks,
+        const int n_tokens, const int n_expert_used, const int tokens_per_chunk, const int si1) {
+    extern __shared__ int s_count[];
+    for (int expert = threadIdx.x; expert < n_experts; expert += blockDim.x) {
+        s_count[expert] = 0;
+    }
+    __syncthreads();
+
+    const int slot   = threadIdx.x / n_expert_used;
+    const int expert = slot < tokens_per_chunk ?
+        read_id(ids, si1, n_tokens, n_expert_used, blockIdx.x*tokens_per_chunk + slot, threadIdx.x % n_expert_used) : -1;
+    if (expert >= 0) {
+        atomicAdd(&s_count[expert], 1);
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < n_experts; i += blockDim.x) {
+        counts[(int64_t) i*n_chunks + blockIdx.x] = s_count[i];
+    }
+}
+
+// Exclusive prefix sum of n values in one block. Each step takes the next blockDim.x values, one per thread, so that the
+// threads of a warp write to the same cache lines.
+static __global__ void mm_ids_scan(int32_t * __restrict__ values, const int n) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int n_warps   = MM_IDS_SCAN_THREADS / warp_size;
+    __shared__ int s_warp[n_warps];
+    const int warp = threadIdx.x / warp_size;
+    const int lane = threadIdx.x % warp_size;
+
+    int before = 0; // sum of the steps so far
+    for (int first = 0; first < n; first += MM_IDS_SCAN_THREADS) {
+        const int i     = first + threadIdx.x;
+        const int value = i < n ? values[i] : 0;
+
+        int sum = value; // of this value and those before it in the warp
+#pragma unroll
+        for (int offset = 1; offset < warp_size; offset *= 2) {
+            const int lower = ggml_cuda_shfl_up(sum, offset, warp_size);
+            sum += lane >= offset ? lower : 0;
+        }
+        if (lane == warp_size - 1) {
+            s_warp[warp] = sum;
+        }
+        __syncthreads();
+
+        int lower_warps = 0;
+        int all_warps   = 0;
+#pragma unroll
+        for (int w = 0; w < n_warps; ++w) {
+            lower_warps += w < warp ? s_warp[w] : 0;
+            all_warps   += s_warp[w];
+        }
+        if (i < n) {
+            values[i] = before + lower_warps + sum - value;
+        }
+        before += all_warps;
+        __syncthreads();
+    }
+}
+
+static __global__ void mm_ids_place(
+        const int32_t * __restrict__ ids, const int32_t * __restrict__ offsets, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
+        const int n_chunks, const int n_tokens, const int n_expert_used, const int tokens_per_chunk, const int nchannels_y,
+        const int si1, const int sis1, const bool write_inverse) {
+    __shared__ int s_expert[MM_IDS_SORT_THREADS];
+    const int slot   = threadIdx.x / n_expert_used;
+    const int it     = blockIdx.x*tokens_per_chunk + slot;
+    const int iex    = threadIdx.x % n_expert_used;
+    const int expert = slot < tokens_per_chunk ? read_id(ids, si1, n_tokens, n_expert_used, it, iex) : -1;
+    s_expert[threadIdx.x] = expert;
+    __syncthreads();
+    if (expert < 0) {
+        return;
+    }
+
+    int rank = 0; // earlier uses of the expert in this chunk
+    for (int i = 0; i < int(threadIdx.x); ++i) {
+        rank += s_expert[i] == expert;
+    }
+    const int col = offsets[(int64_t) expert*n_chunks + blockIdx.x] + rank;
+    ids_dst[col] = it*n_expert_used + iex;
+    if (write_inverse) {
+        ids_src1[it*n_expert_used + iex] = col;
+    } else {
+        ids_src1[col] = it*sis1 + iex % nchannels_y;
+    }
+}
+
+static __global__ void mm_ids_tiles(
+        const int32_t * __restrict__ offsets, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int n_experts, const int n_chunks,
+        const int n_cols, const uint3 tile_width) {
+    const int expert = blockIdx.x*blockDim.x + threadIdx.x;
+    if (expert < n_experts) {
+        const int col_stop = expert + 1 < n_experts ? offsets[(int64_t) (expert + 1)*n_chunks] : n_cols;
+        write_tile_specs(tile_spec, expert, offsets[(int64_t) expert*n_chunks], col_stop, n_cols, tile_width);
+    }
+}
+
+static void launch_mm_ids_sort(
+        ggml_backend_cuda_context & ctx, const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+    constexpr int threads = MM_IDS_SORT_THREADS;
+    const int tokens_per_chunk = threads / n_expert_used;
+    const int n_chunks         = (n_tokens + tokens_per_chunk - 1) / tokens_per_chunk;
+
+    ggml_cuda_pool_alloc<int32_t> offsets(ctx.pool(), (size_t) n_experts*n_chunks);
+    mm_ids_count<<<n_chunks, threads, n_experts*sizeof(int), stream>>>(
+        ids, offsets.get(), n_experts, n_chunks, n_tokens, n_expert_used, tokens_per_chunk, si1);
+    mm_ids_scan<<<1, MM_IDS_SCAN_THREADS, 0, stream>>>(offsets.get(), n_experts*n_chunks);
+    mm_ids_place<<<n_chunks, threads, 0, stream>>>(
+        ids, offsets.get(), ids_src1, ids_dst, n_chunks, n_tokens, n_expert_used, tokens_per_chunk, nchannels_y, si1, sis1, write_inverse);
+    mm_ids_tiles<<<(n_experts + threads - 1) / threads, threads, 0, stream>>>(
+        offsets.get(), tile_spec, n_experts, n_chunks, n_tokens*n_expert_used, init_fastdiv_values(tile_width));
+}
+
 void ggml_cuda_launch_mm_ids_helper(
+        ggml_backend_cuda_context & ctx,
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+    if (n_tokens >= MM_IDS_SORT_MIN_TOKENS && n_expert_used <= MM_IDS_SORT_MAX_EXPERT_USED) {
+        launch_mm_ids_sort(ctx, ids, ids_src1, ids_dst, tile_spec,
+            n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+        return;
+    }
     switch (n_expert_used) {
         case  2:
             launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec,

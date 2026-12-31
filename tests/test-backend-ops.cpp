@@ -33569,6 +33569,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 16, 8, false, 8256, 32832, 64));
 #endif
 
+    for (int n_tokens : { 512, 1001, 4096 }) { // CUDA sorts the expert ids of many tokens in chunks of 256
+        for (int n_used : { 1, 3, 8 }) {       // 3: does not divide a chunk
+            for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4 }) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 40, n_used, n_used == 3, 64, n_tokens, 256));
+            }
+        }
+    }
+
 #if 0
     // > 4GB A matrix. Too slow to be enabled by default.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16,  900000,  3, 2592, {1, 1}, {1, 1}));
