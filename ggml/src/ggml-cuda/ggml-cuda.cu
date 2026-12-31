@@ -5926,6 +5926,27 @@ static int ggml_cuda_try_cell_lists(ggml_backend_cuda_context & ctx, const ggml_
 
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
 
+// IM2COL + RESHAPE + MUL_MAT with one filter row per channel: a depthwise 1D convolution
+static bool ggml_cuda_match_conv_1d_dw(const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 2 })) {
+        return false;
+    }
+    const ggml_tensor * im2col  = cgraph->nodes[i];
+    const ggml_tensor * columns = cgraph->nodes[i + 1];
+    const ggml_tensor * mm      = cgraph->nodes[i + 2];
+    const ggml_tensor * input   = im2col->src[1];
+    const ggml_tensor * filter  = mm->src[0];
+
+    const bool is_2d = ggml_get_op_params_i32(im2col, 6) != 0;
+
+    return !is_2d && columns->src[0] == im2col && mm->src[1] == columns &&
+        im2col->type == GGML_TYPE_F32 && input->type == GGML_TYPE_F32 && filter->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(input) && ggml_is_contiguous(filter) &&
+        input->ne[1] == 1 && filter->ne[1] == 1 && filter->ne[3] == 1 &&
+        columns->ne[0] == im2col->ne[0] && columns->ne[1] == im2col->ne[1] && columns->ne[2] == filter->ne[2] &&
+        ggml_nelements(mm) <= INT_MAX - CUDA_CONV2D_DW_BLOCK_SIZE && ggml_nelements(input) <= INT_MAX;
+}
+
 // Whether one elementwise kernel can compute the chain of n ADDs or MULs from node i on. The memory of an input may be reused for
 // the result of a later node, then the kernel would write over values that other threads still have to read.
 static bool ggml_cuda_can_run_chain(const ggml_cgraph * cgraph, const int i, const int n) {
@@ -6091,6 +6112,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         if (pattern_ok && ggml_cuda_op_fwht_signed(*cuda_ctx, x, signs, mm)) {
             return 2;
         }
+    }
+
+    if (const int mm_idx = i + 2;
+            ggml_cuda_match_conv_1d_dw(cgraph, i) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &mm_idx, 1)) {
+        ggml_cuda_op_im2col_conv_1d_dw(*cuda_ctx, node, cgraph->nodes[mm_idx]);
+        return 2;
     }
 
     //RoPE + view + set-rows
@@ -8509,6 +8536,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     i += 10;
                     continue;
                 }
+            }
+
+            if (ggml_cuda_match_conv_1d_dw(cgraph, i)) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[i + 2]);
+                i += 2;
+                continue;
             }
 
             ggml_cuda_moe_weighted_reduction_match match;

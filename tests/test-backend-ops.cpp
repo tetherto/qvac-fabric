@@ -22189,6 +22189,37 @@ struct test_conv_1d_dw : public test_case {
     }
 };
 
+// GGML_OP_IM2COL + GGML_OP_RESHAPE + GGML_OP_MUL_MAT with the sequences on ne[3] (fused operation)
+struct test_conv_1d_dw_seqs : public test_case {
+    const int64_t length;
+    const int64_t channels;
+    const int64_t n_seqs;
+    const int64_t taps;
+    const int     stride;
+    const int     padding;
+    const int     dilation;
+
+    std::string op_desc(ggml_tensor *) override { return "CONV_1D_DW_SEQS"; }
+
+    std::string vars() override { return VARS_TO_STR7(length, channels, n_seqs, taps, stride, padding, dilation); }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-6; } // some backends multiply in F16
+
+    test_conv_1d_dw_seqs(int64_t length, int64_t channels, int64_t n_seqs, int64_t taps, int stride, int padding, int dilation)
+        : length(length), channels(channels), n_seqs(n_seqs), taps(taps), stride(stride), padding(padding), dilation(dilation) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, length, 1, channels*n_seqs);
+        ggml_tensor * filter = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, taps, 1, channels);
+        ggml_tensor * shape  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, taps, 1);
+        ggml_tensor * im2col = ggml_im2col(ctx, shape, input, stride, 0, padding, 0, dilation, 0, false, GGML_TYPE_F32);
+        ggml_tensor * cols   = ggml_reshape_4d(ctx, im2col, taps, im2col->ne[1], channels, n_seqs);
+        return ggml_mul_mat(ctx, filter, cols);
+    }
+};
+
 // GGML_OP_CONV_2D_DW
 struct test_conv_2d_dw : public test_case {
     const std::array<int64_t, 4> ne_input;
@@ -32525,6 +32556,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_1d_dw({64, 16, 1, 1}, {3, 1, 16, 1}, kernel_type, 1, 0, 1));
         test_cases.emplace_back(new test_conv_1d_dw({64, 16, 1, 1}, {7, 1, 16, 1}, kernel_type, 1, 3, 1));
         test_cases.emplace_back(new test_conv_1d_dw({97, 33, 1, 1}, {5, 1, 33, 1}, kernel_type, 2, 2, 2));
+    }
+    for (int64_t n_seqs : { 1, 3 }) {
+        test_cases.emplace_back(new test_conv_1d_dw_seqs(1030, 2048, n_seqs, 4, 1, 0, 3));
+        test_cases.emplace_back(new test_conv_1d_dw_seqs(97, 33, n_seqs, 5, 2, 4, 2));
+        test_cases.emplace_back(new test_conv_1d_dw_seqs(1, 16, n_seqs, 1, 1, 0, 1));
     }
 
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, false));
