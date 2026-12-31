@@ -6196,6 +6196,37 @@ struct test_add_add_alias : public test_add_add {
     bool expect_fusion() override { return metal_label; }
 };
 
+// a chain of two ops with one factor per row, whose result lies over the factors of the first op
+struct test_bin_chain_alias : public test_case {
+    using op_t = ggml_tensor * (*) (ggml_context *, ggml_tensor *, ggml_tensor *);
+    const op_t op;
+    const std::array<int64_t, 4> ne;
+    ggml_tensor * storage = nullptr;
+    ggml_tensor * out     = nullptr;
+
+    test_bin_chain_alias(op_t op, std::array<int64_t, 4> ne) : op(op), ne(ne) {}
+
+    std::string vars() override { return VAR_TO_STR(ne); }
+    std::string op_desc(ggml_tensor *) override { return op == ggml_mul ? "MUL_MUL_ALIAS" : "ADD_ADD_ROWS_ALIAS"; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * c = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, ne[1], ne[2], ne[3]);
+        storage = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * b = ggml_view_4d(ctx, storage, 1, ne[1], ne[2], ne[3], c->nb[1], c->nb[2], c->nb[3], 0);
+        out = op(ctx, op(ctx, a, b), c);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        // Simulate allocator reuse of b after its last use.
+        out->data   = storage->data;
+        out->buffer = storage->buffer;
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_RMS_NORM (fused operation)
 struct test_add_rms_norm : public test_case {
     const ggml_type type;
@@ -32528,6 +32559,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int alias_input : {0, 1, 2}) {
             test_cases.emplace_back(new test_add_add_alias({ n, 5, 4, 3 }, alias_input));
         }
+    }
+    for (auto op : { ggml_mul, ggml_add }) {
+        test_cases.emplace_back(new test_bin_chain_alias(op, { 1024, 8, 64, 1 }));
+        test_cases.emplace_back(new test_bin_chain_alias(op, { 2048, 1, 512, 1 }));
     }
 
     for (std::array<int64_t, 4> ne : std::vector<std::array<int64_t, 4>>{ { 128, 3, 1, 1 }, { 128, 16, 1, 1 }, { 128, 16, 7, 1 }, { 1025, 5, 4, 3 } }) {

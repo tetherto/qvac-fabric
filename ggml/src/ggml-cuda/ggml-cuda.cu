@@ -5997,6 +5997,20 @@ static int ggml_cuda_try_fuse_mlp_bf16(ggml_backend_cuda_context *         cuda_
                                        ggml_cuda_cutlass_activation_plan & activation_plan);
 
 // try and fuse nodes and return the number of nodes to skip
+static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
+
+// Whether one elementwise kernel can compute the chain of n ADDs or MULs from node i on. The memory of an input may be reused for
+// the result of a later node, then the kernel would write over values that other threads still have to read.
+static bool ggml_cuda_can_run_chain(const ggml_cgraph * cgraph, const int i, const int n) {
+    const ggml_tensor * dst = cgraph->nodes[i + n - 1];
+    const auto can_read = [dst](const ggml_tensor * src) {
+        const bool in_place = src->data == dst->data && ggml_are_same_layout(src, dst);
+        return in_place || !ggml_cuda_tensor_ranges_overlap(src, dst);
+    };
+    const auto reads_ok = [&](const ggml_tensor * node) { return can_read(node->src[1]); };
+    return can_read(cgraph->nodes[i]->src[0]) && std::all_of(cgraph->nodes + i, cgraph->nodes + i + n, reads_ok);
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                               ggml_cgraph *                       cgraph,
                               int                                 i,
@@ -6292,6 +6306,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         }
 
         n_fuse++;
+        while (n_fuse > 1 && !ggml_cuda_can_run_chain(cgraph, i, n_fuse)) {
+            n_fuse--;
+        }
 
         if (n_fuse > 1) {
             ggml_tensor fused_node;
