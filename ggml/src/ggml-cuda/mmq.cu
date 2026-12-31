@@ -3,6 +3,8 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -169,6 +171,18 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+// Number of columns that a tile of an expert should hold. The experts are used unevenly: with tiles for the average expert
+// the weights of a busy one are loaded several times. Empty columns cost less with the native FP4 math.
+static int64_t ggml_cuda_mmq_expert_ncols(
+        const int64_t ntokens, const int64_t n_expert_used, const int64_t n_expert, const ggml_prec prec_src1) {
+    static constexpr float headroom_fp4 = 4.0f;
+    static constexpr float headroom_q8  = 1.5f;
+
+    const float headroom = prec_src1 == GGML_PREC_Q4 ? headroom_fp4 : headroom_q8;
+    const int64_t ncols  = std::ceil(headroom * ntokens * n_expert_used / n_expert);
+    return std::min(ncols, ntokens);
+}
+
 // A tile of size J can read in at most J - 1 extra columns.
 // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
 static size_t ggml_cuda_mmq_src1_padding(const int J_best, const int nthreads_best) {
@@ -288,11 +302,7 @@ void ggml_cuda_mul_mat_q(
     {
         int64_t ncols_opt = ne11;
         if (ids) {
-            const int64_t n_expert_used = ids->ne[0];
-            ncols_opt = ne12;
-
-            // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            ncols_opt = ggml_cuda_mmq_expert_ncols(ne12, ids->ne[0], ne02, prec_src1);
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
