@@ -7957,8 +7957,8 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
-// below this the traffic of the expert outputs does not limit the speed
-static constexpr int64_t BF16_EXPERTS_MIN_TOKENS = 512;
+// below this the traffic of the results does not limit the speed
+static constexpr int64_t BF16_RESULTS_MIN_TOKENS = 512;
 
 // whether node i_reader is the only reader of t, one of the nodes before it
 static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_reader, const ggml_tensor * t) {
@@ -7970,19 +7970,41 @@ static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_rea
     return false;
 }
 
-// DGX Spark: the experts write their outputs at the speed of the memory, and the weighted sum reads them at that speed
-static void ggml_cuda_allow_bf16_experts(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
-    ctx.bf16_experts.allowed.clear();
-    ctx.bf16_experts.written.clear();
-    for (int i = 0; ggml_cuda_bf16_intermediates_enabled(ctx) && i < cgraph->n_nodes; ++i) {
-        ggml_cuda_moe_weighted_reduction_match match;
-        if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-            continue;
+// the fused weighted sum that starts at node i reads the outputs of the experts, whichever matmul or scale writes them
+static const ggml_tensor * ggml_cuda_bf16_input_of_weighted_sum(const ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_moe_weighted_reduction_match match;
+    if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+        return nullptr;
+    }
+    const int i_dst = i + match.node_count - 1;
+    return ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &i_dst, 1) ? match.experts : nullptr;
+}
+
+// the matmul of the experts at node i quantizes its input to 4 bits
+static const ggml_tensor * ggml_cuda_bf16_input_of_experts(const ggml_cgraph * cgraph, const int i, const int cc) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (!ggml_cuda_mmq_id_can_read_bf16(node, cc) || ggml_cuda_should_use_mmq_few(node->src[0], node->src[1], node->src[2], cc) ||
+        !ggml_cuda_should_use_mmq(node->src[0]->type, cc, node->ne[2], node->src[0]->ne[2])) {
+        return nullptr;
+    }
+    return node->src[1];
+}
+
+// DGX Spark: the matmuls of the experts write their results at the speed of the memory, and the readers read at that speed
+static void ggml_cuda_allow_bf16_results(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    ctx.bf16_results.allowed.clear();
+    ctx.bf16_results.written.clear();
+    if (!ggml_cuda_bf16_intermediates_enabled(ctx)) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * t = ggml_cuda_bf16_input_of_weighted_sum(cgraph, i);
+        if (t == nullptr) {
+            t = ggml_cuda_bf16_input_of_experts(cgraph, i, cc);
         }
-        const int i_dst = i + match.node_count - 1;
-        if (ggml_nrows(match.dst) >= BF16_EXPERTS_MIN_TOKENS && ggml_cuda_is_only_reader(cgraph, i, match.experts) &&
-            ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &i_dst, 1)) {
-            ctx.bf16_experts.allowed.insert(match.experts);
+        if (t != nullptr && t->ne[2]*t->ne[3] >= BF16_RESULTS_MIN_TOKENS && ggml_cuda_is_only_reader(cgraph, i, t)) {
+            ctx.bf16_results.allowed.insert(t);
         }
     }
 }
@@ -8060,7 +8082,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif
 
     if ((!use_cuda_graph || cuda_graph_update_required) && !concurrent_events_active) {
-        ggml_cuda_allow_bf16_experts(*cuda_ctx, cgraph);
+        ggml_cuda_allow_bf16_results(*cuda_ctx, cgraph);
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {
@@ -8078,7 +8100,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef GGML_CUDA_NVRTC_FUSION
     ggml_cuda_nvrtc_fusion_free(nvrtc_plan);
 #endif
-    GGML_ASSERT(!evaluated || cuda_ctx->bf16_experts.written.empty());
+    GGML_ASSERT(!evaluated || cuda_ctx->bf16_results.written.empty());
     if (!evaluated) {
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) {

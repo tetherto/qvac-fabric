@@ -388,6 +388,9 @@ void ggml_cuda_mul_mat_q(
         src1_scale.alloc(ne12*n_expert_used);
     }
 
+    const bool src1_bf16 = ctx.bf16_results.read(src1);
+    GGML_ASSERT(!src1_bf16 || (use_native_fp4 && !dedup_bcast));
+
     const int64_t ne11_flat = ne12*n_expert_used;
     const int64_t ne12_flat = 1;
     const int64_t ne13_flat = 1;
@@ -405,7 +408,7 @@ void ggml_cuda_mul_mat_q(
                                         /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             } else {
                 quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
-                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream, src1_bf16);
             }
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
@@ -429,10 +432,17 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device, ctx.bf16_experts.write(dst)};
+        ntj, J_best, fusion_device, ctx.bf16_results.write(dst)};
     ctx.bf16_count += args.dst_bf16;
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+bool ggml_cuda_mmq_id_can_read_bf16(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return dst->op == GGML_OP_MUL_MAT_ID && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+        src1->ne[1] > 1 && ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(dst, 1), cc) == GGML_PREC_Q4;
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

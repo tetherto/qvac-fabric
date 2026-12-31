@@ -9482,30 +9482,34 @@ struct test_q8_1_sink : public test_case {
     }
 };
 
-// the down matmul of a MoE and the weighted sum over the experts of a token, which is the only reader of the expert outputs:
-// DGX Spark stores them in BF16
+// The down matmul of a MoE and the weighted sum over the experts of a token, which is the only reader of the expert outputs:
+// DGX Spark stores them in BF16. gate_up: the fused gate and up matmuls compute the input of the down matmul, which is
+// stored in BF16 too for NVFP4 weights.
 struct test_moe_bf16_experts : public test_case {
     const ggml_type type;
     const int64_t   n_t;
     const bool      reader; // another node reads the expert outputs too
     const bool      scaled; // each expert has a scale that is applied to its outputs
+    const bool      gate_up;
 
     const int64_t n_embd = 512, n_ff = 256, n_expert = 16, n_used = 8;
 
     std::vector<ggml_tensor *> verify;
     mutable bool has_counter = false;
 
-    test_moe_bf16_experts(ggml_type type, int64_t n_t, bool reader = false, bool scaled = false) :
-        type(type), n_t(n_t), reader(reader), scaled(scaled) {}
+    test_moe_bf16_experts(ggml_type type, int64_t n_t, bool reader = false, bool scaled = false, bool gate_up = false) :
+        type(type), n_t(n_t), reader(reader), scaled(scaled), gate_up(gate_up) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MOE_BF16_EXPERTS";
     }
 
-    std::string vars() override { return VARS_TO_STR4(type, n_t, reader, scaled); }
+    std::string vars() override { return VARS_TO_STR5(type, n_t, reader, scaled, gate_up); }
     bool run_whole_graph() override { return true; }
-    double max_nmse_err() override { return type == GGML_TYPE_NVFP4 ? 2e-2 : 5e-4; } // NVFP4: the GPU rounds the inputs to 4 bits
+    double max_nmse_err() override { // NVFP4: the GPU rounds the inputs of each matmul to 4 bits
+        return (type == GGML_TYPE_NVFP4 ? 2e-2 : 5e-4) * (gate_up ? 2 : 1);
+    }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -9514,7 +9518,7 @@ struct test_moe_bf16_experts : public test_case {
         return has_counter ? counter(backend) : 0;
     }
 
-    bool is_bf16() const { return n_t >= 512 && !reader; }
+    bool is_bf16() const { return n_t >= 512 && (!reader || (gate_up && type == GGML_TYPE_NVFP4)); }
 
     bool expect_fusion()    override { return has_counter &&  is_bf16(); }
     bool expect_no_fusion() override { return has_counter && !is_bf16(); }
@@ -9531,10 +9535,16 @@ struct test_moe_bf16_experts : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
         ggml_tensor * down    = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_expert);
-        ggml_tensor * x       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n_t);
         ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_t);
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_t);
         ggml_set_name(ids, "ids");
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gate_up ? n_embd : n_ff, gate_up ? 1 : n_used, n_t);
+        if (gate_up) {
+            ggml_tensor * up   = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert), x, ids);
+            ggml_tensor * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert), x, ids);
+            x = ggml_swiglu_split(ctx, gate, up);
+        }
 
         ggml_tensor * experts = ggml_mul_mat_id(ctx, down, x, ids);
         if (scaled) {
@@ -37064,6 +37074,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_bf16_experts(type, 2048));
         test_cases.emplace_back(new test_moe_bf16_experts(type, 600, true));
         test_cases.emplace_back(new test_moe_bf16_experts(type, 600, false, true));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600, true, false, true));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 2048, false, false, true));
     }
     for (int64_t n_t : { 100, 256, 1000, 1001, 4096 }) { // 1000: 8 full tiles of 125 tokens, 1001: a tile with one token
         test_cases.emplace_back(new test_mm_gdn_conv(n_t));

@@ -207,7 +207,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                       (const float *) weights->data,
                                       (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
     };
-    if (ctx.bf16_experts.read(experts)) {
+    if (ctx.bf16_results.read(experts)) {
         launch((const nv_bfloat16 *) experts->data);
     } else {
         launch((const float *) experts->data);

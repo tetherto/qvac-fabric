@@ -1540,9 +1540,9 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
-// Outputs of the experts that only the weighted sum reads. The matmul that computes them may store them in BF16 to save half
-// of the memory traffic, and the sum asks how they are stored.
-struct ggml_cuda_bf16_experts {
+// Results of the matmuls of a MoE whose only reader can read BF16. The matmul may store them in BF16 to save half of the
+// memory traffic, and the reader asks how they are stored.
+struct ggml_cuda_bf16_results {
     std::unordered_set<const ggml_tensor *> allowed;
     std::unordered_set<const ggml_tensor *> written;
 
@@ -1578,7 +1578,7 @@ struct ggml_backend_cuda_context {
     void * h3_flash_workspace = nullptr;
     size_t h3_flash_workspace_size = 0;
     uint64_t mlp_fusion_count = 0;
-    ggml_cuda_bf16_experts bf16_experts;
+    ggml_cuda_bf16_results bf16_results;
     uint64_t bf16_count = 0; // F32 results that a kernel stored in BF16
 
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens
