@@ -41,8 +41,9 @@ static __global__ void mul_mat_q_hc_pre(
                   "the tile has to match the MMQ configuration");
     constexpr int n_sums = HC_J*HC_I / HC_NTHREADS;
 
-    const int token0 = blockIdx.x*HC_J;
-    const int embd0  = blockIdx.y*HC_I;
+    // neighboring blocks read the same tokens, whose values are next to each other in memory
+    const int token0 = blockIdx.y*HC_J;
+    const int embd0  = blockIdx.x*HC_I;
     const int * y_tile = y + token0*(sizeof(block_q8_1_mmq)/sizeof(int));
 
     float sums[n_sums] = {0.0f};
@@ -150,7 +151,7 @@ void ggml_cuda_op_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
     const auto launch = [&](auto normalize, auto quantize, const auto * x_data) {
         launch_hc_up_pre<decltype(normalize)::value, decltype(quantize)::value>(
-            dim3((n_tokens + HC_J - 1) / HC_J, n_embd / HC_I, 1), ggml_cuda_info().devices[ctx.device].cc, ctx.stream(),
+            dim3(n_embd / HC_I, (n_tokens + HC_J - 1) / HC_J, 1), ggml_cuda_info().devices[ctx.device].cc, ctx.stream(),
             (const char *) w->data, (const int *) lo_q8_1.ptr, x_data, norm != nullptr ? norm->scales : nullptr,
             norm != nullptr ? (const float *) norm->gamma->data : nullptr, only_q8_1 ? nullptr : (float *) pre->data, (block_q8_1_mmq *) q8_1,
             (int) n_embd, (int) x->ne[1], (int) n_tokens, (int) (w->ne[0] / ggml_blck_size(w->type)), (int) (w->nb[1] / ggml_type_size(w->type)),

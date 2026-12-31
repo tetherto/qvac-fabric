@@ -146,9 +146,11 @@ static __global__ void moe_weighted_reduction(const T * __restrict__     experts
                                               const float * __restrict__ weights,
                                               float * __restrict__       dst,
                                               const int64_t              n_embd,
-                                              const int                  n_expert_used) {
-    const int64_t token = blockIdx.x;
-    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+                                              const int                  n_expert_used,
+                                              const int                  blocks_per_token) {
+    // neighboring blocks read the same token, whose values are next to each other in memory
+    const int64_t token = blockIdx.x / blocks_per_token;
+    const int64_t col   = (int64_t) (blockIdx.x % blocks_per_token) * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
         return;
     }
@@ -175,9 +177,9 @@ static void launch_moe_weighted_reduction(const T *     experts,
                                           int           n_expert_used,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
-    const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
+    const int blocks_per_token = (n_embd + threads - 1) / threads;
     moe_weighted_reduction<T>
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+        <<<n_tokens * blocks_per_token, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, blocks_per_token);
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
