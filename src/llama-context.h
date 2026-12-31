@@ -434,6 +434,12 @@ private:
     void embd_stream_order(bool on_stream);
     void embd_stream_mark(bool on_stream);
 
+    // queue the copies of the inputs behind the running graph, where that is measured to help (CUDA)
+    void sched_set_async_inputs(ggml_backend_sched_t sched_new) const;
+
+    // wait for the queued copies that read the host memory of the inputs before it is written again
+    void wait_inputs(bool on_stream);
+
     // the backend that computes an embd-row batch on dev: the stream's when the context has one
     ggml_backend_t embd_row_backend(ggml_backend_dev_t dev);
 

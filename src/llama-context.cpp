@@ -1232,6 +1232,7 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_stream_pack(sched.get(), !moe_cache);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_weights(sched.get(), cparams.prefetch_weights);
+    sched_set_async_inputs(sched.get());
 
     // with the graph cache, the cached schedulers run the small ubatches and this one the prompt ubatches: a prompt shorter
     // than the reserved ubatch is planned anew, not run at the reserve graph's offsets (1k-token Qwen4-35B-A3B prompt on an
@@ -1647,6 +1648,7 @@ bool llama_context::memory_update(bool optimize) {
         // the update (a K-shift) computes on the main scheduler: after the embd stream's pending graphs, and before its
         // next ones
         embd_stream_order(false);
+        wait_inputs(false);
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -3101,6 +3103,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
+        wait_inputs(stream != nullptr);
+
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
@@ -3789,9 +3793,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (inject_src) {
         // the rows are read by the backend that computes the inject: the embd stream's when this context has one
         inject_backend = inject_src->ev_layer_inp_written ? embd_row_backend(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend && spec_accept.shape.n_seq > 0) {
+        const bool deferred_accept = spec_accept.shape.n_seq > 0;
+        if (inject_backend && (deferred_accept || llama_dev_is_of(inject_src->layer_inp_dev_dev, "CUDA"))) {
             // the inject of a deferred acceptance follows a short target batch that may still run: order it on the device
             // (on the shared queue of a Metal device, the command buffers already run in commit order)
+            // CUDA has no limit on the time that a stream waits: the host prepares the next batch behind a long target batch
             ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
         } else if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
@@ -4587,6 +4593,7 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
         ggml_backend_sched_set_copy_callback(stream->sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(stream->sched.get(), sched_graph_realloc, this);
         ggml_backend_sched_set_prefetch_weights(stream->sched.get(), cparams.prefetch_weights);
+        sched_set_async_inputs(stream->sched.get());
 
         stream->res.reset(new llm_graph_result(max_nodes));
 
@@ -4614,6 +4621,28 @@ ggml_backend_sched_t llama_context::get_sched_ubatch() const {
         return embd_stream->sched.get();
     }
     return sched_cache_ub ? sched_cache_ub : sched.get();
+}
+
+void llama_context::sched_set_async_inputs(ggml_backend_sched_t sched_new) const {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_ASYNC_INPUTS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool has_cuda = std::any_of(backends.begin(), backends.end(), [](const ggml_backend_ptr & backend) {
+        return llama_dev_is_of(ggml_backend_get_device(backend.get()), "CUDA");
+    });
+    ggml_backend_sched_set_async_inputs(sched_new, enabled && has_cuda && !cparams.training);
+}
+
+void llama_context::wait_inputs(bool on_stream) {
+    if (on_stream) {
+        ggml_backend_sched_wait_inputs(embd_stream->sched.get());
+        return;
+    }
+    ggml_backend_sched_wait_inputs(sched.get());
+    for (auto & entry : graph_cache) { // they share the buffers of the main scheduler
+        ggml_backend_sched_wait_inputs(entry.sched.get());
+    }
 }
 
 void llama_context::embd_stream_order(bool on_stream) {
@@ -4748,6 +4777,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
     ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(e.sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_weights(e.sched.get(), cparams.prefetch_weights);
+    sched_set_async_inputs(e.sched.get());
     // the reallocation check of the context, read when the main scheduler was created
     ggml_backend_sched_copy_debug(e.sched.get(), sched.get());
 

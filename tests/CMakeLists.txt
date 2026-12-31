@@ -913,6 +913,8 @@ llama_test(test-backend-memory NAME test-empty-tensor-buffer-growth ARGS --empty
 llama_test(test-backend-memory NAME test-sched-copy-prefix-cpu ARGS --copy-prefix-cpu)
 llama_test(test-backend-memory NAME test-sched-copy-prefix-device ARGS --copy-prefix-device)
 set_tests_properties(test-sched-copy-prefix-device PROPERTIES SKIP_RETURN_CODE 77)
+llama_test(test-backend-memory NAME test-sched-async-inputs ARGS --async-inputs)
+set_tests_properties(test-sched-async-inputs PROPERTIES SKIP_RETURN_CODE 77)
 # a synthetic buffer type with a guard; needs the non-public ggml-backend-impl.h
 llama_build_and_test(test-backend-buffer-size.cpp LINK ggml)
 target_include_directories(test-backend-buffer-size PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)

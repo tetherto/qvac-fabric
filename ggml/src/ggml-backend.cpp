@@ -1370,6 +1370,10 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // see ggml_backend_sched_set_async_inputs, NULL for the backends whose inputs are copied synchronously
+    ggml_backend_event_t input_events[GGML_SCHED_MAX_BACKENDS]; // the queued copies are done
+    bool                 inputs_queued[GGML_SCHED_MAX_BACKENDS];
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2431,6 +2435,31 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// whether all splits from this one on compute on one backend: then nothing writes the host memory of the inputs again
+// before the next graph
+static bool ggml_backend_sched_is_last_backend(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split) {
+    const struct ggml_backend_sched_split * end = sched->splits + sched->n_splits;
+    return std::all_of(split, end, [split](const ggml_backend_sched_split & s) { return s.backend_id == split->backend_id; });
+}
+
+static bool ggml_backend_sched_queue_input(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split,
+                                           struct ggml_tensor * input, struct ggml_tensor * input_cpy) {
+    const int split_backend_id = split->backend_id;
+    if (sched->input_events[split_backend_id] == NULL || ggml_backend_sched_is_host_weight(input)) {
+        return false;
+    }
+    ggml_backend_t split_backend = sched->backends[split_backend_id];
+    ggml_backend_buffer_t buffer = input->view_src ? input->view_src->buffer : input->buffer;
+    if (ggml_backend_buffer_get_type(buffer) != ggml_backend_dev_host_buffer_type(ggml_backend_get_device(split_backend)) ||
+        !ggml_backend_sched_is_last_backend(sched, split)) {
+        return false;
+    }
+    ggml_backend_synchronize(ggml_backend_sched_get_tensor_backend(sched, input));
+    ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+    sched->inputs_queued[split_backend_id] = true;
+    return true;
+}
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input,
                                           struct ggml_cgraph * graph, bool * user_synced) {
     const int split_backend_id = split->backend_id;
@@ -2446,6 +2475,10 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                 return;
             }
         }
+    }
+
+    if (ggml_backend_sched_queue_input(sched, split, input, input_cpy)) {
+        return;
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
@@ -2646,6 +2679,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (sched->inputs_queued[split_backend_id]) {
+            ggml_backend_event_record(sched->input_events[split_backend_id], split_backend);
+        }
+
         if (stream_next && already_packed) {
             // The weight copy normally drains earlier splits. With a prepared weight,
             // drain them here before the worker touches the next allocation.
@@ -2839,10 +2876,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    ggml_backend_sched_wait_inputs(sched);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
+        ggml_backend_event_free(sched->input_events[b]);
         ggml_backend_event_free(sched->prefetch_events[b]);
         ggml_backend_event_free(sched->copy_events[b]);
         ggml_backend_event_free(sched->compute_events[b]);
@@ -3007,6 +3046,31 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // this ensures that during generation the same copy is used every time,
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
+    }
+}
+
+static bool ggml_backend_sched_can_queue_inputs(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    return dev != NULL && backend->iface.set_tensor_async != NULL && ggml_backend_dev_host_buffer_type(dev) != NULL;
+}
+
+void ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool enabled) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_wait_inputs(sched);
+    for (int b = 0; b < sched->n_backends; b++) {
+        ggml_backend_event_free(sched->input_events[b]);
+        sched->input_events[b] = enabled && sched->n_copies == 1 && ggml_backend_sched_can_queue_inputs(sched->backends[b]) ?
+            ggml_backend_event_new(ggml_backend_get_device(sched->backends[b])) : NULL;
+    }
+}
+
+void ggml_backend_sched_wait_inputs(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->inputs_queued[b]) {
+            ggml_backend_event_synchronize(sched->input_events[b]);
+            sched->inputs_queued[b] = false;
+        }
     }
 }
 

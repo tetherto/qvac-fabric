@@ -454,6 +454,13 @@ extern "C" {
     // reserve. Reallocations for these plans are expected: not reported as unexpected (GGML_SCHED_NO_REALLOC)
     GGML_API void                 ggml_backend_sched_set_plan_on_demand(ggml_backend_sched_t sched);
 
+    // Queue the copies of the graph inputs on the backend that reads them, behind the graphs it still computes, instead of
+    // waiting for it: for backends that copy asynchronously from the host buffer type of their device. The queued copies
+    // read the inputs later, so call ggml_backend_sched_wait_inputs before writing inputs again: on each scheduler that
+    // shares the compute buffers
+    GGML_API void                 ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool enabled);
+    GGML_API void                 ggml_backend_sched_wait_inputs(ggml_backend_sched_t sched);
+
     // Enable async weight prefetching to overlap CPU->GPU transfers with compute
     GGML_API void                 ggml_backend_sched_set_prefetch_weights(ggml_backend_sched_t sched, bool enabled);
     GGML_API void                 ggml_backend_sched_set_prefetch_weights_active(ggml_backend_sched_t sched, bool active);
