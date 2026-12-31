@@ -3,6 +3,7 @@
 
 #include <climits>
 #include <mutex>
+#include <type_traits>
 
 namespace ggml_cuda_gated_delta_net_mma {
 constexpr int D = 128;
@@ -31,6 +32,11 @@ template <int R, int C> struct matrix {
         *reinterpret_cast<nv_bfloat162 *>(lo + i) =
             __float22bfloat162_rn(make_float2(x.x - rounded.x, x.y - rounded.y));
 #endif // GGML_USE_MUSA
+    }
+
+    // a BF16 value has no residual
+    __device__ __forceinline__ void store2(int r, int c, nv_bfloat162 x) {
+        *reinterpret_cast<nv_bfloat162 *>(hi + index(r, c)) = x;
     }
 
     __device__ __forceinline__ void store(int r, int c, float x) {
@@ -144,22 +150,26 @@ struct acc_factor {
     }
 };
 
-// c[i] += a * (16 columns of rows row + 8 * i of B from column k on)
-template <int TILES, bool TB, int R, int C>
+// c[i] += a * (16 columns of rows row + 8 * i of B from column k on), B_BF16: B has no residual
+template <int TILES, bool TB, bool B_BF16, int R, int C>
 __device__ __forceinline__ void multiply(acc * c, const acc_factor & a, const matrix<R, C> & b, int row, int k) {
     b_tile bh[TILES], bl[TILES];
 #pragma unroll
     for (int i = 0; i < TILES; ++i) {
         bh[i] = load<b_tile, TB>(b, row + 8 * i, k, false);
-        bl[i] = load<b_tile, TB>(b, row + 8 * i, k, true);
+        if constexpr (!B_BF16) {
+            bl[i] = load<b_tile, TB>(b, row + 8 * i, k, true);
+        }
     }
 #pragma unroll
     for (int i = 0; i < TILES; ++i) {
         mma(c[i], a.lo, bh[i]);
     }
+    if constexpr (!B_BF16) {
 #pragma unroll
-    for (int i = 0; i < TILES; ++i) {
-        mma(c[i], a.hi, bl[i]);
+        for (int i = 0; i < TILES; ++i) {
+            mma(c[i], a.hi, bl[i]);
+        }
     }
 #pragma unroll
     for (int i = 0; i < TILES; ++i) {
@@ -189,8 +199,8 @@ template <int C> __device__ __forceinline__ void invert(shared_head<C> & s) {
 }
 
 // The part of a head that one warp computes: 16 value columns from v0 on. Their state stays in registers, and so do the
-// products of the values. The warps share only q, k and the products between tokens.
-template <int C> struct head_part {
+// products of the values. The warps share only q, k and the products between tokens. BF16: q, k and v are stored in BF16.
+template <int C, bool BF16> struct head_part {
     static constexpr int WARPS = 8;
     static constexpr int TILES = C / 8; // of 16 value columns x 8 tokens
     static_assert(C == 32, "one lane per token");
@@ -199,14 +209,25 @@ template <int C> struct head_part {
     shared_head<C> &               s;
     const int                      lane = threadIdx.x, warp = threadIdx.y, v0 = 16 * warp;
 
+    // The values of the next chunk stay in the type of the storage until they are used: a conversion waits for its load.
+    using value  = std::conditional_t<BF16, bf16, float>;
+    using value2 = std::conditional_t<BF16, nv_bfloat162, float2>;
+    struct alignas(4 * sizeof(value)) value4 {
+        value2 lo, hi;
+    };
+
+    const value * q = (const value *) a.q.data;
+    const value * k = (const value *) a.k.data;
+    const value * v = (const value *) a.v.data;
+
     int64_t soff, n_tok, qoff, voff, goff;
     float * out;
 
     acc state[D / 8];
 
     struct chunk {
-        float4 q[C / WARPS], k[C / WARPS];
-        acc    v[TILES];
+        value4 q[C / WARPS], k[C / WARPS];
+        value  v[TILES][acc::ne];
         float  g, beta;
     } next;
 
@@ -246,10 +267,10 @@ template <int C> struct head_part {
 #pragma unroll
         for (int j = 0; j < C / WARPS; ++j) {
             const int64_t t = t0 + warp + WARPS * j, off = qoff + t * a.sq2 + 4 * lane;
-            next.q[j] = next.k[j] = make_float4(0, 0, 0, 0);
+            next.q[j] = next.k[j] = value4{};
             if (t < n_tok) {
-                next.q[j] = *reinterpret_cast<const float4 *>(a.q + off);
-                next.k[j] = *reinterpret_cast<const float4 *>(a.k + off);
+                next.q[j] = *reinterpret_cast<const value4 *>(q + off);
+                next.k[j] = *reinterpret_cast<const value4 *>(k + off);
             }
         }
 #pragma unroll
@@ -257,7 +278,7 @@ template <int C> struct head_part {
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
                 const int64_t t = t0 + 8 * j + acc::get_j(i);
-                next.v[j].x[i]  = t < n_tok ? a.v[voff + t * a.sv2 + acc::get_i(i)] : 0.f;
+                next.v[j][i]    = t < n_tok ? v[voff + t * a.sv2 + acc::get_i(i)] : value{};
             }
         }
         if (warp == 0) {
@@ -267,11 +288,19 @@ template <int C> struct head_part {
         }
     }
 
-    __device__ __forceinline__ void take_values(acc * v) const {
+    __device__ __forceinline__ void take_values(acc * values) const {
 #pragma unroll
         for (int j = 0; j < TILES; ++j) {
-            v[j] = next.v[j];
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                values[j].x[i] = ggml_cuda_cast<float>(next.v[j][i]);
+            }
         }
+    }
+
+    static __device__ __forceinline__ void share(matrix<C, D> & m, int t, int d, const value4 & x) {
+        m.store2(t, d, x.lo);
+        m.store2(t, d + 2, x.hi);
     }
 
     __device__ __forceinline__ void share_gates(int buffer) {
@@ -290,12 +319,8 @@ template <int C> struct head_part {
     __device__ __forceinline__ void share_next(int buffer) {
 #pragma unroll
         for (int j = 0; j < C / WARPS; ++j) {
-            const int    t = warp + WARPS * j, d = 4 * lane;
-            const float4 q = next.q[j], k = next.k[j];
-            s.q[buffer].store2(t, d, make_float2(q.x * a.scale, q.y * a.scale));
-            s.q[buffer].store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
-            s.k[buffer].store2(t, d, make_float2(k.x, k.y));
-            s.k[buffer].store2(t, d + 2, make_float2(k.z, k.w));
+            share(s.q[buffer], warp + WARPS * j, 4 * lane, next.q[j]);
+            share(s.k[buffer], warp + WARPS * j, 4 * lane, next.k[j]);
         }
         if (warp == 0) {
             share_gates(buffer);
@@ -322,13 +347,18 @@ template <int C> struct head_part {
         acc          kk, qk;
 #pragma unroll
         for (int d = 0; d < D; d += 16) {
-            const auto kh = load<a_tile, false>(k, r, d, false), kl = load<a_tile, false>(k, r, d, true);
-            const auto qh = load<a_tile, false>(q, r, d, false), ql = load<a_tile, false>(q, r, d, true);
-            const auto bh = load<b_tile, false>(k, c, d, false), bl = load<b_tile, false>(k, c, d, true);
-            mma(kk, kl, bh);
-            mma(qk, ql, bh);
-            mma(kk, kh, bl);
-            mma(qk, qh, bl);
+            const auto kh = load<a_tile, false>(k, r, d, false);
+            const auto qh = load<a_tile, false>(q, r, d, false);
+            const auto bh = load<b_tile, false>(k, c, d, false);
+            if constexpr (!BF16) {
+                const auto kl = load<a_tile, false>(k, r, d, true);
+                const auto ql = load<a_tile, false>(q, r, d, true);
+                const auto bl = load<b_tile, false>(k, c, d, true);
+                mma(kk, kl, bh);
+                mma(qk, ql, bh);
+                mma(kk, kh, bl);
+                mma(qk, qh, bl);
+            }
             mma(kk, kh, bh);
             mma(qk, qh, bh);
         }
@@ -346,38 +376,38 @@ template <int C> struct head_part {
 #pragma unroll
         for (int j = 0; j < D / 16; ++j) {
             const acc_factor f(state + 2 * j);
-            multiply<TILES, false>(qs, f, s.q[buffer], 0, 16 * j);
-            multiply<TILES, false>(ks, f, s.k[buffer], 0, 16 * j);
+            multiply<TILES, false, BF16>(qs, f, s.q[buffer], 0, 16 * j);
+            multiply<TILES, false, BF16>(ks, f, s.k[buffer], 0, 16 * j);
         }
     }
 
-    // v = beta * (v - decay * ks), qs = decay * qs
-    __device__ __forceinline__ void apply_gates(acc * v, acc * qs, const acc * ks, int buffer) const {
+    // values = beta * (values - decay * ks), qs = decay * qs
+    __device__ __forceinline__ void apply_gates(acc * values, acc * qs, const acc * ks, int buffer) const {
 #pragma unroll
         for (int j = 0; j < TILES; ++j) {
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
                 const int   t     = 8 * j + acc::get_j(i);
                 const float decay = expf(s.prefix[buffer][t]);
-                v[j].x[i]         = s.beta[buffer][t] * (v[j].x[i] - decay * ks[j].x[i]);
+                values[j].x[i]    = s.beta[buffer][t] * (values[j].x[i] - decay * ks[j].x[i]);
                 qs[j].x[i] *= decay;
             }
         }
     }
 
-    // solved = v * inverse^T
-    __device__ __forceinline__ void solve(acc * solved, const acc * v) const {
+    // solved = values * inverse^T
+    __device__ __forceinline__ void solve(acc * solved, const acc * values) const {
 #pragma unroll
         for (int j = 0; j < C / 16; ++j) {
-            multiply<TILES, false>(solved, acc_factor(v + 2 * j), s.inverse, 0, 16 * j);
+            multiply<TILES, false, false>(solved, acc_factor(values + 2 * j), s.inverse, 0, 16 * j);
         }
     }
 
-    // out = qs + solved * p^T
+    // out = scale * (qs + solved * p^T)
     __device__ __forceinline__ void write_output(acc * qs, const acc * solved, int64_t t0, int valid) const {
 #pragma unroll
         for (int j = 0; j < C / 16; ++j) {
-            multiply<TILES, false>(qs, acc_factor(solved + 2 * j), s.p, 0, 16 * j);
+            multiply<TILES, false, false>(qs, acc_factor(solved + 2 * j), s.p, 0, 16 * j);
         }
 #pragma unroll
         for (int j = 0; j < TILES; ++j) {
@@ -385,7 +415,7 @@ template <int C> struct head_part {
             for (int i = 0; i < acc::ne; ++i) {
                 const int t = 8 * j + acc::get_j(i);
                 if (t < valid) {
-                    out[(t0 + t) * a.H * D + acc::get_i(i)] = qs[j].x[i];
+                    out[(t0 + t) * a.H * D + acc::get_i(i)] = a.scale * qs[j].x[i];
                 }
             }
         }
@@ -413,7 +443,7 @@ template <int C> struct head_part {
             const acc_factor f(solved + 2 * j);
 #pragma unroll
             for (int d = 0; d < D; d += 32) {
-                multiply<4, true>(state + d / 8, f, s.k[buffer], d, 16 * j);
+                multiply<4, true, BF16>(state + d / 8, f, s.k[buffer], d, 16 * j);
             }
         }
     }
@@ -421,13 +451,13 @@ template <int C> struct head_part {
 #endif // defined(AMPERE_MMA_AVAILABLE) && !defined(GGML_USE_HIP)
 
 // Each block owns a head and advances by C tokens. Two buffers for q and k: the next chunk is shared while this one is computed.
-template <int C>
+template <int C, bool BF16>
 static __global__ __launch_bounds__(256, 1) void gdn_head(ggml_cuda_gdn_mma_args a) {
 #if defined(AMPERE_MMA_AVAILABLE) && !defined(GGML_USE_HIP)
-    constexpr int TILES = head_part<C>::TILES;
+    constexpr int TILES = head_part<C, BF16>::TILES;
     extern __shared__ __align__(128) unsigned char bytes[];
     auto &       s = *reinterpret_cast<shared_head<C> *>(bytes);
-    head_part<C> part(a, s, blockIdx.x % a.H, blockIdx.x / a.H);
+    head_part<C, BF16> part(a, s, blockIdx.x % a.H, blockIdx.x / a.H);
 
     part.load_state();
     part.clear_token_products();
@@ -445,7 +475,7 @@ static __global__ __launch_bounds__(256, 1) void gdn_head(ggml_cuda_gdn_mma_args
         }
         part.token_products(buffer, valid);
         __syncthreads();
-        if (part.warp == head_part<C>::WARPS - 1) {
+        if (part.warp == head_part<C, BF16>::WARPS - 1) {
             invert(s);
         }
         part.project(qs, ks, buffer);
@@ -486,6 +516,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     const int                                      seq   = blockIdx.x / ((D / V) * a.H);
     const int                                      v0    = slice * V;
     const int64_t                                  soff  = ((int64_t) seq * a.H + h) * D * D;
+    const float *                                  a_q   = (const float *) a.q.data;
+    const float *                                  a_k   = (const float *) a.k.data;
+    const float *                                  a_v   = (const float *) a.v.data;
     // ragged: the seq's tokens start at token t_beg of a single sequence dimension
     const int64_t                                  t_beg = a.seq_off ? a.seq_off[seq] : 0;
     const int64_t                                  n_tok = a.seq_off ? a.seq_off[seq + 1] - t_beg : a.n_tokens;
@@ -511,12 +544,12 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         q = k = make_float4(0, 0, 0, 0);
         if (t < n_tok) {
             const int64_t off = qoff + t * a.sq2 + 4 * lane;
-            if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
-                q = *reinterpret_cast<const float4 *>(a.q + off);
-                k = *reinterpret_cast<const float4 *>(a.k + off);
+            if ((((uintptr_t) (a_q + off) | (uintptr_t) (a_k + off)) & 15) == 0) {
+                q = *reinterpret_cast<const float4 *>(a_q + off);
+                k = *reinterpret_cast<const float4 *>(a_k + off);
             } else {
-                q = make_float4(a.q[off], a.q[off + 1], a.q[off + 2], a.q[off + 3]);
-                k = make_float4(a.k[off], a.k[off + 1], a.k[off + 2], a.k[off + 3]);
+                q = make_float4(a_q[off], a_q[off + 1], a_q[off + 2], a_q[off + 3]);
+                k = make_float4(a_k[off], a_k[off + 1], a_k[off + 2], a_k[off + 3]);
             }
         }
     };
@@ -527,7 +560,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 #pragma unroll
         for (int i = 0; i < acc::ne; ++i) {
             const int64_t t = t0 + r + acc::get_i(i);
-            x.x[i]          = t < n_tok ? a.v[voff + t * a.sv2 + c + acc::get_j(i)] : 0.f;
+            x.x[i]          = t < n_tok ? a_v[voff + t * a.sv2 + c + acc::get_j(i)] : 0.f;
         }
     };
     // Carry the first eight input rows across chunks to hide global-load latency.
@@ -743,11 +776,11 @@ template <int C, int V, int BLOCKS = 1> bool init(int device) {
     return available[device];
 }
 
-template <int C> bool init_head(int device) {
+template <int C, bool BF16> bool init_head(int device) {
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
     static bool           available[GGML_CUDA_MAX_DEVICES] = {};
     std::call_once(once[device], [device] {
-        available[device] = set_shared_memory(device, (const void *) gdn_head<C>, sizeof(shared_head<C>));
+        available[device] = set_shared_memory(device, (const void *) gdn_head<C, BF16>, sizeof(shared_head<C>));
     });
     return available[device];
 }
@@ -756,7 +789,8 @@ enum class gdn_path { ar, slice32_one_block, slice32_two_blocks, slice64, whole_
 
 // whether four values of q and k can be read at once
 static bool is_aligned(const ggml_cuda_gdn_mma_args & a) {
-    return ((uintptr_t) a.q | (uintptr_t) a.k) % sizeof(float4) == 0 && (a.sq1 | a.sq2 | a.sq3) % 4 == 0;
+    const size_t nbytes = a.q.bf16 ? sizeof(float4) / 2 : sizeof(float4);
+    return ((uintptr_t) a.q.data | (uintptr_t) a.k.data) % nbytes == 0 && (a.sq1 | a.sq2 | a.sq3) % 4 == 0;
 }
 
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
@@ -789,7 +823,8 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
         }
         return init<16, 32, 2>(device) ? gdn_path::slice32_two_blocks : gdn_path::ar;
     }
-    return is_aligned(a) && init_head<32>(device) ? gdn_path::whole_head : gdn_path::ar;
+    const bool available = is_aligned(a) && (a.q.bf16 ? init_head<32, true>(device) : init_head<32, false>(device));
+    return available ? gdn_path::whole_head : gdn_path::ar;
 #endif // GGML_USE_HIP
 }
 }  // namespace
@@ -799,11 +834,16 @@ bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & a) {
     return select_gdn_mma_path(device, a) != gdn_path::ar;
 }
 
+bool ggml_cuda_gdn_mma_can_read_bf16(int device, const ggml_cuda_gdn_mma_args & a) {
+    return select_gdn_mma_path(device, a) == gdn_path::whole_head;
+}
+
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream) {
     if (!a.state_out) {
         return false;
     }
     const auto path = select_gdn_mma_path(device, a);
+    GGML_ASSERT(!a.q.bf16 || path == gdn_path::whole_head);
     if (path == gdn_path::ar) {
         return false;
     }
@@ -815,7 +855,8 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
     } else if (path == gdn_path::slice32_one_block) {
         gdn_single<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
     } else {
-        gdn_head<32><<<a.H * a.n_seqs, dim3(32, 8), sizeof(shared_head<32>), stream>>>(a);
+        const auto kernel = a.q.bf16 ? gdn_head<32, true> : gdn_head<32, false>;
+        kernel<<<a.H * a.n_seqs, dim3(32, 8), sizeof(shared_head<32>), stream>>>(a);
     }
 #endif // GGML_USE_HIP
     CUDA_CHECK(cudaGetLastError());

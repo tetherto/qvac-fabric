@@ -1,13 +1,14 @@
 #pragma once
 
 #include "common.cuh"
+#include "f32-values.cuh"
 
 #include <cstdint>
 
 struct ggml_cuda_gdn_mma_args {
-    const float * q;
-    const float * k;
-    const float * v;
+    ggml_cuda_f32_values q; // q, k and v have the same storage
+    ggml_cuda_f32_values k;
+    ggml_cuda_f32_values v;
     const float * g;
     const float * beta;
     const float * state;
@@ -38,6 +39,9 @@ struct ggml_cuda_gdn_mma_args {
 
 // whether ggml_cuda_gdn_mma_launch runs a block of this shape
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & args);
+
+// whether the kernel for a block of this shape can also read q, k and v in BF16
+bool ggml_cuda_gdn_mma_can_read_bf16(int device, const ggml_cuda_gdn_mma_args & args);
 
 // state_out may be state
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);

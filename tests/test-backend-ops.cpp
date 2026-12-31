@@ -11839,6 +11839,97 @@ struct test_mm_gdn_conv : public test_case {
     }
 };
 
+// A gated delta net layer of the Qwen4 graphs: one matmul for q, k, v, the output gate z and the raw gates, the deferred conv, the
+// gated delta net and the gated norm of its heads. DGX Spark stores what only the next kernel reads in BF16.
+struct test_gdn_bf16 : public test_case {
+    const int64_t n_t;
+    const bool    conv_read; // another node reads q, k and v: they stay in F32
+
+    const int64_t n_embd = 256, S = 128, H_k = 16, H = 32, K = 8;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_gdn_bf16(int64_t n_t, bool conv_read = false) : n_t(n_t), conv_read(conv_read) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_BF16";
+    }
+
+    std::string vars() override { return VARS_TO_STR2(n_t, conv_read); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 2e-3; } // a q8_0 matmul, then the norm of its small values
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bf16_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool is_bf16() const { return n_t >= 256 && !conv_read; }
+
+    bool expect_fusion()    override { return has_counter &&  is_bf16(); }
+    bool expect_no_fusion() override { return has_counter && !is_bf16(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * new_named(ggml_context * ctx, const char * name, ggml_type type, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, type, ne0, ne1);
+        ggml_set_name(t, name);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const int64_t n_qkv  = (2 * H_k + H) * S;
+        const auto    heads  = [&](ggml_tensor * t, int64_t dim, int64_t n, int64_t first) {
+            const size_t es = sizeof(float);
+            return ggml_view_3d(ctx, t, dim, n, n_t, dim * es, t->nb[1], first * es);
+        };
+        ggml_tensor * idx = new_named(ctx, "rec_idx", GGML_TYPE_I32, 3, 1);
+        ggml_tensor * mm  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_qkv + S * H + 2 * H),
+                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t));
+        ggml_tensor * qkv = ggml_gdn_conv_deferred(ctx, ggml_view_2d(ctx, mm, n_qkv, n_t, mm->nb[1], 0), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_qkv),
+                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + 3) * n_qkv, 2), idx, K, 2 * H_k, S, 1e-6f);
+        if (conv_read) {
+            keep(ggml_scale(ctx, qkv, 2.0f));
+        }
+
+        ggml_tensor * out = ggml_gated_delta_net_deferred(ctx, heads(qkv, S, H_k, 0), heads(qkv, S, H_k, H_k * S), heads(qkv, S, H, 2 * H_k * S),
+                heads(mm, 1, H, n_qkv + S * H), heads(mm, 1, H, n_qkv + S * H + H), ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, 1),
+                new_named(ctx, "rec", GGML_TYPE_F32, ggml_gated_delta_net_rec_size(S, H_k, S, H, 1, K), 2), idx,
+                ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), new_named(ctx, "a", GGML_TYPE_F32, H, 1), K);
+
+        ggml_tensor * attn = ggml_view_3d(ctx, out, S, H, n_t, S * sizeof(float), S * H * sizeof(float), 0);
+        ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S));
+        keep(ggml_mul(ctx, norm, ggml_sigmoid(ctx, heads(mm, S, H, n_qkv))));
+        return keep(ggml_scale(ctx, ggml_view_1d(ctx, out, S * S * H, S * H * n_t * sizeof(float)), 2.0f));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "rec_idx") == 0) {
+                const std::vector<int32_t> values = gdn_deferred_rec_idx(rng, 1, K, false, false, n_t);
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -1.0f, -0.01f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Packed rec_idx rows that do not tile the tokens (a leading gap, a hole, a range past the end) must leave the rows
 // outside every valid range untouched: the output is filled with 0xff bytes, which no valid float result equals.
 static std::vector<int32_t> malformed_packed_rec_idx(const std::vector<std::array<int32_t, 2>> & ranges) {
@@ -37157,6 +37248,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mm_gdn_conv(1000, 8, 0));
     test_cases.emplace_back(new test_mm_gdn_conv(1000, 8, 512, test_mm_gdn_conv::clear_history));
     test_cases.emplace_back(new test_mm_gdn_conv(1000, 8, 512, test_mm_gdn_conv::second_reader));
+    for (int64_t n_t : { 100, 256, 1001, 2048 }) {
+        test_cases.emplace_back(new test_gdn_bf16(n_t));
+    }
+    test_cases.emplace_back(new test_gdn_bf16(1001, true));
     for (int64_t n_t : { 1, 2, 3, 64 }) {
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(9, 512, n_t, 2));

@@ -7973,11 +7973,38 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 // below this the traffic of the results does not limit the speed
 static constexpr int64_t BF16_RESULTS_MIN_TOKENS = 512;
 
+static int ggml_cuda_count_reads(const ggml_tensor * node, const ggml_tensor * t) {
+    return (int) std::count_if(node->src, node->src + GGML_MAX_SRC, [&](const ggml_tensor * src) {
+        return src != nullptr && (src == t || src->view_src == t);
+    });
+}
+
+// whether only node i_reader reads the result t of node i, directly or through views
+static bool ggml_cuda_only_node_reads(const ggml_cgraph * cgraph, const int i, const int i_reader) {
+    const ggml_tensor * t         = cgraph->nodes[i];
+    int                 n_pending = ggml_node_get_use_count(cgraph, i);
+    for (int j = i + 1; j <= i_reader; ++j) {
+        const ggml_tensor * node    = cgraph->nodes[j];
+        const int           n_reads = ggml_cuda_count_reads(node, t);
+        if (n_reads == 0) {
+            continue;
+        }
+        if (j != i_reader) {
+            if (!ggml_cuda_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                return false;
+            }
+            n_pending += ggml_node_get_use_count(cgraph, j);
+        }
+        n_pending -= n_reads;
+    }
+    return n_pending == 0;
+}
+
 // whether node i_reader is the only reader of t, one of the nodes before it
 static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_reader, const ggml_tensor * t) {
     for (int i = i_reader - 1; i >= 0; --i) {
         if (cgraph->nodes[i] == t) {
-            return (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && t->view_src == nullptr && ggml_node_get_use_count(cgraph, i) == 1;
+            return (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && t->view_src == nullptr && ggml_cuda_only_node_reads(cgraph, i, i_reader);
         }
     }
     return false;
@@ -8003,20 +8030,32 @@ static const ggml_tensor * ggml_cuda_bf16_input_of_experts(const ggml_cgraph * c
     return node->src[1];
 }
 
-// DGX Spark: the matmuls of the experts write their results at the speed of the memory, and the readers read at that speed
+// a result of the experts that node i reads and can read in BF16
+static const ggml_tensor * ggml_cuda_bf16_input_of_moe(const ggml_cgraph * cgraph, const int i, const int cc) {
+    const ggml_tensor * t = ggml_cuda_bf16_input_of_weighted_sum(cgraph, i);
+    if (t == nullptr) {
+        t = ggml_cuda_bf16_input_of_experts(cgraph, i, cc);
+    }
+    return t != nullptr && t->ne[2]*t->ne[3] >= BF16_RESULTS_MIN_TOKENS ? t : nullptr;
+}
+
+static const ggml_tensor * ggml_cuda_bf16_input(const ggml_cgraph * cgraph, const int i, const int device) {
+    if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET_DEFERRED) {
+        return ggml_cuda_gdn_deferred_bf16_input(cgraph->nodes[i], device);
+    }
+    return ggml_cuda_bf16_input_of_moe(cgraph, i, ggml_cuda_info().devices[device].cc);
+}
+
+// DGX Spark: kernels that write or read large results run at the speed of the memory
 static void ggml_cuda_allow_bf16_results(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
     ctx.bf16_results.allowed.clear();
     ctx.bf16_results.written.clear();
     if (!ggml_cuda_bf16_intermediates_enabled(ctx)) {
         return;
     }
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * t = ggml_cuda_bf16_input_of_weighted_sum(cgraph, i);
-        if (t == nullptr) {
-            t = ggml_cuda_bf16_input_of_experts(cgraph, i, cc);
-        }
-        if (t != nullptr && t->ne[2]*t->ne[3] >= BF16_RESULTS_MIN_TOKENS && ggml_cuda_is_only_reader(cgraph, i, t)) {
+        const ggml_tensor * t = ggml_cuda_bf16_input(cgraph, i, ctx.device);
+        if (t != nullptr && ggml_cuda_is_only_reader(cgraph, i, t)) {
             ctx.bf16_results.allowed.insert(t);
         }
     }

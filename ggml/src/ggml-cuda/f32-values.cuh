@@ -47,3 +47,9 @@ private:
         nv_bfloat16 v[4];
     };
 };
+
+// the values of the F32 tensor t, bf16: the tensor that t is or views is stored in BF16
+static inline ggml_cuda_f32_values ggml_cuda_f32_values_of(const ggml_tensor * t, const bool bf16) {
+    const ggml_tensor * root = t->view_src != nullptr ? t->view_src : t;
+    return ggml_cuda_f32_values{ root->data, bf16 } + ((const char *) t->data - (const char *) root->data) / (int64_t) sizeof(float);
+}

@@ -1,4 +1,5 @@
 #include "mmq-gdn-conv.cuh"
+#include "f32-values.cuh"
 #include "quantize.cuh"
 
 #include <algorithm>
@@ -17,7 +18,7 @@ struct mm_gdn_conv_args {
     const float *   conv_w;
     float *         hist;
     const int32_t * rec_idx;
-    float *         dst;
+    ggml_cuda_f32_values dst;
     int64_t         stride_dst;
     int64_t         stride_hist;
     int             n_channels;
@@ -85,10 +86,10 @@ static __device__ __forceinline__ void gdn_conv_write(const mm_gdn_conv_args & a
             sum += warp_reduce_sum(v[i]*v[i]);
         }
         const float scale = head < a.n_norm ? 1.0f / sqrtf(sum + a.eps) : 1.0f;
-        float * dst = a.dst + (t0 + n)*a.stride_dst + head*GDN_HEAD + threadIdx.x;
+        const ggml_cuda_f32_values dst = a.dst + ((t0 + n)*a.stride_dst + head*GDN_HEAD + threadIdx.x);
 #pragma unroll
         for (int i = 0; i < n_lane; ++i) {
-            dst[WARP_SIZE*i] = scale*v[i];
+            dst.store(WARP_SIZE*i, scale*v[i]);
         }
     }
 }
@@ -285,7 +286,7 @@ static void launch_mm_gdn_conv(ggml_backend_cuda_context & ctx, const ggml_tenso
     args.conv_w         = (const float *) conv->src[1]->data;
     args.hist           = (float *) conv->src[2]->data;
     args.rec_idx        = (const int32_t *) conv->src[3]->data;
-    args.dst            = (float *) conv->data;
+    args.dst            = { conv->data, ctx.bf16_results.write(conv) };
     args.stride_dst     = conv->nb[1] / sizeof(float);
     args.stride_hist    = conv->src[2]->nb[1] / sizeof(float);
     args.n_channels     = conv->ne[0];
@@ -307,6 +308,7 @@ static void launch_mm_gdn_conv(ggml_backend_cuda_context & ctx, const ggml_tenso
     CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q_gdn_conv<GGML_TYPE_Q8_0>, nbytes_shared);
     mul_mat_q_gdn_conv<GGML_TYPE_Q8_0><<<grid, dim3(WARP_SIZE, GDN_NTHREADS/WARP_SIZE, 1), nbytes_shared, ctx.stream()>>>(args);
     CUDA_CHECK(cudaGetLastError());
+    ctx.bf16_count += args.dst.bf16;
 }
 
 void ggml_cuda_op_mm_gdn_conv(ggml_backend_cuda_context & ctx, ggml_tensor * mm, ggml_tensor * conv, const ggml_cuda_mmq_shared_src1 * shared_src1) {
