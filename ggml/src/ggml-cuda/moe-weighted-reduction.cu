@@ -2,6 +2,7 @@
 #include "convert.cuh"
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <vector>
 
 // The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
@@ -140,10 +141,104 @@ bool ggml_cuda_match_moe_weighted_reduction(
     return true;
 }
 
+// ggml_can_fuse_subgraph() accepts at most this many nodes
+static constexpr int MOE_MAX_FUSED_NODES = 31;
+
+static const ggml_tensor * other_src(const ggml_tensor * node, const ggml_tensor * src) {
+    return node->src[0] == src ? node->src[1] : node->src[1] == src ? node->src[0] : nullptr;
+}
+
+static bool is_f32_like(const ggml_tensor * t, const ggml_tensor * shape) {
+    return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_are_same_shape(t, shape);
+}
+
+static bool is_token_gate(const ggml_tensor * t, const ggml_tensor * sum) {
+    return t != nullptr && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SIGMOID && t->type == GGML_TYPE_F32 &&
+        t->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(t->src[0]) && t->ne[0] == 1 && ggml_nelements(t) == ggml_nrows(sum);
+}
+
+// the shared expert that the ADD at node i_add adds to the sum; its nodes have to be the ones directly before the ADD
+static bool describe_shared_expert(const ggml_cgraph * cgraph, const int i_add, const ggml_tensor * sum, ggml_cuda_moe_shared_expert & shared) {
+    ggml_tensor * add = cgraph->nodes[i_add];
+    const ggml_tensor * out = other_src(add, sum);
+    if (add->op != GGML_OP_ADD || !is_f32_like(add, sum) || !is_f32_like(out, sum) || out == sum) {
+        return false;
+    }
+    shared = { out, nullptr, add, 1 };
+    if (i_add < 2 || out != cgraph->nodes[i_add - 1] || out->op != GGML_OP_MUL) {
+        return true;
+    }
+    const ggml_tensor * gate  = cgraph->nodes[i_add - 2];
+    const ggml_tensor * gated = other_src(out, gate);
+    if (is_token_gate(gate, sum) && is_f32_like(gated, sum)) {
+        shared = { gated, gate->src[0], add, 3 };
+    }
+    return true;
+}
+
+static bool can_fuse_shared_expert(const ggml_cgraph * cgraph, const int node_idx, const int node_count) {
+    std::vector<ggml_op> ops(node_count);
+    for (int i = 0; i < node_count; ++i) {
+        ops[i] = cgraph->nodes[node_idx + i]->op;
+    }
+    const int i_dst = node_idx + node_count - 1;
+    return node_count <= MOE_MAX_FUSED_NODES && ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &i_dst, 1);
+}
+
+bool ggml_cuda_match_moe_shared_expert(const ggml_cgraph * cgraph, const int node_idx, const ggml_cuda_moe_weighted_reduction_match & sum,
+                                       ggml_cuda_moe_shared_expert & shared) {
+    const int first = node_idx + sum.node_count;
+    for (const int count : { 1, 3 }) {
+        ggml_cuda_moe_shared_expert found;
+        if (first + count <= cgraph->n_nodes && describe_shared_expert(cgraph, first + count - 1, sum.dst, found) && found.node_count == count &&
+            can_fuse_shared_expert(cgraph, node_idx, sum.node_count + count)) {
+            shared = found;
+            return true;
+        }
+    }
+    return false;
+}
+
+// the only node that reads the sum, -1 if there are others or the sum is an output of the graph
+static int find_only_reader(const ggml_cgraph * cgraph, const int i_sum) {
+    const ggml_tensor * sum = cgraph->nodes[i_sum];
+    if ((sum->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ggml_node_get_use_count(cgraph, i_sum) != 1) {
+        return -1;
+    }
+    for (int i = i_sum + 1; i < cgraph->n_nodes; ++i) {
+        if (other_src(cgraph->nodes[i], sum) != nullptr) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void ggml_cuda_move_moe_sums_to_shared_expert(ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_moe_weighted_reduction_match sum;
+        // the MUL by the scales of the experts stays behind the matmul, which one kernel computes with it
+        if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i, sum) || sum.expert_scale != nullptr) {
+            continue;
+        }
+        const int stop  = i + sum.node_count;
+        const int i_add = find_only_reader(cgraph, stop - 1);
+        ggml_cuda_moe_shared_expert shared;
+        if (i_add >= 0 && describe_shared_expert(cgraph, i_add, sum.dst, shared) && sum.node_count + shared.node_count <= MOE_MAX_FUSED_NODES) {
+            std::rotate(cgraph->nodes + i, cgraph->nodes + stop, cgraph->nodes + i_add + 1 - shared.node_count);
+            i = i_add;
+        } else {
+            i = stop - 1;
+        }
+    }
+}
+
+// shared, shared_gate: optional, see ggml_cuda_moe_shared_expert
 template <typename T>
 static __global__ void moe_weighted_reduction(const T * __restrict__     experts,
                                               const float * __restrict__ expert_scale,
                                               const float * __restrict__ weights,
+                                              const float * __restrict__ shared,
+                                              const float * __restrict__ shared_gate,
                                               float * __restrict__       dst,
                                               const int64_t              n_embd,
                                               const int                  n_expert_used,
@@ -164,48 +259,35 @@ static __global__ void moe_weighted_reduction(const T * __restrict__     experts
         const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
         sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
     }
+    if (shared_gate != nullptr) {
+        sum += shared[token * n_embd + col] * (1.0f / (1.0f + expf(-shared_gate[token])));
+    } else if (shared != nullptr) {
+        sum += shared[token * n_embd + col];
+    }
     dst[token * n_embd + col] = sum;
 }
 
-template <typename T>
-static void launch_moe_weighted_reduction(const T *     experts,
-                                          const float * expert_scale,
-                                          const float * weights,
-                                          float *       dst,
-                                          int64_t       n_embd,
-                                          int64_t       n_tokens,
-                                          int           n_expert_used,
-                                          cudaStream_t  stream) {
-    constexpr int threads = 256;
-    const int blocks_per_token = (n_embd + threads - 1) / threads;
-    moe_weighted_reduction<T>
-        <<<n_tokens * blocks_per_token, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, blocks_per_token);
+static const float * f32_data(const ggml_tensor * t) {
+    GGML_ASSERT(t == nullptr || (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)));
+    return t != nullptr ? (const float *) t->data : nullptr;
 }
 
-void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
-                                         const ggml_tensor *         experts,
-                                         const ggml_tensor *         expert_scale,
-                                         const ggml_tensor *         weights,
-                                         ggml_tensor *               dst) {
-    GGML_ASSERT(experts->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous(experts));
-    GGML_ASSERT(ggml_is_contiguous(weights));
-    GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));
-    GGML_ASSERT(ggml_is_contiguous(dst));
+void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_weighted_reduction_match & sum,
+                                         const ggml_cuda_moe_shared_expert * shared) {
+    const ggml_tensor * experts = sum.experts;
+    const ggml_tensor * dst     = shared != nullptr ? shared->dst : sum.dst;
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 && ggml_is_contiguous(experts));
 
-    const int64_t n_embd        = experts->ne[0];
-    const int64_t n_expert_used = experts->ne[1];
-    const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
-    cudaStream_t  stream        = ctx.stream();
+    constexpr int threads          = 256;
+    const int64_t n_embd           = experts->ne[0];
+    const int     n_expert_used    = (int) experts->ne[1];
+    const int64_t n_tokens         = experts->ne[2] * experts->ne[3];
+    const int     blocks_per_token = (n_embd + threads - 1) / threads;
 
     const auto launch = [&](const auto * experts_data) {
-        launch_moe_weighted_reduction(experts_data,
-                                      expert_scale ? (const float *) expert_scale->data : nullptr,
-                                      (const float *) weights->data,
-                                      (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+        moe_weighted_reduction<<<n_tokens * blocks_per_token, threads, 0, ctx.stream()>>>(
+            experts_data, f32_data(sum.expert_scale), f32_data(sum.weights), f32_data(shared != nullptr ? shared->out : nullptr),
+            f32_data(shared != nullptr ? shared->gate : nullptr), const_cast<float *>(f32_data(dst)), n_embd, n_expert_used, blocks_per_token);
     };
     if (ctx.bf16_results.read(experts)) {
         launch((const nv_bfloat16 *) experts->data);

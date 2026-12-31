@@ -1580,6 +1580,7 @@ struct ggml_backend_cuda_context {
     uint64_t mlp_fusion_count = 0;
     ggml_cuda_bf16_results bf16_results;
     uint64_t bf16_count = 0; // F32 results that a kernel stored in BF16
+    uint64_t moe_shared_count = 0; // weighted sums of experts that also add the shared expert
 
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens
     uint64_t q8_1_sink_count   = 0; // Q8_1 copies of a matmul input written by the kernel that computes the input

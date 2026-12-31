@@ -9578,6 +9578,71 @@ struct test_moe_bf16_experts : public test_case {
     }
 };
 
+// The weighted sum over the experts of a token and the ADD of the shared expert behind it, with or without a gate per token.
+struct test_moe_shared_expert : public test_case {
+    const int64_t n_t;
+    const int     n_used;
+    const bool    gated;
+    const bool    sum_read; // another node reads the sum without the shared expert: no fusion
+    const bool    between;  // a matmul between the sum and the ADD computes the shared expert: graph_optimize moves the sum
+
+    const int64_t n_embd = 384;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_moe_shared_expert(int64_t n_t, int n_used, bool gated, bool sum_read = false, bool between = false)
+        : n_t(n_t), n_used(n_used), gated(gated), sum_read(sum_read), between(between) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_SHARED_EXPERT";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(n_t, n_used, gated, sum_read, between); }
+    double max_nmse_err() override { return between ? 5e-4 : 1e-7; } // the matmul has the limit of test_mul_mat
+    bool run_whole_graph() override { return true; }
+    bool needs_graph_optimizer(ggml_backend_t) override { return between; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_moe_shared_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool expect_fusion()    override { return has_counter && !sum_read; }
+    bool expect_no_fusion() override { return has_counter &&  sum_read; }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, n_t);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_t);
+        ggml_tensor * shared  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t);
+        ggml_tensor * gate    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_t);
+
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        const auto expert = [&](int64_t i) { return ggml_view_2d(ctx, weighted, n_embd, n_t, weighted->nb[2], i * weighted->nb[1]); };
+        ggml_tensor * sum = expert(0);
+        for (int64_t i = 1; i < n_used; ++i) {
+            sum = ggml_add(ctx, sum, expert(i));
+        }
+        if (sum_read) {
+            keep(sum);
+        }
+        if (between) {
+            shared = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), shared);
+        }
+        return keep(ggml_add(ctx, sum, gated ? ggml_mul(ctx, shared, ggml_sigmoid(ctx, gate)) : shared));
+    }
+};
+
 // elementwise groups of a Qwen3.5/3.6 layer, for generated fused kernels (GGML_CUDA_NVRTC_FUSION)
 struct test_qwen35_elementwise : public test_case {
     const int     pattern;
@@ -37068,6 +37133,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0, 32, 1000, true, false));
     test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0,  5,  300, true, false));
+    for (int64_t n_t : { 1, 7, 300 }) {
+        for (bool gated : { false, true }) {
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 8, gated));
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 3, gated));
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 8, gated, true));
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 8, gated, false, true));
+        }
+    }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_NVFP4 }) {
         test_cases.emplace_back(new test_moe_bf16_experts(type, 64));
         test_cases.emplace_back(new test_moe_bf16_experts(type, 600));

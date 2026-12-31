@@ -5939,10 +5939,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-            const int output_idx = i + match.node_count - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
-                ggml_cuda_op_moe_weighted_reduction(
-                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+            const auto memory_ok = [&](const int node_count) {
+                const int output_idx = i + node_count - 1;
+                return ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, &output_idx, 1);
+            };
+            ggml_cuda_moe_shared_expert shared;
+            if (ggml_cuda_match_moe_shared_expert(cgraph, i, match, shared) && memory_ok(match.node_count + shared.node_count)) {
+                ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, match, &shared);
+                cuda_ctx->moe_shared_count++;
+                return match.node_count + shared.node_count - 1;
+            }
+            if (memory_ok(match.node_count)) {
+                ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, match);
                 return match.node_count - 1;
             }
         }
@@ -8164,6 +8172,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    if (!disable_fusion) {
+        ggml_cuda_move_moe_sums_to_shared_expert(cgraph);
+    }
+
 #ifdef GGML_CUDA_NVRTC_FUSION
     if (params != nullptr && ggml_cuda_nvrtc_active()) {
         ggml_cuda_nvrtc_fusion_add_alloc_deps(cgraph, params->add_alloc_dep, params->user_data);
@@ -8260,11 +8272,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
             ggml_cuda_moe_weighted_reduction_match match;
             if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
-                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
-                if (match.expert_scale != nullptr) {
-                    params->add_alloc_dep(
-                        params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+                ggml_cuda_moe_shared_expert shared;
+                const bool    has_shared = ggml_cuda_match_moe_shared_expert(cgraph, i, match, shared);
+                ggml_tensor * dst        = has_shared ? shared.dst : match.dst;
+                for (const ggml_tensor * t : { match.experts, match.weights, match.expert_scale, shared.out, shared.gate }) {
+                    if (t != nullptr) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), dst);
+                    }
                 }
                 i += match.node_count - 1;
             }
@@ -9786,6 +9800,11 @@ static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
     return ctx->mlp_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_moe_shared_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->moe_shared_count;
+}
+
 static uint64_t ggml_backend_cuda_bf16_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->bf16_count;
@@ -9862,6 +9881,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         if (strcmp(name, "ggml_backend_cuda_bf16_count") == 0) {
             return (void *)ggml_backend_cuda_bf16_count;
         }
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_shared_count") == 0) {
+        return (void *)ggml_backend_cuda_moe_shared_count;
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;
