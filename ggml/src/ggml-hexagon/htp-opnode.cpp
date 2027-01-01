@@ -39,7 +39,7 @@ std::string htp_opnode::name() const {
         case HTP_OP_ALLREDUCE:     return "ALLREDUCE";
         case HTP_OP_ALLREDUCE_ADD: return "ALLREDUCE+ADD";
         case HTP_OP_HADAMARD:      return "MUL_MAT_HADAMARD";
-        case HTP_OP_MUL_MAT_NX:    return "MUL_MAT_NX";
+        case HTP_OP_MUL_MAT_NX:    return kparams<htp_mm_kernel_params>()->swiglu ? "MUL_MAT_NX+SWIGLU" : "MUL_MAT_NX";
         case HTP_OP_MUL_MAT_ID_NX: return "MUL_MAT_ID_NX";
         case HTP_OP_ADD:
         case HTP_OP_SUB:

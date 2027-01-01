@@ -551,6 +551,94 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
          dst->ne[2], dst->ne[3]);
 }
 
+// Inverse of hvx_ssm_conv_unpack_to_T_4, with the unused fourth tap padded.
+static inline void ssm_conv_pack_history(HVX_Vector * dst, HVX_Vector x0, HVX_Vector x1, HVX_Vector x2) {
+    HVX_VectorPair p02 = Q6_W_vshuff_VVR(x2, x0, -4);
+    HVX_VectorPair p13 = Q6_W_vshuff_VVR(Q6_V_vzero(), x1, -4);
+    HVX_VectorPair lo  = Q6_W_vshuff_VVR(Q6_V_lo_W(p13), Q6_V_lo_W(p02), -4);
+    HVX_VectorPair hi  = Q6_W_vshuff_VVR(Q6_V_hi_W(p13), Q6_V_hi_W(p02), -4);
+    dst[0] = Q6_V_lo_W(lo);
+    dst[1] = Q6_V_hi_W(lo);
+    dst[2] = Q6_V_lo_W(hi);
+    dst[3] = Q6_V_hi_W(hi);
+}
+
+static inline void ssm_conv_fetch_channels(dma_queue * q, float * dst, const struct htp_tensor * x,
+                                           uint32_t start, uint32_t n, uint32_t nt) {
+    const uint32_t bytes = n * sizeof(float);
+    dma_queue_push(q, dma_make_data(dst, x->data + start * sizeof(float)), bytes, x->nb[0], bytes, nt);
+}
+
+// Direct four-tap prefill. QKV is already contiguous across channels. Fetch
+// all tokens for a channel tile before writing any possibly aliased output.
+static void ssm_conv_thread_f32_direct(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct htp_ssm_conv_context * sc = data;
+    struct htp_ops_context * octx = sc->octx;
+    const uint32_t first = ith * sc->nrows_per_hvx;
+    const uint32_t end   = MIN(first + sc->nrows_per_hvx, sc->nrows);
+    if (first >= end) {
+        return;
+    }
+
+    const uint32_t nt   = sc->kparams->n_t;
+    const uint32_t tile = sc->d_inner_tile;
+    const uint32_t size = nt * tile;
+    (void) nth;
+    float * weights = (float *) octx->src1_spad.data;
+    float * history = weights + 4 * sc->nrows;
+    float * input   = (float *) (octx->src0_spad.data + ith * octx->src0_spad.size_per_hvx);
+    float * output  = (float *) (octx->dst_spad.data + ith * octx->dst_spad.size_per_hvx);
+    const struct htp_tensor * x = octx->src[2];
+    dma_queue * q = th->dma_q;
+
+    // Double-buffer both transfers, as in the transposed prefill path.
+    const uint32_t count = fastdiv(end - first + tile - 1, &sc->kparams->div_d_inner_tile);
+    for (uint32_t i = 0; i < MIN(2, count); ++i) {
+        const uint32_t ch = first + i * tile;
+        ssm_conv_fetch_channels(q, input + i * size, x, ch, MIN(tile, end - ch), nt);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i >= 2) {
+            dma_queue_pop(q);  // writeback i-2
+        }
+        dma_queue_pop(q);      // fetch i
+
+        const uint32_t base = first + i * tile;
+        const uint32_t n    = MIN(tile, end - base);
+        const float * in = input + (i & 1) * size;
+        float * out = output + (i & 1) * size;
+        for (uint32_t cb = 0; cb < n; cb += VLEN_FP32) {
+            HVX_Vector w[4], h[4];
+            float * state = history + 4 * (base + cb);
+            hvx_ssm_conv_unpack_to_T_4(weights + 4 * (base + cb), (float *) w, VLEN_FP32, VLEN_FP32);
+            hvx_ssm_conv_unpack_to_T_4(state, (float *) h, VLEN_FP32, VLEN_FP32);
+            HVX_Vector x0 = h[0], x1 = h[1], x2 = h[2];
+            for (uint32_t t = 0; t < nt; ++t) {
+                const HVX_Vector x3 = *(const HVX_Vector *) (in + cb + t * n);
+                HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, w[0]),
+                                                        Q6_Vqf32_vmpy_VsfVsf(x1, w[1]));
+                HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2, w[2]),
+                                                        Q6_Vqf32_vmpy_VsfVsf(x3, w[3]));
+                *(HVX_Vector *) (out + cb + t * n) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+                x0 = x1;
+                x1 = x2;
+                x2 = x3;
+            }
+            ssm_conv_pack_history((HVX_Vector *) state, x0, x1, x2);
+        }
+        hvx_ssm_conv_silu_vtcm(out, nt * (n / VLEN_FP32));
+        dma_queue_push(q, dma_make_data(octx->dst->data + base * sizeof(float), out),
+                       octx->dst->nb[1], n * sizeof(float), n * sizeof(float), nt);
+        if (i + 2 < count) {
+            const uint32_t ch = base + 2 * tile;
+            ssm_conv_fetch_channels(q, input + (i & 1) * size, x, ch, MIN(tile, end - ch), nt);
+        }
+    }
+    for (uint32_t i = 0; i < MIN(2, count); ++i) {
+        dma_queue_pop(q);
+    }
+}
+
 int op_ssm_conv_f32(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * src1 = octx->src[1];
@@ -625,7 +713,24 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
          dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
          kparams->n_t == 1 ? "decode" : "prefill");
 
-    if (kparams->n_t == 1) {
+    if (octx->src[2]) {
+        if (!octx->dsts[1] || !kparams->silu || kparams->d_conv != 4 || kparams->n_t < 32 ||
+            kparams->n_s != 1 || nrows % VLEN_FP32 || octx->ctx->mdev.count > 1) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        // Reuse the solver's raw and transposed weight space for two packed
+        // four-tap arrays. Stage all history before workers can overwrite it.
+        float * weights = (float *) octx->src1_spad.data;
+        float * history = weights + 4 * nrows;
+        dma_queue * q = octx->ctx->dma[0];
+        dma_queue_push(q, dma_make_data(weights, src1->data), 16, 16, 16, nrows);
+        dma_queue_push(q, dma_make_data(history, src0->data), 16, 12, 12, nrows);
+        dma_queue_pop(q);
+        dma_queue_pop(q);
+        work_queue_run(octx->ctx->hvx_queue, ssm_conv_thread_f32_direct, &scctx, n_hvx);
+        dma_queue_push(q, dma_make_data(octx->dsts[1]->data, history), 12, 16, 12, nrows);
+        dma_queue_pop(q);
+    } else if (kparams->n_t == 1) {
         work_queue_run(octx->ctx->hvx_queue, ssm_conv_thread_f32_decode, &scctx, n_hvx);
     } else {
         work_queue_run(octx->ctx->hvx_queue, ssm_conv_thread_f32_prefill, &scctx, n_hvx);
