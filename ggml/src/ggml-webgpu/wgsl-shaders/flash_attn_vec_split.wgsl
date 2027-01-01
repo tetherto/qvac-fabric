@@ -1,6 +1,8 @@
+#ifdef USE_SUBGROUP_REDUCTION
 diagnostic(off, subgroup_uniformity);
-enable f16;
 enable subgroups;
+#endif
+enable f16;
 
 #define BYTE_HELPERS
 #define FLASH_ATTN_VEC_SPLIT
@@ -43,6 +45,42 @@ var<workgroup> inter_shmem: array<f32, KV_TILE>;
 var<workgroup> mask_shmem: array<f32, KV_TILE>;
 #endif
 
+#ifdef USE_SUBGROUP_REDUCTION
+fn reduce_max(thread: u32, value: f32) -> f32 {
+    return subgroupMax(value);
+}
+fn reduce_add(thread: u32, value: f32) -> f32 {
+    return subgroupAdd(value);
+}
+#else
+// Without subgroups, the whole workgroup plays one subgroup and reduces over shared memory. Each function may be called
+// once between two barriers of the caller.
+const_assert KV_TILE <= WG_SIZE;
+var<workgroup> max_shmem: array<f32, WG_SIZE>;
+var<workgroup> sum_shmem: array<f32, WG_SIZE>;
+#ifdef BLK
+var<workgroup> blk_shmem: u32;
+#endif
+fn reduce_max(thread: u32, value: f32) -> f32 {
+    max_shmem[thread] = value;
+    workgroupBarrier();
+    var result = max_shmem[0];
+    for (var i = 1u; i < WG_SIZE; i += 1u) {
+        result = max(result, max_shmem[i]);
+    }
+    return result;
+}
+fn reduce_add(thread: u32, value: f32) -> f32 {
+    sum_shmem[thread] = value;
+    workgroupBarrier();
+    var result = 0.0;
+    for (var i = 0u; i < WG_SIZE; i += 1u) {
+        result += sum_shmem[i];
+    }
+    return result;
+}
+#endif
+
 // Storage for row max and exp sum during online softmax
 fn calc_softmax_term(kv_idx: u32, slope: f32, has_bias: bool, apply_mask: bool) -> f32 {
     var v = select(FLOAT_MIN,
@@ -62,11 +100,19 @@ fn calc_softmax_term(kv_idx: u32, slope: f32, has_bias: bool, apply_mask: bool) 
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) local_id: vec3<u32>,
-    @builtin(subgroup_id) subgroup_id: u32,
-    @builtin(subgroup_size) subgroup_size: u32,
-    @builtin(num_subgroups) num_subgroups: u32,
-    @builtin(subgroup_invocation_id) sg_inv_id: u32) {
+    @builtin(local_invocation_id) local_id: vec3<u32>
+#ifdef USE_SUBGROUP_REDUCTION
+      , @builtin(subgroup_id) subgroup_id: u32,
+        @builtin(subgroup_size) subgroup_size: u32,
+        @builtin(num_subgroups) num_subgroups: u32,
+        @builtin(subgroup_invocation_id) sg_inv_id: u32
+#endif
+) {
+#ifdef USE_WORKGROUP_REDUCTION
+    let subgroup_id = 0u;
+    let subgroup_size = u32(WG_SIZE);
+    let sg_inv_id = local_id.x;
+#endif
     // Vec path processes exactly one query row per workgroup, so subgroup 0 can
     // keep the running softmax state in private storage.
     var row_max = FLOAT_MIN;
@@ -135,7 +181,15 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 #else
         let blk_state_local = 1u;
 #endif
+#if defined(BLK) && defined(USE_WORKGROUP_REDUCTION)
+        // the reductions hold barriers, so every thread has to take the same branch
+        if (local_id.x == 0u) {
+            blk_shmem = blk_state_local;
+        }
+        let blk_state = workgroupUniformLoad(&blk_shmem);
+#else
         let blk_state = blk_state_local;
+#endif
         let skip_tile = blk_state == 0u;
         for (var elem_idx = local_id.x; elem_idx < KV_TILE; elem_idx += WG_SIZE) {
             inter_shmem[elem_idx] = 0.0;
@@ -232,6 +286,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
                     }
                   }
                   var sum = partial_sum;
+#ifdef USE_SUBGROUP_REDUCTION
                   // Reduce over tx threads (NL) for this ty stripe.
                   var tx_delta = num_of_threads >> 1u;
                   loop {
@@ -246,6 +301,9 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
                   }
 
                   let sum_bcast = subgroupShuffle(sum, num_of_threads * ty);
+#else
+                  let sum_bcast = sum; // D_SPLIT is 1: one thread per K row
+#endif
                   if (tx == 0u && kv_valid) {
                       inter_shmem[kv_idx] = sum_bcast;
                   }
@@ -282,7 +340,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
               let softmax_term = select(FLOAT_MIN,
                                         calc_softmax_term(kv_idx, slope, has_bias, apply_mask),
                                         kv_valid);
-              final_max = subgroupMax(max(final_max, softmax_term));
+              final_max = reduce_max(sg_inv_id, max(final_max, softmax_term));
           }
 
           var total_exp_term: f32 = 0.0;
@@ -293,7 +351,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
               let cur_p = select(0.0,
                                  exp(softmax_term - final_max),
                                  kv_tile + kv_idx < params.seq_len_kv && kv_idx < KV_TILE);
-              total_exp_term += subgroupAdd(cur_p);
+              total_exp_term += reduce_add(sg_inv_id, cur_p);
               if (kv_idx < KV_TILE) {
                   inter_shmem[kv_idx] = cur_p;
               }
@@ -339,7 +397,11 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
       if (!skip_tile) {
           // we have P (KV_TILE) in inter_shmem and V (KV_TILE x head_dim_v) in kv_shmem
           // we want to compute O += P * V across the full KV tile
+#ifdef USE_SUBGROUP_REDUCTION
           let ne_threads : u32 = subgroup_size / D_SPLIT;
+#else
+          let ne_threads : u32 = 1u; // each thread owns its output columns
+#endif
           let nl_threads = max(1u, subgroup_size / ne_threads);
           let tx_pv = sg_inv_id % nl_threads;
           let ty_pv = sg_inv_id / nl_threads;
@@ -404,6 +466,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
                   var lo_y = lo.y;
                   var lo_z = lo.z;
                   var lo_w = lo.w;
+#ifdef USE_SUBGROUP_REDUCTION
                   // Reduce over ty threads (NE) for this tx thread.
                   var ty_delta = ne_threads >> 1u;
                   loop {
@@ -423,6 +486,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
                       }
                       ty_delta >>= 1u;
                   }
+#endif
 
                   if (ty_pv == 0u) {
                       let elem_base = vec_col * 4u;
@@ -446,11 +510,11 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
         // for non-sink threads, exp(FLOAT_MIN) effectively zeroes out their contribution to the sum
         let sink_val = select(FLOAT_MIN, sinks[params.offset_sinks + head_idx], sg_inv_id == 0u);
-        let new_max = subgroupMax(max(prev_max, sink_val));
+        let new_max = reduce_max(sg_inv_id, max(prev_max, sink_val));
         let max_exp = exp(prev_max - new_max);
         let sink_exp = exp(sink_val - new_max);
 
-        let sink_exp_sum = subgroupAdd(sink_exp);
+        let sink_exp_sum = reduce_add(sg_inv_id, sink_exp);
 
         row_max = new_max;
         exp_sum = exp_sum * max_exp + sink_exp_sum;

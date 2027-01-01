@@ -1,5 +1,7 @@
 enable f16;
+#ifdef USE_SUBGROUP_REDUCTION
 enable subgroups;
+#endif
 
 #define BYTE_HELPERS
 #include "flash_attn_decls.tmpl"
@@ -35,16 +37,31 @@ var<workgroup> kv_shmem: array<SHMEM_TYPE, kv_shmem_size>;
 var<workgroup> q_shmem: array<Q_TYPE, Q_TILE * HEAD_DIM_QK>;
 var<workgroup> p_shmem: array<SHMEM_TYPE, Q_TILE * KV_TILE>;
 
+#ifdef USE_WORKGROUP_REDUCTION
+// Without subgroups, each Q row owns a fixed run of threads and reduces over shared memory
+var<workgroup> max_shmem: array<f32, WG_SIZE>;
+var<workgroup> sum_shmem: array<f32, WG_SIZE>;
+#endif
+
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
-        @builtin(local_invocation_id) local_id: vec3<u32>,
-        @builtin(subgroup_id) subgroup_id: u32,
+        @builtin(local_invocation_id) local_id: vec3<u32>
+#ifdef USE_SUBGROUP_REDUCTION
+      , @builtin(subgroup_id) subgroup_id: u32,
         @builtin(subgroup_size) subgroup_size: u32,
         @builtin(num_subgroups) num_subgroups: u32,
-        @builtin(subgroup_invocation_id) sg_inv_id: u32) {
+        @builtin(subgroup_invocation_id) sg_inv_id: u32
+#endif
+) {
+#ifdef USE_SUBGROUP_REDUCTION
     if (subgroup_size == 0u || num_subgroups < Q_TILE) {
         return;
     }
+#else
+    let subgroup_size = MAX_SUBGROUP_SIZE;
+    let subgroup_id = local_id.x / subgroup_size;
+    let sg_inv_id = local_id.x % subgroup_size;
+#endif
 
     let wg_per_head = (params.seq_len_q + Q_TILE - 1u) / Q_TILE;
     let wg_per_batch = wg_per_head * params.n_heads;
@@ -160,7 +177,17 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
             }
         }
 
+#ifdef USE_SUBGROUP_REDUCTION
         let tile_max = subgroupMax(local_max);
+#else
+        let score_threads = min(subgroup_size, kv_count);
+        max_shmem[local_id.x] = local_max;
+        workgroupBarrier();
+        var tile_max = FLOAT_MIN;
+        for (var i = 0u; i < score_threads; i += 1u) {
+            tile_max = max(tile_max, max_shmem[subgroup_id * subgroup_size + i]);
+        }
+#endif
         let new_max = max(row_max, tile_max);
         let cur_exp = exp(row_max - new_max);
         exp_sum *= cur_exp;
@@ -177,6 +204,9 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
                 local_sum += p;
             }
         }
+#ifdef USE_WORKGROUP_REDUCTION
+        sum_shmem[local_id.x] = local_sum;
+#endif
 
         workgroupBarrier();
 
@@ -188,7 +218,14 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
         workgroupBarrier();
 
+#ifdef USE_SUBGROUP_REDUCTION
         let tile_sum = subgroupAdd(local_sum);
+#else
+        var tile_sum = 0.0;
+        for (var i = 0u; i < score_threads; i += 1u) {
+            tile_sum += sum_shmem[subgroup_id * subgroup_size + i];
+        }
+#endif
         exp_sum += tile_sum;
         row_max = new_max;
 

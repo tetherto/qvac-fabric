@@ -1,6 +1,8 @@
+#ifdef USE_SUBGROUP_REDUCTION
 diagnostic(off, subgroup_uniformity);
-enable f16;
 enable subgroups;
+#endif
+enable f16;
 
 #ifdef DST_F16
 #define DST_TYPE f16
@@ -30,10 +32,14 @@ const FLOAT_MIN: f32 = -1.0e9;
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
-        @builtin(subgroup_id) subgroup_id: u32,
-        @builtin(num_subgroups) num_subgroups: u32,
+        @builtin(local_invocation_id) local_id: vec3<u32>
+#ifdef USE_SUBGROUP_REDUCTION
+      , @builtin(subgroup_id) subgroup_id: u32,
         @builtin(subgroup_size) subgroup_size: u32,
-        @builtin(subgroup_invocation_id) sg_inv_id: u32) {
+        @builtin(num_subgroups) num_subgroups: u32,
+        @builtin(subgroup_invocation_id) sg_inv_id: u32
+#endif
+) {
     let rid = wg_id.x;
     if (rid >= params.nrows) {
         return;
@@ -49,6 +55,28 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
     let dst3_stride = dst2_stride * params.seq_len_q;
     let row_base = params.offset_dst + batch_idx * dst3_stride + q_row * dst2_stride + head_idx * HEAD_DIM_V;
 
+#ifdef USE_WORKGROUP_REDUCTION
+    // Every thread adds up the partial rows for its own output columns
+    let stats = params.tmp_stats_base + rid * (2u * params.nwg);
+    var row_max = FLOAT_MIN;
+    for (var i = 0u; i < params.nwg; i += 1u) {
+        row_max = max(row_max, tmp[stats + 2u * i + 1u]);
+    }
+    var row_sum = 0.0;
+    for (var i = 0u; i < params.nwg; i += 1u) {
+        row_sum += tmp[stats + 2u * i] * exp(tmp[stats + 2u * i + 1u] - row_max);
+    }
+    let row_scale = select(0.0, 1.0 / row_sum, row_sum != 0.0);
+    let row_data = params.tmp_data_base + rid * (HEAD_DIM_V * params.nwg);
+    for (var elem_base = local_id.x * 4u; elem_base < HEAD_DIM_V; elem_base += WG_SIZE * 4u) {
+        var sum = vec4<f32>(0.0);
+        for (var i = 0u; i < params.nwg; i += 1u) {
+            let src = row_data + i * HEAD_DIM_V + elem_base;
+            sum += vec4<f32>(tmp[src], tmp[src + 1u], tmp[src + 2u], tmp[src + 3u]) * exp(tmp[stats + 2u * i + 1u] - row_max);
+        }
+        dst[(row_base + elem_base) >> 2u] = vec4<DST_TYPE>(sum * row_scale);
+    }
+#else
     let thread = sg_inv_id;
     if (params.nwg > subgroup_size) {
         return;
@@ -81,4 +109,5 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
             dst[dst_vec_index] = vec4<DST_TYPE>(vec4<f32>(sum_x, sum_y, sum_z, sum_w) * inv_s);
         }
     }
+#endif
 }

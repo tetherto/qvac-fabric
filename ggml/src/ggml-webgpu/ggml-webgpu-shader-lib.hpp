@@ -733,6 +733,10 @@ struct ggml_webgpu_flash_attn_decisions {
 
 inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH = 4u;
 inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE       = 4u;
+// Devices without subgroups: threads per Q row, workgroups that may share one Q row, and threads of the final reduction
+inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_ROW_THREADS       = 32u;
+inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_VEC_ROW_GROUPS    = 4u;
+inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_VEC_REDUCE_SIZE   = 64u;
 
 inline size_t ggml_webgpu_flash_attn_tensor_offset(const ggml_tensor * tensor) {
     constexpr uintptr_t ptr_base_addr = 0x1000u;
@@ -958,6 +962,22 @@ inline size_t ggml_webgpu_flash_attn_wg_mem_bytes(uint32_t q_tile,
     f32_elems += q_tile;                      // row_max_shmem
     f32_elems += q_tile;                      // exp_sum_shmem
     return f16_elems * GGML_WEBGPU_F16_SIZE_BYTES + f32_elems * GGML_WEBGPU_F32_SIZE_BYTES;
+}
+
+// Workgroup memory left for the arrays above. Without subgroups the shaders also hold two reduction arrays with
+// Q_TILE * GGML_WEBGPU_FLASH_ATTN_ROW_THREADS elements each, and up to 64 bytes of padding and flags. The tile shader
+// has no o_shmem, so the memory counted for it covers most of them there.
+inline size_t ggml_webgpu_flash_attn_wg_mem_limit(size_t   limit_bytes,
+                                                  bool     supports_subgroups,
+                                                  uint32_t q_tile,
+                                                  uint32_t head_dim_v) {
+    if (supports_subgroups) {
+        return limit_bytes;
+    }
+    const size_t reduction_bytes =
+        (2u * q_tile * GGML_WEBGPU_FLASH_ATTN_ROW_THREADS + 16u) * GGML_WEBGPU_F32_SIZE_BYTES;
+    const size_t unused_bytes = q_tile > 1u ? (size_t) q_tile * head_dim_v * GGML_WEBGPU_F32_SIZE_BYTES : 0u;
+    return limit_bytes - (reduction_bytes - std::min(reduction_bytes, unused_bytes));
 }
 
 inline uint32_t ggml_webgpu_flash_attn_max_kv_tile(size_t   limit_bytes,
@@ -3320,7 +3340,9 @@ class ggml_webgpu_shader_lib {
         key.prec_f32      = ggml_webgpu_flash_attn_prec_f32(context.dst);
 
         uint32_t max_kv_tile = ggml_webgpu_flash_attn_max_kv_tile(
-            context.wg_mem_limit_bytes, decisions.q_tile, decisions.use_sg_matrix ? context.sg_mat_n : 1u,
+            ggml_webgpu_flash_attn_wg_mem_limit(context.wg_mem_limit_bytes, context.supports_subgroups,
+                                                decisions.q_tile, key.common.head_dim_v),
+            decisions.q_tile, decisions.use_sg_matrix ? context.sg_mat_n : 1u,
             key.common.head_dim_qk, key.common.head_dim_v, key.common.has_mask,
             key.common.k_direct && key.common.v_direct);
 
@@ -3345,8 +3367,10 @@ class ggml_webgpu_shader_lib {
         decisions.wg_size =
             decisions.use_sg_matrix ?
                 std::max(context.max_subgroup_size, GGML_WEBGPU_FLASH_ATTN_PREFERRED_WG_SIZE) :
+            context.supports_subgroups ?
                 std::min(context.max_wg_size, std::max(GGML_WEBGPU_FLASH_ATTN_PREFERRED_WG_SIZE,
-                                                       GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE * context.max_subgroup_size));
+                                                       GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE * context.max_subgroup_size)) :
+                GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE * GGML_WEBGPU_FLASH_ATTN_ROW_THREADS;
 
         if (key.common.k_direct || key.common.v_direct) {
             decisions.kv_tile = std::min(decisions.kv_tile, GGML_WEBGPU_KV_SEQ_PAD);
@@ -3370,10 +3394,15 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("PREC_F32");
                 variant += "_prec_f32";
             }
-            defines.push_back("MIN_SUBGROUP_SIZE=" + std::to_string(context.min_subgroup_size) + "u");
-            defines.push_back("MAX_SUBGROUP_SIZE=" + std::to_string(context.max_subgroup_size) + "u");
-            variant += "_tile_sg" + std::to_string(context.min_subgroup_size) + "_" +
-                       std::to_string(context.max_subgroup_size);
+            const uint32_t min_row_threads =
+                context.supports_subgroups ? context.min_subgroup_size : GGML_WEBGPU_FLASH_ATTN_ROW_THREADS;
+            const uint32_t max_row_threads =
+                context.supports_subgroups ? context.max_subgroup_size : GGML_WEBGPU_FLASH_ATTN_ROW_THREADS;
+            defines.push_back(context.supports_subgroups ? "USE_SUBGROUP_REDUCTION" : "USE_WORKGROUP_REDUCTION");
+            defines.push_back("MIN_SUBGROUP_SIZE=" + std::to_string(min_row_threads) + "u");
+            defines.push_back("MAX_SUBGROUP_SIZE=" + std::to_string(max_row_threads) + "u");
+            variant += (context.supports_subgroups ? "_tile_sg" : "_tile_wg") + std::to_string(min_row_threads) + "_" +
+                       std::to_string(max_row_threads);
         } else {
             shader_src = wgsl_flash_attn;
             defines.push_back(std::string("SG_MAT_M=") + std::to_string(context.sg_mat_m));
@@ -3399,10 +3428,13 @@ class ggml_webgpu_shader_lib {
         }
 
         ggml_webgpu_flash_attn_vec_decisions decisions = {};
-        decisions.kv_tile = ggml_webgpu_flash_attn_get_vec_kv_tile(context.wg_mem_limit_bytes, key.common.head_dim_qk,
-                                                                   key.common.head_dim_v, key.common.has_mask,
-                                                                   key.common.k_direct, key.common.v_direct);
-        decisions.wg_size = context.max_subgroup_size;
+        decisions.kv_tile = ggml_webgpu_flash_attn_get_vec_kv_tile(
+            ggml_webgpu_flash_attn_wg_mem_limit(context.wg_mem_limit_bytes, context.supports_subgroups, 1u,
+                                                key.common.head_dim_v),
+            key.common.head_dim_qk, key.common.head_dim_v, key.common.has_mask, key.common.k_direct,
+            key.common.v_direct);
+        decisions.wg_size =
+            context.supports_subgroups ? context.max_subgroup_size : GGML_WEBGPU_FLASH_ATTN_ROW_THREADS;
 
         std::string              variant = "flash_attn_vec";
         std::vector<std::string> defines =
@@ -3416,7 +3448,11 @@ class ggml_webgpu_shader_lib {
         uint32_t       d_split = context.min_subgroup_size;
         const uint32_t D       = key.common.head_dim_qk | key.common.head_dim_v;
         const uint32_t D_lsb   = D & (~(D - 1u));
-        d_split                = std::min(std::min(context.min_subgroup_size, 4u), std::max(D_lsb / 4u, 1u));
+        d_split                = context.supports_subgroups ?
+                                     std::min(std::min(context.min_subgroup_size, 4u), std::max(D_lsb / 4u, 1u)) :
+                                     1u;
+        defines.push_back(context.supports_subgroups ? "USE_SUBGROUP_REDUCTION" : "USE_WORKGROUP_REDUCTION");
+        variant += context.supports_subgroups ? "_sg_reduce" : "_wg_reduce";
 
         defines.push_back(std::string("D_SPLIT=") + std::to_string(d_split));
         variant += "_dsplit" + std::to_string(d_split);
@@ -3468,6 +3504,8 @@ class ggml_webgpu_shader_lib {
 
         std::vector<std::string> defines;
         std::string              variant = "flash_attn_vec_reduce";
+        defines.push_back(context.supports_subgroups ? "USE_SUBGROUP_REDUCTION" : "USE_WORKGROUP_REDUCTION");
+        variant += context.supports_subgroups ? "_sg_reduce" : "_wg_reduce";
 
         switch (key.dst_type) {
             case GGML_TYPE_F32:
