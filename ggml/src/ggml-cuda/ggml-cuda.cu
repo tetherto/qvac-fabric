@@ -5951,6 +5951,17 @@ static int ggml_cuda_try_head_screen(ggml_backend_cuda_context & ctx, const ggml
 
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
 
+// CONCAT + TOP_K: selects from the rows of both inputs where they are
+static int ggml_cuda_try_top_k_concat(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ctx.stream_context().concurrent_events.empty() || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_CONCAT, GGML_OP_TOP_K }, { i + 1 }) ||
+            !ggml_cuda_top_k_concat_supported(cgraph->nodes[i], cgraph->nodes[i + 1])) {
+        return 0;
+    }
+    ggml_cuda_op_top_k_concat(ctx, cgraph->nodes[i], cgraph->nodes[i + 1]);
+    ctx.top_k_concat_count++;
+    return 1;
+}
+
 // IM2COL + RESHAPE + MUL_MAT with one filter row per channel: a depthwise 1D convolution
 static bool ggml_cuda_match_conv_1d_dw(const ggml_cgraph * cgraph, const int i) {
     if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 2 })) {
@@ -6004,6 +6015,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
     }
     if (const int skipped = ggml_cuda_try_head_screen(*cuda_ctx, cgraph, i)) {
         return skipped;
+    }
+    if (node->op == GGML_OP_CONCAT) {
+        return ggml_cuda_try_top_k_concat(*cuda_ctx, cgraph, i);
     }
 #ifdef GGML_CUDA_H3_FLASH_ATTN
     if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_SCALE) {
@@ -10148,6 +10162,11 @@ static uint64_t ggml_backend_cuda_cell_lists_count(ggml_backend_t backend) {
     return ctx->cell_lists_count;
 }
 
+static uint64_t ggml_backend_cuda_top_k_concat_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->top_k_concat_count;
+}
+
 static uint64_t ggml_backend_cuda_head_screen_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->head_screen_count;
@@ -10254,6 +10273,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_topk_moe_count") == 0) {
         return (void *)ggml_backend_cuda_topk_moe_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_top_k_concat_count") == 0) {
+        return (void *)ggml_backend_cuda_top_k_concat_count;
     }
     if (strcmp(name, "ggml_backend_cuda_head_screen_count") == 0) {
         return (void *)ggml_backend_cuda_head_screen_count;

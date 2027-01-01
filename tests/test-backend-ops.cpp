@@ -22797,6 +22797,59 @@ struct test_top_k : public test_case {
     }
 };
 
+// TOP_K of rows that a CONCAT joins: CUDA selects from the two inputs without the copy
+struct test_top_k_concat : public test_top_k {
+    const int64_t first_cols;
+    const bool    second_reader; // something else reads the joined rows, so a backend has to write them
+    mutable bool  has_counter = false;
+
+    std::string op_desc(ggml_tensor *) override { return "TOP_K_CONCAT"; }
+    std::string vars() override { return test_top_k::vars() + "," + VARS_TO_STR2(first_cols, second_reader); }
+
+    test_top_k_concat(std::array<int64_t, 4> ne, int64_t first_cols, int k, bool second_reader = false) :
+        test_top_k(GGML_TYPE_F32, ne, k, /*ties =*/ true), first_cols(first_cols), second_reader(second_reader) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * first  = ggml_new_tensor_4d(ctx, type, first_cols, ne[1], ne[2], ne[3]);
+        ggml_set_name(first, "first");
+        ggml_tensor * second = ggml_new_tensor_4d(ctx, type, ne[0] - first_cols, ne[1], ne[2], ne[3]);
+        ggml_set_name(second, "second");
+
+        // the values of both inputs for err(), as a backend may leave the CONCAT out
+        input = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(input, "input");
+
+        ggml_tensor * joined = ggml_concat(ctx, first, second, 0);
+        ggml_tensor * out    = ggml_top_k(ctx, joined, k);
+        if (second_reader && gf) {
+            ggml_build_forward_expand(gf, out);
+            ggml_build_forward_expand(gf, ggml_scale(ctx, joined, 2.0f));
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_top_k::initialize_tensors(ctx);
+        const std::vector<float> values = tensor_to_float(input);
+        set_columns(ggml_get_tensor(ctx, "first"),  values, 0);
+        set_columns(ggml_get_tensor(ctx, "second"), values, first_cols);
+    }
+
+    void set_columns(ggml_tensor * t, const std::vector<float> & values, int64_t first) const {
+        for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+            ggml_backend_tensor_set(t, values.data() + r * ne[0] + first, r * t->nb[1], t->nb[1]);
+        }
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_top_k_concat_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_counter && !second_reader; }
+};
+
 // top_k over rows like log-probabilities: distinct negative values, fewer
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
@@ -36238,6 +36291,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4*4096 + 123, 3, 2, 2}, k, true));
     }
 
+    // the parts of a wide row: with infinities and ties, and around the largest k whose candidates fit in one block
+    for (int k : {1, 32, 600}) {
+        test_cases.emplace_back(new test_top_k_inf({20000, 5, 1, 1}, k));
+    }
+    for (int k : {3276, 3277}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {5*4096 - 1, 3, 2, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {5*4096 - 1, 3, 2, 1}, k, true));
+    }
+    // the scores of two ranges of the vocabulary
+    for (int k : {1, 32, 400}) {
+        test_cases.emplace_back(new test_top_k_concat({148608, 64, 1, 1}, 148288, k));
+        test_cases.emplace_back(new test_top_k_concat({148608, 3, 2, 1}, 7, k));
+        test_cases.emplace_back(new test_top_k_concat({16385, 12, 1, 1}, 8192, k));
+    }
+    test_cases.emplace_back(new test_top_k_concat({148608, 8, 1, 1}, 148288, 32, /*second_reader =*/ true));
+
     for (int k : {1, 2, 3, 7, 15}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16, 10, 10, 10}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {60, 10, 10, 10}, k));
@@ -39182,6 +39251,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     // DSpine draft head: the top 16 of each of the 16 block rows over the Qwen3.8 vocabulary
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 16, 1, 1}, 16));
+    // DFlash2 draft head: the shortlist over two ranges of the vocabulary, for 1, 4 and 8 sequences
+    for (int64_t rows : {8, 32, 64}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {148608, rows, 1, 1}, 32));
+        test_cases.emplace_back(new test_top_k_concat({148608, rows, 1, 1}, 148288, 32));
+    }
     // backend sampler: one row of the vocab (llama-sampler.cpp top_k)
     for (auto k : {20, 40}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {151936, 1, 1, 1}, k));

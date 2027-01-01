@@ -1,6 +1,9 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
 
+#include <numeric>
+#include <vector>
+
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
 #    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -322,29 +325,8 @@ static __device__ __forceinline__ int top_k_block_sum(int value, int * __restric
     return total;
 }
 
-// the sum of value over the threads of the block before this one
-template <int nwarps>
-static __device__ __forceinline__ uint32_t top_k_block_sum_before(const uint32_t value, uint32_t * __restrict__ warp_sums) {
-    const int lane = threadIdx.x % WARP_SIZE;
-    const int warp = threadIdx.x / WARP_SIZE;
-    uint32_t sum = value;
-#pragma unroll
-    for (int offset = 1; offset < WARP_SIZE; offset *= 2) {
-        const uint32_t before = ggml_cuda_shfl_up(sum, offset, WARP_SIZE);
-        sum += lane >= offset ? before : 0;
-    }
-    if (lane == WARP_SIZE - 1) {
-        warp_sums[warp] = sum;
-    }
-    __syncthreads();
-    sum -= value;
-    for (int w = 0; w < warp; ++w) {
-        sum += warp_sums[w];
-    }
-    return sum;
-}
-
-// the largest key that at least k keys of the row reach: the k-th largest key, found bit by bit
+// the largest threshold with at least k keys at or above it: the k-th largest key, found bit by bit
+// stops early when exactly k keys are left, then the threshold lies below all of them
 template <int nwarps, int nkeys>
 static __device__ __forceinline__ uint32_t top_k_threshold(const uint32_t (&keys)[nkeys], const int k, int * __restrict__ warp_sums) {
     uint32_t threshold = 0;
@@ -355,30 +337,100 @@ static __device__ __forceinline__ uint32_t top_k_threshold(const uint32_t (&keys
         for (int i = 0; i < nkeys; ++i) {
             count += keys[i] >= candidate;
         }
-        if (top_k_block_sum<nwarps>(count, warp_sums) >= k) {
+        count = top_k_block_sum<nwarps>(count, warp_sums);
+        if (count == k) {
+            return candidate - 1;
+        }
+        if (count > k) {
             threshold = candidate;
         }
     }
     return threshold;
 }
 
-// one block per row, each thread keeps the keys of a contiguous part of the row in registers
+// the key of a value, never 0: a selection does not count the slots with the key 0
+static __device__ __forceinline__ uint32_t top_k_value_key(float value) {
+    return max(top_k_float_to_ordered(value), 1U);
+}
+
+// each block selects among the values of one row
+struct top_k_row_source {
+    const float * values;
+    int           ncols;
+
+    __device__ __forceinline__ int      width(int) const { return ncols; }
+    __device__ __forceinline__ size_t   group(int block) const { return block; }
+    __device__ __forceinline__ uint32_t key(int block, int col) const { return top_k_value_key(values[(size_t) block * ncols + col]); }
+    __device__ __forceinline__ int      result(int, int col, uint32_t) const { return col; }
+};
+
+struct top_k_candidate {
+    uint32_t key;
+    int      column;
+};
+
+// each block selects among the values of one part of a row, the results of all parts of a row lie side by side
+struct top_k_part_source {
+    const float * values;
+    int           ncols;
+    int           part_cols;
+    int           nparts;
+    int           first_column;     // the column of the first value, and the part of the first block,
+    int           first_part;       // when the rows continue those of other sources
+    int           row_parts;        // the parts of a row in all sources
+
+    __device__ __forceinline__ int begin(int block) const { return block % nparts * part_cols; }
+
+    __device__ __forceinline__ int      width(int block) const { return min(part_cols, ncols - begin(block)); }
+    __device__ __forceinline__ size_t   group(int block) const { return (size_t) (block / nparts) * row_parts + first_part + block % nparts; }
+    __device__ __forceinline__ uint32_t key(int block, int i) const {
+        return top_k_value_key(values[(size_t) (block / nparts) * ncols + begin(block) + i]);
+    }
+    __device__ __forceinline__ top_k_candidate result(int block, int i, uint32_t key) const { return { key, first_column + begin(block) + i }; }
+};
+
+// each block selects among the candidates of all parts of one row
+struct top_k_candidate_source {
+    const top_k_candidate * candidates;
+    int                     ncandidates;
+
+    __device__ __forceinline__ int      width(int) const { return ncandidates; }
+    __device__ __forceinline__ size_t   group(int block) const { return block; }
+    __device__ __forceinline__ uint32_t key(int block, int i) const { return candidates[(size_t) block * ncandidates + i].key; }
+    __device__ __forceinline__ int      result(int block, int i, uint32_t) const { return candidates[(size_t) block * ncandidates + i].column; }
+};
+
+// gives the selected keys of a warp consecutive places in the results, in column order
+struct top_k_places {
+    int next;
+
+    // all lanes call this together
+    __device__ __forceinline__ int take(const bool selected) {
+        const uint32_t lanes = (uint32_t) ggml_cuda_ballot(selected);
+        const int      place = next + __popc(lanes & ((1U << (threadIdx.x % WARP_SIZE)) - 1));
+        next += __popc(lanes);
+        return place;
+    }
+};
+
+// each warp keeps the keys of a contiguous part of the source's columns in registers, one row of lanes per key
 // writes the columns above the threshold, then the lowest columns at the threshold, both in column order
-template <int nwarps, int nkeys>
-static __global__ void top_k_select_kernel(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+template <int nwarps, int nkeys, typename Source, typename Result>
+static __global__ void top_k_select_kernel(const Source source, Result * __restrict__ dst, const int k) {
     __shared__ int warp_sums[nwarps];
 
-    const int     thread_cols = (ncols + nwarps*WARP_SIZE - 1) / (nwarps*WARP_SIZE);
-    const int     col_begin   = threadIdx.x * thread_cols;
-    const float * row_src     = src + (size_t) blockIdx.x * ncols;
-    int *         row_dst     = dst + (size_t) blockIdx.x * k;
+    const int block     = blockIdx.x;
+    const int warp      = threadIdx.x / WARP_SIZE;
+    const int ncols     = source.width(block);
+    const int warp_keys = (ncols + nwarps*WARP_SIZE - 1) / (nwarps*WARP_SIZE);
+    const int col_begin = warp * warp_keys * WARP_SIZE + threadIdx.x % WARP_SIZE;
+    Result *  results   = dst + source.group(block) * k;
 
-    // no key of a value is 0, so the search does not count the slots without a column
     uint32_t keys[nkeys];
 #pragma unroll
     for (int i = 0; i < nkeys; ++i) {
-        const int col = col_begin + i;
-        keys[i] = i < thread_cols && col < ncols ? max(top_k_float_to_ordered(row_src[col]), 1U) : 0;
+        const int col = col_begin + i*WARP_SIZE;
+        keys[i] = i < warp_keys && col < ncols ? source.key(block, col) : 0;
     }
 
     const uint32_t threshold = top_k_threshold<nwarps>(keys, k, warp_sums);
@@ -389,40 +441,92 @@ static __global__ void top_k_select_kernel(const float * __restrict__ src, int *
     for (int i = 0; i < nkeys; ++i) {
         counts += keys[i] > threshold ? 1U << 16 : keys[i] == threshold ? 1U : 0U;
     }
-    const int      n_above = top_k_block_sum<nwarps>(counts >> 16, warp_sums);
-    const uint32_t before  = top_k_block_sum_before<nwarps>(counts, (uint32_t *) warp_sums);
+    counts = warp_reduce_sum<WARP_SIZE>((int) counts);
+    if (threadIdx.x % WARP_SIZE == 0) {
+        warp_sums[warp] = counts;
+    }
+    __syncthreads();
+    uint32_t total  = 0;
+    uint32_t before = 0;
+    for (int w = 0; w < nwarps; ++w) {
+        total  += (uint32_t) warp_sums[w];
+        before += w < warp ? (uint32_t) warp_sums[w] : 0;
+    }
 
-    int pos_above = before >> 16;
-    int pos_at    = n_above + (before & 0xFFFF);
+    top_k_places above = { (int) (before >> 16) };
+    top_k_places at    = { (int) ((total >> 16) + (before & 0xFFFF)) };
 #pragma unroll
     for (int i = 0; i < nkeys; ++i) {
-        if (keys[i] > threshold) {
-            row_dst[pos_above++] = col_begin + i;
-        } else if (keys[i] == threshold && pos_at < k) {
-            row_dst[pos_at++] = col_begin + i;
+        const bool is_above    = keys[i] > threshold;
+        const bool is_at       = keys[i] == threshold;
+        const int  place_above = above.take(is_above);
+        const int  place_at    = at.take(is_at);
+        if (is_above || (is_at && place_at < k)) {
+            results[is_above ? place_above : place_at] = source.result(block, col_begin + i*WARP_SIZE, keys[i]);
         }
     }
 }
 
-template <int nwarps, int nkeys>
-static bool top_k_try_select(const float * src, int * dst, const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+template <int nwarps, int nkeys, typename Source>
+static bool top_k_try_select(const Source & source, int * dst, const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
     if (ncols > nwarps*WARP_SIZE*nkeys) {
         return false;
     }
     static_assert(nwarps*WARP_SIZE*nkeys < 1 << 16, "the counts do not fit in 16 bits");
-    top_k_select_kernel<nwarps, nkeys><<<(int) nrows, nwarps*WARP_SIZE, 0, stream>>>(src, dst, ncols, k);
+    top_k_select_kernel<nwarps, nkeys><<<(int) nrows, nwarps*WARP_SIZE, 0, stream>>>(source, dst, k);
     return true;
 }
 
-static void top_k_select_cuda(const float * src, int * dst, const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+template <typename Source>
+static void top_k_select_cuda(const Source & source, int * dst, const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
     const bool launched =
-        top_k_try_select< 1,  4>(src, dst, ncols, nrows, k, stream) || top_k_try_select< 4,  2>(src, dst, ncols, nrows, k, stream) ||
-        top_k_try_select< 4,  4>(src, dst, ncols, nrows, k, stream) ||
-        top_k_try_select< 4,  8>(src, dst, ncols, nrows, k, stream) || top_k_try_select< 4, 16>(src, dst, ncols, nrows, k, stream) ||
-        top_k_try_select< 4, 24>(src, dst, ncols, nrows, k, stream) || top_k_try_select< 4, 32>(src, dst, ncols, nrows, k, stream) ||
-        top_k_try_select<16, 16>(src, dst, ncols, nrows, k, stream) || top_k_try_select<16, 24>(src, dst, ncols, nrows, k, stream) ||
-        top_k_try_select<16, 32>(src, dst, ncols, nrows, k, stream);
+        top_k_try_select< 1,  4>(source, dst, ncols, nrows, k, stream) || top_k_try_select< 4,  2>(source, dst, ncols, nrows, k, stream) ||
+        top_k_try_select< 4,  4>(source, dst, ncols, nrows, k, stream) ||
+        top_k_try_select< 4,  8>(source, dst, ncols, nrows, k, stream) || top_k_try_select< 4, 16>(source, dst, ncols, nrows, k, stream) ||
+        top_k_try_select< 4, 24>(source, dst, ncols, nrows, k, stream) || top_k_try_select< 4, 32>(source, dst, ncols, nrows, k, stream) ||
+        top_k_try_select<16, 16>(source, dst, ncols, nrows, k, stream) || top_k_try_select<16, 24>(source, dst, ncols, nrows, k, stream) ||
+        top_k_try_select<16, 32>(source, dst, ncols, nrows, k, stream);
     GGML_ASSERT(launched);
+}
+
+static constexpr int TOP_K_PART_NWARPS = 4;
+static constexpr int TOP_K_PART_NKEYS  = 32;
+static constexpr int TOP_K_PART_NCOLS  = TOP_K_PART_NWARPS*WARP_SIZE*TOP_K_PART_NKEYS;
+
+static int top_k_count_parts(const std::vector<top_k_row_source> & sources) {
+    return std::accumulate(sources.begin(), sources.end(), 0, [](int nparts, const top_k_row_source & source) {
+        return nparts + (source.ncols + TOP_K_PART_NCOLS - 1) / TOP_K_PART_NCOLS;
+    });
+}
+
+// whether one block can select among the candidates of all parts of a row
+static bool top_k_fits_parts(const int nparts, const int64_t nrows, const int64_t k) {
+    return k <= TOP_K_PART_NCOLS && nparts * k <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT && nparts * nrows <= INT_MAX;
+}
+
+// the k largest of each part, then the k largest of those: reads the values once
+// the rows of the sources side by side are the rows to select from
+static void top_k_parts_cuda(
+        ggml_cuda_pool & pool,
+        const std::vector<top_k_row_source> & sources, int * dst, const int64_t nrows, const int k, cudaStream_t stream) {
+    const int row_parts   = top_k_count_parts(sources);
+    const int ncandidates = row_parts * k;
+
+    ggml_cuda_pool_alloc<top_k_candidate> candidates(pool, (size_t) nrows * ncandidates);
+
+    int first_column = 0;
+    int first_part   = 0;
+    for (const top_k_row_source & source : sources) {
+        const int nparts = top_k_count_parts({ source });
+        const top_k_part_source parts = { source.values, source.ncols, TOP_K_PART_NCOLS, nparts, first_column, first_part, row_parts };
+        top_k_select_kernel<TOP_K_PART_NWARPS, TOP_K_PART_NKEYS>
+            <<<(int) (nrows * nparts), TOP_K_PART_NWARPS*WARP_SIZE, 0, stream>>>(parts, candidates.get(), k);
+        first_column += source.ncols;
+        first_part   += nparts;
+    }
+
+    const top_k_candidate_source merged = { candidates.get(), ncandidates };
+    top_k_select_cuda(merged, dst, ncandidates, nrows, k, stream);
 }
 
 static void top_k_argsort_cuda(
@@ -482,7 +586,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                                   nrows <= ggml_cuda_info().devices[device].nsm;
 
     if (ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT && nrows <= INT_MAX) {
-        top_k_select_cuda(src0_d, dst_d, ncols, nrows, k, stream);
+        top_k_select_cuda(top_k_row_source{ src0_d, (int) ncols }, dst_d, ncols, nrows, k, stream);
         return;
     }
 
@@ -493,6 +597,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
             return;
         }
+    }
+
+    const std::vector<top_k_row_source> rows = { { src0_d, (int) ncols } };
+    if (top_k_fits_parts(top_k_count_parts(rows), nrows, k)) {
+        top_k_parts_cuda(pool, rows, dst_d, nrows, k, stream);
+        return;
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
@@ -514,4 +624,25 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #else                             // GGML_CUDA_USE_CUB
     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 #endif                            // CUB_TOP_K_AVAILABLE
+}
+
+static std::vector<top_k_row_source> top_k_concat_sources(const ggml_tensor * concat) {
+    return {
+        { (const float *) concat->src[0]->data, (int) concat->src[0]->ne[0] },
+        { (const float *) concat->src[1]->data, (int) concat->src[1]->ne[0] },
+    };
+}
+
+bool ggml_cuda_top_k_concat_supported(const ggml_tensor * concat, const ggml_tensor * dst) {
+    const auto is_row_source = [](const ggml_tensor * src) {
+        return src->type == GGML_TYPE_F32 && ggml_is_contiguous(src) && src->ne[0] > 0;
+    };
+    return dst->op == GGML_OP_TOP_K && dst->src[0] == concat && ggml_get_op_params_i32(concat, 0) == 0 &&
+        concat->ne[0] > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_SELECT && concat->ne[0] <= INT_MAX &&
+        is_row_source(concat->src[0]) && is_row_source(concat->src[1]) &&
+        top_k_fits_parts(top_k_count_parts(top_k_concat_sources(concat)), ggml_nrows(concat), dst->ne[0]);
+}
+
+void ggml_cuda_op_top_k_concat(ggml_backend_cuda_context & ctx, const ggml_tensor * concat, ggml_tensor * dst) {
+    top_k_parts_cuda(ctx.pool(), top_k_concat_sources(concat), (int *) dst->data, ggml_nrows(concat), dst->ne[0], ctx.stream());
 }

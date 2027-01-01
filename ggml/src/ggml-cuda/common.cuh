@@ -1636,6 +1636,7 @@ struct ggml_backend_cuda_context {
     uint64_t cell_lists_count = 0; // lists of cells written together with their mask
     ggml_cuda_head_screen head_screen;
     uint64_t head_screen_count = 0; // products with an output head replaced by a screened arg-max
+    uint64_t top_k_concat_count = 0; // top-k selections from the two inputs of a CONCAT
     uint64_t topk_moe_count   = 0; // routings of the experts run in one kernel
     uint64_t moe_shared_count = 0; // weighted sums of experts that also add the shared expert
 
