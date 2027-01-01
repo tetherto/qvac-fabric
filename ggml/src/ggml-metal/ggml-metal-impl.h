@@ -1055,6 +1055,29 @@ typedef struct {
     uint64_t nb_src;
 } ggml_metal_kargs_mul_mm_id_in_half;
 
+// kernel_mm_w8 and its operands' kernels: the 32-value blocks under one scale
+#define GGML_METAL_MM_W8_G 4
+
+typedef struct {
+    int32_t  nkb;  // ne00/32
+    int32_t  ne11;
+    int32_t  walk;
+    int32_t  pad;
+    uint64_t nb01;
+    uint64_t nb11;
+    uint64_t nb1;
+} ggml_metal_kargs_mm_w8;
+
+// the kernel_moe_w8_* passes: weights of nr rows (r32 tiles, rows nb01 and experts nb02 bytes apart) and nkb*32 inputs
+typedef struct {
+    int32_t  nkb;
+    int32_t  nr;
+    int32_t  ne20;
+    int32_t  pad;
+    uint64_t nb01;
+    uint64_t nb02;
+} ggml_metal_kargs_moe_w8;
+
 // kernel_moe_i8_in: the f32 input rows (ne10 values, nb12 bytes apart) as int8 rows and a float scale per 32 values
 typedef struct {
     int32_t  ne10;
@@ -1917,6 +1940,9 @@ typedef struct {
 
 // the most tokens of a seq that kernel_gated_delta_net_verify takes: a lane of a simdgroup keeps a token's path coefficient
 #define GGML_METAL_GDN_VERIFY_NT_MAX 32
+
+// kernel_gdn_conv_deferred_prompt_f32: the tokens of a threadgroup
+#define GGML_METAL_GDN_CONV_T 16
 
 // kernel_gdn_blocks_prep / _scan: the tokens of a block and the bytes of a head's block solve
 #define GGML_METAL_GDN_BLOCK          16

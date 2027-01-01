@@ -1013,3 +1013,102 @@ kernel void kernel_gdn_conv_deferred_f32(
         }
     }
 }
+
+// kernel_gdn_conv_deferred_f32 for prompts: a simdgroup takes a head of 128 channels, 4 a lane, over GDN_CONV_T tokens in
+// order, so that a token loads one row of its inputs instead of four
+kernel void kernel_gdn_conv_deferred_prompt_f32(
+        constant ggml_metal_kargs_gdn_conv_deferred & args,
+        device const char * x,
+        device const char * w,
+        device       char * hist,
+        device const char * rec_idx,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]]) {
+    constexpr int T = GGML_METAL_GDN_CONV_T;
+
+    const int C  = args.C;
+    const int c  = tgpig.x*128 + 4*tiitg;
+    const int n0 = tgpig.y*T;
+    const int n1 = min(n0 + T, args.n_tokens);
+
+    const bool tree = args.n_idx - 2*args.ragged > 3;
+    const bool norm = (int) tgpig.x < args.n_norm;
+
+    const float4x4 wc = transpose(float4x4(
+            ((device const float4 *) w)[c],
+            ((device const float4 *) w)[c + 1],
+            ((device const float4 *) w)[c + 2],
+            ((device const float4 *) w)[c + 3])); // column j: tap j of the 4 channels
+
+    // the seq of the first token
+    int is   = args.ragged ? -1 : (int) tgpig.z;
+    int tok0 = 0;
+    int ntok = args.ragged ? 0 : args.n_tokens;
+
+    device const int   * idx   = (device const int *) rec_idx + args.n_idx*max(is, 0);
+    device const float * h_in  = (device const float *) (hist + (uint64_t) idx[1]*args.nb_h1);
+    device       float * h_out = (device       float *) (hist + (uint64_t) idx[2]*args.nb_h1);
+
+    device const char * xs = x   + (args.ragged ? 0 : (uint64_t) tgpig.z*args.nb_x2) + c*sizeof(float);
+    device       char * ys = dst + (args.ragged ? 0 : (uint64_t) tgpig.z*args.nb2)   + c*sizeof(float);
+
+    float4 ci[4];
+    bool slide = false; // ci holds the inputs of the previous token of a chain
+
+    for (int n = n0; n < n1; ++n) {
+        if (args.ragged && n >= tok0 + ntok) {
+            do {
+                ++is;
+                idx  = (device const int *) rec_idx + args.n_idx*is;
+                tok0 = idx[args.n_idx - 2];
+                ntok = idx[args.n_idx - 1];
+            } while (n >= tok0 + ntok && is + 1 < args.n_seqs);
+            h_in  = (device const float *) (hist + (uint64_t) idx[1]*args.nb_h1);
+            h_out = (device       float *) (hist + (uint64_t) idx[2]*args.nb_h1);
+            slide = false;
+        }
+
+        const int t = n - tok0;
+
+        if (slide) {
+            ci[0] = ci[1];
+            ci[1] = ci[2];
+            ci[2] = ci[3];
+            ci[3] = *(device const float4 *) (xs + (uint64_t) n*args.nb_x1);
+        } else {
+            // as in kernel_gdn_conv_deferred_f32
+            const bool par     = tree && ntok <= args.K;
+            const int  pending = clamp(idx[0], 0, args.K);
+            int e = t;
+            for (int j = 3; j >= 0; --j) {
+                if (e >= 0) {
+                    ci[j] = *(device const float4 *) (xs + (uint64_t) (tok0 + e)*args.nb_x1);
+                } else {
+                    const int wi = pending + e + 3;
+                    ci[j] = *(device const float4 *) (h_in + (tree && wi >= 3 ? 3 + idx[3 + (wi - 3)] : wi)*C + c);
+                }
+                e = e >= 0 && par ? idx[3 + args.K + e] : e - 1;
+            }
+            slide = !par;
+        }
+
+        const float4 sumf = ci[0]*wc[0] + ci[1]*wc[1] + ci[2]*wc[2] + ci[3]*wc[3];
+
+        float4 y = sumf/(1.0f + exp(-sumf));
+        if (norm) {
+            y *= 1.0f/sqrt(simd_sum(dot(y, y)) + args.eps);
+        }
+        *(device float4 *) (ys + (uint64_t) n*args.nb1) = y;
+
+        const int i0 = ntok - min(ntok, args.K);
+        if (t + 3 >= i0) {
+            *(device float4 *) (h_out + (t + 3 - i0)*C + c) = ci[3];
+        }
+        if (t == 0) {
+            for (int i = i0; i < 3; ++i) {
+                *(device float4 *) (h_out + (i - i0)*C + c) = ci[i];
+            }
+        }
+    }
+}
