@@ -10,6 +10,15 @@
 
 namespace parakeet::tinyasr::detail {
 
+constexpr size_t joiner_batch_size(int beam_size) {
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    return beam_size >= 4 ? 4 : 1;
+#else
+    (void) beam_size;
+    return 1;
+#endif
+}
+
 struct Hypothesis {
     std::vector<int32_t> tokens;
     std::vector<int> frames;
@@ -17,7 +26,7 @@ struct Hypothesis {
     std::vector<int32_t> ctx; // length = context_size
     std::vector<float> lstm_h;
     std::vector<float> lstm_c;
-    std::vector<float> dec_proj; // [joiner_dim]
+    std::vector<float> dec_proj; // [joiner_dim], empty while the last token awaits prediction
     float log_prob = 0.0f;
     int skip_frames = 0; // TDT remaining frame skip across frames/chunks
     int hw_state = 0;    // active node in hotword prefix trie
@@ -70,7 +79,9 @@ public:
 private:
     void init_hypothesis(Hypothesis & hyp) const;
     void compute_decoder_proj(Hypothesis & hyp) const;
-    void advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame, float tok_log_prob) const;
+    void advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame, float tok_log_prob,
+                            bool defer_prediction = false) const;
+    void update_predictor(Hypothesis & hyp) const;
     void project_encoder(const float * enc_out, int n_frames, std::vector<float> & enc_proj) const;
     bool decode_greedy(const std::vector<float> & enc_proj, int n_frames,
                        const std::atomic<uint64_t> * cancel_gen, uint64_t start_gen);

@@ -147,6 +147,26 @@ void test_zipformer_unit_and_streaming(const std::string & path) {
     std::printf("[zipformer] streaming vs chunked-offline (%d frames): max_diff=%g\n", total_out_stream, max_diff);
     require(max_diff < 1e-4f, "zipformer streaming vs chunked-offline mismatch");
 
+    // A non-blank path at the end of a chunk must keep its predictor state across calls.
+    for (int beam : { 2, 4, 5 }) {
+        TransducerDecoder whole(model, 0, beam, 1, { "hello world" }, 5.0f);
+        TransducerDecoder split(model, 0, beam, 1, { "hello world" }, 5.0f);
+        require(whole.decode_frames(off.data(), out_off), "beam full decode");
+        for (int t = 0; t < out_off; ++t) {
+            require(split.decode_frames(off.data() + (size_t) t * model.config().encoder_out_dim, 1),
+                    "beam single-frame decode");
+        }
+        Result a, b;
+        whole.extract_result(a, true);
+        split.extract_result(b, true);
+        require(!a.tokens.empty() && a.tokens.size() == b.tokens.size() && a.text == b.text,
+                "beam chunk boundary transcript");
+        for (size_t i = 0; i < a.tokens.size(); ++i) {
+            require(a.tokens[i].id == b.tokens[i].id && a.tokens[i].frame == b.tokens[i].frame &&
+                    std::fabs(a.tokens[i].log_prob - b.tokens[i].log_prob) < 1e-5f, "beam token parity");
+        }
+    }
+
     // End-to-end Engine + Stream API (greedy + beam + reset).
     Options opts;
     opts.model_path = path;

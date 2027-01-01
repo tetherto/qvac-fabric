@@ -98,6 +98,37 @@ void matvec_bias_f32(const float * __restrict W, const float * __restrict bias,
     }
 }
 
+// Apply the same joiner weights to four beam entries, preserving GEMV reduction order.
+void joiner_batch(const float * W, const float * bias, const float * x, float * y,
+                  size_t rows, int cols, size_t count) {
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    if (count == 4 && cols % 4 == 0) {
+        size_t r = 0;
+        for (; r + 3 < rows; r += 4) {
+            float32x4_t acc[4][4] = {};
+            for (int k = 0; k < cols; k += 4) {
+                float32x4_t v[4];
+                for (int i = 0; i < 4; ++i) v[i] = vld1q_f32(x + (size_t) i * cols + k);
+                for (int j = 0; j < 4; ++j) {
+                    const auto w = vld1q_f32(W + (r + j) * cols + k);
+                    for (int i = 0; i < 4; ++i) acc[i][j] = vfmaq_f32(acc[i][j], w, v[i]);
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 4; ++j) y[i * rows + r + j] = bias[r + j] + vaddvq_f32(acc[i][j]);
+            }
+        }
+        for (; r < rows; ++r) {
+            for (int i = 0; i < 4; ++i) y[i * rows + r] = bias[r] + dot_f32(W + r * cols, x + (size_t) i * cols, cols);
+        }
+        return;
+    }
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        matvec_bias_f32(W, bias, x + i * cols, y + i * rows, rows, cols);
+    }
+}
+
 inline float sigmoid_f32(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
@@ -596,12 +627,22 @@ void TransducerDecoder::compute_decoder_proj(Hypothesis & hyp) const {
     }
 }
 
-void TransducerDecoder::advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame, float tok_log_prob) const {
-    const auto & cfg = model_.config();
-    const auto & dj = model_.dj();
+void TransducerDecoder::advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame,
+                                           float tok_log_prob, bool defer_prediction) const {
     hyp.tokens.push_back(token_id);
     hyp.frames.push_back(frame);
     hyp.token_log_probs.push_back(tok_log_prob);
+    if (defer_prediction) {
+        hyp.dec_proj.clear();
+    } else {
+        update_predictor(hyp);
+    }
+}
+
+void TransducerDecoder::update_predictor(Hypothesis & hyp) const {
+    const auto & cfg = model_.config();
+    const auto & dj = model_.dj();
+    const int32_t token_id = hyp.tokens.back();
 
     for (int i = 0; i + 1 < cfg.context_size; ++i) {
         hyp.ctx[(size_t) i] = hyp.ctx[(size_t) (i + 1)];
@@ -809,8 +850,9 @@ bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
         int step = 1; // 0 = stay at frame t (TDT non-blank), >= 1 = advance `step` frames
     };
 
-    std::vector<float> h((size_t) J);
-    std::vector<float> logits(n_allowed);
+    const size_t batch = joiner_batch_size(B);
+    std::vector<float> hidden(batch * J);
+    std::vector<float> scores_batch(batch * n_allowed);
     std::vector<float> dur_logits((size_t) std::max(0, cfg.num_durations));
     std::vector<float> dur_lps((size_t) std::max(0, cfg.num_durations));
     std::vector<size_t> top_idx(n_allowed);
@@ -860,11 +902,18 @@ bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
 
             for (size_t hi = 0; hi < cur_t.size(); ++hi) {
                 const Hypothesis & hyp = cur_t[hi];
-                for (int j = 0; j < J; ++j) {
-                    h[(size_t) j] = std::tanh(ep[j] + hyp.dec_proj[(size_t) j]);
+                const size_t lane = hi % batch;
+                if (lane == 0) {
+                    const size_t count = std::min(batch, cur_t.size() - hi);
+                    for (size_t i = 0; i < count; ++i) {
+                        const auto & proj = cur_t[hi + i].dec_proj;
+                        for (int j = 0; j < J; ++j) hidden[i * J + j] = std::tanh(ep[j] + proj[(size_t) j]);
+                    }
+                    joiner_batch(allowed_w_.data(), allowed_b_.data(), hidden.data(), scores_batch.data(),
+                                 n_allowed, J, count);
                 }
-
-                matvec_bias_f32(allowed_w_.data(), allowed_b_.data(), h.data(), logits.data(), n_allowed, J);
+                const float * h = hidden.data() + lane * J;
+                const float * logits = scores_batch.data() + lane * n_allowed;
                 float max_l = -std::numeric_limits<float>::infinity();
                 for (size_t i = 0; i < n_allowed; ++i) {
                     if (logits[i] > max_l) max_l = logits[i];
@@ -879,7 +928,7 @@ bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                     float max_d = -std::numeric_limits<float>::infinity();
                     for (int d = 0; d < cfg.num_durations; ++d) {
                         const float dv = dj.join_dur_b[(size_t) d] +
-                                         dot_f32(dj.join_dur_w.data() + (size_t) d * (size_t) J, h.data(), J);
+                                         dot_f32(dj.join_dur_w.data() + (size_t) d * (size_t) J, h, J);
                         dur_logits[(size_t) d] = dv;
                         if (dv > max_d) max_d = dv;
                     }
@@ -970,7 +1019,7 @@ bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                 if (use_hw) {
                     cand.hw_state = hotwords_.step(cand.hw_state, tid, cand.hw_pending, hw_delta);
                 }
-                advance_hypothesis(cand, tid, global_frame_ + t, tok_lp);
+                advance_hypothesis(cand, tid, global_frame_ + t, tok_lp, /*defer_prediction=*/!tdt);
                 return advanced_cache.emplace(key, std::move(cand)).first->second;
             };
 
@@ -1035,6 +1084,13 @@ bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
                   [](const Hypothesis & a, const Hypothesis & b) { return a.log_prob > b.log_prob; });
         if ((int) hyps_.size() > B) {
             hyps_.resize((size_t) B);
+        }
+        // RNN-T scores depend only on the parent predictor. Update surviving
+        // non-blank paths after merging and pruning. TDT can reuse a path within this frame.
+        if (!tdt) {
+            for (Hypothesis & hyp : hyps_) {
+                if (hyp.dec_proj.empty()) update_predictor(hyp);
+            }
         }
     }
     return true;

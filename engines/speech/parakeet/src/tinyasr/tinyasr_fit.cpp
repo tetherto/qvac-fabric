@@ -2,6 +2,7 @@
 
 #include "fit_util.h"
 #include "parakeet_ctc.h"
+#include "tinyasr/tinyasr_decoder.h"
 #include "tinyasr/tinyasr_encoder.h"
 #include "tinyasr/tinyasr_fbank.h"
 #include "tinyasr/tinyasr_model.h"
@@ -168,13 +169,15 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
             per_hyp_hist,
             sat_add(sat_mul((uint64_t) cfg.joiner_dim, sizeof(float)),
                     sat_mul((uint64_t) cfg.dec_lstm_hidden * 2ull, sizeof(float))));
+        const uint64_t joiner_scratch = sat_mul(detail::joiner_batch_size(request.beam_size),
+                                                sat_mul(sat_add(n_allowed, (uint64_t) cfg.joiner_dim), sizeof(float)));
         const uint64_t hyp_mult = (request.beam_size == 1) ? 1ull : 3ull;
         const uint64_t result_spans_bytes = sat_mul(
             max_tokens, sat_add((uint64_t) sizeof(TokenSpan), 16ull));
         const uint64_t beam_bytes = sat_add(
             sat_add(sat_mul(sat_mul((uint64_t) request.beam_size, hyp_mult), per_hyp_state),
                     result_spans_bytes),
-            sat_mul(n_allowed, sizeof(float)));
+            joiner_scratch);
         const uint64_t stream_bytes = request.streaming_chunks ? detail::stream_state_host_bytes(model) : 0ull;
 
         uint64_t host = result.host_bytes;
