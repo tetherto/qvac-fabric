@@ -41,6 +41,7 @@ struct voice_encoder_weights {
     // Inference knobs (loaded from GGUF metadata when available, otherwise the
     // Python defaults matching VoiceEncConfig + embeds_from_wavs).
     int   partial_frames = 160;    // ve_partial_frames
+    int   sample_rate    = 16000;  // of wav_16k; with rate it sets the step between partials
     float overlap        = 0.5f;
     float rate           = 1.3f;   // resemble's default for embeds_from_wavs
     float min_coverage   = 0.8f;
@@ -60,9 +61,9 @@ bool voice_encoder_load(const std::string & t3_gguf_path,
 //                    Pass nullptr to fall back on an internal CPU backend.
 //   out            : 256-d L2-normalised speaker embedding
 //
-// Internally: compute 40-ch power mel → split into overlapping 160-frame
-// partials → 3-layer LSTM → Linear(256,256) → ReLU → L2-norm per partial →
-// mean across partials → L2-norm.  Exactly matches
+// Internally: cut silence below 20 dB from both ends → 40-ch power mel →
+// 160-frame partials, one every 77 frames → 3-layer LSTM → Linear(256,256)
+// → ReLU → L2-norm per partial → mean across partials → L2-norm.  Matches
 // VoiceEncoder.embeds_from_wavs(..., as_spk=False) for a single utterance.
 bool voice_encoder_embed(const std::vector<float> & wav_16k,
                          const voice_encoder_weights & w,

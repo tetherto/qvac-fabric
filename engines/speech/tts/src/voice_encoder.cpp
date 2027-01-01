@@ -78,6 +78,7 @@ bool voice_encoder_load(const std::string & t3_gguf_path,
     out.hidden         = (int)get_u32("voice_encoder.hidden_size",  256);
     out.embedding      = (int)get_u32("voice_encoder.embedding_size", out.hidden);
     out.partial_frames = (int)get_u32("voice_encoder.partial_frames", 160);
+    out.sample_rate    = (int)get_u32("voice_encoder.sample_rate",  16000);
     out.overlap        = get_f32("voice_encoder.overlap",            0.5f);
     out.rate           = get_f32("voice_encoder.rate",               1.3f);
     out.min_coverage   = get_f32("voice_encoder.min_coverage",       0.8f);
@@ -141,7 +142,7 @@ static void compute_partials(int n_frames, int partial, float rate,
     int a = std::max(n_frames - partial + step, 0);
     int nw = a / step;
     int remainder = a - nw * step;
-    if (nw == 0 || ((double)(remainder + (partial - step)) / (double)partial) >= (double)min_coverage) {
+    if (nw == 0 || ((float)(remainder + (partial - step)) / (float)partial) >= min_coverage) {
         nw += 1;
     }
     n_wins   = nw;
@@ -440,6 +441,28 @@ static ggml_cgraph * build_ve_batched_graph(const ve_graph & G) {
     return gf;
 }
 
+// librosa.effects.trim(wav, top_db=20), which embeds_from_wavs applies before the mel: 2048-sample frames
+// centred every 512 samples, kept from the first to the last one within 20 dB of the loudest.
+static std::vector<float> trim_silence(const std::vector<float> & wav)
+{
+    constexpr int kFrame = 2048, kHop = 512;
+    const int n = (int) wav.size();
+    std::vector<double> power(n / kHop + 1, 0.0);
+    double loudest = 1e-10;
+    for (size_t f = 0; f < power.size(); ++f) {
+        const int centre = (int) f * kHop;
+        for (int i = std::max(centre - kFrame / 2, 0); i < std::min(centre + kFrame / 2, n); ++i) {
+            power[f] += (double) wav[i] * wav[i] / kFrame;
+        }
+        loudest = std::max(loudest, power[f]);
+    }
+    const auto audible = [&](double p) { return std::max(p, 1e-10) > 0.01 * loudest; };
+    const auto first = std::find_if(power.begin(), power.end(), audible);
+    const auto last  = std::find_if(power.rbegin(), power.rend(), audible);
+    return { wav.begin() + (first - power.begin()) * kHop,
+             wav.begin() + std::min<ptrdiff_t>((power.rend() - last) * kHop, n) };
+}
+
 // ============================================================================
 // voice_encoder_embed (public API)
 // ============================================================================
@@ -456,7 +479,7 @@ bool voice_encoder_embed(const std::vector<float> & wav_16k,
 
     // 1. Mel extraction stays on CPU — small cost (~100-300 ms), well-
     //    vectorised already, and keeps the graph input tensor simple.
-    std::vector<float> mel = mel_extract_16k_40(wav_16k, w.mel_fb);
+    std::vector<float> mel = mel_extract_16k_40(trim_silence(wav_16k), w.mel_fb);
     if (mel.empty()) {
         fprintf(stderr, "voice_encoder_embed: mel extraction failed\n");
         return false;
@@ -465,7 +488,7 @@ bool voice_encoder_embed(const std::vector<float> & wav_16k,
 
     // 2. Partial-window layout.
     int n_wins, step, target_n;
-    compute_partials(T_mel, w.partial_frames, w.rate, w.partial_frames,
+    compute_partials(T_mel, w.partial_frames, w.rate, w.sample_rate,
                      w.overlap, w.min_coverage, n_wins, step, target_n);
     if (target_n > T_mel) mel.resize((size_t) target_n * w.n_mels, 0.0f);
     else if (target_n < T_mel) mel.resize((size_t) target_n * w.n_mels);

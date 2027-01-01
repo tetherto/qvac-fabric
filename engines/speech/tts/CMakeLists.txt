@@ -3369,6 +3369,17 @@ if (TTS_CPP_BUILD_TESTS)
     tts_cpp_apply_ccache(test-resample)
     tts_cpp_register_test(test-resample LABEL "unit")
 
+    add_executable(test-voice-encoder-windows
+        test/test_voice_encoder_windows.cpp
+        src/voice_encoder.cpp
+        src/voice_features.cpp
+        src/mel_extract_stft.cpp
+        src/backend_selection.cpp)
+    target_link_libraries(test-voice-encoder-windows PRIVATE ggml)
+    target_include_directories(test-voice-encoder-windows PRIVATE ggml/include src)
+    tts_cpp_apply_ccache(test-voice-encoder-windows)
+    tts_cpp_register_test(test-voice-encoder-windows LABEL "unit")
+
     add_executable(test-voice-encoder
         test/test_voice_encoder.cpp
         src/voice_encoder.cpp
