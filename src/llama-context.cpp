@@ -67,9 +67,13 @@ static bool llama_dev_is_metal_or_strix_halo(ggml_backend_dev_t dev) {
     return llama_dev_is_of(dev, "MTL") || llama_dev_is_strix_halo(dev);
 }
 
+static bool llama_dev_is_cuda(ggml_backend_dev_t dev) {
+    return llama_dev_is_of(dev, "CUDA");
+}
+
 // CUDA replays a captured graph only while its shape repeats, so a rebuilt graph also launches every kernel one by one
 static bool llama_dev_is_cuda_or_strix_halo(ggml_backend_dev_t dev) {
-    return llama_dev_is_of(dev, "CUDA") || llama_dev_is_strix_halo(dev);
+    return llama_dev_is_cuda(dev) || llama_dev_is_strix_halo(dev);
 }
 
 // the devices that the graph cache was measured on
@@ -109,6 +113,17 @@ uint32_t llama_graph_cache_tokens(const llama_model & model) {
 uint32_t llama_wide_kv_pad_tokens(const llama_model & model) {
     const bool wide = getenv("LLAMA_GRAPH_CACHE_TOKENS") != nullptr || llama_has_layer_on(model, llama_dev_is_cuda_or_strix_halo);
     return wide ? llama_graph_cache_tokens(model) : 0;
+}
+
+uint32_t llama_kpool_pad_step(const llama_model & model) {
+    static constexpr uint32_t step_default = 256;
+    static constexpr uint32_t step_cuda    = 1024;
+    static constexpr uint32_t step_min     = 64;
+    const char * LLAMA_KPOOL_PAD_STEP = getenv("LLAMA_KPOOL_PAD_STEP");
+    if (LLAMA_KPOOL_PAD_STEP) {
+        return std::max(step_min, (uint32_t) GGML_PAD(std::max(0, atoi(LLAMA_KPOOL_PAD_STEP)), step_min));
+    }
+    return llama_has_layer_on(model, llama_dev_is_cuda) ? step_cuda : step_default;
 }
 
 //
@@ -595,6 +610,8 @@ llama_context::llama_context(
 
         graph_cache_tokens = llama_graph_cache_tokens(model);
 
+        graph_cache_n = llama_has_layer_on(model, llama_dev_is_cuda) ? graph_cache_n_cuda : graph_cache_n_default;
+
         const char * LLAMA_GRAPH_CACHE_N = getenv("LLAMA_GRAPH_CACHE_N");
         if (LLAMA_GRAPH_CACHE_N) {
             graph_cache_n = (uint32_t) std::max(1, atoi(LLAMA_GRAPH_CACHE_N));
@@ -1062,9 +1079,9 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         // lists that view the whole cache keep a graph's shape as the cache grows: each 256 cells of growth otherwise
         // rebuilt every cached graph (Qwen4-35B-A3B tree verify on an M5 Ultra: 2.5-4.5 ms each). The reserve already
-        // sizes the attention for a view of the whole cache, and the result is bit-identical. Measured on Metal only,
-        // where the vec kernel loops over the list. LLAMA_KV_VIEW_ALL=0/1 overrides
-        cparams.kv_view_all = cparams.fused_kv_rows && has_mtl;
+        // sizes the attention for a view of the whole cache, and the result is bit-identical. Measured on Metal, where the
+        // vec kernel loops over the list, and on CUDA. LLAMA_KV_VIEW_ALL=0/1 overrides
+        cparams.kv_view_all = cparams.fused_kv_rows && (has_mtl || llama_has_layer_on(model, llama_dev_is_cuda));
         if (const char * e = getenv("LLAMA_KV_VIEW_ALL")) {
             cparams.kv_view_all = cparams.fused_kv_rows && atoi(e) != 0;
         }
