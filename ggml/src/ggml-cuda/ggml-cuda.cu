@@ -6009,6 +6009,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         return sliced_nodes;
     }
 
+    ggml_cuda_hc_post_norm_match mixer;
+    if (ggml_cuda_match_hc_post_norm(cgraph, i, mixer)) {
+        const int outputs[] = { mixer.post, mixer.mul };
+        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, mixer.mul - i + 1, outputs, 2)) {
+            ggml_cuda_op_hc_post_norm_f32(*cuda_ctx, cgraph->nodes[mixer.post], cgraph->nodes[mixer.norm], cgraph->nodes[mixer.mul],
+                mixer.sigmoid >= 0 ? cgraph->nodes[mixer.sigmoid] : nullptr, mixer.scale >= 0 ? cgraph->nodes[mixer.scale] : nullptr);
+            cuda_ctx->hc_post_norm_count++;
+            return mixer.mul - i;
+        }
+    }
+
     ggml_tensor * node = cgraph->nodes[i];
     if (node->op == GGML_OP_TOP_K_ROWS) {
         return ggml_cuda_try_cell_lists(*cuda_ctx, cgraph, i);
@@ -8596,6 +8607,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i = chain.last;
             }
         }
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_hc_post_norm_match match;
+            if (ggml_cuda_match_hc_post_norm(cgraph, i, match)) {
+                add_alloc_deps(i, match.mul);
+                i = match.mul;
+            }
+        }
         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
                 continue;
@@ -10130,6 +10148,11 @@ static uint64_t ggml_backend_cuda_token_chain_count(ggml_backend_t backend) {
     return ctx->token_chain_count;
 }
 
+static uint64_t ggml_backend_cuda_hc_post_norm_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->hc_post_norm_count;
+}
+
 static uint64_t ggml_backend_cuda_mm_gdn_conv_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->mm_gdn_conv_count;
@@ -10268,6 +10291,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_shared_count") == 0) {
         return (void *)ggml_backend_cuda_moe_shared_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hc_post_norm_count") == 0) {
+        return (void *)ggml_backend_cuda_hc_post_norm_count;
     }
     if (strcmp(name, "ggml_backend_cuda_topk_moe_count") == 0) {
         return (void *)ggml_backend_cuda_topk_moe_count;

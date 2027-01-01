@@ -20860,6 +20860,7 @@ struct test_hc_post_rms_norm : public test_case {
     ggml_tensor * candidate = nullptr;
     ggml_tensor * reference = nullptr;
     bool has_fusion_label = false;
+    bool has_cuda_counter = false;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -20890,13 +20891,19 @@ struct test_hc_post_rms_norm : public test_case {
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
+        if (const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_hc_post_norm_count")) {
+            // DGX Spark: batches from 32 tokens on are token chains (HC_TOKEN_SLICES)
+            const auto chains = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_token_chain_count");
+            has_cuda_counter = true;
+            return counter(backend) + (chains != nullptr ? chains(backend) : 0);
+        }
         const int64_t count = backend_fusion_label_count(backend, "HC_POST_RMS_NORM_MUL");
         has_fusion_label = count >= 0;
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion()    override { return has_fusion_label && !norm_reader; }
-    bool expect_no_fusion() override { return has_fusion_label &&  norm_reader; }
+    bool expect_fusion()    override { return (has_fusion_label || has_cuda_counter) && !norm_reader; }
+    bool expect_no_fusion() override { return (has_fusion_label || has_cuda_counter) &&  norm_reader; }
     // one fused chain per graph: the self-compare reference must run unfused
     int  expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
     // the label count is per device: HC_MIX_CHAIN and HC_Q8_FOLD in a parallel worker add to it
@@ -32083,7 +32090,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     add_ple_block_tests(test_cases);
 
     // hc combine + the next grouped norm (Qwen4-35B-A3B n_embd 2048, Qwen4-Exp 2560): decode, ragged and prompt batches
-    for (int64_t n_tokens : {1, 7, 512}) {
+    for (int64_t n_tokens : {1, 7, 12, 512}) {
         test_cases.emplace_back(new test_hc_post_rms_norm(2048, n_tokens));
         test_cases.emplace_back(new test_hc_post_rms_norm(2048, n_tokens, true));
     }

@@ -284,6 +284,7 @@ struct nf_read {
 
 struct nf_graph {
     const ggml_cgraph *                                g = nullptr;
+    const std::vector<ggml_cuda_nvrtc_quant_sink> *    quant_sinks = nullptr; // what the kernels may also write
     int                                                n = 0;
     nf_node_index                                      idx;
     std::vector<nf_kind>                               kind;
@@ -348,6 +349,12 @@ struct nf_graph {
         }
     }
 
+    bool is_quant_sink(const ggml_tensor * t) const {
+        return quant_sinks != nullptr && std::any_of(quant_sinks->begin(), quant_sinks->end(), [t](const ggml_cuda_nvrtc_quant_sink & sink) {
+            return sink.src1 == t || sink.src1->view_src == t;
+        });
+    }
+
     void build_consumers() {
         n = g->n_nodes;
         idx.reset(n);
@@ -376,6 +383,18 @@ struct nf_graph {
                     }
                 }
                 i = chain.last;
+            }
+        }
+        // same for the mix of the streams with its norm, unless a generated kernel writes the quantized copy of the norm
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_hc_post_norm_match m;
+            if (ggml_cuda_match_hc_post_norm(g, i, m) && !is_quant_sink(node(m.mul))) {
+                for (int k = i; k <= m.mul; ++k) {
+                    if (kind[k] != NF_VIEW) {
+                        kind[k] = NF_NONE;
+                    }
+                }
+                i = m.mul;
             }
         }
         // same for the MoE reduction: it reads the expert outputs once, two generated kernels store and read them again
@@ -801,8 +820,9 @@ struct nf_graph {
         return c;
     }
 
-    void build(const ggml_cgraph * cgraph) {
-        g = cgraph;
+    void build(const ggml_cgraph * cgraph, const std::vector<ggml_cuda_nvrtc_quant_sink> * sinks = nullptr) {
+        g           = cgraph;
+        quant_sinks = sinks;
         build_consumers();
         plan_materialize();
         plan_kernels();
@@ -2645,7 +2665,7 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
     }
     const auto t0 = std::chrono::steady_clock::now();
     nf_graph P;
-    P.build(cgraph);
+    P.build(cgraph, sinks);
     if (P.n_alive() == 0) {
         return nullptr;
     }

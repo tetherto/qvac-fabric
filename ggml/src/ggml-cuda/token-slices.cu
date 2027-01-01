@@ -405,6 +405,49 @@ bool ggml_cuda_only_matmuls_read(const ggml_cgraph * cgraph, const int i, const 
     return n_pending == 0;
 }
 
+// whether node i has no reader but node reader
+static bool is_read_only_by(const ggml_cgraph * cgraph, const int i, const int reader) {
+    const ggml_tensor * t = cgraph->nodes[i];
+    return (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i) == 1 && count_reads(cgraph->nodes[reader], t) == 1;
+}
+
+// the SIGMOID -> SCALE at node first that computes the weights of the HC_POST behind it
+static bool match_hc_post_gate(const ggml_cgraph * cgraph, const int first, ggml_cuda_hc_post_norm_match & match) {
+    const int last = cgraph->n_nodes - 1;
+    match.sigmoid  = first;
+    match.scale    = skip_views(cgraph, first + 1, last);
+    match.post     = skip_views(cgraph, match.scale + 1, last);
+    if (match.post > last) {
+        return false;
+    }
+    const ggml_tensor * sigmoid = cgraph->nodes[match.sigmoid];
+    const ggml_tensor * scale   = cgraph->nodes[match.scale];
+    const ggml_tensor * raw     = sigmoid->src[0];
+    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID && scale->op == GGML_OP_SCALE && cgraph->nodes[match.post]->op == GGML_OP_DSV4_HC_POST &&
+        raw->type == GGML_TYPE_F32 && raw->nb[0] == sizeof(float) && ggml_is_matrix(raw) &&
+        ggml_get_op_params_f32(scale, 0) != 0.0f && ggml_get_op_params_f32(scale, 1) == 0.0f && cgraph->nodes[match.post]->src[2] == scale &&
+        is_read_only_by(cgraph, match.sigmoid, match.scale) && is_read_only_by(cgraph, match.scale, match.post);
+}
+
+bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, const int first, ggml_cuda_hc_post_norm_match & match) {
+    const ggml_op op = cgraph->nodes[first]->op;
+    match = {};
+    if (op == GGML_OP_DSV4_HC_POST) {
+        match.post = first;
+    } else if (op != GGML_OP_UNARY || !match_hc_post_gate(cgraph, first, match)) {
+        return false;
+    }
+    match.norm = skip_views(cgraph, match.post + 1, cgraph->n_nodes - 1);
+    match.mul  = match.norm + 1;
+    if (match.mul >= cgraph->n_nodes || cgraph->nodes[match.norm]->op != GGML_OP_RMS_NORM || cgraph->nodes[match.mul]->op != GGML_OP_MUL ||
+        !is_read_only_by(cgraph, match.norm, match.mul) || !ggml_is_contiguous(cgraph->nodes[match.mul]) ||
+        !ggml_cuda_hc_post_norm_supported(cgraph->nodes[match.post], cgraph->nodes[match.norm], cgraph->nodes[match.mul])) {
+        return false;
+    }
+    ggml_cuda_token_chain chain;
+    return !ggml_cuda_match_token_chain(cgraph, match.post, chain);
+}
+
 struct sliced_node {
     ggml_tensor                           node;
     std::array<ggml_tensor, GGML_MAX_SRC> src;

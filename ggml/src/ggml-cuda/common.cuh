@@ -1641,6 +1641,7 @@ struct ggml_backend_cuda_context {
     uint64_t moe_shared_count = 0; // weighted sums of experts that also add the shared expert
 
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens
+    uint64_t hc_post_norm_count = 0; // mixes of the streams that also store the norm of the result
     uint64_t q8_1_sink_count   = 0; // Q8_1 copies of a matmul input written by the kernel that computes the input
     uint64_t mm_gdn_conv_count = 0; // input projections of a gated delta net run together with their conv
     uint64_t nvrtc_fusion_count = 0; // generated kernels launched by the NVRTC fusion pass

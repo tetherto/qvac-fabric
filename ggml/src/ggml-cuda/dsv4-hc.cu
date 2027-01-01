@@ -348,12 +348,36 @@ static __device__ __forceinline__ float sum_of_squares(const float4 v) {
     return v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
 }
 
+// where the kernel puts 4 normalized values, from value i0 of token it on: into the Q8_1 copy for MMQ, or into memory
+template <mmq_q8_1_ds_layout ds_layout>
+struct hc_norm_to_q8_1 {
+    block_q8_1_mmq * blocks;
+    float *          scales; // of the norm, [hc, n_tokens]
+    int64_t          n_tokens;
+
+    __device__ __forceinline__ void store4(const int64_t it, const int64_t i0, const float4 xn) const {
+        mmq_q8_1_store<ds_layout>(blocks[i0/QK8_1_MMQ*n_tokens + it], i0 % QK8_1_MMQ, mmq_q8_1_quantize<ds_layout>(xn));
+    }
+    __device__ __forceinline__ void store_scale(const int64_t stream, const float scale) const { scales[stream] = scale; }
+};
+
+struct hc_norm_to_f32 {
+    float * data;
+    int64_t stride; // of a token
+
+    __device__ __forceinline__ void store4(const int64_t it, const int64_t i0, const float4 xn) const {
+        *(float4 *) (data + it*stride + i0) = xn;
+    }
+    __device__ __forceinline__ void store_scale(const int64_t, const float) const {}
+};
+
 // One block per token and stream, a thread holds vpt times 4 values. The streams of a token run next to each other, so that
 // they share the read of x. The norm reduces in the order of rms_norm_f32.
-template <mmq_q8_1_ds_layout ds_layout, int block_size, int vpt>
+// gate_scale: if it is not 0, the weights are gate_scale*sigmoid(post)
+template <typename norm_out_t, int block_size, int vpt>
 static __global__ void hc_post_norm_f32(
-        const ggml_cuda_f32_values x, const ggml_cuda_f32_values residual, const float * post, const float * gamma, const ggml_cuda_f32_values dst, float * scales, void * q8_1,
-        const int n_embd, const int hc, const int64_t n_tokens, const int64_t post_stride, const float eps) {
+        const ggml_cuda_f32_values x, const ggml_cuda_f32_values residual, const float * post, const float * gamma, const ggml_cuda_f32_values dst,
+        const norm_out_t norm_out, const int n_embd, const int hc, const int64_t post_stride, const float gate_scale, const float eps) {
     ggml_cuda_pdl_lc();
     extern __shared__ float s_sum[];
 
@@ -366,7 +390,8 @@ static __global__ void hc_post_norm_f32(
     const ggml_cuda_f32_values stream_in  = residual + stream*n_embd;
     const ggml_cuda_f32_values stream_out = dst      + stream*n_embd;
     ggml_cuda_pdl_sync();
-    const float    p         = post[ih + it*post_stride];
+    const float    w         = post[ih + it*post_stride];
+    const float    p         = gate_scale != 0.0f ? gate_scale * (1.0f / (1.0f + expf(-w))) : w;
 
     float4 v[vpt];
     float  sum = 0.0f;
@@ -384,34 +409,41 @@ static __global__ void hc_post_norm_f32(
 
     const float scale = rsqrtf(block_reduce<block_reduce_method::SUM, block_size>(sum, s_sum) / n_embd + eps);
     if (threadIdx.x == 0) {
-        scales[stream] = scale;
+        norm_out.store_scale(stream, scale);
     }
 
 #pragma unroll
     for (int k = 0; k < vpt; ++k) {
         const int i = threadIdx.x + k*block_size;
         if (i < n_embd/4) {
-            const float4  g  = gamma4[i];
-            const float4  xn = make_float4(scale*v[k].x*g.x, scale*v[k].y*g.y, scale*v[k].z*g.z, scale*v[k].w*g.w);
-            const int64_t i0 = ih*n_embd + 4*i;
-            block_q8_1_mmq & block = ((block_q8_1_mmq *) q8_1)[i0/QK8_1_MMQ*n_tokens + it];
-            mmq_q8_1_store<ds_layout>(block, i0 % QK8_1_MMQ, mmq_q8_1_quantize<ds_layout>(xn));
+            const float4 g = gamma4[i];
+            norm_out.store4(it, ih*n_embd + 4*i, make_float4(scale*v[k].x*g.x, scale*v[k].y*g.y, scale*v[k].z*g.z, scale*v[k].w*g.w));
         }
     }
 }
 
-template <mmq_q8_1_ds_layout ds_layout, typename... Args>
-static void launch_hc_post_norm(const int64_t n_embd, const int64_t hc, const int64_t n_tokens, cudaStream_t stream, Args... args) {
+// sigmoid, scale: null, or the nodes that compute the weights of the HC_POST
+template <typename norm_out_t>
+static void launch_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul,
+        const ggml_tensor * sigmoid, const ggml_tensor * scale, const bool x_bf16, const bool residual_bf16, const bool post_bf16, const norm_out_t norm_out) {
+    const ggml_tensor * weights = sigmoid != nullptr ? sigmoid->src[0] : post->src[2];
+    const int64_t       n_embd  = post->ne[0];
+    const int64_t       hc      = post->ne[1];
+
     const auto launch = [&](auto kernel, int block_size) {
-        const ggml_cuda_kernel_launch_params params(dim3(n_tokens*hc, 1, 1), dim3(block_size, 1, 1), WARP_SIZE*sizeof(float), stream);
-        ggml_cuda_kernel_launch(kernel, params, args...);
+        const ggml_cuda_kernel_launch_params params(dim3(post->ne[2]*hc, 1, 1), dim3(block_size, 1, 1), WARP_SIZE*sizeof(float), ctx.stream());
+        ggml_cuda_kernel_launch(kernel, params,
+            ggml_cuda_f32_values{ post->src[0]->data, x_bf16 }, ggml_cuda_f32_values{ post->src[1]->data, residual_bf16 }, (const float *) weights->data,
+            (const float *) mul->src[1]->data, ggml_cuda_f32_values{ post->data, post_bf16 }, norm_out,
+            (int) n_embd, (int) hc, (int64_t) (weights->nb[1] / sizeof(float)), scale != nullptr ? ggml_get_op_params_f32(scale, 0) : 0.0f,
+            ggml_get_op_params_f32(norm, 0));
     };
     if (n_embd <= 4*512) {
-        launch(hc_post_norm_f32<ds_layout,  512, 1>,  512);
+        launch(hc_post_norm_f32<norm_out_t,  512, 1>,  512);
     } else if (n_embd <= 4*1024) {
-        launch(hc_post_norm_f32<ds_layout, 1024, 1>, 1024);
+        launch(hc_post_norm_f32<norm_out_t, 1024, 1>, 1024);
     } else {
-        launch(hc_post_norm_f32<ds_layout, 1024, 4>, 1024);
+        launch(hc_post_norm_f32<norm_out_t, 1024, 4>, 1024);
     }
 }
 
@@ -437,13 +469,10 @@ bool ggml_cuda_hc_post_norm_supported(const ggml_tensor * post, const ggml_tenso
 void ggml_cuda_op_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul,
         const ggml_type weight_type, void * q8_1, float * scales, const bool x_bf16, const bool residual_bf16, const bool post_bf16) {
     GGML_ASSERT(ggml_cuda_hc_post_norm_supported(post, norm, mul));
-    const ggml_tensor * weights = post->src[2];
 
     const auto launch = [&](auto ds_layout) {
-        launch_hc_post_norm<decltype(ds_layout)::value>(post->ne[0], post->ne[1], post->ne[2], ctx.stream(),
-            ggml_cuda_f32_values{ post->src[0]->data, x_bf16 }, ggml_cuda_f32_values{ post->src[1]->data, residual_bf16 }, (const float *) weights->data,
-            (const float *) mul->src[1]->data, ggml_cuda_f32_values{ post->data, post_bf16 }, scales, q8_1,
-            (int) post->ne[0], (int) post->ne[1], post->ne[2], (int64_t) (weights->nb[1] / sizeof(float)), ggml_get_op_params_f32(norm, 0));
+        launch_hc_post_norm(ctx, post, norm, mul, nullptr, nullptr, x_bf16, residual_bf16, post_bf16,
+            hc_norm_to_q8_1<decltype(ds_layout)::value>{ (block_q8_1_mmq *) q8_1, scales, post->ne[2] });
     };
     switch (mmq_get_q8_1_ds_layout(weight_type)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
@@ -458,4 +487,11 @@ void ggml_cuda_op_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * po
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+void ggml_cuda_op_hc_post_norm_f32(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul,
+        const ggml_tensor * sigmoid, const ggml_tensor * scale) {
+    GGML_ASSERT(ggml_cuda_hc_post_norm_supported(post, norm, mul));
+    launch_hc_post_norm(ctx, post, norm, mul, sigmoid, scale, false, false, false,
+        hc_norm_to_f32{ (float *) mul->data, (int64_t) (mul->nb[2] / sizeof(float)) });
 }
