@@ -23,14 +23,18 @@ void out_prod_quant() {
     const uint a_base = get_aoffset() + src0_idx(i0 / QUANT_K, 0, i2 / broadcast2, i3 / broadcast3);
     const uint b_base = get_boffset() + src1_idx(i1, 0, i2, i3);
 
-    vec2 acc = vec2(0.0);
-    for (uint k = 0; k < p.ne01; k++) {
+    const uint d0 = get_doffset() + dst_idx(i0,            i1, i2, i3);
+    const uint d1 = get_doffset() + dst_idx(i0 + y_offset, i1, i2, i3);
+    const uint k0 = floatBitsToUint(p.param1);
+
+    vec2 acc = k0 != 0 ? vec2(data_d_in[d0], data_d_in[d1]) : vec2(0.0);
+    for (uint k = k0; k < p.ne01; k++) {
         const uint ib = a_base + k * p.nb01;
         const vec2 dm = get_dm(ib, 0);
         const vec2 a  = dequantize(ib, iqs, 0) * dm.x + dm.y;
         acc += a * data_b[b_base + k * p.nb11];
     }
 
-    data_d[get_doffset() + dst_idx(i0,            i1, i2, i3)] = acc.x;
-    data_d[get_doffset() + dst_idx(i0 + y_offset, i1, i2, i3)] = acc.y;
+    data_d[d0] = acc.x;
+    data_d[d1] = acc.y;
 }

@@ -19763,6 +19763,18 @@ template <> void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk
     p.dst_offset       = get_misalign_elements(ctx, dst);
 }
 
+static bool ggml_vk_is_mobile_gpu(const vk_device & device) {
+    switch (device->vendor_id) {
+        case VK_VENDOR_ID_QUALCOMM:
+        case VK_VENDOR_ID_ARM:
+        case VK_VENDOR_ID_SAMSUNG:
+        case VK_VENDOR_ID_IMGTEC:
+            return true;
+        default:
+            return false;
+    }
+}
+
 template<typename PC>
 static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst, ggml_op op, PC&& pc, vk_pipeline pipeline_override = nullptr) {
     VK_LOG_DEBUG("ggml_vk_op_f32((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
@@ -19816,7 +19828,11 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM &&
         ne01 >= 65536 && dst->ne[1] > 32 && dst->ne[2] == 1 && dst->ne[3] == 1;
     const uint32_t out_prod_chunks = split_out_prod ? CEIL_DIV(dst->ne[1], 32) : 1;
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, out_prod_chunks);
+    // every invocation loops over all rows of src0, which outlasts the GPU watchdog of mobile drivers for large vocabularies
+    constexpr uint32_t out_prod_slab = 32768;
+    const uint32_t out_prod_slabs = op == GGML_OP_OUT_PROD && !out_prod_tiled && ggml_vk_is_mobile_gpu(ctx->device) ?
+        std::max<uint32_t>(CEIL_DIV(ne01, out_prod_slab), 1) : 1;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, out_prod_chunks * out_prod_slabs);
 
     vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0, true);
     vk_subbuffer src1_buf = use_src1 ? ggml_vk_tensor_subbuffer(ctx, src1, true) : vk_subbuffer{};
@@ -20426,6 +20442,17 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
                     [](auto& pc, uint32_t row_offset){ memcpy(&pc.param1, &row_offset, sizeof(row_offset)); });
                 return;
             }
+            if (out_prod_slabs > 1) {
+                for (uint32_t k0 = 0; k0 < ne01; k0 += out_prod_slab) {
+                    if (k0 > 0) {
+                        ggml_vk_sync_buffers(ctx, subctx);
+                    }
+                    memcpy(&pc.param1, &k0, sizeof(k0));
+                    pc.ne01 = std::min<uint32_t>(k0 + out_prod_slab, ne01);
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements);
+                }
+                return;
+            }
         }
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements);
     } else {
@@ -20632,18 +20659,6 @@ void ggml_vk_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
         0,
         0.0f, 0.0f, ctx->do_add_rms_partials,
     });
-}
-
-static bool ggml_vk_is_mobile_gpu(const vk_device & device) {
-    switch (device->vendor_id) {
-        case VK_VENDOR_ID_QUALCOMM:
-        case VK_VENDOR_ID_ARM:
-        case VK_VENDOR_ID_SAMSUNG:
-        case VK_VENDOR_ID_IMGTEC:
-            return true;
-        default:
-            return false;
-    }
 }
 
 // Every invocation of the out_prod shaders loops over all rows of src0. For the output matrix
