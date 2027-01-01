@@ -927,6 +927,7 @@ set_tests_properties(test-vulkan-irq-keeper PROPERTIES TIMEOUT 120)
 llama_build_and_test(test-vulkan-host-memory.cpp LINK ggml)
 target_include_directories(test-vulkan-host-memory PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
+llama_build_and_test(test-cpu-repack.cpp  LABEL "main behavior backend"  LINK ggml)
 
 
 llama_build_and_test(test-convrot.cpp LINK ggml)
