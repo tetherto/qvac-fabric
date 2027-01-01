@@ -5995,6 +5995,18 @@ static bool ggml_cuda_can_run_chain(const ggml_cgraph * cgraph, const int i, con
     return can_read(cgraph->nodes[i]->src[0]) && std::all_of(cgraph->nodes + i, cgraph->nodes + i + n, reads_ok);
 }
 
+// runs the nodes [first, mixer.mul] in one kernel if their memory allows it
+static bool ggml_cuda_try_hc_post_norm_f32(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const ggml_cuda_hc_post_norm_match & mixer) {
+    const int outputs[] = { mixer.post, mixer.mul };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, first, mixer.mul - first + 1, outputs, 2)) {
+        return false;
+    }
+    ggml_cuda_op_hc_post_norm_f32(ctx, cgraph->nodes[mixer.post], cgraph->nodes[mixer.norm], cgraph->nodes[mixer.mul],
+        mixer.sigmoid >= 0 ? cgraph->nodes[mixer.sigmoid] : nullptr, mixer.scale >= 0 ? cgraph->nodes[mixer.scale] : nullptr);
+    ctx.hc_post_norm_count++;
+    return true;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                               ggml_cgraph *                       cgraph,
                               int                                 i,
@@ -6010,14 +6022,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
     }
 
     ggml_cuda_hc_post_norm_match mixer;
-    if (ggml_cuda_match_hc_post_norm(cgraph, i, mixer)) {
-        const int outputs[] = { mixer.post, mixer.mul };
-        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, mixer.mul - i + 1, outputs, 2)) {
-            ggml_cuda_op_hc_post_norm_f32(*cuda_ctx, cgraph->nodes[mixer.post], cgraph->nodes[mixer.norm], cgraph->nodes[mixer.mul],
-                mixer.sigmoid >= 0 ? cgraph->nodes[mixer.sigmoid] : nullptr, mixer.scale >= 0 ? cgraph->nodes[mixer.scale] : nullptr);
-            cuda_ctx->hc_post_norm_count++;
-            return mixer.mul - i;
-        }
+    if (ggml_cuda_match_hc_post_norm(cgraph, i, mixer) && ggml_cuda_try_hc_post_norm_f32(*cuda_ctx, cgraph, i, mixer)) {
+        return mixer.mul - i;
     }
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -7413,7 +7419,9 @@ static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_c
     }
     const ggml_cuda_hc_norm * hc_norm = activation_plan.hc_norm(chain.first, chain.last);
     const auto compute = [](ggml_backend_cuda_context & ctx, ggml_tensor * node) { return ggml_cuda_compute_forward(ctx, node); };
+    ggml_cuda_hc_post_norm_match mixer;
     if (!activation_plan.run_hc_post_norm(*cuda_ctx, cgraph, i) && !ggml_cuda_try_hc_up_pre(*cuda_ctx, cgraph, chain, hc_norm, activation_plan) &&
+        !(ggml_cuda_match_hc_post_norm(cgraph, chain, mixer) && ggml_cuda_try_hc_post_norm_f32(*cuda_ctx, cgraph, i, mixer)) &&
         !ggml_cuda_run_token_chain(*cuda_ctx, cgraph, chain, hc_norm, compute)) {
         return -1;
     }

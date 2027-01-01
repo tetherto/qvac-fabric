@@ -429,7 +429,7 @@ static bool match_hc_post_gate(const ggml_cgraph * cgraph, const int first, ggml
         is_read_only_by(cgraph, match.sigmoid, match.scale) && is_read_only_by(cgraph, match.scale, match.post);
 }
 
-bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, const int first, ggml_cuda_hc_post_norm_match & match) {
+static bool match_hc_post_norm_nodes(const ggml_cgraph * cgraph, const int first, ggml_cuda_hc_post_norm_match & match) {
     const ggml_op op = cgraph->nodes[first]->op;
     match = {};
     if (op == GGML_OP_DSV4_HC_POST) {
@@ -439,13 +439,18 @@ bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, const int first, g
     }
     match.norm = skip_views(cgraph, match.post + 1, cgraph->n_nodes - 1);
     match.mul  = match.norm + 1;
-    if (match.mul >= cgraph->n_nodes || cgraph->nodes[match.norm]->op != GGML_OP_RMS_NORM || cgraph->nodes[match.mul]->op != GGML_OP_MUL ||
-        !is_read_only_by(cgraph, match.norm, match.mul) || !ggml_is_contiguous(cgraph->nodes[match.mul]) ||
-        !ggml_cuda_hc_post_norm_supported(cgraph->nodes[match.post], cgraph->nodes[match.norm], cgraph->nodes[match.mul])) {
-        return false;
-    }
+    return match.mul < cgraph->n_nodes && cgraph->nodes[match.norm]->op == GGML_OP_RMS_NORM && cgraph->nodes[match.mul]->op == GGML_OP_MUL &&
+        is_read_only_by(cgraph, match.norm, match.mul) && ggml_is_contiguous(cgraph->nodes[match.mul]) &&
+        ggml_cuda_hc_post_norm_supported(cgraph->nodes[match.post], cgraph->nodes[match.norm], cgraph->nodes[match.mul]);
+}
+
+bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, const int first, ggml_cuda_hc_post_norm_match & match) {
     ggml_cuda_token_chain chain;
-    return !ggml_cuda_match_token_chain(cgraph, match.post, chain);
+    return match_hc_post_norm_nodes(cgraph, first, match) && !ggml_cuda_match_token_chain(cgraph, match.post, chain);
+}
+
+bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, ggml_cuda_hc_post_norm_match & match) {
+    return chain.slice == chain.n_tokens && match_hc_post_norm_nodes(cgraph, chain.first, match) && skip_views(cgraph, match.mul + 1, chain.last) > chain.last;
 }
 
 struct sliced_node {

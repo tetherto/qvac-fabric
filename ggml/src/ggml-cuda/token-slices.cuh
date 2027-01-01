@@ -58,6 +58,9 @@ struct ggml_cuda_hc_post_norm_match {
 // the match that starts at node first, if the HC_POST starts no chain
 bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, int first, ggml_cuda_hc_post_norm_match & match);
 
+// the match that is a whole chain, which is not worth cutting into slices
+bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, ggml_cuda_hc_post_norm_match & match);
+
 using ggml_cuda_compute_node_t = bool (*)(ggml_backend_cuda_context & ctx, ggml_tensor * node);
 
 // hc_norm: the normalized streams that an HC_PRE in the chain reads, if they are not in memory

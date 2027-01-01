@@ -10020,10 +10020,11 @@ struct test_hc_bf16_streams : public test_case {
         return has_counter ? counter(backend) : 0;
     }
 
-    // between two mixers: the streams, the output of a quantized block, and that of the shared expert
+    // between two mixers: the streams, the output of a quantized block, and that of the shared expert. Up to 40 tokens the
+    // few-row kernel takes the down matmul, which reads F32
     int expected_fusion_delta() override {
         const int n_block = kind == BLOCK_EXPERTS ? 2 : kind == BLOCK_Q8_0 ? 1 : 0;
-        return !has_counter ? -1 : n_t >= 32 ? (n_mixers - 1) * (!stream_read + n_block) : 0;
+        return !has_counter ? -1 : n_t > 40 ? (n_mixers - 1) * (!stream_read + n_block) : 0;
     }
 
     ggml_tensor * keep(ggml_tensor * t) {
@@ -20892,10 +20893,8 @@ struct test_hc_post_rms_norm : public test_case {
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         if (const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_hc_post_norm_count")) {
-            // DGX Spark: batches from 32 tokens on are token chains (HC_TOKEN_SLICES)
-            const auto chains = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_token_chain_count");
             has_cuda_counter = true;
-            return counter(backend) + (chains != nullptr ? chains(backend) : 0);
+            return counter(backend);
         }
         const int64_t count = backend_fusion_label_count(backend, "HC_POST_RMS_NORM_MUL");
         has_fusion_label = count >= 0;
@@ -34855,6 +34854,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false,  72,  5, 2304));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,   72, 13, 2304, 80));
     }
+    // Q8_0 with 4 and 5 column groups on DGX Spark and the first width behind them; K of half a unit more stays with MMQ
+    for (int64_t n : {25, 32, 33, 40, 41}) {
+        for (int64_t k : {2048, 2176, 8192}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, k, {1, 1}, {1, 1}));
+        }
+    }
     // few-row MMQ edge kernel for Q8_0 and IQ4_NL rows that end with half a unit and are only 8 or 2 byte aligned:
     // the Inkling 2 expert down projection (K = 1152), K = 1.5 and 8.5 units, a view of 8.5 units in rows of 9 units
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
@@ -37738,7 +37743,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_t : { 100, 1000 }) {
         test_cases.emplace_back(new test_hc_token_slices(n_t, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
     }
-    for (int64_t n_t : { 31, 32, 100, 500, 1000, 2048 }) {
+    for (int64_t n_t : { 31, 32, 40, 41, 100, 500, 1000, 2048 }) {
         test_cases.emplace_back(new test_hc_bf16_streams(n_t, 1));
         test_cases.emplace_back(new test_hc_bf16_streams(n_t, 3));
     }
