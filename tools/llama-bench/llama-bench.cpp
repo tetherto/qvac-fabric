@@ -1191,6 +1191,28 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         }
     }
 
+#if defined(__ANDROID__) && defined(GGML_USE_HEXAGON)
+    // Only fill missing values for a single model and offload configuration.
+    ggml_backend_dev_t qwen35_dev = nullptr;
+    if (params.model.size() == 1 && params.devices.size() <= 1 &&
+            (params.n_gpu_layers.empty() || (params.n_gpu_layers.size() == 1 &&
+                (params.n_gpu_layers.front() < 0 || params.n_gpu_layers.front() >= 33)))) {
+        const auto & devices = params.devices.empty() ? cmd_params_defaults.devices.front() : params.devices.front();
+        qwen35_dev = common_hexagon_qwen35_match(params.model.front(), devices);
+    }
+    if (qwen35_dev) {
+        common_hexagon_enable_default_polling(qwen35_dev);
+        if (params.n_batch.empty())      params.n_batch = { 1024 };
+        if (params.n_ubatch.empty())     params.n_ubatch = { 512 };
+        if (params.n_threads.empty())    params.n_threads = { 6 };
+        if (params.n_gpu_layers.empty()) params.n_gpu_layers = { 99 };
+        if (params.load_mode.empty())    params.load_mode = { LLAMA_LOAD_MODE_MMAP };
+        if (params.no_host.empty())      params.no_host = { true };
+        if (params.repack.empty())       params.repack = { false };
+        if (params.flash_attn.empty())   params.flash_attn = { LLAMA_FLASH_ATTN_TYPE_ENABLED };
+    }
+#endif
+
     // set defaults
     if (params.model.empty()) {
         params.model = cmd_params_defaults.model;
