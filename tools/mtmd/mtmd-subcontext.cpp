@@ -819,14 +819,18 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         if (!validate_tile_sizes("sequential mode")) { return false; }
         const int n_tokens_per_tile = model.n_output_tokens(&imgs.entries[0]);
         const int out_embd          = model.n_mmproj_embd();
-        const size_t tile_size      = (size_t)n_tokens_per_tile * out_embd;
+        const bool has_out = params->out_embd && !params->out_embd->empty();
+        if (has_out && !mtmd_image_output_matches(params->out_embd->size(), out_embd, n_tokens_per_tile, imgs.entries.size())) {
+            LOG_ERR("%s: output size does not match the complete tile grid\n", __func__);
+            return false;
+        }
+        const size_t tile_size = has_out ? params->out_embd->size() / imgs.entries.size() : 0;
         // reused across iterations: same-size tiles, so the buffers are allocated once
         mtmd_image_f32_batch single;
         single.entries.resize(1);
         single.grid_x = 1;
         single.grid_y = 1;
         std::vector<float> single_out;
-        const bool has_out = params->out_embd != nullptr && !params->out_embd->empty();
         for (int b = 0; b < n_batch_cur; b++) {
             single.entries[0] = imgs.entries[b];
             if (has_out) {
@@ -839,7 +843,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             if (has_out) {
                 auto & out_batch_embd = *params->out_embd;
                 const size_t offset = (size_t)b * tile_size;
-                GGML_ASSERT(offset + single_out.size() <= out_batch_embd.size());
+                if (single_out.size() != tile_size) {
+                    LOG_ERR("%s: unexpected tile output size\n", __func__);
+                    return false;
+                }
                 std::copy(single_out.begin(), single_out.end(), out_batch_embd.begin() + offset);
             }
         }
@@ -2872,7 +2879,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens (per tile), got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
-            GGML_ABORT("Invalid number of output tokens");
+            return false;
         }
 
         LOG_DBG("%s: output embedding shape [%d, %d, %d]\n", __func__,
@@ -2882,9 +2889,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         // if output is empty, skip the copy
         auto & out_batch_embd = *params->out_embd;
         if (!out_batch_embd.empty()) {
-            if (out_batch_embd.size() != (size_t)ggml_nelements(embeddings)) {
-                LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, out_batch_embd.size(), (size_t)ggml_nelements(embeddings));
-                GGML_ABORT("Output buffer size mismatch");
+            const bool invalid_grid = model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
+                (embeddings->ne[0] != model.n_mmproj_embd() || embeddings->type != GGML_TYPE_F32 ||
+                 !ggml_is_contiguous(embeddings) || !mtmd_image_output_matches(out_batch_embd.size(),
+                     model.n_mmproj_embd(), expected_n_tokens_out, imgs.is_video ? 1 : imgs.entries.size()));
+            if (invalid_grid || out_batch_embd.size() != (size_t) ggml_nelements(embeddings)) {
+                LOG_ERR("%s: output buffer size or layout mismatch\n", __func__);
+                return false;
             }
             ggml_backend_tensor_get(embeddings, out_batch_embd.data(), 0, ggml_nbytes(embeddings));
         } else {

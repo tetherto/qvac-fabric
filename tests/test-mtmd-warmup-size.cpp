@@ -279,6 +279,11 @@ static bool check_mergeable_pair(const std::string & projector_path, const char 
         return false;
     }
 
+    if (!mtmd_decode_use_mrope(ctx.get())) {
+        std::fprintf(stderr, "FAIL: a vocabulary-only model must preserve Qwen3-VL grid positions\n");
+        return false;
+    }
+
     // With tiling enabled, these dimensions would give a still image two tiles.
     const int width = tiled ? 2 * TILE : 4 * ALIGN;
     const int height = tiled ? TILE : 2 * ALIGN;
