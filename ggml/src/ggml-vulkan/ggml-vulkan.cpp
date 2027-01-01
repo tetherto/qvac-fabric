@@ -33286,7 +33286,15 @@ void ggml_backend_vk_get_device_description(int device, char * description, size
     ggml_vk_get_device_description(dev_idx, description, description_size);
 }
 
-void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total) {
+struct ggml_vk_memory_stats {
+    size_t free;
+    size_t total;
+    uint64_t budget;
+    uint64_t usage;
+    bool has_budget;
+};
+
+static ggml_vk_memory_stats ggml_vk_get_memory_stats(int device) {
     GGML_ASSERT(device < (int) vk_instance.device_indices.size());
     GGML_ASSERT(device < (int) vk_instance.device_supports_membudget.size());
 
@@ -33301,25 +33309,44 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
     }
     vkdev.getMemoryProperties2(&memprops);
 
-    *total = 0;
-    *free = 0;
+    ggml_vk_memory_stats stats = {};
+    stats.has_budget = membudget_supported;
 
     for (uint32_t i = 0; i < memprops.memoryProperties.memoryHeapCount; ++i) {
         const vk::MemoryHeap & heap = memprops.memoryProperties.memoryHeaps[i];
 
         if (is_integrated_gpu || (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
-            *total += heap.size;
+            stats.total += heap.size;
 
             if (membudget_supported && i < budgetprops.heapUsage.size()) {
+                stats.budget += budgetprops.heapBudget[i];
+                stats.usage  += budgetprops.heapUsage[i];
                 // Driver may report heapBudget > heap.size so we add a safeguard here
                 // See https://github.com/ggml-org/llama.cpp/issues/29277
                 const vk::DeviceSize budget = std::min(budgetprops.heapBudget[i], heap.size);
-                *free += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
+                stats.free += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
             } else {
-                *free += heap.size;
+                stats.free += heap.size;
             }
         }
     }
+    return stats;
+}
+
+void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total) {
+    const auto stats = ggml_vk_get_memory_stats(device);
+    *free  = stats.free;
+    *total = stats.total;
+}
+
+// QVAC: free is always available. Raw heapBudget and heapUsage require VK_EXT_memory_budget.
+static bool ggml_backend_vk_device_memory_stats(ggml_backend_dev_t dev, size_t * free, uint64_t * budget, uint64_t * usage) {
+    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    const auto stats = ggml_vk_get_memory_stats(ctx->device);
+    *free   = stats.free;
+    *budget = stats.budget;
+    *usage  = stats.usage;
+    return stats.has_budget;
 }
 
 static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {
@@ -36044,6 +36071,9 @@ static uint32_t ggml_backend_vk_glu_mul_mat_vec_cols(ggml_backend_t backend, ggm
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_device_memory_stats") == 0) {
+        return (void *) ggml_backend_vk_device_memory_stats;
+    }
     if (strcmp(name, "ggml_backend_vk_fusion_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_enabled;
     }

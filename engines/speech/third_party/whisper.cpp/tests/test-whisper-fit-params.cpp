@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -85,25 +86,62 @@ struct gpu_truth_verdict {
 };
 
 struct gpu_truth_summary {
-    bool load_failed  = false;
-    bool passed       = false;
-    bool saw_too_few  = false;
-    bool saw_too_many = false;
+    bool load_failed    = false;
+    bool invalid_sample = false;
+    bool passed         = false;
+    bool saw_too_few    = false;
+    bool saw_too_many   = false;
 };
 
 gpu_truth_verdict judge_gpu_delta(uint64_t delta, uint64_t charged) {
     const uint64_t missing_slack     = std::max(charged / k_missing_device_bytes_divisor, k_missing_device_bytes_floor);
     const uint64_t bookkeeping_slack = std::max(charged / k_driver_bookkeeping_divisor, k_driver_bookkeeping_floor);
     gpu_truth_verdict verdict;
-    verdict.too_few  = delta + missing_slack < charged;
-    verdict.too_many = delta > charged + bookkeeping_slack;
+    verdict.too_few  = delta < charged && charged - delta > missing_slack;
+    verdict.too_many = delta > charged && delta - charged > bookkeeping_slack;
     return verdict;
 }
 
-bool measure_gpu_load_delta(ggml_backend_dev_t dev, const std::string & model_path, bool flash_attn, uint64_t & delta) {
-    size_t free_before = 0, free_after = 0, total = 0;
-    ggml_backend_dev_memory(dev, &free_before, &total);
+struct gpu_memory_sample {
+    size_t   free_bytes = 0;
+    uint64_t budget     = 0;
+    uint64_t usage      = 0;
+    bool     has_usage  = false;
+};
 
+gpu_memory_sample sample_gpu_memory(ggml_backend_dev_t dev) {
+    using memory_stats_fn = bool (*)(ggml_backend_dev_t, size_t *, uint64_t *, uint64_t *);
+    const auto reg = ggml_backend_dev_backend_reg(dev);
+    const auto stats = reg ? reinterpret_cast<memory_stats_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_device_memory_stats")) : nullptr;
+
+    gpu_memory_sample sample;
+    if (stats) {
+        sample.has_usage = stats(dev, &sample.free_bytes, &sample.budget, &sample.usage);
+    } else {
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &sample.free_bytes, &total);
+    }
+    return sample;
+}
+
+bool gpu_allocation_delta(const gpu_memory_sample & before, const gpu_memory_sample & after, uint64_t & delta) {
+    if (before.has_usage != after.has_usage) {
+        return false;
+    }
+    if (before.has_usage) {
+        // A changing Vulkan budget moves free memory independently of this process's allocations.
+        if (!before.budget || !after.budget || after.usage < before.usage) {
+            return false;
+        }
+        delta = after.usage - before.usage;
+    } else {
+        delta = before.free_bytes > after.free_bytes ? before.free_bytes - after.free_bytes : 0;
+    }
+    return true;
+}
+
+bool sample_loaded_gpu(ggml_backend_dev_t dev, const std::string & model_path, bool flash_attn, gpu_memory_sample & after) {
     whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu    = true;
     cparams.flash_attn = flash_attn;
@@ -112,8 +150,7 @@ bool measure_gpu_load_delta(ggml_backend_dev_t dev, const std::string & model_pa
     whisper_state *   state = ctx ? whisper_init_state(ctx) : nullptr;
     const bool loaded = state != nullptr;
     if (loaded) {
-        ggml_backend_dev_memory(dev, &free_after, &total);
-        delta = free_before > free_after ? (uint64_t) (free_before - free_after) : 0;
+        after = sample_gpu_memory(dev);
     }
     if (state) whisper_free_state(state);
     if (ctx)   whisper_free(ctx);
@@ -124,13 +161,26 @@ gpu_truth_summary run_gpu_truth_attempts(ggml_backend_dev_t dev, const std::stri
                                          uint64_t charged) {
     gpu_truth_summary summary;
     for (int attempt = 1; attempt <= k_gpu_truth_attempts; ++attempt) {
-        uint64_t delta = 0;
-        if (!measure_gpu_load_delta(dev, model_path, flash_attn, delta)) {
+        const auto before = sample_gpu_memory(dev);
+        gpu_memory_sample after;
+        if (!sample_loaded_gpu(dev, model_path, flash_attn, after)) {
             summary.load_failed = true;
             return summary;
         }
-        std::printf("gpu truth attempt %d/%d: driver reports %llu bytes allocated, classifier charged %llu to the device\n",
-                    attempt, k_gpu_truth_attempts, (unsigned long long) delta, (unsigned long long) charged);
+        std::printf("gpu truth attempt %d/%d: free=%zu->%zu", attempt, k_gpu_truth_attempts,
+                    before.free_bytes, after.free_bytes);
+        if (before.has_usage || after.has_usage) {
+            std::printf(" heapBudget=%" PRIu64 "->%" PRIu64 " heapUsage=%" PRIu64 "->%" PRIu64,
+                        before.budget, after.budget, before.usage, after.usage);
+        }
+        uint64_t delta = 0;
+        if (!gpu_allocation_delta(before, after, delta)) {
+            std::printf(" invalid memory samples\n");
+            summary.invalid_sample = true;
+            continue;
+        }
+        std::printf(" allocated=%" PRIu64 " (%s) charged=%" PRIu64 " bytes\n",
+                    delta, before.has_usage ? "heapUsage" : "free", charged);
         const gpu_truth_verdict verdict = judge_gpu_delta(delta, charged);
         summary.saw_too_few  = summary.saw_too_few || verdict.too_few;
         summary.saw_too_many = summary.saw_too_many || verdict.too_many;
@@ -151,6 +201,7 @@ void check_gpu_truth(ggml_backend_dev_t dev, const std::string & model_path, boo
     if (summary.passed) {
         return;
     }
+    expect(!summary.invalid_sample, "gpu truth: invalid driver memory samples");
     expect(!summary.saw_too_few,
            "gpu truth: driver saw fewer device bytes than charged -- device-classified buffers live in host RAM");
     expect(!summary.saw_too_many,
@@ -303,19 +354,16 @@ int main(int argc, char ** argv) {
     //     misclassification shared by projection and measurement (a wrongly
     //     bucketed buffer type) shifts bytes identically on both sides and
     //     parity still passes. Anchor the classifier to a raw figure it never
-    //     touches: hold a real GPU context and read the device's own
-    //     free-memory counter (ggml_backend_dev_memory, i.e. the driver)
-    //     before and after. The allocation delta must roughly equal the bytes
-    //     the classifier charged to the device -- a whole component routed to
-    //     the wrong pool (weights are ~60% of the tiny total) lands far
-    //     outside the slack, while driver-side rounding and per-backend
-    //     bookkeeping allocations stay well inside it. The counter is
-    //     device-wide (CUDA free memory, the Vulkan heap budget, Metal's clamp
-    //     by system-wide available RAM), so another process on the same machine
-    //     can move it during the load: the cycle is retried and passes when any
-    //     attempt lands inside the slack. A misclassification misses every time.
+    //     touches: sample the driver before and during a real load. Use
+    //     process heapUsage on Vulkan with VK_EXT_memory_budget, otherwise
+    //     the drop in free memory. Retry for driver rounding, bookkeeping
+    //     and other processes moving device-wide free memory.
     if (use_gpu && gpu_dev != nullptr) {
         expect(!fit.device_is_cpu, "gpu run must resolve a non-CPU main device");
+        std::printf("gpu truth %s bytes: weights=%" PRIu64 " kv=%" PRIu64 " compute=%" PRIu64
+                    " device=%" PRIu64 " host_overflow=%" PRIu64 " projected_host=%" PRIu64 "\n",
+                    ggml_backend_dev_name(gpu_dev), actual.weights_bytes, actual.kv_bytes, actual.compute_bytes,
+                    actual.total_bytes, actual.host_overflow_bytes, fit.host_bytes);
         check_gpu_truth(gpu_dev, model_path, opts.flash_attn, actual.total_bytes);
     }
 
