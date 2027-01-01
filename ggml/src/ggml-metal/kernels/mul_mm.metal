@@ -3155,6 +3155,12 @@ struct hc_big_q8_0 {
 // them, instead of from the normed half rows
 constant bool FC_hc_big_rx_ [[function_constant(FC_HC_PRE_MM + 10)]];
 constant bool FC_hc_big_rx = is_function_constant_defined(FC_hc_big_rx_) && FC_hc_big_rx_;
+// the streams are bf16 rows (ggml_metal_op::narrow)
+constant bool FC_hc_big_rn_ [[function_constant(FC_HC_PRE_MM + 11)]];
+constant bool FC_hc_big_rn = is_function_constant_defined(FC_hc_big_rn_) && FC_hc_big_rn_;
+// the output is half rows (ggml_metal_op::narrow)
+constant bool FC_hc_big_on_ [[function_constant(FC_HC_PRE_MM + 12)]];
+constant bool FC_hc_big_on = is_function_constant_defined(FC_hc_big_on_) && FC_hc_big_on_;
 
 template<typename WB, short F>
 kernel void kernel_hc_pre_mm_big(
@@ -3266,9 +3272,17 @@ kernel void kernel_hc_pre_mm_big(
             float4 x0;
             float4 x2;
             if (FC_hc_big_rx) {
-                device const char * xq = src_x + (uint64_t) tok*args.nb_x2 + (c0 + cl)*sizeof(float);
-                x0 = *(device const float4 *) (xq + (s0    )*args.nb_x1)*src_rs[tok*4 + s0    ]*g0v;
-                x2 = *(device const float4 *) (xq + (s0 + 2)*args.nb_x1)*src_rs[tok*4 + s0 + 2]*g2v;
+                const uint64_t o0 = (uint64_t) tok*args.nb_x2 + (c0 + cl)*sizeof(float) + (s0    )*args.nb_x1;
+                const uint64_t o2 = (uint64_t) tok*args.nb_x2 + (c0 + cl)*sizeof(float) + (s0 + 2)*args.nb_x1;
+                if (FC_hc_big_rn) {
+                    x0 = float4(*(device const bfloat4 *) (src_x + o0/2));
+                    x2 = float4(*(device const bfloat4 *) (src_x + o2/2));
+                } else {
+                    x0 = *(device const float4 *) (src_x + o0);
+                    x2 = *(device const float4 *) (src_x + o2);
+                }
+                x0 *= src_rs[tok*4 + s0    ]*g0v;
+                x2 *= src_rs[tok*4 + s0 + 2]*g2v;
             } else {
                 device const half * xq = (device const half *) src_x + (uint64_t) tok*4*n_embd + c0 + cl;
                 x0 = float4(*(device const half4 *) (xq + (s0    )*n_embd));
@@ -3290,7 +3304,12 @@ kernel void kernel_hc_pre_mm_big(
 
         const int tok = ta[f] + ly + 8*cw;
         if (tok >= tb[f] && tok < nt) {
-            *(device float4 *) (dst + (c0 + cl)*sizeof(float) + (uint64_t) tok*args.nb_d1) = args.p_scale*tot[cw];
+            const uint64_t od = (c0 + cl)*sizeof(float) + (uint64_t) tok*args.nb_d1;
+            if (FC_hc_big_on) {
+                *(device half4 *) (dst + od/2) = half4(args.p_scale*tot[cw]);
+            } else {
+                *(device float4 *) (dst + od) = args.p_scale*tot[cw];
+            }
         }
     }
 }
@@ -3439,6 +3458,9 @@ constant bool FC_moe_i8_out_half = is_function_constant_defined(FC_moe_i8_out_ha
 // kernel_moe_i8_in: the 32-value blocks under one scale (1, or 4 for kernel_moe_w8_gu)
 constant short FC_moe_i8_wg_ [[function_constant(FC_MOE_I8 + 1)]];
 constant short FC_moe_i8_wg = is_function_constant_defined(FC_moe_i8_wg_) ? FC_moe_i8_wg_ : 1;
+// kernel_moe_i8_in: half rows at half the byte offsets of the f32 ones, see ggml_metal_op::narrow
+constant bool FC_moe_i8_nin_ [[function_constant(FC_MOE_I8 + 2)]];
+constant bool FC_moe_i8_nin = is_function_constant_defined(FC_moe_i8_nin_) && FC_moe_i8_nin_;
 
 constant constexpr short MOE_I8_ACT = MOE_I8_NP*32; // activations [64][32] int8
 constant constexpr short MOE_I8_W   = 4*32*32;      // weights [4 simdgroups][32 rows][32] int8
@@ -3518,9 +3540,10 @@ kernel void kernel_moe_i8_in(
         return;
     }
 
-    device const float4 * s = (device const float4 *) (src1 + (uint64_t) tgpig.y*args.nb12) + i/4;
-    const float4 a = s[0];
-    const float4 b = s[1];
+    device const float4 * s  = (device const float4 *) (src1 + (uint64_t) tgpig.y*args.nb12) + i/4;
+    device const half4  * sn = (device const half4  *) (src1 + (uint64_t) tgpig.y*args.nb12/2) + i/4;
+    const float4 a = FC_moe_i8_nin ? float4(sn[0]) : s[0];
+    const float4 b = FC_moe_i8_nin ? float4(sn[1]) : s[1];
 
     float amax = max(max(fabs(a.x), fabs(a.y)), max(fabs(a.z), fabs(a.w)));
     amax = max(amax, max(max(fabs(b.x), fabs(b.y)), max(fabs(b.z), fabs(b.w))));
@@ -4157,6 +4180,21 @@ kernel void kernel_mm_w8_pack(
     }
 }
 
+// half rows at half the byte offsets of the f32 ones, see ggml_metal_op::narrow
+constant bool FC_mm_w8_nin_  [[function_constant(FC_NARROW + 0)]];
+constant bool FC_mm_w8_nout_ [[function_constant(FC_NARROW + 1)]];
+constant bool FC_mm_w8_nin  = is_function_constant_defined(FC_mm_w8_nin_)  && FC_mm_w8_nin_;
+constant bool FC_mm_w8_nout = is_function_constant_defined(FC_mm_w8_nout_) && FC_mm_w8_nout_;
+
+// kernel_mm_w8_act_gate: sigmoid(z)*x, without the norm. kernel_mm_w8_act: the SWIGLU of rows with both halves, the
+// activated one from value args.walk, the other from args.pad
+constant bool FC_mm_w8_alt_ [[function_constant(FC_NARROW + 2)]];
+constant bool FC_mm_w8_alt = is_function_constant_defined(FC_mm_w8_alt_) && FC_mm_w8_alt_;
+
+static inline float4 mm_w8_act_load(device const char * row, int i) {
+    return FC_mm_w8_nin ? float4(((device const half4 *) row)[i]) : ((device const float4 *) row)[i];
+}
+
 // threadgroup (x: 8 groups, y: token): 4 values a thread, a group a simdgroup. A tile of 32 tokens: per block 64 uint4,
 // 32 half + lane, word token/8; the scales [tile][group][4 (token%8) + token/8]
 kernel void kernel_mm_w8_act(
@@ -4173,7 +4211,15 @@ kernel void kernel_mm_w8_act(
         return;
     }
 
-    const float4 x = ((device const float4 *) (src1 + (uint64_t) t*args.nb11))[g*32 + tiisg];
+    device const char * row = src1 + (FC_mm_w8_nin ? (uint64_t) t*args.nb11/2 : (uint64_t) t*args.nb11);
+
+    float4 x;
+    if (FC_mm_w8_alt) {
+        const float4 a = mm_w8_act_load(row, args.walk/4 + g*32 + tiisg);
+        x = a/(1.0f + exp(-a))*mm_w8_act_load(row, args.pad/4 + g*32 + tiisg);
+    } else {
+        x = mm_w8_act_load(row, g*32 + tiisg);
+    }
 
     const float amax = simd_max(max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w))));
     const float nonf = simd_max(moe_i8_nonfinite(x));
@@ -4187,6 +4233,50 @@ kernel void kernel_mm_w8_act(
     const short    v    = 4*(tiisg%8);
 
     act[((tile*args.nkb + k)*64 + 32*(v/16) + mm_w8_lane(v%16, tt%8))*4 + tt/8] = as_type<uint>(q);
+    if (tiisg == 0) {
+        act_s[(tile*(args.nkb/MM_W8_G) + g)*32 + 4*(tt%8) + tt/8] = moe_i8_scale(amax, nonf);
+    }
+}
+
+// the gated norm sigmoid(z)*(rms_norm(x)*w) of heads of 128 values, straight into the act tiles of the projection that reads
+// it: a head a group. threadgroup (x: 8 heads, y: token)
+kernel void kernel_mm_w8_act_gate(
+        constant ggml_metal_kargs_mm_w8_gate & args,
+        device const char  * x,
+        device const float4 * w,
+        device const char  * z,
+        device       uint  * act,
+        device       float * act_s,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int g = tgpig.x*8 + sgitg;
+    const int t = tgpig.y;
+    if (g*MM_W8_G >= args.nkb) {
+        return;
+    }
+
+    const uint64_t ox = (uint64_t) t*args.nbx2 + (uint64_t) g*args.nbx1 + 16*tiisg;
+    const uint64_t oz = (uint64_t) t*args.nbz2 + (uint64_t) g*args.nbz1 + 16*tiisg;
+
+    const float4 xv = FC_mm_w8_nout ? float4(*(device const half4 *) (x + ox/2)) : *(device const float4 *) (x + ox);
+    const float4 zv = FC_mm_w8_nin  ? float4(*(device const half4 *) (z + oz/2)) : *(device const float4 *) (z + oz);
+
+    const float  s = FC_mm_w8_alt ? 1.0f : 1.0f/sqrt(simd_sum(dot(xv, xv))/(32*MM_W8_G) + args.eps);
+    const float4 v = (FC_mm_w8_alt ? xv : xv*s*w[tiisg])/(1.0f + exp(-zv));
+
+    const float amax = simd_max(max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w))));
+    const float nonf = simd_max(moe_i8_nonfinite(v));
+    const float id   = moe_i8_inv_scale(amax, nonf);
+
+    const char4 q = id > 0.0f ? char4(rint(v*id)) : char4(0);
+
+    const uint64_t tile = t/32;
+    const short    tt   = t%32;
+    const int      k    = g*MM_W8_G + tiisg/8;
+    const short    vi   = 4*(tiisg%8);
+
+    act[((tile*args.nkb + k)*64 + 32*(vi/16) + mm_w8_lane(vi%16, tt%8))*4 + tt/8] = as_type<uint>(q);
     if (tiisg == 0) {
         act_s[(tile*(args.nkb/MM_W8_G) + g)*32 + 4*(tt%8) + tt/8] = moe_i8_scale(amax, nonf);
     }
@@ -4273,9 +4363,118 @@ kernel void kernel_mm_w8(
         FOR_UNROLL (short c = 0; c < 2; ++c) {
             const int t = tile*32 + 16*f + y + 8*c;
             if (t < args.ne11) {
-                device float * o = (device float *) (dst + (uint64_t) t*args.nb1) + strip*32 + x;
+                const uint64_t o = (uint64_t) t*args.nb1 + (strip*32 + x)*sizeof(float);
                 FOR_UNROLL (short h = 0; h < 2; ++h) {
-                    *(device float4 *) (o + 16*h) = float4(acc[f][8*h + 4*c], acc[f][8*h + 4*c + 1], acc[f][8*h + 4*c + 2], acc[f][8*h + 4*c + 3]);
+                    const float4 v = float4(acc[f][8*h + 4*c], acc[f][8*h + 4*c + 1], acc[f][8*h + 4*c + 2], acc[f][8*h + 4*c + 3]);
+                    if (FC_mm_w8_nout) {
+                        *(device half4 *) (dst + (o + 64*h)/2) = half4(clamp(v, -65504.0f, 65504.0f));
+                    } else {
+                        *(device float4 *) (dst + o + 64*h) = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// kernel_hc_mix_i8 in the same way (GGML_METAL_HC_MIX_W8_MIN): kernel_dsv4_hc_post_norm_i8 writes the activation tiles with a
+// scale per 128 values, kernel_mm_w8_pack those of the weights. threadgroup (x: 32 tokens, y: 128 rows), a simdgroup 32 rows.
+// The silu rows stay half: an int8 up projection with a scale per 128 of them was no faster
+kernel void kernel_hc_mix_w8(
+        constant ggml_metal_kargs_hc_mix_i8 & args,
+        device const uint2  * w,
+        device const float  * ws,
+        device const uint4  * act,
+        device const float4 * act_s,
+        device       char   * dst_s,
+        device       half   * dst_lo,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int tile  = tgpig.x;
+    const int strip = tgpig.y*4 + sgitg;
+    const int nk    = args.nkb;
+    const int ng    = nk/MM_W8_G;
+
+    if (strip*32 >= args.nr) {
+        return;
+    }
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto ca = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto cw = mm.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto c0 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+    auto c1 = mm.template get_destination_cooperative_tensor<decltype(ca), decltype(cw), int32_t>();
+
+    const short x = 4*(tiisg & 1) + 8*((tiisg >> 3) & 1);
+    const short y = ((tiisg >> 1) & 3) + 4*((tiisg >> 4) & 1);
+
+    w     += (uint64_t) strip*nk*128 + tiisg;
+    ws    += (uint64_t) strip*ng*32  + x;
+    act   += (uint64_t) tile*nk*64   + tiisg;
+    act_s += (uint64_t) tile*ng*8    + y;
+
+    float acc[2][16];
+    FOR_UNROLL (short i = 0; i < 16; ++i) {
+        acc[0][i] = 0.0f;
+        acc[1][i] = 0.0f;
+        c0[i] = 0;
+        c1[i] = 0;
+    }
+
+    for (int g = 0; g < ng; ++g) {
+        for (short b = 0; b < MM_W8_G; ++b) {
+            const int k = g*MM_W8_G + b;
+
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const uint2 v = w[k*128 + 32*j];
+                hc_i8_put(cw,      4*j, v.x);
+                hc_i8_put(cw, 16 + 4*j, v.y);
+            }
+
+            const uint4 a0 = act[k*64];
+            const uint4 a1 = act[k*64 + 32];
+
+            hc_i8_put(ca, 0, a0.x); hc_i8_put(ca, 4, a0.y); hc_i8_put(ca, 8, a1.x); hc_i8_put(ca, 12, a1.y);
+            mm.run(ca, cw, c0);
+            hc_i8_put(ca, 0, a0.z); hc_i8_put(ca, 4, a0.w); hc_i8_put(ca, 8, a1.z); hc_i8_put(ca, 12, a1.w);
+            mm.run(ca, cw, c1);
+        }
+
+        const float4 sa  = act_s[g*8];
+        const float4 sw0 = *(device const float4 *) (ws + g*32);
+        const float4 sw1 = *(device const float4 *) (ws + g*32 + 16);
+
+        FOR_UNROLL (short i = 0; i < 16; ++i) {
+            const float sw = i >> 3 ? sw1[i & 3] : sw0[i & 3];
+            acc[0][i] = fma(sa[    ((i >> 2) & 1)]*sw, float(c0[i]), acc[0][i]);
+            acc[1][i] = fma(sa[2 + ((i >> 2) & 1)]*sw, float(c1[i]), acc[1][i]);
+            c0[i] = 0;
+            c1[i] = 0;
+        }
+    }
+
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        const int t = tile*32 + y + 8*r;
+        if (t < args.nt) {
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                const short  i   = 8*h + 4*(r & 1);
+                const int    row = strip*32 + x + 16*h;
+                const float4 v   = float4(acc[r >> 1][i], acc[r >> 1][i + 1], acc[r >> 1][i + 2], acc[r >> 1][i + 3])*args.s_scale + args.s_bias;
+
+                device float * o = (device float *) (dst_s + (uint64_t) t*args.nb_s1) + row;
+                if (row < 256) {
+                    *(device float4 *) o = v;
+                    *(device half4 *) (dst_lo + (uint64_t) t*256 + row) = half4(v/(1.0f + exp(-v)));
+                } else {
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        if (row + e < args.nr) {
+                            o[e] = v[e];
+                        }
+                    }
                 }
             }
         }

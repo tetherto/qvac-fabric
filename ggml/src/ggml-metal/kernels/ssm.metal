@@ -1014,6 +1014,12 @@ kernel void kernel_gdn_conv_deferred_f32(
     }
 }
 
+// half rows at half the byte offsets of the f32 ones, see ggml_metal_op::narrow
+constant bool FC_gdn_conv_nin_  [[function_constant(FC_NARROW + 0)]];
+constant bool FC_gdn_conv_nout_ [[function_constant(FC_NARROW + 1)]];
+constant bool FC_gdn_conv_nin  = is_function_constant_defined(FC_gdn_conv_nin_)  && FC_gdn_conv_nin_;
+constant bool FC_gdn_conv_nout = is_function_constant_defined(FC_gdn_conv_nout_) && FC_gdn_conv_nout_;
+
 // kernel_gdn_conv_deferred_f32 for prompts: a simdgroup takes a head of 128 channels, 4 a lane, over GDN_CONV_T tokens in
 // order, so that a token loads one row of its inputs instead of four
 kernel void kernel_gdn_conv_deferred_prompt_f32(
@@ -1050,8 +1056,12 @@ kernel void kernel_gdn_conv_deferred_prompt_f32(
     device const float * h_in  = (device const float *) (hist + (uint64_t) idx[1]*args.nb_h1);
     device       float * h_out = (device       float *) (hist + (uint64_t) idx[2]*args.nb_h1);
 
-    device const char * xs = x   + (args.ragged ? 0 : (uint64_t) tgpig.z*args.nb_x2) + c*sizeof(float);
-    device       char * ys = dst + (args.ragged ? 0 : (uint64_t) tgpig.z*args.nb2)   + c*sizeof(float);
+    const uint64_t ox = (args.ragged ? 0 : (uint64_t) tgpig.z*args.nb_x2) + c*sizeof(float);
+    const uint64_t oy = (args.ragged ? 0 : (uint64_t) tgpig.z*args.nb2)   + c*sizeof(float);
+
+    // the input of token i of the tensor
+    #define GDN_CONV_X(i) (FC_gdn_conv_nin ? float4(*(device const half4 *) (x + (ox + (uint64_t) (i)*args.nb_x1)/2)) : \
+                                             *(device const float4 *) (x + ox + (uint64_t) (i)*args.nb_x1))
 
     float4 ci[4];
     bool slide = false; // ci holds the inputs of the previous token of a chain
@@ -1075,7 +1085,7 @@ kernel void kernel_gdn_conv_deferred_prompt_f32(
             ci[0] = ci[1];
             ci[1] = ci[2];
             ci[2] = ci[3];
-            ci[3] = *(device const float4 *) (xs + (uint64_t) n*args.nb_x1);
+            ci[3] = GDN_CONV_X(n);
         } else {
             // as in kernel_gdn_conv_deferred_f32
             const bool par     = tree && ntok <= args.K;
@@ -1083,7 +1093,7 @@ kernel void kernel_gdn_conv_deferred_prompt_f32(
             int e = t;
             for (int j = 3; j >= 0; --j) {
                 if (e >= 0) {
-                    ci[j] = *(device const float4 *) (xs + (uint64_t) (tok0 + e)*args.nb_x1);
+                    ci[j] = GDN_CONV_X(tok0 + e);
                 } else {
                     const int wi = pending + e + 3;
                     ci[j] = *(device const float4 *) (h_in + (tree && wi >= 3 ? 3 + idx[3 + (wi - 3)] : wi)*C + c);
@@ -1099,7 +1109,11 @@ kernel void kernel_gdn_conv_deferred_prompt_f32(
         if (norm) {
             y *= 1.0f/sqrt(simd_sum(dot(y, y)) + args.eps);
         }
-        *(device float4 *) (ys + (uint64_t) n*args.nb1) = y;
+        if (FC_gdn_conv_nout) {
+            *(device half4 *) (dst + (oy + (uint64_t) n*args.nb1)/2) = half4(clamp(y, -65504.0f, 65504.0f));
+        } else {
+            *(device float4 *) (dst + oy + (uint64_t) n*args.nb1) = y;
+        }
 
         const int i0 = ntok - min(ntok, args.K);
         if (t + 3 >= i0) {

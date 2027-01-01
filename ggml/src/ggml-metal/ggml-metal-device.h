@@ -148,9 +148,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc  
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state    (ggml_metal_library_t lib, bool norm);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate            (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate            (ggml_metal_library_t lib, bool nx, bool ns);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm          (ggml_metal_library_t lib, bool xh, bool xh_only);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm_i8       (ggml_metal_library_t lib, int nq);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm_i8       (ggml_metal_library_t lib, int nq, bool nin, bool nout, bool w8, bool xn);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state_prefill(ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state_resid(ggml_metal_library_t lib, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_verify     (ggml_metal_library_t lib, bool tree);
@@ -163,7 +163,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_del
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_c8_prep(ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred(ggml_metal_library_t lib, const struct ggml_tensor * op, bool norm);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_verify  (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, bool norm);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_blocks(ggml_metal_library_t lib, const struct ggml_tensor * op, bool prep);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_blocks(ggml_metal_library_t lib, const struct ggml_tensor * op, bool prep, bool nin, bool nout);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred_scan(ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_deferred(ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -194,7 +194,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm   
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_metal_library_t lib, const struct ggml_tensor * op, int nsplit, enum ggml_type tsrc1);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_splitk_reduce(ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_mix_lo           (ggml_metal_library_t lib);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm_big       (ggml_metal_library_t lib, enum ggml_type tw, int nf, bool rx);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm_big       (ggml_metal_library_t lib, enum ggml_type tw, int nf, bool rx, bool rn, bool on);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add, bool norm);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_convrot   (ggml_metal_library_t lib, const struct ggml_tensor * op, const char * stage);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_convrot           (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -224,7 +224,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rad
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_chunked     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool merge);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias, bool cat);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used, bool shexp, bool half);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used, bool shexp, bool half, bool nx, bool ns, bool nout);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);

@@ -66,6 +66,39 @@ template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
 
 // a 1D im2col of one channel without padding at stride 1 (a depthwise conv's: N = channels x sequences): 4 windows a
 // thread. threadgroup (x: 1024 windows, y: row)
+// GGML_METAL_FUSION_CONV_DW_T: a dilated depthwise conv of padded [tokens, channel, seq] rows, silu(sum_k w[k, c]*x[t + k*dil, c])
+// as [channel, tokens, seq] rows. a simdgroup takes 32 channels x 32 tokens: each thread reads along the tokens of its channel
+kernel void kernel_conv_dw_t_silu_f32(
+        constant ggml_metal_kargs_conv_dw_t & args,
+        device const char  * x,
+        device const float * w,
+        device       float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int c = tgpig.x*32 + tiisg;
+    if (c >= args.C) {
+        return;
+    }
+
+    device const float * s = (device const float *) (x + ((uint64_t) tgpig.z*args.C + c)*args.nb1);
+    device       float * d = dst + (uint64_t) tgpig.z*args.T*args.C + c;
+
+    float v[8];
+    for (short k = 0; k < args.K; ++k) {
+        v[k] = w[c*args.K + k];
+    }
+
+    const int t0 = tgpig.y*32;
+    const int t1 = min(t0 + 32, args.T);
+    for (int t = t0; t < t1; ++t) {
+        float sum = 0.0f;
+        for (short k = 0; k < args.K; ++k) {
+            sum += s[t + k*args.dil]*v[k];
+        }
+        d[(uint64_t) t*args.C] = sum/(1.0f + exp(-sum));
+    }
+}
+
 template <typename T>
 kernel void kernel_im2col_1d(
         constant ggml_metal_kargs_im2col & args,

@@ -1628,6 +1628,66 @@ static bool ggml_metal_fusion_check_cont_fwht(
     return mode != GGML_METAL_FUSION_FULL || !ggml_metal_fusion_overlap(src, mm);
 }
 
+// IM2COL(1D, no padding, stride 1) of [L, 1, C*S] rows + RESHAPE [K, T, C, S] + MUL_MAT(w [K, 1, C]) + PERMUTE + CONT [C, T, 1, S]
+// + RESHAPE + UNARY(silu)
+static bool ggml_metal_fusion_check_conv_dw_t(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    const ggml_tensor * im   = nodes[0];
+    const ggml_tensor * mm   = nodes[1];
+    const ggml_tensor * cont = nodes[2];
+    const ggml_tensor * silu = nodes[3];
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    const int raw_count = ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs);
+    if (raw_count != 7) {
+        return false;
+    }
+
+    const ggml_tensor * rs   = gf->nodes[raw_idxs[1]];
+    const ggml_tensor * perm = gf->nodes[raw_idxs[3]];
+    const ggml_tensor * rs2  = gf->nodes[raw_idxs[5]];
+
+    const ggml_tensor * x = im->src[1];
+    const ggml_tensor * w = mm->src[0];
+
+    if (rs->src[0] != im || mm->src[1] != rs || perm->src[0] != mm || cont->src[0] != perm || rs2->src[0] != cont || silu->src[0] != rs2 ||
+        ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+
+    // s0, s1, p0, p1, d0, d1, is_2D
+    const int64_t K   = im->src[0]->ne[0];
+    const int64_t dil = ggml_get_op_params_i32(im, 4);
+    const int64_t T   = rs->ne[1];
+    const int64_t C   = rs->ne[2];
+    const int64_t S   = rs->ne[3];
+
+    const bool ok =
+        ggml_get_op_params_i32(im, 0) == 1 && ggml_get_op_params_i32(im, 2) == 0 && ggml_get_op_params_i32(im, 6) == 0 &&
+        K >= 1 && K <= 8 && dil >= 1 && rs->ne[0] == K &&
+        x->type == GGML_TYPE_F32 && im->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
+        x->ne[0] == T + (K - 1)*dil && x->ne[1] == 1 && x->ne[2] == C*S && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+        x->nb[2] == x->nb[1] &&
+        w->ne[0] == K && w->ne[1] == 1 && w->ne[2] == C && w->ne[3] == 1 && ggml_is_contiguous(w) &&
+        perm->ne[0] == C && perm->ne[1] == T && perm->ne[2] == 1 && perm->ne[3] == S && perm->nb[0] == mm->nb[2] && perm->nb[1] == mm->nb[1] &&
+        ggml_is_contiguous(rs2) && ggml_is_contiguous(silu);
+    if (!ok) {
+        return false;
+    }
+
+    const int outputs[1] = { raw_idxs[raw_count - 1] };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 1)) {
+        return false;
+    }
+
+    return mode != GGML_METAL_FUSION_FULL || (!ggml_metal_fusion_overlap(x, silu) && !ggml_metal_fusion_overlap(w, silu));
+}
+
 #define GGML_METAL_TOPK_MOE_MAX_EXPERTS 1024
 
 static const std::vector<ggml_op> ops_topk_moe = {
@@ -2855,6 +2915,8 @@ static const std::vector<ggml_op> ops_fwht_signed = { GGML_OP_MUL, GGML_OP_RESHA
 static const std::vector<ggml_op> ops_rms_norm_fwht = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
 // the MUL reads the CONT directly or through a RESHAPE
 static const std::vector<ggml_op> ops_cont_fwht    = { GGML_OP_CONT, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_conv_dw_t = {
+    GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_cont_rs_fwht = { GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
 
 // the norm folded into 1-4 mat-vecs
@@ -4211,6 +4273,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SHEXP_GATE,    ops_shexp_gate,         {}, true,  ggml_metal_fusion_check_shexp_gate },
     { GGML_METAL_FUSION_FWHT_SIGNED,   ops_fwht_signed,        {}, true,  ggml_metal_fusion_check_fwht_signed },
     { GGML_METAL_FUSION_RMS_NORM_FWHT, ops_rms_norm_fwht,      {}, true,  ggml_metal_fusion_check_rms_norm_fwht },
+    { GGML_METAL_FUSION_CONV_DW_T,     ops_conv_dw_t,          {}, true,  ggml_metal_fusion_check_conv_dw_t },
     { GGML_METAL_FUSION_CONT_FWHT,     ops_cont_fwht,          {}, true,  ggml_metal_fusion_check_cont_fwht },
     { GGML_METAL_FUSION_CONT_FWHT,     ops_cont_rs_fwht,       {}, true,  ggml_metal_fusion_check_cont_fwht },
     { GGML_METAL_FUSION_RMS_NORM_MUL_MV_GLU, ops_rms_norm_mul_mv_glu, {}, true, ggml_metal_fusion_check_rms_norm_mul_mv_glu },
@@ -4690,9 +4753,22 @@ void ggml_metal_fusion_add_alloc_deps(
         if (mul->src[0]->op != GGML_OP_RMS_NORM || (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID)) {
             continue;
         }
-        add_alloc_dep(user_data, mul->src[0]->src[0], gated);
-        add_alloc_dep(user_data, mul->src[1], gated);
-        add_alloc_dep(user_data, act->src[0], gated);
+        // a prompt's projection of the gated rows makes them in its own scratch (kernel_mm_w8_act_gate, see
+        // ggml_metal_op_mm_w8_gate_ok, which checks that the memory is apart)
+        ggml_tensor * until = gated;
+        if (gated->ne[0] == 128 && gated->ne[2]*gated->ne[3] >= 1024) {
+            for (int j = i + 1; j < gf->n_nodes && j < i + 6; ++j) {
+                ggml_tensor * mm = gf->nodes[j];
+                if (mm->op == GGML_OP_MUL_MAT && mm->src[1]->view_src == gated && mm->src[0]->type == GGML_TYPE_Q8_0) {
+                    until = mm;
+                    break;
+                }
+            }
+        }
+
+        add_alloc_dep(user_data, mul->src[0]->src[0], until);
+        add_alloc_dep(user_data, mul->src[1], until);
+        add_alloc_dep(user_data, act->src[0], until);
     }
 
     // the gated RMS norm of a deferred GDN's output heads, which the GDN kernel makes (FC_gdn_deferred_norm, see

@@ -200,8 +200,13 @@ size_t ggml_metal_gdn_blocks_size_kq(const struct ggml_tensor * op) {
         (size_t) ggml_metal_gdn_blocks_n(op)*op->src[1]->ne[1]*2*GGML_METAL_GDN_BLOCK*128*sizeof(ggml_fp16_t) : 0;
 }
 
+size_t ggml_metal_gdn_blocks_size_v(const struct ggml_tensor * op) {
+    return ggml_metal_gdn_blocks_ok(op) ?
+        (size_t) ggml_metal_gdn_blocks_n(op)*op->src[2]->ne[1]*GGML_METAL_GDN_BLOCK*128*sizeof(ggml_fp16_t) : 0;
+}
+
 size_t ggml_metal_gdn_blocks_size(const struct ggml_tensor * op) {
-    return ggml_metal_gdn_blocks_ok(op) ? ggml_metal_gdn_blocks_size_kq(op) +
+    return ggml_metal_gdn_blocks_ok(op) ? ggml_metal_gdn_blocks_size_kq(op) + ggml_metal_gdn_blocks_size_v(op) +
         (size_t) ggml_metal_gdn_blocks_n(op)*op->src[2]->ne[1]*GGML_METAL_GDN_BLOCK_SOL_SIZE : 0;
 }
 

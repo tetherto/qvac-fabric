@@ -78,9 +78,10 @@ bool ggml_metal_gdn_scan_ok(const struct ggml_tensor * op, bool has_tensor);
 size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tensor);
 
 // the deferred GDN prompt scan in blocks of 16 tokens on the matrix units (kernel_gdn_blocks_scan): whether it takes the
-// op's prompt-size seqs, and the bytes of its scratch (the half keys and queries, then the solves), 0 when it does not
+// op's prompt-size seqs, and the bytes of its scratch (the half keys and queries, the half values, then the solves), 0 when it does not
 bool   ggml_metal_gdn_blocks_ok     (const struct ggml_tensor * op);
 size_t ggml_metal_gdn_blocks_size_kq(const struct ggml_tensor * op);
+size_t ggml_metal_gdn_blocks_size_v (const struct ggml_tensor * op);
 size_t ggml_metal_gdn_blocks_size   (const struct ggml_tensor * op);
 
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);

@@ -26,6 +26,31 @@
 
 constant short FC_gdn_blocks_K [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 2)]];
 
+// half rows at half the byte offsets of the f32 ones, see ggml_metal_op::narrow
+constant bool FC_gdn_blocks_nin_  [[function_constant(FC_NARROW + 0)]];
+constant bool FC_gdn_blocks_nout_ [[function_constant(FC_NARROW + 1)]];
+constant bool FC_gdn_blocks_nin  = is_function_constant_defined(FC_gdn_blocks_nin_)  && FC_gdn_blocks_nin_;
+constant bool FC_gdn_blocks_nout = is_function_constant_defined(FC_gdn_blocks_nout_) && FC_gdn_blocks_nout_;
+
+// values of q, k and v at the byte offset o of their f32 rows
+static inline float4 gdn_in4(device const char * p, uint64_t o) {
+    return FC_gdn_blocks_nin ? float4(*(device const half4 *) (p + o/2)) : *(device const float4 *) (p + o);
+}
+
+static inline float gdn_in1(device const char * p, uint64_t o) {
+    return FC_gdn_blocks_nin ? float(*(device const half *) (p + o/2)) : *(device const float *) (p + o);
+}
+
+// value i of the attention output
+static inline void gdn_out1(device char * dst, uint64_t i, float v) {
+    if (FC_gdn_blocks_nout) {
+        ((device half *) dst)[i] = half(clamp(v, -65504.0f, 65504.0f));
+    } else {
+        ((device float *) dst)[i] = v;
+    }
+}
+
+
 #define GDN_B GGML_METAL_GDN_BLOCK
 
 typedef mpp::tensor_ops::matmul2d_descriptor gdn_mm_desc;
@@ -89,6 +114,8 @@ kernel void kernel_gdn_blocks_prep(
         device const float * a,
         device       half * kq_out,
         device       gdn_block_sol * sol_out,
+        device const char * v,
+        device       half * v_out,
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]],
@@ -144,9 +171,9 @@ kernel void kernel_gdn_blocks_prep(
             const bool iq = r >= B;
             half4 val = 0.0h;
             if (t < nb) {
-                device const char * p = iq ? q + o3*args.nb03 + (uint64_t) (tk + t)*args.nb02 + (uint64_t) hk*args.nb01
-                                           : k + o3*args.nb13 + (uint64_t) (tk + t)*args.nb12 + (uint64_t) hk*args.nb11;
-                val = half4(((device const float4 *) p)[e%(D/4)]);
+                const uint64_t o = (iq ? o3*args.nb03 + (uint64_t) (tk + t)*args.nb02 + (uint64_t) hk*args.nb01
+                                       : o3*args.nb13 + (uint64_t) (tk + t)*args.nb12 + (uint64_t) hk*args.nb11) + 16*(e%(D/4));
+                val = half4(gdn_in4(iq ? q : k, o));
             }
             out[e] = val;
             ((threadgroup half4 *) kq)[e] = val;
@@ -178,6 +205,24 @@ kernel void kernel_gdn_blocks_prep(
         return;
     }
     const int hv = hk + sgitg*args.ne11; // the v heads with this k head: i21 % ne11 == hk
+
+    // half values, by row: a lane of the scan holds 4 tokens of a row, one load instead of 4 scalar ones
+    if (FC_gdn_blocks_nin) {
+        device half4 * out = (device half4 *) (v_out + (((uint64_t) blk*args.ne21 + hv)*D + 4*tiisg)*B);
+        FOR_UNROLL (short t4 = 0; t4 < B/4; ++t4) {
+            half4x4 m = half4x4(0.0h);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                const short t = 4*t4 + i;
+                if (t < nb) {
+                    m[i] = half4(gdn_in4(v, o3*args.nb23 + (uint64_t) (tk + t)*args.nb22 + (uint64_t) hv*args.nb21 + 16*tiisg));
+                }
+            }
+            m = transpose(m);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                out[i*(B/4) + t4] = m[i];
+            }
+        }
+    }
 
     // the decay exp(g) and beta of token tiisg; past the block's tokens nothing decays or writes
     float2 gt = float2(1.0f, 0.0f);
@@ -327,6 +372,7 @@ kernel void kernel_gdn_blocks_scan(
         device const float * a,
         device       half * kq_in,
         device const gdn_block_sol * sol_in,
+        device const half * v_in,
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -400,8 +446,8 @@ kernel void kernel_gdn_blocks_scan(
         }
     }
 
-    device float * dst_attn = (device float *) dst + ((o3*args.ne22 + sq.tok0)*H + i21)*D + i20;
-    device const char * v_ptr = v + o3*args.nb23 + (uint64_t) sq.tok0*args.nb22 + (uint64_t) i21*args.nb21 + i20*sizeof(float);
+    const uint64_t o_attn = ((o3*args.ne22 + sq.tok0)*H + i21)*D + i20; // of the attention output, in values
+    const uint64_t o_v = o3*args.nb23 + (uint64_t) sq.tok0*args.nb22 + (uint64_t) i21*args.nb21 + i20*sizeof(float);
 
     if (t_base > 0) {
         mpp::tensor_ops::matmul2d<gdn_mm_desc(B, 2*B, 16, false, true,  false, gdn_mm_desc::mode::multiply),            execution_simdgroup> mm_rd0;
@@ -481,10 +527,14 @@ kernel void kernel_gdn_blocks_scan(
 
                 // each simdgroup reads the values of 8 of the 16 rows
                 float4 vv = 0.0f;
-                FOR_UNROLL (short i = 0; i < 4; ++i) {
-                    const int t = t0 + x + i;
-                    if (t < t_base) {
-                        vv[i] = *((device const float *) (v_ptr + (uint64_t) t*args.nb22) + 8*part);
+                if (FC_gdn_blocks_nin) {
+                    vv = float4(*(device const half4 *) (v_in + (((uint64_t) blk*H + i21)*D + i20 + 8*part)*B + x));
+                } else {
+                    FOR_UNROLL (short i = 0; i < 4; ++i) {
+                        const int t = t0 + x + i;
+                        if (t < t_base) {
+                            vv[i] = gdn_in1(v, o_v + (uint64_t) t*args.nb22 + 8*part*sizeof(float));
+                        }
                     }
                 }
 
@@ -533,7 +583,7 @@ kernel void kernel_gdn_blocks_scan(
                     FOR_UNROLL (short i = 0; i < 4; ++i) {
                         const int t = t0 + x + i;
                         if (r == part && t < t_base) {
-                            dst_attn[(uint64_t) t*H*D + 8*r] = out[r][i]*scale;
+                            gdn_out1(dst, o_attn + (uint64_t) t*H*D + 8*r, out[r][i]*scale);
                         }
                     }
                 }
@@ -597,20 +647,19 @@ kernel void kernel_gdn_blocks_scan(
         const int rr = t - t_base;
         const uint64_t tk = sq.tok0 + t;
 
-        device const float * kp = (device const float *) (k + o3*args.nb13 + tk*args.nb12 + (uint64_t) i11*args.nb11) + xc;
-        device const float * qp = (device const float *) (q + o3*args.nb03 + tk*args.nb02 + (uint64_t) i11*args.nb01) + xc;
-        device const float * vp = (device const float *) (v_ptr + (uint64_t) t*args.nb22);
+        const uint64_t o_k = o3*args.nb13 + tk*args.nb12 + (uint64_t) i11*args.nb11 + xc*sizeof(float);
+        const uint64_t o_q = o3*args.nb03 + tk*args.nb02 + (uint64_t) i11*args.nb01 + xc*sizeof(float);
 
         const float2 gb = gdn_block_gates(args,
             *(device const float *) (g + o3*args.nb33 + tk*args.nb32 + (uint64_t) i21*args.nb31),
             *(device const float *) (b + o3*args.nb43 + tk*args.nb42 + (uint64_t) i21*args.nb41), dt_h, a_h);
         const float  ge = exp(gb.x);
-        const float2 vv = float2(vp[0], vp[8]);
+        const float2 vv = float2(gdn_in1(v, o_v + (uint64_t) t*args.nb22), gdn_in1(v, o_v + (uint64_t) t*args.nb22 + 8*sizeof(float)));
 
         float4 kk[NC];
         float2 m = 0.0f;
         FOR_UNROLL (short n = 0; n < NC; ++n) {
-            kk[n]     = *(device const float4 *) (kp + 16*n);
+            kk[n]     = gdn_in4(k, o_k + 16*n*sizeof(float));
             st[0][n] *= ge;
             st[1][n] *= ge;
             m += float2(dot(st[0][n], kk[n]), dot(st[1][n], kk[n]));
@@ -618,7 +667,7 @@ kernel void kernel_gdn_blocks_scan(
         const float2 d = (vv - gdn_part_sum(gdn_row_sum(m), xch, part, tiisg))*gb.y;
         float2 o = 0.0f;
         FOR_UNROLL (short n = 0; n < NC; ++n) {
-            const float4 qq = *(device const float4 *) (qp + 16*n);
+            const float4 qq = gdn_in4(q, o_q + 16*n*sizeof(float));
             st[0][n] = fma(kk[n], d[0], st[0][n]);
             st[1][n] = fma(kk[n], d[1], st[1][n]);
             o += float2(dot(st[0][n], qq), dot(st[1][n], qq));
@@ -626,8 +675,8 @@ kernel void kernel_gdn_blocks_scan(
         o = gdn_part_sum(gdn_row_sum(o), xch, part, tiisg)*scale;
 
         if (own && part == 0) {
-            dst_attn[(uint64_t) t*H*D]     = o[0];
-            dst_attn[(uint64_t) t*H*D + 8] = o[1];
+            gdn_out1(dst, o_attn + (uint64_t) t*H*D,     o[0]);
+            gdn_out1(dst, o_attn + (uint64_t) t*H*D + 8, o[1]);
 
             device float * rv = rec_out + args.rec_v + (rr*H + i21)*D + i20;
             rv[0] = vv[0];
