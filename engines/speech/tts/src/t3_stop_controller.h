@@ -124,6 +124,10 @@ private:
     int            eos_streak_ = 0;
 };
 
+// How many of the first `n_generated` tokens every later stop keeps: a repetition stop trims at most
+// (rep_repeats - 1) * rep_max_period tokens, and up to all but one when it first looks at min_tokens.
+int t3_settled_tokens(const t3_stop_params & p, int n_generated);
+
 // Build a calibrated parameter block for the multilingual (MTL) variant.
 //
 //   stop_token     : hparams.stop_speech_token

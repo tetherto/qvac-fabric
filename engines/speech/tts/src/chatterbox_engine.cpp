@@ -527,7 +527,10 @@ struct Engine::Impl {
         }
     }
 
-    std::vector<int32_t> run_t3(const std::string & text) {
+    // `on_tokens` gets the tokens decoded so far and how many of them no later stop can trim.
+    using TokenProgress = std::function<void(const std::vector<int32_t> &, int)>;
+
+    std::vector<int32_t> run_t3(const std::string & text, const TokenProgress & on_tokens = {}) {
         const bool is_mtl = (model.hparams.variant == CHBX_VARIANT_MTL);
 
         // Tokenise via the variant-appropriate tokenizer.  Both paths
@@ -667,6 +670,7 @@ struct Engine::Impl {
                 }
                 break;
             }
+            if (on_tokens) on_tokens(generated, t3_settled_tokens(stop_ctrl.params(), (int) generated.size()));
         }
 
         if (align_on) t3_align_reset();
@@ -828,147 +832,137 @@ struct Engine::Impl {
         result.s3gen_ms  += seg.s3gen_ms;
     }
 
-    // Renders ONE segment in streaming mode: chunks speech_tokens, invokes
-    // on_chunk per chunk (global_chunk_idx is monotonic across segments;
-    // is_last fires only on the final chunk of the final segment), and
-    // plain-concatenates each chunk's PCM into result.pcm so the documented
-    // `result.pcm == concat(callback chunks)` invariant holds.  boundaries,
-    // win_start, hift_cache_source and prev_mels_emitted are all function-local
-    // so per-segment reset is automatic -- this is load-bearing for the
-    // skip_mel_frames = prev_mels_emitted - 2*win_start arithmetic, which is
-    // only correct because BOTH terms are segment-local.
-    void synthesize_streaming_segment(
-        const std::vector<int32_t> & speech_tokens,
-        const StreamCallback & on_chunk,
-        SynthesisResult & result,
-        bool is_first_segment,
-        bool is_last_segment,
-        int & global_chunk_idx,
-        OutputResampler & out_resampler) {
-
-        std::vector<int32_t> seg_toks = speech_tokens;
-        for (int i = 0; i < kS3GenLookaheadTokens; ++i) {
-            seg_toks.push_back(kS3GenSilenceToken);
-        }
-        const int total_n = (int) seg_toks.size();
-
-        const int chunk_n       = opts.stream_chunk_tokens;
-        // The smaller first chunk minimises first-audio latency, but only for
-        // the very first segment; later segments use the full chunk size for
-        // their first chunk (matches the CLI's per-segment behaviour).
-        const int first_chunk_n = (is_first_segment && opts.stream_first_chunk_tokens > 0)
-                                    ? opts.stream_first_chunk_tokens
-                                    : chunk_n;
-
-        std::vector<int> boundaries = {0};
-        int cursor = std::min(first_chunk_n, total_n);
-        boundaries.push_back(cursor);
-        while (cursor < total_n) {
-            cursor = std::min(cursor + chunk_n, total_n);
-            boundaries.push_back(cursor);
-        }
-        // Absorb a tiny trailing chunk into the previous one (avoids
-        // paying the full encoder+CFM cost for a handful of new tokens;
-        // matches main.cpp's tail-merge heuristic).
-        const int min_tail = std::max(6, chunk_n / 3);
-        if (boundaries.size() >= 3) {
-            const int tail_len = boundaries.back() - boundaries[boundaries.size() - 2];
-            if (tail_len < min_tail) boundaries.erase(boundaries.end() - 2);
-        }
-
+    // One segment rendered chunk by chunk while T3 still decodes it.  A chunk
+    // is rendered as soon as its tokens exist and no later token can move its
+    // boundary, so the PCM equals rendering the finished segment.
+    // on_chunk gets global_chunk_idx (monotonic across segments) and is_last on
+    // the final chunk of the final segment; each chunk's PCM is appended to
+    // result.pcm so `result.pcm == concat(callback chunks)` holds.  The mel
+    // bookkeeping is per segment: skip_mel_frames = prev_mels_emitted -
+    // 2 * win_start is only correct because both terms are segment-local.
+    struct segment_stream {
+        const StreamCallback & on_chunk;
+        SynthesisResult & result;
+        OutputResampler & out_resampler;
+        int & global_chunk_idx;
+        const bool is_first_segment;
+        const bool is_last_segment;
         std::vector<float> hift_cache_source;
+        int emitted_tokens    = 0;
         int prev_mels_emitted = 0;
+        double s3gen_ms       = 0.0;
+    };
 
-        const int n_chunks = (int) boundaries.size() - 1;
-        double s3gen_ms_total = 0.0;
+    // The smaller first chunk minimises first-audio latency, but only for
+    // the very first segment; later segments use the full chunk size for
+    // their first chunk (matches the CLI's per-segment behaviour).
+    int next_boundary(const segment_stream & seg) const {
+        const bool bootstrap = seg.emitted_tokens == 0 && seg.is_first_segment && opts.stream_first_chunk_tokens > 0;
+        return seg.emitted_tokens + (bootstrap ? opts.stream_first_chunk_tokens : opts.stream_chunk_tokens);
+    }
 
-        for (int k = 1; k <= n_chunks; ++k) {
-            if (cancel_flag.load(std::memory_order_relaxed)) {
-                throw std::runtime_error("Engine: synthesis cancelled during streaming");
-            }
-            const int end              = boundaries[k];
-            const bool is_last_in_seg  = (end == total_n);
-            // Sliding left-context window: feed S3Gen only [win_start, end)
-            // instead of the whole [0, end) prefix so per-chunk encoder+CFM
-            // cost stays bounded.  The cumulative prefix otherwise makes
-            // per-chunk cost grow with elapsed output (~O(N^2) over the
-            // utterance).  L == 0 preserves the exact legacy cumulative slice.
-            const int L_ctx     = opts.stream_left_context_tokens;
-            const int win_start = (L_ctx > 0) ? std::max(0, boundaries[k - 1] - L_ctx) : 0;
-            std::vector<int32_t> toks(seg_toks.begin() + win_start,
-                                      seg_toks.begin() + end);
+    // A trailing chunk shorter than this is absorbed into the previous one
+    // (avoids paying the full encoder+CFM cost for a handful of new tokens;
+    // matches main.cpp's tail-merge heuristic).
+    int min_tail_tokens() const { return std::max(6, opts.stream_chunk_tokens / 3); }
 
-            s3gen_synthesize_opts copts;
-            fill_common_s3gen_opts(copts);
-            std::vector<float> chunk_pcm;
-            copts.pcm_out                   = &chunk_pcm;
-            copts.append_lookahead_silence  = false;
-            copts.finalize                  = is_last_in_seg;
-            // Drop the already-emitted left-context mels (2 per token) still
-            // inside the window; reduces to prev_mels_emitted when win_start==0.
-            // Correct only because prev_mels_emitted AND win_start are both
-            // segment-local (reset each call).
-            copts.skip_mel_frames           = prev_mels_emitted - 2 * win_start;
-            copts.apply_trim_fade           = (k == 1);
-            copts.hift_cache_source         = hift_cache_source;
-            std::vector<float> tail_out;
-            copts.hift_source_tail_out      = &tail_out;
-            std::string chunk_backend;
-            copts.s3gen_backend_out         = &chunk_backend;
-            copts.source_tail_samples       = 480;
-            copts.cfm_steps                 = opts.stream_cfm_steps;
-            copts.streaming = true;  // floor CFM steps for standard CFM
-            // Each chunk is one S3Gen call: its own Core ML plan, acquired
-            // before it starts. Streaming never overlaps T3.
-            copts.coreml_plan = acquire_plan(copts, toks);
-
-            const auto s3_t0 = std::chrono::steady_clock::now();
-            const int rc = s3gen_synthesize_to_wav(toks, copts);
-            const auto s3_t1 = std::chrono::steady_clock::now();
-            if (rc == 2) {
-                throw std::runtime_error(
-                    "Engine: synthesis cancelled during S3Gen+HiFT chunk "
-                    + std::to_string(k));
-            }
-            if (rc != 0) {
-                throw std::runtime_error(
-                    "Engine: streaming chunk " + std::to_string(k) +
-                    " failed with code " + std::to_string(rc));
-            }
-            s3gen_backends.insert(chunk_backend);
-            s3gen_ms_total += std::chrono::duration<double, std::milli>(s3_t1 - s3_t0).count();
-            detail::coreml_test().trace(
-                "chunk " + std::to_string(global_chunk_idx) + " s3gen=" + chunk_backend +
-                (copts.coreml_plan && detail::plan_pending(*copts.coreml_plan) ? " pending" : ""));
-
-            // is_last is true only on the final chunk of the final segment.
-            // chunk_index is the global monotonic counter (post-incremented so
-            // the first chunk is index 0, matching the single-segment legacy).
-            const bool is_final_chunk = is_last_in_seg && is_last_segment;
-            // feed the native chunk through the utterance-spanning
-            // resampler (0 / 24000 = passthrough).  process() returns only the
-            // now-stable output samples and finish() flushes the tail on the
-            // final chunk, so the emitted chunks concatenate to the exact same
-            // PCM as resampling the whole utterance once — no per-chunk seam
-            // artifacts, while result.pcm == concat(chunks) still holds.  The
-            // mel bookkeeping below stays on the NATIVE 24 kHz sample count
-            // (480-sample hop), so snapshot it before resampling.
-            const size_t native_chunk_samples = chunk_pcm.size();
-            std::vector<float> emit = out_resampler.process(chunk_pcm);
-            if (is_final_chunk) {
-                std::vector<float> tail = out_resampler.finish();
-                emit.insert(emit.end(), tail.begin(), tail.end());
-            }
-            on_chunk(emit.data(), emit.size(), global_chunk_idx, is_final_chunk);
-            ++global_chunk_idx;
-
-            result.pcm.insert(result.pcm.end(), emit.begin(), emit.end());
-            hift_cache_source = std::move(tail_out);
-            prev_mels_emitted += (int)(native_chunk_samples / 480);
+    void stream_settled_chunks(segment_stream & seg, const std::vector<int32_t> & tokens, int settled) {
+        for (int end = next_boundary(seg);
+             settled >= end && settled + kS3GenLookaheadTokens >= end + min_tail_tokens();
+             end = next_boundary(seg)) {
+            stream_chunk(seg, tokens, end, /*is_last_in_seg=*/false);
         }
+    }
 
-        result.t3_tokens += (int) speech_tokens.size();
-        result.s3gen_ms  += s3gen_ms_total;
+    void finish_segment_stream(segment_stream & seg, const std::vector<int32_t> & speech_tokens) {
+        std::vector<int32_t> tokens = speech_tokens;
+        tokens.insert(tokens.end(), kS3GenLookaheadTokens, kS3GenSilenceToken);
+        const int total = (int) tokens.size();
+        while (seg.emitted_tokens < total) {
+            int end = std::min(next_boundary(seg), total);
+            const int tail = total - end;
+            if (tail <= opts.stream_chunk_tokens && tail < min_tail_tokens()) end = total;
+            stream_chunk(seg, tokens, end, /*is_last_in_seg=*/end == total);
+        }
+        seg.result.t3_tokens += (int) speech_tokens.size();
+        seg.result.s3gen_ms  += seg.s3gen_ms;
+    }
+
+    void stream_chunk(segment_stream & seg, const std::vector<int32_t> & tokens, int end, bool is_last_in_seg) {
+        if (cancel_flag.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("Engine: synthesis cancelled during streaming");
+        }
+        // Sliding left-context window: feed S3Gen only [win_start, end)
+        // instead of the whole [0, end) prefix so per-chunk encoder+CFM
+        // cost stays bounded.  The cumulative prefix otherwise makes
+        // per-chunk cost grow with elapsed output (~O(N^2) over the
+        // utterance).  L == 0 preserves the exact legacy cumulative slice.
+        const int L_ctx     = opts.stream_left_context_tokens;
+        const int win_start = (L_ctx > 0) ? std::max(0, seg.emitted_tokens - L_ctx) : 0;
+        const std::vector<int32_t> toks(tokens.begin() + win_start, tokens.begin() + end);
+
+        s3gen_synthesize_opts copts;
+        fill_common_s3gen_opts(copts);
+        std::vector<float> chunk_pcm;
+        copts.pcm_out                   = &chunk_pcm;
+        copts.append_lookahead_silence  = false;
+        copts.finalize                  = is_last_in_seg;
+        // Drop the already-emitted left-context mels (2 per token) still
+        // inside the window; reduces to prev_mels_emitted when win_start==0.
+        copts.skip_mel_frames           = seg.prev_mels_emitted - 2 * win_start;
+        copts.apply_trim_fade           = seg.emitted_tokens == 0;
+        copts.hift_cache_source         = seg.hift_cache_source;
+        std::vector<float> tail_out;
+        copts.hift_source_tail_out      = &tail_out;
+        std::string chunk_backend;
+        copts.s3gen_backend_out         = &chunk_backend;
+        copts.source_tail_samples       = 480;
+        copts.cfm_steps                 = opts.stream_cfm_steps;
+        copts.streaming = true;  // floor CFM steps for standard CFM
+        // Each chunk is one S3Gen call: its own Core ML plan, acquired
+        // before it starts. Streaming never overlaps T3.
+        copts.coreml_plan = acquire_plan(copts, toks);
+
+        const auto s3_t0 = std::chrono::steady_clock::now();
+        const int rc = s3gen_synthesize_to_wav(toks, copts);
+        const auto s3_t1 = std::chrono::steady_clock::now();
+        if (rc == 2) {
+            throw std::runtime_error(
+                "Engine: synthesis cancelled during S3Gen+HiFT chunk "
+                + std::to_string(seg.global_chunk_idx));
+        }
+        if (rc != 0) {
+            throw std::runtime_error(
+                "Engine: streaming chunk " + std::to_string(seg.global_chunk_idx) +
+                " failed with code " + std::to_string(rc));
+        }
+        s3gen_backends.insert(chunk_backend);
+        seg.s3gen_ms += std::chrono::duration<double, std::milli>(s3_t1 - s3_t0).count();
+        detail::coreml_test().trace(
+            "chunk " + std::to_string(seg.global_chunk_idx) + " s3gen=" + chunk_backend +
+            (copts.coreml_plan && detail::plan_pending(*copts.coreml_plan) ? " pending" : ""));
+
+        const bool is_final_chunk = is_last_in_seg && seg.is_last_segment;
+        // feed the native chunk through the utterance-spanning
+        // resampler (0 / 24000 = passthrough).  process() returns only the
+        // now-stable output samples and finish() flushes the tail on the
+        // final chunk, so the emitted chunks concatenate to the exact same
+        // PCM as resampling the whole utterance once — no per-chunk seam
+        // artifacts.  The mel bookkeeping below stays on the NATIVE 24 kHz
+        // sample count (480-sample hop), so snapshot it before resampling.
+        const size_t native_chunk_samples = chunk_pcm.size();
+        std::vector<float> emit = seg.out_resampler.process(chunk_pcm);
+        if (is_final_chunk) {
+            std::vector<float> tail = seg.out_resampler.finish();
+            emit.insert(emit.end(), tail.begin(), tail.end());
+        }
+        seg.on_chunk(emit.data(), emit.size(), seg.global_chunk_idx, is_final_chunk);
+        ++seg.global_chunk_idx;
+
+        seg.result.pcm.insert(seg.result.pcm.end(), emit.begin(), emit.end());
+        seg.hift_cache_source = std::move(tail_out);
+        seg.prev_mels_emitted += (int)(native_chunk_samples / 480);
+        seg.emitted_tokens     = end;
     }
 
     SynthesisResult synthesize(const std::string & text,
@@ -1050,18 +1044,23 @@ struct Engine::Impl {
             if (cancel_flag.load(std::memory_order_relaxed)) {
                 throw std::runtime_error("Engine: synthesis cancelled");
             }
+            segment_stream stream{on_chunk, result, out_resampler, global_chunk_idx,
+                                  /*is_first_segment=*/si == 0,
+                                  /*is_last_segment=*/si + 1 == segments.size()};
+            TokenProgress on_tokens;
+            if (use_streaming) {
+                on_tokens = [this, &stream](const std::vector<int32_t> & tokens, int settled) {
+                    stream_settled_chunks(stream, tokens, settled);
+                };
+            }
             const auto t3_t0 = std::chrono::steady_clock::now();
-            std::vector<int32_t> speech_tokens = run_t3(segments[si]);
+            std::vector<int32_t> speech_tokens = run_t3(segments[si], on_tokens);
             const auto t3_t1 = std::chrono::steady_clock::now();
-            result.t3_ms += std::chrono::duration<double, std::milli>(t3_t1 - t3_t0).count();
+            result.t3_ms += std::chrono::duration<double, std::milli>(t3_t1 - t3_t0).count() - stream.s3gen_ms;
             detail::coreml_test().trace("t3 " + std::to_string(si));
 
             if (use_streaming) {
-                synthesize_streaming_segment(
-                    speech_tokens, on_chunk, result,
-                    /*is_first_segment=*/si == 0,
-                    /*is_last_segment=*/si + 1 == segments.size(),
-                    global_chunk_idx, out_resampler);
+                finish_segment_stream(stream, speech_tokens);
                 continue;
             }
             std::shared_ptr<const S3genCoremlPlan> plan = acquire_plan(batch_segment_opts(), speech_tokens);

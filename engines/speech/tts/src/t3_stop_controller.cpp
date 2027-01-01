@@ -176,6 +176,12 @@ t3_post_result t3_stop_controller::post_check(const std::vector<int32_t> & gener
     return result;
 }
 
+int t3_settled_tokens(const t3_stop_params & p, int n_generated) {
+    if (!p.enabled || p.rep_repeats <= 1 || p.rep_max_period < 1) return n_generated;
+    if (n_generated < p.min_tokens) return 0;
+    return std::max(0, n_generated - (p.rep_repeats - 1) * p.rep_max_period);
+}
+
 t3_stop_params make_mtl_stop_params(int32_t stop_token,
                                     float   cfg_weight,
                                     int     n_text_tokens,

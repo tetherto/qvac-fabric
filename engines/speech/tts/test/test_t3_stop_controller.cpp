@@ -15,13 +15,16 @@
 //   - Disabled params (the Turbo path) preserve the old behaviour: no forced
 //     EOS, no post-check stop.
 //   - make_mtl_stop_params budget scaling + env overrides.
+//   - Settled tokens: what t3_settled_tokens released is never trimmed later.
 
 #include "test_env_portable.h"
 #include "t3_stop_controller.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <vector>
 
 using namespace tts_cpp::chatterbox::detail;
@@ -294,6 +297,38 @@ void test_make_mtl_params_env_overrides() {
     unsetenv("CHATTERBOX_STOP_DISABLE");
 }
 
+// Random decodes with a cadence injected at a random step: the tokens a
+// streaming caller was told are settled must survive the final trim.
+void test_settled_tokens() {
+    std::mt19937 rng(3);
+    int trimmed = 0;
+    for (int run = 0; run < 2000; ++run) {
+        t3_stop_params p = base_params();
+        p.min_tokens = 1 + (int) (rng() % 24);
+        t3_stop_controller c;
+        c.reset(p);
+        const int period = 1 + (int) (rng() % p.rep_max_period);
+        const int start  = (int) (rng() % 60);
+        std::vector<int32_t> gen;
+        int released = 0;
+        for (int i = 0; i < 120; ++i) {
+            const bool repeat = i >= start + period;
+            gen.push_back(repeat ? gen[gen.size() - (size_t) period] : (int32_t) (rng() % 1000));
+            const t3_post_result r = c.post_check(gen);
+            if (r.reason != t3_stop_reason::none) {
+                gen.resize(gen.size() - (size_t) r.trim_tail);
+                ++trimmed;
+                break;
+            }
+            released = std::max(released, t3_settled_tokens(p, (int) gen.size()));
+        }
+        CHECK(released <= (int) gen.size(), "run %d: released %d of %zu tokens", run, released, gen.size());
+    }
+    CHECK(trimmed == 2000, "only %d of 2000 decodes were trimmed", trimmed);
+
+    CHECK(t3_settled_tokens(t3_stop_params{}, 7) == 7, "a disabled controller trims nothing");
+}
+
 } // namespace
 
 int main() {
@@ -310,6 +345,7 @@ int main() {
     test_disabled_preserves_turbo();
     test_make_mtl_params_budget_scaling();
     test_make_mtl_params_env_overrides();
+    test_settled_tokens();
 
     fprintf(stderr, "\n%s: %d/%d checks passed\n",
             g_failures == 0 ? "PASS" : "FAIL",
