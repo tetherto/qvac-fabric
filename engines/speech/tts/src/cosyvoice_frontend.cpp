@@ -84,7 +84,12 @@ bool cosyvoice_frontend_run(const std::string & reference_wav,
                             std::string & err) {
     std::vector<float> wav;
     int sr = 0;
-    if (!wav_load(reference_wav, wav, sr) || wav.empty() || sr <= 0) {
+    const auto status = wav_load_limited(reference_wav, wav, sr, 30);
+    if (status == wav_load_result::too_long) {
+        err = "reference audio is too long; the speech tokenizer supports at most 30 s";
+        return false;
+    }
+    if (status != wav_load_result::ok || wav.empty() || sr <= 0) {
         err = "cannot load reference audio " + reference_wav;
         return false;
     }
@@ -98,11 +103,6 @@ bool cosyvoice_frontend_run(const std::string & reference_wav,
     if (dur < 0.5) {
         err = "reference audio is too short (" + std::to_string(dur) +
               " s); need at least 0.5 s of speech";
-        return false;
-    }
-    if (dur > 30.0) {
-        err = "reference audio is too long (" + std::to_string(dur) +
-              " s); the speech tokenizer supports at most 30 s";
         return false;
     }
     if (dur < 3.0) {

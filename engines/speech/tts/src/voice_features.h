@@ -31,6 +31,14 @@ bool wav_load(const std::string & path,
               std::vector<float> & out_samples,
               int & out_sr);
 
+enum class wav_load_result { ok, invalid, too_long };
+
+// Check the caller's duration limit before decoding. Zero means no duration limit.
+wav_load_result wav_load_limited(const std::string & path,
+                                 std::vector<float> & out_samples,
+                                 int & out_sr,
+                                 uint32_t max_seconds);
+
 // -----------------------------------------------------------------------------
 // Resampling (rational-ratio windowed-sinc, Kaiser window, beta = 8.6 ~= -90 dB)
 // -----------------------------------------------------------------------------

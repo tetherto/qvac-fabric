@@ -3336,6 +3336,17 @@ if (TTS_CPP_BUILD_TESTS)
 
     set(_tcb_voice_features_ref "${TTS_CPP_TEST_REF_DIR}/voice-features-ref")
 
+    add_executable(test-wav-decode
+        test/test_wav_decode.cpp
+        src/voice_features.cpp
+        src/mel_extract_stft.cpp
+        src/backend_selection.cpp)
+    target_link_libraries(test-wav-decode PRIVATE ggml)
+    target_include_directories(test-wav-decode PRIVATE ggml/include src)
+    tts_cpp_apply_ccache(test-wav-decode)
+    tts_cpp_register_test(test-wav-decode LABEL "unit"
+        ARGS "${CMAKE_CURRENT_BINARY_DIR}/test-wav-decode.wav")
+
     add_executable(test-voice-features
         test/test_voice_features.cpp
         src/voice_features.cpp
