@@ -27351,18 +27351,24 @@ struct test_lightning_indexer_rows : public test_case {
     const int64_t ns;      // q slices sharing the rows
     const ggml_type type_K;
     const int64_t rows_skew; // elements the row list starts into its tensor; a misaligned view is not supported on Vulkan
+    const bool ranges;       // the mask as a range of the listed rows per token
 
     std::string vars() override {
-        return VARS_TO_STR8(hsk, nh, kv, n_store, nb, ns, type_K, rows_skew);
+        return VARS_TO_STR9(hsk, nh, kv, n_store, nb, ns, type_K, rows_skew, ranges);
     }
 
     double max_nmse_err() override {
         return kv * nb * ns < 128 ? 1e-4 : 1e-6;
     }
 
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
+    }
+
     test_lightning_indexer_rows(int64_t hsk = 128, int64_t nh = 4, int64_t kv = 256, int64_t n_store = 1024,
-            int64_t nb = 1, int64_t ns = 1, ggml_type type_K = GGML_TYPE_F16, int64_t rows_skew = 0)
-        : hsk(hsk), nh(nh), kv(kv), n_store(n_store), nb(nb), ns(ns), type_K(type_K), rows_skew(rows_skew) {}
+            int64_t nb = 1, int64_t ns = 1, ggml_type type_K = GGML_TYPE_F16, int64_t rows_skew = 0, bool ranges = false)
+        : hsk(hsk), nh(nh), kv(kv), n_store(n_store), nb(nb), ns(ns), type_K(type_K), rows_skew(rows_skew), ranges(ranges) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -27389,7 +27395,7 @@ struct test_lightning_indexer_rows : public test_case {
         ggml_set_param(w);
         ggml_set_name(w, "w");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, ranges ? GGML_TYPE_I32 : GGML_TYPE_F16, ranges ? 2 : kv, nb, 1, 1);
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_lightning_indexer_rows(ctx, q, k, w, m, rows);
@@ -27401,7 +27407,17 @@ struct test_lightning_indexer_rows : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 rng(1234);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "m") == 0) {
+            if (strcmp(t->name, "m") == 0 && ranges) {
+                // any range, empty ones too
+                std::vector<int32_t> r(2*nb);
+                for (int64_t i = 0; i < nb; ++i) {
+                    const int32_t a = rng()%(kv + 1);
+                    const int32_t b = rng()%(kv + 1);
+                    r[2*i + 0] = i % 3 == 0 ? 0 : std::min(a, b);
+                    r[2*i + 1] = std::max(a, b);
+                }
+                ggml_backend_tensor_set(t, r.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
             } else if (strcmp(t->name, "rows") == 0) {
                 // distinct rows in random order, as the pool cells of a cache
@@ -37372,6 +37388,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 100, 1000, 9, 3, GGML_TYPE_F16));
+    // decode-size batches of few heads (Metal with the tensor API: the splits of kernel_lightning_indexer_mm)
+    for (int64_t nh : { 2, 4, 8 }) {
+        for (int64_t kv : { 65, 1000, 4099, 16384, 40000 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, 8, 1, 1, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_lightning_indexer_rows(128, nh, kv, kv + 3, 9, 1, GGML_TYPE_F16, 0, true));
+        }
+    }
     // prompt-size batches of few heads (Metal without the tensor API: kernel_lightning_indexer_fh), batches and keys that
     // end mid-tile
     for (int64_t nh : { 2, 4, 8 }) {
@@ -37382,6 +37405,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F32));
+    for (int64_t nh : { 2, 4, 8 }) {
+        test_cases.emplace_back(new test_lightning_indexer_rows(128, nh, 1000, 4003, 129, 1, GGML_TYPE_F16, 0, true));
+        test_cases.emplace_back(new test_lightning_indexer_rows(128, nh, 1024, 4099, 256, 2, GGML_TYPE_F16, 0, true));
+    }
     // a row list that starts a single element into its tensor: Vulkan declines it, the CPU result is the reference
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 100, 1000, 9, 3, GGML_TYPE_F16, 1));
     for (bool strided : {true, false}) {
@@ -37456,6 +37483,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // the QSA layers of Qwen4-35B-A3B at decode: the scores of the pools at 16k, 64k and 256k, then their selection
+    for (int64_t kv : { 4096, 16384, 65536 }) {
+        for (int64_t nb : { 1, 8, 32 }) {
+            test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, kv, kv, nb, 1, GGML_TYPE_F16));
+        }
+        test_cases.emplace_back(new test_top_k_rows_sel_pair(GGML_TYPE_F16, 4*kv, 4, kv, 512, 3, 8, 1, 253, false, true));
+    }
     // Qwen4-35B-A3B routed experts (256, 8 used): gate or up [2048 -> 512] and down [512 -> 2048] at decode and verify
     // sizes, for the expert types of unsloth's UD-Q4_K_M against Q8_0 (file layout and the Metal REPACK tiles)
     for (int n : {1, 2, 4, 8, 12, 16, 32, 64}) {

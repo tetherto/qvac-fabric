@@ -2462,7 +2462,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (!has_simdgroup_mm ||
                 op->src[0]->type != GGML_TYPE_F32 ||
                 op->src[2]->type != GGML_TYPE_F32 ||
-                op->src[3]->type != GGML_TYPE_F16 ||
+                (op->src[3]->type != GGML_TYPE_F16 &&
+                    (op->src[3]->type != GGML_TYPE_I32 || !ggml_metal_op_lightning_indexer_use_mm(op))) ||
                 op->type         != GGML_TYPE_F32 ||
                 !ggml_is_contiguous_rows(op->src[0]) ||
                 !ggml_is_contiguous_rows(op->src[1]) ||

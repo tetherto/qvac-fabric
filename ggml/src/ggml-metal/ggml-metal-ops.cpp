@@ -2780,7 +2780,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 k->type == GGML_TYPE_Q5_1 ||
                 k->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
-    GGML_ASSERT(m->type == GGML_TYPE_F16);
+    GGML_ASSERT(m->type == GGML_TYPE_F16 || (m->type == GGML_TYPE_I32 && ggml_metal_op_lightning_indexer_use_mm(op)));
     GGML_ASSERT(op->type == GGML_TYPE_F32);
 
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
@@ -2823,6 +2823,24 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         static const int  fh_nsg     = getenv("GGML_METAL_LI_FH_NSG") && atoi(getenv("GGML_METAL_LI_FH_NSG")) == 16 ? 16 : 8;
 
         const int64_t nh = q->ne[1];
+
+        // with the tensor API and F16 or F32 keys the products run on the matrix units (kernel_lightning_indexer_mm).
+        // GGML_METAL_LI_MM=0: the kernels below
+        if (ggml_metal_op_lightning_indexer_use_mm(op)) {
+            auto pipeline_mm = ggml_metal_library_get_pipeline_lightning_indexer_fh(ctx->lib, op, 0);
+
+            const int nk = 32*ggml_metal_op_lightning_indexer_mm_nb(op);
+            const int nt = 16/nh; // tokens of a threadgroup
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_mm);
+            ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc,
+                    (n_kv + nk - 1)/nk,
+                    (q->ne[2] + nt - 1)/nt,
+                    q->ne[3], 32, 1, 1);
+
+            return 1;
+        }
 
         // a pipeline that cannot run the simdgroups of a threadgroup (register pressure) takes 8 of them, and the
         // older kernel if it cannot run those either
@@ -2928,7 +2946,7 @@ int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
             }
         }
 
-        auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op);
+        auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op, false);
 
         const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
@@ -2991,7 +3009,16 @@ int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
         /*.nbo3     =*/ 0,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op);
+    // groups take their picks from a bitmap instead of a sort, if it fits (GGML_METAL_TOP_K_ROWS_BITS=0: the sort)
+    static const bool use_bits = getenv("GGML_METAL_TOP_K_ROWS_BITS") == nullptr || atoi(getenv("GGML_METAL_TOP_K_ROWS_BITS")) != 0;
+
+    const int32_t n_word = n_group > 1 ? (args.n_pick + 32/n_group - 1)/(32/n_group) : 0;
+    const bool    bits   = use_bits && (n_group == 2 || n_group == 4 || n_group == 8) && n_word <= OP_TOP_K_ROWS_BITS_MAX;
+    if (bits) {
+        args.n_sort = n_word;
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op, bits);
 
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
@@ -3004,9 +3031,9 @@ int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, bid_dst, 5);
 
     // the keys, then 33 ints of simdgroup totals (the grouped scan)
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((n_sort + 64)*sizeof(int32_t), 16), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((args.n_sort + 64)*sizeof(int32_t), 16), 0);
 
-    const int nth = std::min<int>(1024, std::max<int>(32, n_sort));
+    const int nth = std::min<int>(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), std::min<int>(1024, std::max<int>(32, n_sort)));
     const int n_grp1 = (int) ((top_k->ne[1] + n_group - 1)/n_group);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, n_grp1, top_k->ne[2], top_k->ne[3], nth, 1, 1);
@@ -14164,7 +14191,7 @@ static void ggml_metal_op_top_k_radix_smem(ggml_metal_encoder_t enc) {
 }
 
 // radix-select: one workgroup per row. Maps each float to an order-preserving unsigned
-// key, finds the k-th largest via 4 radix-8 histogram passes, then compacts the top-k
+// key, finds the k-th largest via up to 3 radix-11 histogram passes, then compacts the top-k
 // indices. Fast for large k and/or many rows.
 static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -14179,8 +14206,9 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_top_k_radix(lib, op);
 
-    // one workgroup per row; radix-select the k-th largest value
-    const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    // one workgroup per row; radix-select the k-th largest value. several small groups share a core: on an M5 Ultra
+    // (8192 rows of 2k-16k columns, k = 512) 1024/512/256/128 threads take 2.44/1.60/1.41/1.55 ms
+    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
     ggml_metal_kargs_top_k args = {
         /*.ne00  =*/ ne00,
@@ -14200,7 +14228,7 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-    ggml_metal_op_top_k_radix_smem(enc);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, OP_TOP_K_SELECT_SMEM, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
 }

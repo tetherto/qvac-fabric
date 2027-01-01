@@ -34259,6 +34259,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
 
+                // the I32 mask of [begin, end) key ranges is not implemented
+                if (m->type != GGML_TYPE_F16) {
+                    return false;
+                }
+
                 // the shader block size is hardcoded to head size 128
                 if (q->ne[0] != 128) {
                     return false;

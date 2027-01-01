@@ -3323,6 +3323,8 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //          or i32 [2,   n_batch,    1,       ne33]: the visible keys [begin, end) of each row, -inf elsewhere (the CPU
+    //          and Metal's prompt-size kernel)
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:

@@ -659,15 +659,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     const int16_t nh   = op->src[0]->ne[1];
     const bool    rows = op->src[4] != nullptr; // ggml_lightning_indexer_rows
 
-    snprintf(base, 256, "kernel_lightning_indexer_fh_%s_nsg%d", ggml_type_name(op->src[1]->type), nsg);
-    snprintf(name, 256, "%s_nh=%d_rows=%d", base, nh, rows ? 1 : 0);
+    if (nsg == 0) {
+        snprintf(base, 256, "kernel_lightning_indexer_mm_%s", ggml_type_name(op->src[1]->type));
+    } else {
+        snprintf(base, 256, "kernel_lightning_indexer_fh_%s_nsg%d", ggml_type_name(op->src[1]->type), nsg);
+    }
+    const bool rng = nsg == 0 && op->src[3]->type == GGML_TYPE_I32; // the mask as a range of keys per token
+
+    const int16_t nb  = nsg == 0 ? ggml_metal_op_lightning_indexer_mm_nb(op) : 0; // blocks of keys of a threadgroup
+
+    snprintf(name, 256, "%s_nh=%d_rows=%d_rng=%d_nb=%d", base, nh, rows ? 1 : 0, rng ? 1 : 0, nb);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int16(cv, nh,   FC_LIGHTNING_INDEXER + 0);
-        ggml_metal_cv_set_bool (cv, rows, FC_LIGHTNING_INDEXER_ROWS + 0);
+        ggml_metal_cv_set_int16(cv, nh,   nsg == 0 ? FC_LIGHTNING_INDEXER_MM + 0 : FC_LIGHTNING_INDEXER + 0);
+        ggml_metal_cv_set_bool (cv, rows, nsg == 0 ? FC_LIGHTNING_INDEXER_MM + 1 : FC_LIGHTNING_INDEXER_ROWS + 0);
+        if (nsg == 0) {
+            ggml_metal_cv_set_bool (cv, rng, FC_LIGHTNING_INDEXER_MM + 2);
+            ggml_metal_cv_set_int16(cv, nb,  FC_LIGHTNING_INDEXER_MM + 3);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -677,11 +689,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(ggml_metal_library_t lib, const ggml_tensor * op, bool bits) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K_ROWS);
 
     // ggml_top_k_rows_sel: an F32 score in src[0]
-    const char * name = op->src[0]->type == GGML_TYPE_F32 ? "kernel_top_k_rows_sel" : "kernel_top_k_rows";
+    const char * name = op->src[0]->type == GGML_TYPE_F32 ? "kernel_top_k_rows_sel" : bits ? "kernel_top_k_rows_bits" : "kernel_top_k_rows";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -3002,7 +3014,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+        // GGML_METAL_TOP_K_SAMPLED=0: no select from a sample of the row
+        const char * env = getenv("GGML_METAL_TOP_K_SAMPLED");
+
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, env == nullptr || atoi(env) != 0, FC_TOP_K_SAMPLED + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
     }
 
     return res;

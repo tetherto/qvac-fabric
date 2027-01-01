@@ -1225,7 +1225,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, uint32_t n_kv_graph, ggml_tensor * dense_top_k,
-        ggml_tensor * tree_aux) const {
+        ggml_tensor * tree_aux, ggml_tensor * pool_rng, const int32_t * mask_rows) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -1250,7 +1250,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == st.n_pool_g && n_pool >= kpool_pad_base(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && (pool_rng != nullptr || pool_mask->ne[1] == (int64_t) n_tokens));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -1450,22 +1450,61 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         n_dtop = (uint32_t) dense_top_k->ne[0];
     }
 
+    // the pools of its sequence that a token sees
+    auto n_visible = [&](uint32_t i) {
+        const auto & sq = lay.seqs[ubatch->seq_id[i][0]];
+        return by_order ? std::min((uint32_t) sq.pools.size(), (uint32_t) ((rank[i] + 1)/kpool)) :
+            (uint32_t) (std::upper_bound(sq.pools.begin(), sq.pools.end(), ubatch->pos[i],
+                    [&](llama_pos pos, uint32_t j) { return pos < sq.cells[j + kpool - 1].first; }) - sq.pools.begin());
+    };
+
+    // the pools of the only sequence are listed in order: the visible ones are a range
+    auto fill_ranges = [&](auto * data) {
+        using T = std::remove_pointer_t<decltype(data)>;
+        GGML_ASSERT(ggml_backend_buffer_is_host(pool_rng->buffer));
+        GGML_ASSERT(pool_rng->type == GGML_TYPE_I32 && pool_rng->ne[0] == 2 && pool_rng->ne[1] == (int64_t) n_tokens);
+        GGML_ASSERT(!st.tree && dtop == nullptr && gm == nullptr);
+
+        auto range = [&](uint32_t i) {
+            const auto & sq = lay.seqs[ubatch->seq_id[i][0]];
+            const uint32_t nv = n_visible(i);
+            const uint32_t i0 = nv > 0 ? lay.ent[sq.rows[0]] : 0;
+            GGML_ASSERT(ubatch->seq_id[i][0] == ubatch->seq_id[0][0] && (nv == 0 || lay.ent[sq.rows[nv - 1]] == i0 + nv - 1));
+            return std::make_pair(i0, i0 + nv);
+        };
+
+        int32_t * rng = (int32_t *) pool_rng->data;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const auto r = range(i);
+            rng[2*i + 0] = (int32_t) r.first;
+            rng[2*i + 1] = (int32_t) r.second;
+        }
+
+        std::fill(data, data + ggml_nelements(pool_mask), llama_cast<T>(-INFINITY));
+        for (int64_t j = 0; mask_rows != nullptr && j < pool_mask->ne[1]; ++j) {
+            const auto r = range((uint32_t) mask_rows[j]);
+            std::fill(data + j*n_pool + r.first, data + j*n_pool + r.second, llama_cast<T>(0.0f));
+        }
+    };
+
     // a pool is visible when it belongs to the token's sequence and ends at or before it
     auto fill_mask = [&](auto * data) {
         using T = std::remove_pointer_t<decltype(data)>;
+        if (pool_rng != nullptr) {
+            fill_ranges(data);
+            return;
+        }
+
         kpool_mask_row<T> visible(n_pool);
 
         for (uint32_t i = 0; i < n_tokens; ++i) {
             const llama_seq_id s = ubatch->seq_id[i][0];
-            const llama_pos    p = ubatch->pos[i];
 
             T * row = data + (size_t) i*n_pool;
 
             // the first nv pools of the sequence, at their list entries (kpool_list)
             const auto & sq = lay.seqs[s];
-            uint32_t nv = by_order ? std::min((uint32_t) sq.pools.size(), (uint32_t) ((rank[i] + 1)/kpool)) :
-                (uint32_t) (std::upper_bound(sq.pools.begin(), sq.pools.end(), p,
-                        [&](llama_pos pos, uint32_t j) { return pos < sq.cells[j + kpool - 1].first; }) - sq.pools.begin());
+            uint32_t nv = n_visible(i);
 
             int32_t * drow = dtop != nullptr ? dtop + (size_t) i*n_dtop : nullptr;
             if (drow != nullptr) {

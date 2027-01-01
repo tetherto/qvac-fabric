@@ -67,6 +67,8 @@ struct llama_cparams {
     bool auto_flid;
     bool fused_lid_rows;     // score the k-pool in place through its row list (ggml_lightning_indexer_rows), small graphs only
     bool auto_flidr;
+    bool fused_lid_rng;      // the indexer takes each token's visible pools as a range instead of a mask row
+    bool auto_flidg;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
@@ -83,7 +85,7 @@ struct llama_cparams {
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of kv_rows_grp_n tokens for prompt-size
                              // ubatches, else those take the dense mask (Metal's vec kernel is compute-bound there)
-    uint32_t kv_rows_grp_n;  // tokens of a shared list: 8, or on Metal 2 (matrix-unit row-list kernel) or 4 (M1-M4's
+    uint32_t kv_rows_grp_n;  // tokens of a shared list: 8, or on Metal 4 or 2 (matrix-unit row-list kernels) or 4 (M1-M4's
                              // simdgroup-matrix row-list kernel, GGML_METAL_FA_ROWS_SG_GRP)
     int8_t qsa_lists_reserve; // -1, else a graph reserve forces the kind of the lists (1) or of the dense mask (0)
                               // whatever its shape (see llama_qsa_lists_shape, llama_context::graph_reserve)
