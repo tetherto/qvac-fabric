@@ -626,6 +626,15 @@ struct llama_file_disk::impl {
     }
 
     void read_raw(void * ptr, size_t len) {
+        if (len == 0) {
+            return;
+        }
+
+        const size_t offset = tell();
+        if (offset > size || len > size - offset) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+
         if (has_direct_io()) {
             read_aligned_chunk(ptr, len);
         } else {
