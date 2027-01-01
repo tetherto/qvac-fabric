@@ -1,4 +1,7 @@
+#pragma once
+
 #include "common.cuh"
+#include "gdn-rec-idx.cuh"
 
 // GGML_OP_GATED_DELTA_NET_DEFERRED; base_out != nullptr writes the new base state there (the recurrent cache,
 // see ggml_cuda_try_gdn_deferred_cache_fusion) instead of the dst tail. per-seq stride is always D = S_v*S_v*H

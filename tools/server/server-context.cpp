@@ -1241,6 +1241,9 @@ private:
     // (llama_tree_verify_multi_seq), set in init()
     bool spec_tree_tgt       = false;
     bool spec_tree_multi_tgt = false;
+    // LLAMA_SPEC_TREE unset: trees where the deferred gdn commit verifies them. Chains on CUDA: trees lost 14% there with 4
+    // and 8 requests (DGX Spark, Qwen4-35B-A3B + DFlash2 with n-auto)
+    bool spec_tree_default   = false;
     // greedy slots without a drafter read the arg-max of the context's output rows instead of a sampler chain each
     bool argmax_rows_tgt     = false;
     // the step costs of the draft rate policy fit the target's device: the policy may size trees too
@@ -2379,6 +2382,7 @@ private:
         // tree drafts need a target that verifies them
         spec_tree_tgt       = spec && llama_tree_verify_supported(ctx_tgt);
         spec_tree_multi_tgt = spec_tree_tgt && llama_tree_verify_multi_seq(ctx_tgt);
+        spec_tree_default   = llama_memory_gdn_tree(llama_get_memory(ctx_tgt)) && !common_model_has_device_of(model_tgt, "CUDA");
         spec_tree_rates_tgt = spec_tree_tgt && params_base.speculative.draft.n_auto && params_base.speculative.draft.widths.empty() &&
                 common_model_is_radv_gfx1151(model_tgt);
         if (spec && !spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
@@ -2393,7 +2397,7 @@ private:
             const bool req = tree_dev_env() > 0;
             const int  tree_env = common_spec_tree_env_get().mode;
             const bool trees = spec_tree_tgt && common_speculative_drafts_trees(spec.get()) &&
-                (tree_env > 0 || (tree_env < 0 && llama_memory_gdn_tree(llama_get_memory(ctx_tgt))));
+                (tree_env > 0 || (tree_env < 0 && spec_tree_default));
             const int32_t n = req ? tree_dev_env() :
                 common_spec_tree_env_get().n > 0 ? common_spec_tree_env_get().n : common_speculative_n_max(spec.get());
             const auto & cal = common_speculative_lattice_tree_cal();
@@ -4792,8 +4796,7 @@ private:
         // lone slot only
         static const bool spec_tree_multi = !getenv("LLAMA_SPEC_TREE_MULTI") || atoi(getenv("LLAMA_SPEC_TREE_MULTI")) != 0;
         const int  spec_tree_env = common_spec_tree_env_get().mode;
-        const bool spec_gdn_tree = llama_memory_gdn_tree(llama_get_memory(ctx_tgt));
-        const bool spec_tree     = spec_tree_env < 0 ? spec_gdn_tree : spec_tree_env != 0;
+        const bool spec_tree     = spec_tree_env < 0 ? spec_tree_default : spec_tree_env != 0;
         std::vector<server_slot *> tree_slots;
         if (spec && spec_tree_tgt && spec_tree) {
             const size_t max_trees = spec_tree_multi && spec_tree_multi_tgt ? std::max<size_t>(1, llama_n_ubatch(ctx_tgt)/2) : 1;

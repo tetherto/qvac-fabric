@@ -7110,10 +7110,24 @@ struct offload_case {
     bool radv_gfx1151;
 };
 
+static bool has_exactly_the_backends_of(const llama_model * model, const std::vector<ggml_backend_dev_t> & devs) {
+    bool ok = !common_model_has_device_of(model, "no such backend");
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+        const bool listed = std::any_of(devs.begin(), devs.end(), [&](ggml_backend_dev_t dev) { return ggml_backend_dev_backend_reg(dev) == reg; });
+        ok = ok && common_model_has_device_of(model, ggml_backend_reg_name(reg)) == listed;
+    }
+    return ok;
+}
+
 static int check_offload_case(const offload_case & c) {
     const auto model = load_offload_model(c.devs, c.n_gpu_layers);
     const bool all_layers = llama_model_all_layers_on_devices(model.get());
     const bool radv_gfx1151 = common_model_is_radv_gfx1151(model.get());
+    if (!has_exactly_the_backends_of(model.get(), c.devs)) {
+        fprintf(stderr, "FAIL: %s: common_model_has_device_of\n", c.what.c_str());
+        return 1;
+    }
     printf("%s: all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), all_layers, radv_gfx1151);
     if (all_layers != c.all_layers || radv_gfx1151 != c.radv_gfx1151) {
         fprintf(stderr, "FAIL: %s: expected all layers on devices %d, RADV gfx1151 %d\n", c.what.c_str(), c.all_layers,

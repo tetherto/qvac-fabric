@@ -9702,12 +9702,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 // the MUSA compiler crashes on the kernel, see gated_delta_net_deferred.cu
                 return false;
 #else
-                const int64_t S_v    = op->src[2]->ne[0];
-                const bool    ragged = ggml_get_op_params_i32(op, 2) != 0;
-                // no tree layout of rec_idx (tree verify) yet
+                const int64_t            S_v    = op->src[2]->ne[0];
+                const gdn_rec_idx_layout layout = gdn_rec_idx_layout_of(op);
                 return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[0]->nb[0] == sizeof(float) &&
                     op->src[1]->nb[0] == sizeof(float) && op->src[5]->nb[0] == sizeof(float) &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && op->src[7]->ne[0] == (ragged ? 5 : 3) &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX) &&
                     !ggml_gdn_deferred_can_append(op);
 #endif // GGML_USE_MUSA
             }
@@ -9715,11 +9714,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 #ifdef GGML_USE_MUSA
                 return false;
 #else
-                const int64_t head_dim = ggml_get_op_params_i32(op, 2);
-                const bool    ragged   = ggml_get_op_params_i32(op, 4) != 0;
+                const int64_t            head_dim = ggml_get_op_params_i32(op, 2);
+                const gdn_rec_idx_layout layout   = gdn_rec_idx_layout_of(op);
                 return op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                     head_dim % WARP_SIZE == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0 &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && op->src[3]->ne[0] == (ragged ? 5 : 3) &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX) &&
                     !ggml_gdn_deferred_can_append(op);
 #endif // GGML_USE_MUSA
             }

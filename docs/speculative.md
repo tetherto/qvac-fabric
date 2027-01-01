@@ -183,6 +183,7 @@ In every other case the shared `n-auto` controller sets one model width: a sampl
 Without the confidence flag, neither fixed widths nor `n-auto` change.
 
 Greedy requests draft a tree instead of a chain where the target verifies trees: Qwen4 with the deferred GDN commit, on Metal and Vulkan.
+CUDA verifies trees too, but drafts chains unless `LLAMA_SPEC_TREE=1` is set: chains were faster with several requests.
 A tree holds the most likely tokens of the block, also second choices, and the target keeps the one path that matches.
 With the confidence flag on a target fully offloaded to RADV gfx1151, the rule above sizes the trees too, also next to an n-gram drafter.
 Otherwise `n-auto` sizes them, and only when DFlash2 is the only drafter. Set `LLAMA_SPEC_TREE=0` to draft chains.

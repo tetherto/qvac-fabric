@@ -421,7 +421,7 @@ struct common_params_speculative_ngram_cache {
 struct common_spec_tree_env {
     int32_t mode = -1; // LLAMA_SPEC_TREE: > 0 tree drafts where the target verifies trees (llama_tree_verify_supported),
                        // 0 never, -1 (unset or negative) the server's default: also only where the drafter grows trees
-                       // (DFlash2) and the deferred gdn commit verifies them (llama_memory_gdn_tree)
+                       // (DFlash2) and the deferred gdn commit verifies them (llama_memory_gdn_tree), not on CUDA
     int32_t n    = 0;  // LLAMA_SPEC_TREE_N: the nodes of a tree, 0 (unset or negative): as many as the chain's draft
 };
 
@@ -1148,6 +1148,9 @@ bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev);
 
 // true when the model has devices, all of them RADV gfx1151 Vulkan devices, and every layer is offloaded to them
 bool common_model_is_radv_gfx1151(const struct llama_model * model);
+
+// true when the model has a device of the backend with this name, for example "CUDA"
+bool common_model_has_device_of(const struct llama_model * model, const char * backend_name);
 
 // for testing purposes
 char * common_get_model_or_exit(int, char*[]);
