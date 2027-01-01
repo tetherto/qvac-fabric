@@ -3589,7 +3589,7 @@ static void ggml_cuda_mul_mat_canonical(
         return;
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) &&
-            !ggml_cuda_mul_mat_requests_full_f32(src0, src1, dst)) {
+            !ggml_cuda_mul_mat_requests_full_f32(src0, src1, dst) && !ggml_cuda_cublas_beats_mmf(src0, src1, ctx.device)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
