@@ -77,6 +77,10 @@ bool ggml_metal_gdn_scan_ok(const struct ggml_tensor * op, bool has_tensor);
 // takes the op
 size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tensor);
 
+// OUT_PROD: whether the types have a kernel at all, and whether the op runs on the tiled kernel
+bool ggml_metal_op_out_prod_supported(const struct ggml_tensor * op, bool has_simdgroup_mm);
+bool ggml_metal_op_out_prod_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mma (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_grp (const struct ggml_tensor * op);

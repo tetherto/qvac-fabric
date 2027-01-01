@@ -5847,19 +5847,21 @@ kernel void kernel_mul_mat_id_back_b_f32(
     }
 }
 
-kernel void kernel_mul_mat_id_back_b_q8_0(
+// each thread owns 16 consecutive columns of grad_b, i.e. one dequantize_func chunk of an expert row
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_mul_mat_id_back_b_q(
         constant ggml_metal_kargs_mul_mat_id_back_b & args,
-        device const char * as_in,   // as       [K, N, n_expert]            q8_0
+        device const char * as_in,   // as       [K, N, n_expert]            block_q
         device const char * g_in,    // grad_out [N, n_used, n_tok]          f32
         device const char * ids_in,  // ids      [n_used, n_tok]             i32
         device       char * dst,     // grad_b   [K, dst_ne1, n_tok]         f32
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
-    device const block_q8_0 * data_a = (device const block_q8_0 *) as_in;
-    device const float      * data_g = (device const float      *) g_in;
-    device const int32_t    * data_i = (device const int32_t    *) ids_in;
-    device       float      * data_d = (device       float      *) dst;
+    device const block_q * data_a = (device const block_q *) as_in;
+    device const float   * data_g = (device const float   *) g_in;
+    device const int32_t * data_i = (device const int32_t *) ids_in;
+    device       float   * data_d = (device       float   *) dst;
 
     const int slot = tgpig.x;
     const int t    = tgpig.y;
@@ -5867,30 +5869,147 @@ kernel void kernel_mul_mat_id_back_b_q8_0(
     const int u0 = (args.dst_ne1 == 1) ? 0          : slot;
     const int u1 = (args.dst_ne1 == 1) ? args.n_used : (slot + 1);
 
-    const int blocks_per_row = args.K / QK8_0;
+    device float4 * pdst = (device float4 *) (data_d + slot*args.d_nb1 + t*args.d_nb2);
 
-    for (int k = tpitg.x; k < args.K; k += ntg.x) {
-        const int ib = k / QK8_0;
-        const int ix = k % QK8_0;
+    for (int ic = tpitg.x; ic < args.K/16; ic += ntg.x) {
+        const int   ib = ic / nl;
+        const short il = ic % nl;
 
-        float acc = 0.0f;
+        float4x4 acc = float4x4(0.0f);
 
         for (int u = u0; u < u1; ++u) {
             const int e = data_i[u + t*args.ids_nb1];
             if (e < 0) {
                 continue; // unused slot (upstream mul_mat_id skips id < 0): zero gradient
             }
+            device const float * gu = data_g + u*args.g_nb1 + t*args.g_nb2;
+            device const block_q * ae = data_a + e*args.as_nb2 + ib;
             for (int n = 0; n < args.N; ++n) {
-                const float gv = data_g[n + u*args.g_nb1 + t*args.g_nb2];
-                device const block_q8_0 & blk = data_a[(e*args.N + n)*blocks_per_row + ib];
-                const float av = (float) blk.d * (float) blk.qs[ix];
-                acc += av*gv;
+                float4x4 av;
+                dequantize_func(ae + n*args.as_nb1, il, av);
+                acc += av*gu[n];
             }
         }
 
-        data_d[k + slot*args.d_nb1 + t*args.d_nb2] = acc;
+        for (short i = 0; i < 4; ++i) {
+            pdst[4*ic + i] = acc[i];
+        }
     }
 }
+
+typedef decltype(kernel_mul_mat_id_back_b_q<block_q8_0, 2, dequantize_q8_0>) kernel_mul_mat_id_back_b_q_t;
+
+template [[host_name("kernel_mul_mat_id_back_b_q4_0")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q4_0, 2,     dequantize_q4_0>;
+template [[host_name("kernel_mul_mat_id_back_b_q4_1")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q4_1, 2,     dequantize_q4_1>;
+template [[host_name("kernel_mul_mat_id_back_b_q5_0")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q5_0, 2,     dequantize_q5_0>;
+template [[host_name("kernel_mul_mat_id_back_b_q5_1")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q5_1, 2,     dequantize_q5_1>;
+template [[host_name("kernel_mul_mat_id_back_b_q8_0")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q8_0, 2,     dequantize_q8_0>;
+template [[host_name("kernel_mul_mat_id_back_b_q4_K")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q4_K, QK_NL, dequantize_q4_K>;
+template [[host_name("kernel_mul_mat_id_back_b_q5_K")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q5_K, QK_NL, dequantize_q5_K>;
+template [[host_name("kernel_mul_mat_id_back_b_q6_K")]] kernel kernel_mul_mat_id_back_b_q_t kernel_mul_mat_id_back_b_q<block_q6_K, QK_NL, dequantize_q6_K>;
+
+// grouped by expert: threadgroup (x, e) gathers the (token, slot) pairs of expert e and reuses each dequantized chunk for NB of them
+// each grad_b row has one writer that sums in order, so the result matches kernel_mul_mat_id_back_b_q
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_mul_mat_id_back_b_q_grp(
+        constant ggml_metal_kargs_mul_mat_id_back_b & args,
+        device const char * as_in,
+        device const char * g_in,
+        device const char * ids_in,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr short NB = N_MMID_BACK_B_NB;
+
+    device const block_q * data_a = (device const block_q *) as_in;
+    device const float   * data_g = (device const float   *) g_in;
+    device const int32_t * data_i = (device const int32_t *) ids_in;
+    device       float   * data_d = (device       float   *) dst;
+
+    const int e  = tgpig.y;
+    const int ic = tgpig.x*ntg.x + tpitg.x;
+
+    const int   ib = ic / nl;
+    const short il = ic % nl;
+
+    // the pairs i = t*n_used + u of the current window with ids[u, t] == e
+    threadgroup atomic_uint * cnt  = (threadgroup atomic_uint *) shmem;
+    threadgroup uint32_t    * list = (threadgroup uint32_t    *) shmem + 1;
+
+    const int n_all = args.n_tok*args.n_used;
+
+    device const block_q * ae = data_a + e*args.as_nb2 + ib;
+
+    for (int i0 = 0; i0 < n_all; i0 += N_MMID_BACK_B_WIN) {
+        if (tpitg.x == 0) {
+            atomic_store_explicit(cnt, 0, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int i = i0 + tpitg.x; i < min(i0 + N_MMID_BACK_B_WIN, n_all); i += ntg.x) {
+            const int32_t id = data_i[i%args.n_used + (i/args.n_used)*args.ids_nb1];
+            if (id == e) {
+                list[atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed)] = i;
+            } else if (id < 0 && e == 0) {
+                // unused slot (upstream mul_mat_id skips id < 0): zero gradient, written by the threadgroups of expert 0
+                device float4 * pdst = (device float4 *) (data_d + (i%args.n_used)*args.d_nb1 + (i/args.n_used)*args.d_nb2);
+                for (int jc = tgpig.x*ntg.x; jc < min(int(tgpig.x + 1)*ntg.x, args.K/16); ++jc) {
+                    for (short k = 0; k < 4; ++k) {
+                        pdst[4*jc + k] = 0.0f;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int n_e = atomic_load_explicit(cnt, memory_order_relaxed);
+
+        if (ic < args.K/16) {
+            for (int j0 = 0; j0 < n_e; j0 += NB) {
+                device const float * gb[NB];
+                float4x4 acc[NB];
+
+                FOR_UNROLL (short b = 0; b < NB; ++b) {
+                    const uint32_t i = list[min(j0 + b, n_e - 1)];
+                    gb[b]  = data_g + (i%args.n_used)*args.g_nb1 + (i/args.n_used)*args.g_nb2;
+                    acc[b] = float4x4(0.0f);
+                }
+
+                for (int n = 0; n < args.N; ++n) {
+                    float4x4 av;
+                    dequantize_func(ae + n*args.as_nb1, il, av);
+                    FOR_UNROLL (short b = 0; b < NB; ++b) {
+                        acc[b] += av*gb[b][n];
+                    }
+                }
+
+                FOR_UNROLL (short b = 0; b < NB; ++b) {
+                    if (j0 + b < n_e) {
+                        const uint32_t i = list[j0 + b];
+                        device float4 * pdst = (device float4 *) (data_d + (i%args.n_used)*args.d_nb1 + (i/args.n_used)*args.d_nb2);
+                        for (short k = 0; k < 4; ++k) {
+                            pdst[4*ic + k] = acc[b][k];
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+typedef decltype(kernel_mul_mat_id_back_b_q_grp<block_q8_0, 2, dequantize_q8_0>) kernel_mul_mat_id_back_b_q_grp_t;
+
+template [[host_name("kernel_mul_mat_id_back_b_grp_q4_0")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q4_0, 2,     dequantize_q4_0>;
+template [[host_name("kernel_mul_mat_id_back_b_grp_q4_1")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q4_1, 2,     dequantize_q4_1>;
+template [[host_name("kernel_mul_mat_id_back_b_grp_q5_0")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q5_0, 2,     dequantize_q5_0>;
+template [[host_name("kernel_mul_mat_id_back_b_grp_q5_1")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q5_1, 2,     dequantize_q5_1>;
+template [[host_name("kernel_mul_mat_id_back_b_grp_q8_0")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q8_0, 2,     dequantize_q8_0>;
+template [[host_name("kernel_mul_mat_id_back_b_grp_q4_K")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q4_K, QK_NL, dequantize_q4_K>;
+template [[host_name("kernel_mul_mat_id_back_b_grp_q5_K")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q5_K, QK_NL, dequantize_q5_K>;
+template [[host_name("kernel_mul_mat_id_back_b_grp_q6_K")]] kernel kernel_mul_mat_id_back_b_q_grp_t kernel_mul_mat_id_back_b_q_grp<block_q6_K, QK_NL, dequantize_q6_K>;
 
 // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated), the tail of the Qwen4 hyper-connection mixer: the raw down rows r
 // [n_li, n_t] are scaled (the SCALE output stays an output: its last rows are the injection), the first 256 of them
