@@ -1233,6 +1233,8 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_QWEN3TTS_GEN:
                     {
+                        // Older projectors encode instruction support in the variant name.
+                        hparams.gen_supports_instructions = hparams.gen_model_variant == "custom_voice_1b7";
                         get_bool(KEY_QWEN3TTS_INSTRUCTIONS, hparams.gen_supports_instructions, false);
                         // TODO: hardcoded for now, read from code_predictor_config instead
                         hparams.rope_theta = 1000000.0f;
