@@ -4,7 +4,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_8bit_storage : require
-#include "integer_dot.glsl"
+#extension GL_EXT_integer_dot_product : require
 #include "types.glsl"
 
 // One wave per row and tile of up to eight tokens. For 9-16 tokens
