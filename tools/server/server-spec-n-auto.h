@@ -83,15 +83,16 @@ struct server_spec_n_auto {
 
     // step times per batch row count: last t_window samples, the first one dropped (graph setup)
     // the row-count estimate (t_meas) is their minimum, since other server work only makes a step slower; the estimate
-    // per (generating slots, k) below (t_meas_gk) is their mean, see there
-    static constexpr int32_t t_window = 4;
+    // per (generating slots, k) below (t_meas_gk) is their median, see there
+    static constexpr int32_t t_window    = 4;
+    static constexpr int32_t t_window_gk = 16; // of t_samples_gk: a neighbor of the size in use differs by 1-2%
     std::vector<double>  t_samples; // [n_rows_max + 1][t_window]
     std::vector<int32_t> n_timed;   // [n_rows_max + 1]
 
     // the same per (generating slots, k), which the picks read first: a row count alone mixes steps of other shapes,
     // e.g. one slot with an 8-token draft and 4 slots with 1-token drafts (4 drafter blocks, other experts), so a slot
     // left alone at the end of a run read the 4-slot time for its long drafts and fell back to no draft
-    std::vector<double>  t_samples_gk; // [n_seq][n_max + 1][t_window]
+    std::vector<double>  t_samples_gk; // [n_seq][n_max + 1][t_window_gk]
     std::vector<int32_t> n_timed_gk;   // [n_seq][n_max + 1]
 
     // per n_gen: steps taken (for the probe) and the last k picked
@@ -108,6 +109,7 @@ struct server_spec_n_auto {
     static constexpr double  p_decay_seq = 0.95; // count decay per verify, own slot
     static constexpr double  p_prior     = 4.0;  // weight of the all-slot rate in a slot's rate, in verifies
     static constexpr double  r_keep      = 0.98; // keep the last k while it gives this fraction of the best rate
+    static constexpr double  r_keep_tree = 0.99; // the same for the size of tree drafts
     static constexpr int64_t probe_every = 32;   // re-time a neighbor of the best k every this many steps
 
     void init(int32_t n_seq_, int32_t n_max_, int32_t n_min_) {
@@ -118,7 +120,7 @@ struct server_spec_n_auto {
         n_rows_max = n_seq * (n_max + 1);
         t_samples    .assign((size_t) (n_rows_max + 1) * t_window, 0.0);
         n_timed      .assign((size_t) (n_rows_max + 1), 0);
-        t_samples_gk .assign((size_t) n_seq * (n_max + 1) * t_window, 0.0);
+        t_samples_gk .assign((size_t) n_seq * (n_max + 1) * t_window_gk, 0.0);
         n_timed_gk   .assign((size_t) n_seq * (n_max + 1), 0);
         n_steps      .assign(n_seq, 0);
         k_last       .assign(n_seq, -1);
@@ -163,16 +165,19 @@ struct server_spec_n_auto {
             return 0.0;
         }
         const size_t  i = (size_t) (n_gen - 1) * (n_max + 1) + k;
-        const int32_t n = std::min(n_timed_gk[i] - 1, t_window);
-        // the mean of the size's last samples. The minimum rated the size in use, timed every step, against neighbors
+        const int32_t n = std::min(n_timed_gk[i] - 1, t_window_gk);
+        // the middle of the size's last samples. The minimum rated the size in use, timed every step, against neighbors
         // timed only by probes: the minimum of more samples is lower, so the size in use looked cheap. One request on an
         // M5 Ultra (Qwen4-35B-A3B + DFlash2, 12 prompts of 16K): it timed 6 nodes 0.45 ms above 5 where fixed sizes
         // differ by 0.24, sized the trees at 5.6-6.6 nodes, 233.5 t/s (5 runs); the mean 236.3 (2 runs; fixed 7 nodes 238.9)
-        double t = 0.0;
-        for (int32_t s = 0; s < n; ++s) {
-            t += t_samples_gk[i * t_window + s];
+        // later the median: a few slow steps among the samples of a probed size kept it out
+        if (n < 1) {
+            return 0.0;
         }
-        return n > 0 ? t / n : 0.0;
+        const auto it = t_samples_gk.begin() + i * t_window_gk;
+        std::vector<double> t(it, it + n);
+        std::sort(t.begin(), t.end());
+        return 0.5 * (t[(n - 1) / 2] + t[n / 2]);
     }
 
     // timed samples of k on n_gen slots (the first step of a shape is not timed)
@@ -285,7 +290,7 @@ struct server_spec_n_auto {
         if (n_gen >= 1 && n_gen <= n_seq && rows % n_gen == 0 && rows / n_gen - 1 <= n_max) {
             const size_t i = (size_t) (n_gen - 1) * (n_max + 1) + (rows / n_gen - 1);
             if (n_timed_gk[i]++ > 0) {
-                t_samples_gk[i * t_window + (n_timed_gk[i] - 2) % t_window] = t;
+                t_samples_gk[i * t_window_gk + (n_timed_gk[i] - 2) % t_window_gk] = t;
             }
         }
         if (n_timed[rows]++ == 0) {
