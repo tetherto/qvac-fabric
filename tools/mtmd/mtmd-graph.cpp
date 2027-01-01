@@ -606,6 +606,8 @@ ggml_tensor * mtmd_graph::build_ffn(
 
     if (down) {
         cur = build_mm(down, cur);
+        // FFN outputs can exceed the F16 range (e.g. the last LightOnOCR layer), the reference runs in BF16
+        ggml_prec_set_acc(cur, GGML_PREC_BF16);
     }
 
     if (down_b) {
