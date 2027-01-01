@@ -3,7 +3,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_8bit_storage : require
-#include "integer_dot.glsl"
+#extension GL_EXT_integer_dot_product : require
 #include "types.glsl"
 
 // The gate and up projections share a Q8_1 vector and the same eight expert IDs.
