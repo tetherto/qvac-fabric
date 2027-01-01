@@ -2176,9 +2176,16 @@ static T backend_proc(ggml_backend_t backend, const char * name) {
     return reg ? (T) ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
+// the arg-max of an output head without its logits: a function of Vulkan or CUDA
+template <typename T>
+static T head_screen_proc(ggml_backend_t backend, const std::string & name) {
+    const T vk = backend_proc<T>(backend, ("ggml_backend_vk_head_screen_" + name).c_str());
+    return vk ? vk : backend_proc<T>(backend, ("ggml_backend_cuda_head_screen_" + name).c_str());
+}
+
 bool llama_context::screens_argmax() const {
     return std::any_of(backends.begin(), backends.end(), [](const ggml_backend_ptr & backend) {
-        const auto supported = backend_proc<bool (*)(ggml_backend_t)>(backend.get(), "ggml_backend_vk_head_screen_supported");
+        const auto supported = head_screen_proc<bool (*)(ggml_backend_t)>(backend.get(), "supported");
         return supported != nullptr && supported(backend.get());
     });
 }
@@ -2187,7 +2194,7 @@ bool llama_context::screens_argmax() const {
 size_t llama_context::head_screen_size(ggml_backend_t backend) const {
     const bool draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH;
     const bool asks  = cparams.output_argmax || (model.no_alloc() && !draft);
-    const auto size  = backend_proc<size_t (*)(ggml_backend_t, const ggml_tensor *)>(backend, "ggml_backend_vk_head_screen_size");
+    const auto size  = head_screen_proc<size_t (*)(ggml_backend_t, const ggml_tensor *)>(backend, "size");
     return size ? size(backend, asks ? model.output : nullptr) : 0;
 }
 

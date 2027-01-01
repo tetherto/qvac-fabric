@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <atomic>
 #include <memory>
 
 #if defined(GGML_USE_HIP)
@@ -1602,6 +1603,16 @@ struct ggml_cuda_cell_lists {
     }
 };
 
+// the writes to a buffer, for those who keep a copy of its data. Outlives the buffer, whose end counts as a write
+typedef std::shared_ptr<std::atomic<uint64_t>> ggml_cuda_write_counter;
+
+struct ggml_cuda_head_copy; // a 2-bit copy of a wide output head (head-screen.cu), shared by the contexts that read the head
+
+struct ggml_cuda_head_screen {
+    std::shared_ptr<const ggml_cuda_head_copy> copy;
+    std::unordered_set<const ggml_tensor *>    planned; // products of the current graph that the copy replaces
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1623,6 +1634,8 @@ struct ggml_backend_cuda_context {
     uint64_t bf16_count = 0; // F32 results that a kernel stored in BF16
     ggml_cuda_cell_lists cell_lists;
     uint64_t cell_lists_count = 0; // lists of cells written together with their mask
+    ggml_cuda_head_screen head_screen;
+    uint64_t head_screen_count = 0; // products with an output head replaced by a screened arg-max
     uint64_t topk_moe_count   = 0; // routings of the experts run in one kernel
     uint64_t moe_shared_count = 0; // weighted sums of experts that also add the shared expert
 

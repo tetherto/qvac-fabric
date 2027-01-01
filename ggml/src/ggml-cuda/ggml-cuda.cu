@@ -50,6 +50,7 @@
 #include "ggml-cuda/mmq-hc-pre.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/head-screen.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mmid-back.cuh"
@@ -1344,6 +1345,7 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    ggml_cuda_write_counter n_writes = std::make_shared<std::atomic<uint64_t>>(0);
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1356,7 +1358,16 @@ struct ggml_backend_cuda_buffer_context {
     }
 };
 
+static const ggml_cuda_write_counter & ggml_cuda_writes_to(ggml_backend_buffer_t buffer) {
+    return ((ggml_backend_cuda_buffer_context *) buffer->context)->n_writes;
+}
+
+static void ggml_cuda_count_write(ggml_backend_buffer_t buffer) {
+    ggml_cuda_writes_to(buffer)->fetch_add(1);
+}
+
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_cuda_count_write(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     delete ctx;
 }
@@ -1393,6 +1404,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 }
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    ggml_cuda_count_write(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1401,6 +1413,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_cuda_count_write(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1418,6 +1431,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_cuda_count_write(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1437,6 +1451,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    ggml_cuda_count_write(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1482,6 +1497,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    ggml_cuda_count_write(buffer);
     if (ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(src->buffer)) ||
         ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(dst->buffer))) {
         return false;
@@ -1511,6 +1527,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
+    ggml_cuda_count_write(buffer);
     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     for (size_t i = 0; i < n_tensors; i++) {
@@ -1559,6 +1576,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    ggml_cuda_count_write(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -3522,6 +3540,12 @@ static void ggml_cuda_mul_mat_canonical(
         const ggml_cuda_mmq_shared_src1 * shared_src1 = nullptr) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_DRAFT_SHORTLIST && ctx.head_screen.planned.count(dst) != 0) {
+        ggml_cuda_op_head_estimate(ctx, dst);
+        ctx.head_screen_count++;
+        return;
+    }
+
     // Many small F32 products (windowed attention): ahead of MMVF and cuBLAS, which are both slow on them.
     if (!ggml_cuda_mm_small_disabled() &&
         ggml_cuda_should_use_mm_small(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
@@ -4399,6 +4423,7 @@ static bool ggml_backend_cuda_end_async_upload(ggml_backend_t backend, ggml_tens
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    ggml_cuda_count_write(buf);
 
 #ifdef GGML_CUDA_CUTLASS
     if (ggml_backend_buft_is_cuda_repacked(buf->buft)) {
@@ -4438,6 +4463,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    ggml_cuda_count_write(buf);
 
 #ifdef GGML_CUDA_CUTLASS
     if (ggml_backend_buft_is_cuda_repacked(buf->buft)) {
@@ -4500,6 +4526,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
         return false;
     }
+    ggml_cuda_count_write(buf_dst);
 
     size_t copy_size = ggml_nbytes(dst);
     const bool src_repacked = ggml_backend_buft_is_cuda_repacked(buf_src->buft);
@@ -5920,6 +5947,7 @@ static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_c
 
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_cell_lists(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+static int ggml_cuda_try_head_screen(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
 
@@ -5973,6 +6001,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
     ggml_tensor * node = cgraph->nodes[i];
     if (node->op == GGML_OP_TOP_K_ROWS) {
         return ggml_cuda_try_cell_lists(*cuda_ctx, cgraph, i);
+    }
+    if (const int skipped = ggml_cuda_try_head_screen(*cuda_ctx, cgraph, i)) {
+        return skipped;
     }
 #ifdef GGML_CUDA_H3_FLASH_ATTN
     if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_SCALE) {
@@ -7296,6 +7327,9 @@ static bool ggml_cuda_mmq_src1_sharing_enabled() {
 static bool ggml_cuda_mmq_src1_shareable(const ggml_backend_cuda_context & ctx, const ggml_tensor * node, size_t & nbytes) {
     const ggml_tensor * src0 = node->src[0];
     const ggml_tensor * src1 = node->src[1];
+    if (ctx.head_screen.planned.count(node) != 0) { // reads F32
+        return false;
+    }
     if (node->op != GGML_OP_MUL_MAT || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || src0 == nullptr || src1 == nullptr ||
         src0->buffer == nullptr || !ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_NVFP4 ||
         src1->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
@@ -8237,6 +8271,75 @@ static int64_t ggml_cuda_plan_cell_lists(ggml_cuda_cell_lists & cell_lists, cons
     return n_lists;
 }
 
+// whether only the arg-max behind it reads the product of node i
+static bool ggml_cuda_only_argmax_reads(const ggml_cgraph * cgraph, const int i, const int i_argmax) {
+    const ggml_tensor * product = cgraph->nodes[i];
+    const int32_t       hint    = ggml_get_op_params_i32(product, 1);
+    return i_argmax < cgraph->n_nodes && cgraph->nodes[i_argmax]->op == GGML_OP_ARGMAX && cgraph->nodes[i_argmax]->src[0] == product &&
+        ggml_node_get_use_count(cgraph, i) == 1 &&
+        (hint == GGML_HINT_ARGMAX_ONLY || (hint == GGML_HINT_NONE && (product->flags & GGML_TENSOR_FLAG_OUTPUT) == 0));
+}
+
+static const ggml_tensor * ggml_cuda_stored_tensor(const ggml_tensor * t) {
+    return t->view_src != nullptr ? t->view_src : t;
+}
+
+static bool ggml_cuda_is_constant_weight(const ggml_tensor * weight) {
+    const ggml_tensor * t = ggml_cuda_stored_tensor(weight);
+    return t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) && !ggml_cuda_is_repacked(t) && (t->flags & GGML_TENSOR_FLAG_PARAM) == 0 &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+static bool ggml_cuda_can_screen_head(const ggml_cgraph * cgraph, const int i) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    const int j         = ggml_cuda_next_op(cgraph, i);
+    const int outputs[] = { i, j };
+    return ggml_cuda_only_argmax_reads(cgraph, i, j) && ggml_cuda_is_constant_weight(node->src[0]) &&
+        ggml_cuda_head_screen_supported(node, cgraph->nodes[j]) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, outputs, 2);
+}
+
+// the caller ranks the scores and computes those of the best rows itself
+static bool ggml_cuda_can_estimate_head(const ggml_tensor * node) {
+    return ggml_get_op_params_i32(node, 1) == GGML_HINT_DRAFT_SHORTLIST && ggml_cuda_is_constant_weight(node->src[0]) &&
+        ggml_cuda_head_estimate_supported(node);
+}
+
+// Makes the copy of the head here, so that a captured graph does not make it again in each replay
+static void ggml_cuda_plan_head_screen(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const bool concurrent_events_active) {
+    ctx.head_screen.planned.clear();
+    const bool enabled = !concurrent_events_active && !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available() && ggml_cuda_head_screen_enabled();
+    for (int i = 0; enabled && i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                (ggml_cuda_can_estimate_head(node) || ggml_cuda_can_screen_head(cgraph, i)) &&
+                ggml_cuda_head_screen_prepare(ctx, node->src[0], ggml_cuda_writes_to(ggml_cuda_stored_tensor(node->src[0])->buffer))) {
+            ctx.head_screen.planned.insert(node);
+        }
+    }
+}
+
+static int ggml_cuda_try_head_screen(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (ctx.head_screen.planned.count(cgraph->nodes[i]) == 0 || ggml_get_op_params_i32(cgraph->nodes[i], 1) == GGML_HINT_DRAFT_SHORTLIST) {
+        return 0;
+    }
+    const int j = ggml_cuda_next_op(cgraph, i);
+    ggml_cuda_op_head_screen(ctx, cgraph->nodes[i], cgraph->nodes[j]);
+    ctx.head_screen_count++;
+    return j - i;
+}
+
+// The next graph makes the copy again, and no captured graph may read the old one
+static void ggml_cuda_drop_stale_head_screen(ggml_backend_cuda_context & ctx) {
+    if (!ggml_cuda_head_screen_is_stale(ctx)) {
+        return;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+#ifdef USE_CUDA_GRAPH
+    ctx.cuda_graphs.clear();
+#endif
+    ctx.head_screen.copy = nullptr;
+}
+
 static int ggml_cuda_try_cell_lists(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     const auto it = ctx.cell_lists.planned.find(cgraph->nodes[i]);
     if (it == ctx.cell_lists.planned.end()) {
@@ -8277,6 +8380,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     const bool concurrent_events_active = ggml_cuda_prepare_concurrent_events(cuda_ctx, cgraph);
+    ggml_cuda_drop_stale_head_screen(*cuda_ctx);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -8326,6 +8430,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // a replay launches the captured kernels with their captured workspace, it needs no plan
     ggml_cuda_cutlass_activation_plan activation_plan;
     if (!use_cuda_graph || cuda_graph_update_required) {
+        ggml_cuda_plan_head_screen(*cuda_ctx, cgraph, concurrent_events_active);
         activation_plan = ggml_cuda_build_cutlass_activation_plan(cuda_ctx, cgraph, concurrent_events_active);
     }
 #ifdef USE_CUDA_GRAPH
@@ -10047,6 +10152,35 @@ static uint64_t ggml_backend_cuda_cell_lists_count(ggml_backend_t backend) {
     return ctx->cell_lists_count;
 }
 
+static uint64_t ggml_backend_cuda_head_screen_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->head_screen_count;
+}
+
+// whether the backend can compute the arg-max of an output head without its logits
+static bool ggml_backend_cuda_head_screen_supported(ggml_backend_t backend) {
+    GGML_UNUSED(backend);
+    return !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available();
+}
+
+// the bytes of the copy that the context holds or that it would make of this head
+static size_t ggml_backend_cuda_head_screen_size(ggml_backend_t backend, const ggml_tensor * head) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (const size_t nbytes_held = ggml_cuda_head_screen_nbytes_held(*ctx)) {
+        return nbytes_held;
+    }
+    const bool on_device = head != nullptr && head->buffer != nullptr &&
+        ggml_backend_buffer_get_type(head->buffer) == ggml_backend_cuda_buffer_type(ctx->device);
+    return on_device && ggml_backend_cuda_head_screen_supported(backend) && ggml_cuda_head_screen_enabled() && ggml_cuda_head_screen_shape_supported(head) ?
+        ggml_cuda_head_screen_nbytes(head) : 0;
+}
+
+// whether the backend would estimate this product with an output head if it had GGML_HINT_DRAFT_SHORTLIST
+static bool ggml_backend_cuda_draft_head_supported(ggml_backend_t backend, const ggml_tensor * logits) {
+    return ggml_backend_cuda_head_screen_supported(backend) && ggml_cuda_head_screen_enabled() &&
+        ggml_cuda_is_constant_weight(logits->src[0]) && ggml_cuda_head_estimate_supported(logits);
+}
+
 #ifdef GGML_CUDA_NVRTC_FUSION
 static uint64_t ggml_backend_cuda_q8_1_sink_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
@@ -10124,6 +10258,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_topk_moe_count") == 0) {
         return (void *)ggml_backend_cuda_topk_moe_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head_screen_count") == 0) {
+        return (void *)ggml_backend_cuda_head_screen_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head_screen_supported") == 0) {
+        return (void *)ggml_backend_cuda_head_screen_supported;
+    }
+    if (strcmp(name, "ggml_backend_cuda_draft_head_supported") == 0) {
+        return (void *)ggml_backend_cuda_draft_head_supported;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head_screen_size") == 0) {
+        return (void *)ggml_backend_cuda_head_screen_size;
     }
     if (strcmp(name, "ggml_backend_cuda_cell_lists_count") == 0) {
         return (void *)ggml_backend_cuda_cell_lists_count;
