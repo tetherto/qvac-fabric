@@ -416,7 +416,11 @@ On CPU and Vulkan the deferred commit also writes the states only once every few
 
 ### DFlash2 Draft Shortlist
 
-`LLAMA_DFLASH2_SHORTLIST=32` keeps the 32 best rows of a first pass over the drafter head and rescores them in float with the original head rows before the selector. It is on by default where the Vulkan backend has the kernel for that first pass (Strix Halo) and off elsewhere; `LLAMA_DFLASH2_SHORTLIST=0` turns it off. Only the proposals can change, the target still verifies every token. The kernel keeps a compact copy of the head (57 MB for a draft vocabulary of 98304 tokens).
+`LLAMA_DFLASH2_SHORTLIST=32` keeps the 32 best rows of a first pass over the drafter head and rescores them in float with the original head rows before the selector. It is on by default where the backend has the kernel for that first pass (Vulkan on Strix Halo, and CUDA) and off elsewhere; `LLAMA_DFLASH2_SHORTLIST=0` turns it off. Only the proposals can change, the target still verifies every token.
+
+On CUDA the first pass reads the same 2-bit copy as the target's [screened output head](build.md#screened-output-head), so it needs no more memory, and `GGML_CUDA_HEAD_SCREEN=0` turns both off. It applies when the drafter uses the target's Q8_0 or Q6_K head (2048 columns), with at least 32768 rows in its draft vocabulary or in the first range of it, and the batch has at most 64 draft positions.
+
+On Vulkan the kernel keeps its own compact copy of the head (57 MB for a draft vocabulary of 98304 tokens).
 It applies only when the head is the target's shared Q6_K head (2048 columns, 2048 to 262144 rows, a multiple of 16), the drafter decodes blocks of 8 tokens with at most 8 blocks per step, and no logits are requested. Any other drafter keeps the full head and logs the reason when the variable is set.
 
 ### Synthetic Acceptance
