@@ -8724,6 +8724,7 @@ struct ggml_tensor * ggml_gated_delta_net_back(
     GGML_ASSERT(q->ne[1] == k->ne[1]);
     GGML_ASSERT(q->ne[3] == k->ne[3]);
     GGML_ASSERT(v->ne[1] % q->ne[1] == 0);
+    GGML_ASSERT(q->ne[3] > 0 && v->ne[3] % q->ne[3] == 0);
 
     // Gradients of all six inputs are packed as contiguous, MEM_ALIGN-padded
     // slices of a single 1D result, in src order: q, k, v, g, beta, state.
