@@ -800,6 +800,130 @@ void test_cancellation_and_fp16_rounding(const std::string & zip_path) {
     std::printf("[fp16+cancel] IEEE-754 subnormal RNE + cancellation PASSED\n");
 }
 
+void test_review_regressions(const std::string & zip_path, const std::string & tmp_dir) {
+    // 1. Failed Stream::reset() with unsupported language must preserve cached final_result
+    //    and keep rejecting accept_waveform() until a valid reset() succeeds.
+    {
+        Options opts;
+        opts.model_path = zip_path;
+        opts.backend = "cpu";
+        opts.n_threads = 2;
+        Engine eng(opts);
+        auto stream = eng.create_stream();
+        const auto pcm = make_test_pcm(8000);
+        stream->accept_waveform(pcm.data(), pcm.size(), 16000);
+        const Result orig = stream->finalize(0.0f);
+        require(orig.encoder_frames > 0, "failed-reset setup finalize");
+
+        TranscribeRequest bad_req;
+        bad_req.language = "zz-nonexistent";
+        bool reset_threw = false;
+        try { stream->reset(bad_req); } catch (const std::exception &) { reset_threw = true; }
+        require(reset_threw, "reset with unsupported language must throw");
+
+        // Cached final_result must still be intact.
+        const Result after = stream->finalize(0.0f);
+        require(after.text == orig.text && after.encoder_frames == orig.encoder_frames,
+                "failed reset must preserve cached final_result");
+
+        // accept_waveform() must still reject audio until a successful reset().
+        bool accept_threw = false;
+        try { stream->accept_waveform(pcm.data(), 320, 16000); } catch (const std::exception &) { accept_threw = true; }
+        require(accept_threw, "accept_waveform after failed reset on finalized stream must throw");
+
+        // Valid reset() recovers the stream cleanly.
+        stream->reset();
+        stream->accept_waveform(pcm.data(), 3200, 16000);
+        const Result recovered = stream->finalize(0.0f);
+        require(recovered.encoder_frames > 0, "valid reset after failed reset must recover");
+    }
+
+    // 2. Token timestamps must scale with 0.02 * output_downsampling_factor (test factors 1 and 2).
+    for (int od : { 1, 2 }) {
+        ggml_context * src_ctx = nullptr;
+        gguf_context * src_gf = gguf_init_from_file(zip_path.c_str(), { false, &src_ctx });
+        require(src_gf && src_ctx, "open zip fixture for od timestamp test");
+        gguf_context * dst_gf = gguf_init_empty();
+        gguf_set_kv(dst_gf, src_gf);
+        gguf_set_val_u32(dst_gf, "tinyasr.output_downsampling_factor", (uint32_t) od);
+
+        std::vector<tinyasr_fixtures::SynthTensor> tensors;
+        const int64_t nt = gguf_get_n_tensors(src_gf);
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * tname = gguf_get_tensor_name(src_gf, i);
+            ggml_tensor * t = ggml_get_tensor(src_ctx, tname);
+            tinyasr_fixtures::SynthTensor st;
+            st.name = tname;
+            const int nd = ggml_n_dims(t);
+            for (int d = 0; d < nd; ++d) st.ne.push_back(t->ne[d]);
+            st.data.resize(static_cast<size_t>(ggml_nelements(t)));
+            std::memcpy(st.data.data(), t->data, st.data.size() * sizeof(float));
+            if (st.name == "enc.out_ds.bias") {
+                st.ne = { od };
+                st.data.assign((size_t) od, 0.0f);
+            } else if (st.name.rfind("join.", 0) == 0 || st.name.rfind("dec.", 0) == 0 || st.name == "lang_dec.weight") {
+                std::fill(st.data.begin(), st.data.end(), 0.0f);
+            }
+            if (st.name == "join.enc.weight") {
+                // ne = {32, 16}: pass through enc_out[0] -> join[0]
+                st.data[0] = 1.0f;
+            } else if (st.name == "join.out.weight") {
+                // Emit token 16 when h[0] > 0 (frame 5), blank otherwise.
+                st.data[16 * 16 + 0] = 20.0f;
+            } else if (st.name == "join.out.bias") {
+                for (float & v : st.data) v = -10.0f;
+                st.data[0] = 5.0f;
+            }
+            tensors.push_back(std::move(st));
+        }
+        const std::string p = tmp_dir + "/od-" + std::to_string(od) + ".gguf";
+        tinyasr_fixtures::write_gguf_file(p, dst_gf, tensors);
+        gguf_free(dst_gf);
+        gguf_free(src_gf);
+        ggml_free(src_ctx);
+
+        TinyAsrModel model(p, false, 1, "cpu");
+        require(model.config().output_downsampling_factor == od, "od config match");
+        std::vector<float> enc(10 * 32, 0.0f);
+        enc[5 * 32 + 0] = 5.0f; // trigger token 16 at encoder frame 5
+        TransducerDecoder dec(model, 0, /*beam=*/1, /*max_sym=*/1);
+        require(dec.decode_frames(enc.data(), 10), "od timestamp decode");
+        Result res;
+        dec.extract_result(res, true);
+        require(res.tokens.size() == 1 && res.tokens[0].frame == 5,
+                "expected 1 token at frame 5 for od=" + std::to_string(od));
+        const double expected_t = 5.0 * 0.02 * (double) od;
+        require(std::fabs(res.tokens[0].time_s - expected_t) < 1e-6,
+                "token time_s mismatch for od=" + std::to_string(od) +
+                ": got=" + std::to_string(res.tokens[0].time_s) +
+                " expected=" + std::to_string(expected_t));
+    }
+
+    // 3. Upstream balance_quotes() behavior in format_tokens():
+    //    - unpaired « or » dropped (e.g. "«hello world" -> "hello world")
+    //    - inverted »hello« normalized to «hello» (and mapped to lang_quotes if configured)
+    //    - standalone « dropped ("hello « world" -> "hello world")
+    //    - matched pairs preserved ("«hello world»" -> "“hello world”" on lang 0, "«hello world»" on lang 1)
+    {
+        TinyAsrModel model(zip_path, false, 1, "cpu");
+        const auto & cfg = model.config();
+        // ids: 3="▁", 13="«", 14="»", 16="▁hello", 17="▁world", 18="e2"
+        // Lang 0 has quotes="“”", Lang 1 has quotes=""
+        require(TransducerDecoder::format_tokens(cfg, 1, { 16, 3, 13, 18, 17 }) == "hello e2 world",
+                "unpaired opening « must be dropped");
+        require(TransducerDecoder::format_tokens(cfg, 1, { 16, 17, 14 }) == "hello world",
+                "unpaired closing » must be dropped");
+        require(TransducerDecoder::format_tokens(cfg, 1, { 16, 3, 13, 17 }) == "hello world",
+                "standalone « between words must be dropped");
+        require(TransducerDecoder::format_tokens(cfg, 1, { 14, 18, 17, 13 }) == "\xC2\xAB" "e2 world" "\xC2\xBB",
+                "inverted quotes normalized by word position");
+        require(TransducerDecoder::format_tokens(cfg, 0, { 14, 18, 17, 13 }) == "\xE2\x80\x9C" "e2 world" "\xE2\x80\x9D",
+                "inverted quotes normalized and mapped to lang_quotes");
+    }
+
+    std::printf("[review] failed-reset safety, od=1/2 timestamps, and balance_quotes PASSED\n");
+}
+
 } // namespace
 
 int main() {
@@ -822,6 +946,7 @@ int main() {
         test_malformed_ggufs(zip_path, zap_path, tmp.string());
         test_tdt_beam_exact_and_multilingual_hotwords(zap_path, tmp.string());
         test_cancellation_and_fp16_rounding(zip_path);
+        test_review_regressions(zip_path, tmp.string());
 
         fs::remove_all(tmp);
         std::printf("test-tinyasr: ALL PASSED\n");

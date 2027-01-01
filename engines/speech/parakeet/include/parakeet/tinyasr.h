@@ -62,8 +62,8 @@ struct TranscribeRequest {
 struct TokenSpan {
     int32_t id = 0;
     std::string piece;
-    int frame = 0;       // 25 Hz encoder frame index
-    double time_s = 0.0; // frame * 0.04
+    int frame = 0;       // encoder output frame index (50 Hz / output_downsampling_factor)
+    double time_s = 0.0; // frame * 0.02 * output_downsampling_factor
     float log_prob = 0.0f;
 };
 

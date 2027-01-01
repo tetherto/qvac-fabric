@@ -135,24 +135,45 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
 
         // Host buffers: PCM input + Fbank features + encoder output/proj slabs +
         // packed allowed joiner rows + streaming caches + beam candidate histories +
-        // scheduler host overhead + CPU execution scratch.
+        // extracted Result::tokens storage + scheduler host overhead + CPU scratch.
         const uint64_t pcm_bytes = sat_mul(n_samples, sizeof(float));
         const uint64_t fbank_bytes = sat_mul(sat_mul(total_fbank_u64, (uint64_t) cfg.n_mels), sizeof(float));
-        const uint64_t out_frames = std::max<uint64_t>(1ull, total_fbank_u64 / 4ull);
+        // Streaming finalize() appends default 0.64 s tail silence (64 fbank frames)
+        // plus up to one chunk remainder; include that in the decoder frame bound.
+        const uint64_t stream_tail_fbank = request.streaming_chunks
+            ? sat_add(64ull, sat_mul(2ull, (uint64_t) std::max(1, cfg.chunk_frames)))
+            : 0ull;
+        const uint64_t decode_fbank_u64 = sat_add(total_fbank_u64, stream_tail_fbank);
+        const uint64_t frames_50hz = std::max<uint64_t>(1ull, sat_add(decode_fbank_u64, 1ull) / 2ull);
+        const uint64_t od = std::max<uint64_t>(1ull, (uint64_t) cfg.output_downsampling_factor);
+        const uint64_t out_frames = std::max<uint64_t>(1ull, sat_add(frames_50hz, od - 1ull) / od);
         const uint64_t enc_out_bytes = sat_mul(sat_mul(out_frames, (uint64_t) cfg.encoder_out_dim), sizeof(float));
         const uint64_t enc_proj_bytes = sat_mul(sat_mul(out_frames, (uint64_t) cfg.joiner_dim), sizeof(float));
         const uint64_t n_allowed = (uint64_t) model.allowed_token_ids(lang_id).size();
         const uint64_t packed_joiner_bytes = sat_mul(
             n_allowed, sat_mul(sat_add((uint64_t) cfg.joiner_dim, 1ull), sizeof(float)));
-        // Peak beam scratch: B active + up to 2B candidate hypotheses (tokens + frames + log_probs + dec_proj) + logits.
+        // Greedy (RNN-T and TDT) and TDT beam search can emit up to max_symbols_per_step
+        // non-blank tokens per encoder frame; RNN-T beam search emits at most 1 per frame.
+        const bool multi_emit_per_frame = (request.beam_size == 1) || cfg.is_tdt();
+        const uint64_t syms_per_frame = multi_emit_per_frame
+            ? (uint64_t) request.max_symbols_per_step
+            : 1ull;
+        const uint64_t max_tokens = sat_mul(out_frames, syms_per_frame);
+        // Peak decoder memory: active + candidate hypotheses (tokens, frames, log_probs,
+        // dec_proj, LSTM states), joiner logits, plus extracted Result::tokens & text
+        // built while decoder histories remain live.
         const uint64_t per_hyp_hist = sat_mul(
-            out_frames, (uint64_t) (sizeof(int32_t) + sizeof(int) + sizeof(float)));
+            max_tokens, (uint64_t) (sizeof(int32_t) + sizeof(int) + sizeof(float)));
         const uint64_t per_hyp_state = sat_add(
             per_hyp_hist,
             sat_add(sat_mul((uint64_t) cfg.joiner_dim, sizeof(float)),
                     sat_mul((uint64_t) cfg.dec_lstm_hidden * 2ull, sizeof(float))));
+        const uint64_t hyp_mult = (request.beam_size == 1) ? 1ull : 3ull;
+        const uint64_t result_spans_bytes = sat_mul(
+            max_tokens, sat_add((uint64_t) sizeof(TokenSpan), 16ull));
         const uint64_t beam_bytes = sat_add(
-            sat_mul(sat_mul((uint64_t) request.beam_size, 3ull), per_hyp_state),
+            sat_add(sat_mul(sat_mul((uint64_t) request.beam_size, hyp_mult), per_hyp_state),
+                    result_spans_bytes),
             sat_mul(n_allowed, sizeof(float)));
         const uint64_t stream_bytes = request.streaming_chunks ? detail::stream_state_host_bytes(model) : 0ull;
 

@@ -902,10 +902,12 @@ void Stream::reset(const TranscribeRequest & request) {
     std::lock_guard<std::mutex> lock(impl_->stream_mutex);
     validate_request(request);
     const int lang_id = impl_->engine->model->resolve_language(request.language);
+
+    // Stay in Failed across state mutation; only mark Active once all initialization succeeds.
+    impl_->lifecycle = Impl::Lifecycle::Failed;
+    impl_->final_result = Result{};
     impl_->request = request;
     impl_->accepted_samples = 0;
-    impl_->lifecycle = Impl::Lifecycle::Active;
-    impl_->final_result = Result{};
     impl_->start_cancel_gen = impl_->engine->cancel_gen.load(std::memory_order_relaxed);
     impl_->cancelled = false;
     impl_->lang_id = lang_id;
@@ -920,6 +922,7 @@ void Stream::reset(const TranscribeRequest & request) {
     impl_->fbank_ms = 0.0;
     impl_->encode_ms = 0.0;
     impl_->decode_ms = 0.0;
+    impl_->lifecycle = Impl::Lifecycle::Active;
 }
 
 Engine::Engine(const Options & options) : impl_(std::make_shared<Impl>()) {

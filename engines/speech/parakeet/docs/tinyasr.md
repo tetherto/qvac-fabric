@@ -141,12 +141,23 @@ Headers: [`include/parakeet/tinyasr.h`](../include/parakeet/tinyasr.h) and
   - Zipformer2 (`en-es-it-pt`, `jfk.wav`, 273×512): CPU `cos = 1.0000000` (`rel_l2 = 9.4e-7`, `max_abs = 1.6e-6`); Metal `cos = 0.9999999` (`rel_l2 = 4.3e-4`).
   - Zapformer (`ja`, 154×512): CPU `cos = 1.0000000` (`rel_l2 = 2.0e-6`, `max_abs = 3.4e-7`); Metal `cos = 0.9999993` (`rel_l2 = 1.2e-3`).
 - **Streaming vs chunked-offline equivalence** (`test-tinyasr`): max diff `1.2e-7` on Zipformer2 and `< 1e-4` on Zapformer; bit-exact `0.0` Fbank batch vs stream.
-- **Recorded speed (`q8_0`, 4 CPU threads / Metal):**
+- **End-to-end streaming RTF (`q8_0`, Apple M4 Max, identical 320 ms chunk feed with no real-time sleeps, `beam = 1`, `tail_silence_s = 0.64 s`, median of 7 runs after 1 warm-up; wall time from first `accept_waveform()` through `finalize()`, warm engine load reported separately):**
+
+  | Pack / Clip | Backend | Warm Load | Wall Time | Fbank / Encode / Decode | RTF | Speed |
+  |---|---|---:|---:|---:|---:|---:|
+  | Zipformer2 `en-es-it-pt` (`jfk.wav`, 11.00 s, `en`) | CPU (4 threads) | 91.6 ms | 198.5 ms | 4.5 / 177.9 / 16.0 ms | 0.0180 | 55.4× RT |
+  | Zipformer2 `en-es-it-pt` (`jfk.wav`, 11.00 s, `en`) | Metal (`MTL0`) | 62.4 ms | 334.5 ms | 4.4 / 314.6 / 15.3 ms | 0.0304 | 32.9× RT |
+  | Zipformer2 `en-es-it-pt` (`jfk.wav`, 11.00 s, `en`) | Core ML ANE (`encoder_used_coreml = true`) | 221.0 ms | 103.5 ms | 4.4 / 84.2 / 14.7 ms | 0.0094 | **106.3× RT** |
+  | Zapformer `ja` (`ja.wav`, 6.24 s, `ja`) | CPU (4 threads) | 96.8 ms | 135.1 ms | 2.7 / 120.9 / 11.6 ms | 0.0217 | 46.2× RT |
+  | Zapformer `ja` (`ja.wav`, 6.24 s, `ja`) | Metal (`MTL0`) | 66.9 ms | 170.1 ms | 2.6 / 156.2 / 11.2 ms | 0.0273 | 36.7× RT |
+  | Zapformer `ja` (`ja.wav`, 6.24 s, `ja`) | Core ML ANE (`encoder_used_coreml = true`) | 208.5 ms | 68.9 ms | 2.7 / 55.6 / 10.9 ms | 0.0110 | **90.6× RT** |
+
+- **Offline full-context speed (`q8_0`, 4 CPU threads / Metal):**
   - Zipformer2 `en-es-it-pt` (`jfk.wav`, 11.0 s): **65.3× RT** on CPU (120 ms encode + 44 ms decode).
   - Zapformer `ja` (6.24 s): **56.8× RT** on CPU (81 ms encode + 26 ms decode), **100.7× RT** on Metal (35 ms encode + 24 ms decode).
-- **Apple Neural Engine (`test-tinyasr-coreml`, `PARAKEET_COREML=ON`, M4 Max):**
-  - Zipformer2 `en-es-it-pt`: **100.0% ANE** (`MLComputePlan`: 2,599 ANE / 0 GPU / 0 CPU), **71–79 ms** warm load, **2.25–2.58 ms/chunk (137–146× RT)**, `cos = 0.99994` (min chunk `0.99991`, partial-chunk flush `0.99991`), identical EN/IT/ES transcripts.
-  - Zapformer `ja`: **100.0% ANE** (`MLComputePlan`: 2,273 ANE / 0 GPU / 0 CPU), **56 ms** warm load, **2.57 ms/chunk (130× RT)**, `cos = 0.9986` (partial-chunk flush `0.9989`, 520-chunk long-stream tail `0.9978`), identical JA transcript.
+- **Apple Neural Engine encoder parity & placement (`test-tinyasr-coreml`, `PARAKEET_COREML=ON`, M4 Max):**
+  - Zipformer2 `en-es-it-pt`: **100.0% ANE** (`MLComputePlan`: 2,611 ANE / 0 GPU / 0 CPU), **71.1 ms** warm `.mlmodelc` load (encoder-only chunk latency **2.25–2.58 ms/chunk**), `cos = 0.99994` (min chunk `0.99988`, partial-chunk flush `0.99992`), identical EN/IT/ES transcripts.
+  - Zapformer `ja`: **100.0% ANE** (`MLComputePlan`: 2,273 ANE / 0 GPU / 0 CPU), **57.7 ms** warm `.mlmodelc` load (encoder-only chunk latency **2.57 ms/chunk**), `cos = 0.9984` (partial-chunk flush `0.9990`, 520-chunk long-stream tail `0.9969`), identical JA transcript.
 - **CTest targets:**
   - `test-tinyasr` (`unit`, model-free): Fbank, synthetic Zipformer2 + LSTM & Zapformer + TDT + Conv2 offline/streaming/beam/hotwords/log-probs/hardening/CLI tests.
   - `test-tinyasr-fit` (`unit`, model-free): metadata-only weightless memory-fit parity, offline & streaming workload scaling, saturated margins, invalid inputs.

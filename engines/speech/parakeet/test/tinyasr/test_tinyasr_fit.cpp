@@ -118,12 +118,45 @@ void test_arch_fit(const std::string & label, const std::string & model_path,
     require(stream_long.host_bytes > stream_short.host_bytes,
             label + ": streaming host bytes should scale with audio length");
 
+    TranscribeRequest stream_beam2 = stream_req;
+    stream_beam2.beam_size = 2;
     TranscribeRequest stream_beam8 = stream_req;
     stream_beam8.beam_size = 8;
+    const FitResult stream_b2 = project(model_path, 12.0, stream_beam2);
     const FitResult stream_b8 = project(model_path, 12.0, stream_beam8);
+    check_projection(stream_b2);
     check_projection(stream_b8);
-    require(stream_b8.host_bytes > stream_long.host_bytes,
+    require(stream_b8.host_bytes > stream_b2.host_bytes,
             label + ": larger beam_size should increase projected host memory");
+
+    // Raising max_symbols_per_step from 1 to 64 must increase projected host memory
+    // on paths that allow multiple emissions per frame (greedy RNN-T/TDT and TDT beam),
+    // covering both hypothesis histories and extracted TokenSpan result storage.
+    TranscribeRequest sym1 = stream_req;
+    sym1.beam_size = 1;
+    sym1.max_symbols_per_step = 1;
+    TranscribeRequest sym64 = sym1;
+    sym64.max_symbols_per_step = 64;
+    const FitResult fit_s1 = project(model_path, 60.0, sym1);
+    const FitResult fit_s64 = project(model_path, 60.0, sym64);
+    check_projection(fit_s1);
+    check_projection(fit_s64);
+    require(fit_s64.host_bytes > fit_s1.host_bytes + 4ull * 1024ull * 1024ull,
+            label + ": max_symbols_per_step=64 on 60s stream must increase host_bytes for multi-emission histories & TokenSpans");
+
+    if (label == "zapformer") {
+        TranscribeRequest tdt_b4_s1 = stream_req;
+        tdt_b4_s1.beam_size = 4;
+        tdt_b4_s1.max_symbols_per_step = 1;
+        TranscribeRequest tdt_b4_s64 = tdt_b4_s1;
+        tdt_b4_s64.max_symbols_per_step = 64;
+        const FitResult fit_tb1 = project(model_path, 60.0, tdt_b4_s1);
+        const FitResult fit_tb64 = project(model_path, 60.0, tdt_b4_s64);
+        check_projection(fit_tb1);
+        check_projection(fit_tb64);
+        require(fit_tb64.host_bytes > fit_tb1.host_bytes + 16ull * 1024ull * 1024ull,
+                "zapformer: TDT beam max_symbols_per_step=64 must scale all beam hypothesis histories");
+    }
 
     // 1-hour (3600 s) offline fit must complete with shape-only measurement (no huge host alloc).
     const FitResult hour_fit = project(model_path, 3600.0, req);

@@ -112,6 +112,125 @@ inline float log_add_exp(float a, float b) {
     return a + std::log1p(std::exp(b - a));
 }
 
+// Decode one UTF-8 codepoint starting at `pos` and advance `pos`.
+uint32_t next_utf8_cp(const std::string & s, size_t & pos) {
+    const unsigned char c = static_cast<unsigned char>(s[pos]);
+    if (c < 0x80) { ++pos; return c; }
+    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+        const uint32_t cp = ((uint32_t) (c & 0x1F) << 6) | ((uint32_t) s[pos + 1] & 0x3F);
+        pos += 2;
+        return cp;
+    }
+    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+        const uint32_t cp = ((uint32_t) (c & 0x0F) << 12) | (((uint32_t) s[pos + 1] & 0x3F) << 6) |
+                            ((uint32_t) s[pos + 2] & 0x3F);
+        pos += 3;
+        return cp;
+    }
+    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+        const uint32_t cp = ((uint32_t) (c & 0x07) << 18) | (((uint32_t) s[pos + 1] & 0x3F) << 12) |
+                            (((uint32_t) s[pos + 2] & 0x3F) << 6) | ((uint32_t) s[pos + 3] & 0x3F);
+        pos += 4;
+        return cp;
+    }
+    ++pos;
+    return c;
+}
+
+bool is_alnum_cp(uint32_t cp) {
+    if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    if (cp < 0x80) return false;
+    if (cp >= 0x00A0 && cp <= 0x00BF) return false; // Latin-1 punctuation (« » ¡ ¿ etc.)
+    if (cp >= 0x2000 && cp <= 0x206F) return false; // General Punctuation
+    if (cp >= 0x2500 && cp <= 0x25FF) return false; // Box / Block (incl. U+2581 ▁)
+    if (cp >= 0x3000 && cp <= 0x303F) return false; // CJK Symbols and Punctuation
+    if (cp >= 0xFF01 && cp <= 0xFF0F) return false; // Fullwidth punct
+    if (cp >= 0xFF1A && cp <= 0xFF20) return false;
+    if (cp >= 0xFF3B && cp <= 0xFF40) return false;
+    if (cp >= 0xFF5B && cp <= 0xFF65) return false;
+    return true;
+}
+
+void replace_all(std::string & s, const std::string & from, const std::string & to) {
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+// Match upstream TelegramMessenger/TinyASR `text::balance_quotes`:
+// TinyASR v5.6 emits shared quote tokens `«` (id 13) and `»` (id 14), often with
+// inverted direction or unpaired. Normalize leading quote direction to `«`,
+// trailing direction to `»`, then drop any unmatched quote markers.
+void balance_quotes(std::vector<std::string> & words) {
+    static const std::string kOpen = "\xC2\xAB";  // «
+    static const std::string kClose = "\xC2\xBB"; // »
+
+    for (std::string & w : words) {
+        if (w.find(kOpen) == std::string::npos && w.find(kClose) == std::string::npos) continue;
+
+        size_t front_edge = w.size();
+        size_t last_alnum_end = 0;
+        for (size_t pos = 0; pos < w.size(); ) {
+            const size_t start = pos;
+            const uint32_t cp = next_utf8_cp(w, pos);
+            if (is_alnum_cp(cp)) {
+                if (front_edge == w.size()) front_edge = start;
+                last_alnum_end = pos;
+            }
+        }
+
+        // Leading non-alnum prefix: » -> «
+        std::string head = w.substr(0, front_edge);
+        std::string rest = w.substr(front_edge);
+        replace_all(head, kClose, kOpen);
+        w = head + rest;
+
+        // Recompute trailing non-alnum suffix after potential replacement (lengths equal, 2 bytes each)
+        std::string pre = w.substr(0, last_alnum_end);
+        std::string tail = w.substr(last_alnum_end);
+        replace_all(tail, kOpen, kClose);
+        w = pre + tail;
+    }
+
+    std::vector<size_t> open_stack;
+    for (size_t i = 0; i < words.size(); ++i) {
+        std::string & w = words[i];
+        if (w.find(kOpen) == std::string::npos && w.find(kClose) == std::string::npos) continue;
+        std::string out;
+        out.reserve(w.size());
+        for (size_t pos = 0; pos < w.size(); ) {
+            const size_t start = pos;
+            const uint32_t cp = next_utf8_cp(w, pos);
+            if (cp == 0x00AB) {
+                open_stack.push_back(i);
+                out.append(w, start, pos - start);
+            } else if (cp == 0x00BB) {
+                if (!open_stack.empty()) {
+                    open_stack.pop_back();
+                    out.append(w, start, pos - start);
+                }
+            } else {
+                out.append(w, start, pos - start);
+            }
+        }
+        w = std::move(out);
+    }
+
+    for (size_t idx : open_stack) {
+        const size_t k = words[idx].rfind(kOpen);
+        if (k != std::string::npos) {
+            words[idx].erase(k, kOpen.size());
+        }
+    }
+
+    words.erase(std::remove_if(words.begin(), words.end(),
+                               [](const std::string & s) { return s.empty(); }),
+                words.end());
+}
+
 // Extract the two UTF-8 characters of a quote pair string (e.g. "“”", "„”", "「」").
 bool split_quote_pair(const std::string & quotes, std::string & open_q, std::string & close_q) {
     if (quotes.empty()) return false;
@@ -944,13 +1063,14 @@ void TransducerDecoder::extract_result(Result & out, bool finalized) const {
     }
     const Hypothesis & best = *best_ptr;
     out.tokens.reserve(best.tokens.size());
+    const double frame_step_s = 0.02 * (double) cfg.output_downsampling_factor;
     double lp_sum = 0.0;
     int lp_count = 0;
     for (size_t i = 0; i < best.tokens.size(); ++i) {
         const int32_t tid = best.tokens[i];
         const int fr = best.frames[i];
         const float lp = (i < best.token_log_probs.size()) ? best.token_log_probs[i] : 0.0f;
-        out.tokens.push_back({ tid, cfg.tokens[(size_t) tid], fr, (double) fr * 0.04, lp });
+        out.tokens.push_back({ tid, cfg.tokens[(size_t) tid], fr, (double) fr * frame_step_s, lp });
         // Average over content tokens (exclude <eou> marker id 12).
         if (!(tid == 12 && cfg.tokens[(size_t) tid] == "\"")) {
             lp_sum += (double) lp;
@@ -962,10 +1082,12 @@ void TransducerDecoder::extract_result(Result & out, bool finalized) const {
 }
 
 std::string TransducerDecoder::format_tokens(const ModelConfig & cfg, int lang_id, const std::vector<int32_t> & ids) {
-    std::string raw;
-    std::string open_q, close_q;
-    const bool map_quotes = (lang_id >= 0 && lang_id < (int) cfg.langs.size()) &&
-                            split_quote_pair(cfg.langs[(size_t) lang_id].quotes, open_q, close_q);
+    static const std::string kSpMark = "\xE2\x96\x81"; // U+2581 ▁
+    static const std::string kOpenQ  = "\xC2\xAB";     // «
+    static const std::string kCloseQ = "\xC2\xBB";     // »
+
+    std::vector<std::string> words;
+    bool pending_space = false;
 
     for (int32_t tid : ids) {
         if (tid < 0 || tid >= cfg.vocab_size || tid == cfg.blank_id) continue;
@@ -974,34 +1096,48 @@ std::string TransducerDecoder::format_tokens(const ModelConfig & cfg, int lang_i
         if (p.rfind("<reserved", 0) == 0 || p.rfind("<dup:", 0) == 0) continue;
         // TinyASR v5.6: shared id 12 ("\"" in piece table) is the <eou> marker.
         if (tid == 12 && p == "\"") continue;
-        if (map_quotes && p == "\xC2\xAB") { // «
-            raw += open_q;
-            continue;
+
+        size_t cur = 0;
+        while (cur < p.size()) {
+            const size_t at = p.find(kSpMark, cur);
+            if (at == cur) {
+                pending_space = true;
+                cur += kSpMark.size();
+                continue;
+            }
+            const size_t seg_end = (at == std::string::npos) ? p.size() : at;
+            std::string seg = p.substr(cur, seg_end - cur);
+            const bool starts_word = pending_space || words.empty();
+            pending_space = false;
+            if (!seg.empty()) {
+                if (starts_word) {
+                    words.push_back(std::move(seg));
+                } else {
+                    words.back() += seg;
+                }
+            }
+            if (at == std::string::npos) break;
+            pending_space = true;
+            cur = at + kSpMark.size();
         }
-        if (map_quotes && p == "\xC2\xBB") { // »
-            raw += close_q;
-            continue;
-        }
-        raw += p;
     }
 
-    // Replace SentencePiece U+2581 ("▁", UTF-8 E2 96 81) with ASCII space.
+    balance_quotes(words);
+
+    std::string open_q, close_q;
+    const bool map_quotes = (lang_id >= 0 && lang_id < (int) cfg.langs.size()) &&
+                            split_quote_pair(cfg.langs[(size_t) lang_id].quotes, open_q, close_q);
+
     std::string text;
-    text.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ) {
-        if (i + 2 < raw.size() &&
-            (unsigned char) raw[i] == 0xE2 &&
-            (unsigned char) raw[i + 1] == 0x96 &&
-            (unsigned char) raw[i + 2] == 0x81) {
-            text.push_back(' ');
-            i += 3;
-        } else {
-            text.push_back(raw[i]);
-            ++i;
+    for (size_t i = 0; i < words.size(); ++i) {
+        if (map_quotes) {
+            replace_all(words[i], kOpenQ, open_q);
+            replace_all(words[i], kCloseQ, close_q);
         }
+        if (i > 0) text.push_back(' ');
+        text += words[i];
     }
 
-    // Trim leading/trailing ASCII spaces.
     size_t start = 0;
     while (start < text.size() && text[start] == ' ') ++start;
     size_t end = text.size();
