@@ -9,11 +9,12 @@
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
-template <int ncols1, bool oob>
+// pack_rows: the list holds the kv_rows entries of the columns instead, next to their mask, and its count is padded to count_step
+template <int ncols1, bool oob, bool pack_rows>
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
         const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int ne30, const int n_queries,
-        const int n_kv_max, const int64_t s31, const int64_t s33) {
+        const int n_kv_max, const int64_t s31, const int64_t s33, const int32_t * rows_ptr, half * packed_mask_ptr, const int count_step) {
     ggml_cuda_pdl_sync();
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -38,6 +39,8 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 
     const half * mask = mask_ptr + sequence*s33 + q0*s31;
     int32_t * indices = indices_ptr + (int64_t(sequence)*gridDim.x + group)*n_kv_max;
+    const int32_t * rows = pack_rows ? rows_ptr + int64_t(sequence)*ne30 : nullptr;
+    half * packed_mask = pack_rows ? packed_mask_ptr + int64_t(sequence)*n_kv_max : nullptr;
 
     __shared__ int warp_offsets[256/warp_size];
     __shared__ int row_count;
@@ -89,7 +92,10 @@ static __global__ void flash_attn_mask_to_sparse_indices(
             const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
             const int dst = row_count + warp_offsets[warp] + warp_item_offset + popc(selected_warp[item] & lane_mask);
             if ((selected_warp[item] & ((lane_mask_t)1 << lane)) && dst < n_kv_max) {
-                indices[dst] = i;
+                indices[dst] = pack_rows ? rows[i] : i;
+                if constexpr (pack_rows) {
+                    packed_mask[dst] = mask[i];
+                }
             }
             warp_item_offset += popc(selected_warp[item]);
         }
@@ -104,9 +110,12 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     const int count = min(row_count, n_kv_max);
     for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
         indices[i] = -1;
+        if constexpr (pack_rows) {
+            packed_mask[i] = -INFINITY;
+        }
     }
     if (tid == 0) {
-        counts_ptr[int64_t(sequence)*gridDim.x + group] = count;
+        counts_ptr[int64_t(sequence)*gridDim.x + group] = pack_rows ? GGML_PAD(count, count_step) : count;
     }
     __syncthreads();
 
@@ -128,11 +137,28 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     // the last group of queries is partial only if ncols1 does not divide n_queries
     GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
-                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
-                                             flash_attn_mask_to_sparse_indices<8, false>;
+    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false, false> :
+                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true,  false> :
+                                             flash_attn_mask_to_sparse_indices<8, false, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
-        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
+        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33,
+        (const int32_t *) nullptr, (half *) nullptr, 1);
+    CUDA_CHECK(cudaGetLastError());
+#endif // !defined(GGML_USE_MUSA)
+}
+
+void ggml_cuda_flash_attn_ext_pack_kv_rows(
+        const ggml_tensor * kv_rows, const ggml_tensor * mask, int32_t * rows, half * packed_mask, int32_t * lengths, int32_t length_step, cudaStream_t stream) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(kv_rows, mask, rows, packed_mask, lengths, length_step, stream);
+    GGML_ABORT("kv_rows is not supported on MUSA");
+#else
+    GGML_ASSERT(mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[0] % length_step == 0);
+    const int n_kv = mask->ne[0];
+    const ggml_cuda_kernel_launch_params launch_params(dim3(1, mask->ne[3], 1), dim3(256, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_mask_to_sparse_indices<1, false, true>, launch_params,
+        (const half *) mask->data, rows, lengths, n_kv, 1, n_kv, mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half),
+        (const int32_t *) kv_rows->data, packed_mask, length_step);
     CUDA_CHECK(cudaGetLastError());
 #endif // !defined(GGML_USE_MUSA)
 }

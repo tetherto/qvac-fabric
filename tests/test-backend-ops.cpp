@@ -36679,6 +36679,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2304, 1, 8, GGML_TYPE_F16, 4));
+    // decode-size steps of short sequences: one query a list, with a long gap between the picked cells and the tail
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t n_lists : {1, 3, 40}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 2304, 1, n_lists, type_KV, 4,
+                                                                    0.0f, false, GGML_TYPE_COUNT, 2051, false, 1700));
+        }
+    }
     // lists that cover the whole cache, so that the mask has as many columns as K has rows
     for (int64_t hs : {128, 256}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 4, 1024, 1024, 256, 1));
@@ -39089,6 +39096,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // QSA attention of Qwen4-35B-A3B (16 q heads over 2 KV heads of 256): each verify token attends to its own list of
     // selected cells (pools of 4 consecutive cells), 8 and 32 verify rows
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512,  1, 8,  GGML_TYPE_F16, 4));
+    // lists with a long gap, as in the decode steps of 1, 8 and 40 short sequences
+    for (int64_t n_lists : {1, 8, 40}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 2304, 1, n_lists, GGML_TYPE_F16, 4,
+                                                                0.0f, false, GGML_TYPE_COUNT, 2051, false, 1700));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 1536, 1, 32, GGML_TYPE_F16, 4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2048, 1, 8,  GGML_TYPE_F16, 4));
     // a list per sequence (the verify tokens of a sequence share it): 1 and 4 sequences of 8 tokens
