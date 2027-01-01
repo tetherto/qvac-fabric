@@ -16446,6 +16446,7 @@ enum class mmid_repack_variant {
     // expert 0, so one expert gets n_used/2 pairs a token (the sorted tiles hold up to 16 pairs of one expert even at 8 or
     // fewer tokens)
     glu_split_down_dup,
+    glu_split_down_sum, // glu_split_down, then the sum of the expert rows times the routing weights (a whole MoE FFN)
     glu_split_down_x, // glu_split_down whose last expert reads separate q8_0 2-D weights (ggml_mul_mat_id_x: a shared expert)
 };
 
@@ -16459,6 +16460,7 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
         case mmid_repack_variant::glu_split_down_pad: return "glu_split_down_pad";
         case mmid_repack_variant::glu_split_down_cat: return "glu_split_down_cat";
         case mmid_repack_variant::glu_split_down_dup: return "glu_split_down_dup";
+        case mmid_repack_variant::glu_split_down_sum: return "glu_split_down_sum";
         case mmid_repack_variant::glu_split_down_x: return "glu_split_down_x";
     }
     return "?";
@@ -16515,6 +16517,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::glu_split_down:
             case mmid_repack_variant::glu_split_down_pad:
             case mmid_repack_variant::glu_split_down_cat:
+            case mmid_repack_variant::glu_split_down_sum:
             case mmid_repack_variant::glu_split_down_dup: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
             case mmid_repack_variant::glu_split_down_x: return { "MUL_MAT_ID_X+MUL_MAT_ID_X+GLU", "MUL_MAT_ID_X+MUL_MAT_ID_X+GLU+MUL_MAT_ID_X" };
             default:                               return {};
@@ -16556,6 +16559,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         const bool down_cat    = variant == mmid_repack_variant::glu_split_down_cat;
         const bool down_dup    = variant == mmid_repack_variant::glu_split_down_dup;
         const bool routed      = variant == mmid_repack_variant::glu_split_down || variant == mmid_repack_variant::glu_split_down_x ||
+                                 variant == mmid_repack_variant::glu_split_down_sum ||
                                  down_pad || down_cat;
 
         // the experts of the gate/up weights and of the down weight
@@ -16627,6 +16631,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::glu_split_down:
             case mmid_repack_variant::glu_split_down_pad:
             case mmid_repack_variant::glu_split_down_cat:
+            case mmid_repack_variant::glu_split_down_sum:
             case mmid_repack_variant::glu_split_down_dup:
                 {
                     ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_gu);
@@ -16634,7 +16639,19 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                     out = ggml_swiglu_split(ctx, out, ggml_mul_mat_id(ctx, as_up, b, ids));
                     ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_down, m, k, n_dn);
                     ggml_set_name(as_down, "as_down");
+                    ggml_tensor * w = nullptr;
+                    if (variant == mmid_repack_variant::glu_split_down_sum) {
+                        w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+                        ggml_set_name(w, "w");
+                    }
                     out = ggml_mul_mat_id(ctx, as_down, out, ids);
+                    if (w) {
+                        ggml_tensor * scaled = ggml_mul(ctx, out, w);
+                        out = ggml_view_2d(ctx, scaled, k, n, scaled->nb[2], 0);
+                        for (int i = 1; i < n_used; ++i) {
+                            out = ggml_add(ctx, out, ggml_view_2d(ctx, scaled, k, n, scaled->nb[2], i*scaled->nb[1]));
+                        }
+                    }
                 } break;
             case mmid_repack_variant::glu_split_down_x:
                 {
@@ -31516,6 +31533,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     // im2col 1D
+    // one channel (a depthwise conv's rows as the batch), dilated: Metal kernel_im2col_1d
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2057, 1, 300, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {13, 1, 64, 1}, {5, 1, 1, 1}, 1, 0, 0, 0, 1, 0, false));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {3000, 128, 1, 1}, {3, 128, 1280, 1}, 1, 0, 1, 0, 1, 0, false));
     // deepseek4v / deepseek41v aligner: 3x3 stride-3 unfold (F.unfold == im2col)
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {48, 33, 1024, 1}, {3, 3, 1024, 1}, 3, 3, 0, 0, 1, 1, true));
@@ -34522,6 +34542,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 517, 2048, mmid_repack_variant::glu_split_down, false, true));
+    // the type mixes of UD-Q4_K_M's layers (gate/up, down), alone and with the sum of the expert rows
+    for (auto [t, td] : std::initializer_list<std::pair<ggml_type, ggml_type>> {
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }, { GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K } }) {
+        for (int64_t n : { 256, 700 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down,
+                        false, true, t, 0, false, 1.0f, td));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_sum,
+                        false, true, t, 0, false, 1.0f, td));
+        }
+    }
     // a q8_0 shared expert in the routed pass of k-quant experts (ggml_mul_mat_id_x, Qwen4-35B-A3B UD-Q4_K_M; Metal
     // kernel_moe_sp from 5 to 256 tokens, chained up to 64)
     for (int64_t n : { 5, 8, 16, 64, 65, 256 }) {
@@ -35802,6 +35832,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2304, 1, 8, GGML_TYPE_F16, 4));
+    // a prompt's lists of 4 tokens (Metal kernel_flash_attn_ext_rows_prompt)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, 4, 40));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 65536, 9216, 4, 33, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 512, 4, 64, GGML_TYPE_F16, 40));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, 4, 40, GGML_TYPE_F16, 0, 0.0f, false,
+                GGML_TYPE_COUNT, 333, true, 37));
     // lists that cover the whole cache, so that the mask has as many columns as K has rows
     for (int64_t hs : {128, 256}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 4, 1024, 1024, 256, 1));

@@ -1255,6 +1255,101 @@ kernel void kernel_dsv4_hc_post_norm_f32(
     }
 }
 
+// kernel_dsv4_hc_post_norm_f32 of a prompt for kernel_hc_mix_i8: 4 values a load, FC_hc_post_norm_nq loads a thread; the
+// normed row only as int8 rows (a scale per 32 values, as kernel_moe_i8_in) in kernel_hc_mix_i8's tiles, and the norm's
+// scale of each row, from which the tail makes the normed rows again: half the bytes of storing them
+constant short FC_hc_post_norm_nq [[function_constant(FC_HC_POST_NORM + 2)]];
+
+kernel void kernel_dsv4_hc_post_norm_i8(
+        constant ggml_metal_kargs_dsv4_hc_post & args,
+        constant ggml_metal_kargs_hc_post_norm & nargs,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        device const char * w,
+        device       uint * act,
+        device      float * rs,
+        device      float * act_s,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int ih  = tgpig.x;
+    const int it  = tgpig.y;
+    const int nth = ntg.x;
+
+    const float pw = dsv4_hc_post_weight(args, *(device const float *) (post + ih*args.nb_p0 + it*args.nb_p1));
+
+    device const float4 * px = (device const float4 *) (x + it*args.nb_x1);
+    device const float4 * pr = (device const float4 *) (residual + ih*args.nb_r1 + it*args.nb_r2);
+    device       float4 * pd = (device       float4 *) (dst + ih*args.nb_d1 + it*args.nb_d2);
+    device const float4 * pw4 = (device const float4 *) (w + ih*nargs.nb_w1);
+
+    float4 v[4];
+    float sumsq = 0.0f;
+    FOR_UNROLL (short j = 0; j < FC_hc_post_norm_nq; ++j) {
+        const int i = tiitg + j*nth;
+        v[j] = px[i]*pw + pr[i];
+        sumsq += dot(v[j], v[j]);
+    }
+    FOR_UNROLL (short j = 0; j < FC_hc_post_norm_nq; ++j) {
+        pd[tiitg + j*nth] = v[j];
+    }
+
+    sumsq = simd_sum(sumsq);
+    if (tiisg == 0) {
+        shmem[sgitg] = sumsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot = 0.0f;
+    for (short i = 0; i < nth/32; ++i) {
+        tot += shmem[i];
+    }
+
+    const float scale = 1.0f/sqrt(tot/args.n_embd + nargs.eps);
+
+    if (tiitg == 0) {
+        rs[it*4 + ih] = scale;
+    }
+
+    const int nk   = nargs.xh_ld/32;
+    const int tile = it/32;
+    const int kb0  = ih*(args.n_embd/32);
+
+    FOR_UNROLL (short j = 0; j < FC_hc_post_norm_nq; ++j) {
+        const int    i = tiitg + j*nth;
+        const float4 a = v[j]*scale*pw4[i];
+
+        float amax = max(max(fabs(a.x), fabs(a.y)), max(fabs(a.z), fabs(a.w)));
+        float nonf = any((as_type<uint4>(a) & 0x7f800000u) == 0x7f800000u) ? 1.0f : 0.0f;
+        FOR_UNROLL (short s = 1; s < 8; s *= 2) {
+            amax = max(amax, simd_shuffle_xor(amax, s));
+            nonf = max(nonf, simd_shuffle_xor(nonf, s));
+        }
+
+        // as moe_i8_scale and moe_i8_inv_scale
+        const float d  = amax/127.0f;
+        const bool  ok = nonf == 0.0f && d > 0.0f;
+
+        const uint q = ok ? as_type<uint>(char4(rint(a*(1.0f/d)))) : 0u;
+
+        const int   kb = kb0 + i/8;
+        const short x4 = i%4;       // values 4 x4 .. of half (i/4)%2 of the block
+        const short yy = it%8;
+        const short l  = (x4 & 1) + 8*(x4 >> 1) + 2*(yy & 3) + 16*(yy >> 2);
+        const uint64_t b = (uint64_t) tile*nk + kb;
+
+        act[b*256 + 128*((i/4)%2) + 4*l + (it%32)/8] = q;
+        if (i%8 == 0) {
+            act_s[b*32 + 4*yy + (it%32)/8] = nonf != 0.0f ? NAN : d;
+        }
+    }
+}
+
 kernel void kernel_dsv4_hc_post_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,

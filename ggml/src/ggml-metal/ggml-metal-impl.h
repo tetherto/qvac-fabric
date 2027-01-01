@@ -244,6 +244,7 @@
 #define FC_HC_POST_NORM                3200
 #define FC_MUL_MM_ID_GRP               3300
 #define FC_FLASH_ATTN_EXT_ROWS_TENSOR  3400
+#define FC_MOE_I8                      3500
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -832,6 +833,23 @@ typedef struct {
     uint64_t nbg1;
     uint64_t nbg2;
 } ggml_metal_kargs_flash_attn_ext_rows_reduce;
+
+// kernel_flash_attn_ext_rows_prompt
+typedef struct {
+    int32_t  ne02;  // query heads
+    int32_t  ne11;  // cells of a list
+    int32_t  ne33;  // lists
+    float    scale;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb31;
+    uint64_t nb33;
+} ggml_metal_kargs_flash_attn_ext_rows_prompt;
 
 // GGML_OP_FLASH_ATTN_EXT with kv_rows lists shared by the 2, 4 or 8 query rows of a slice on simdgroup matrices, for
 // the GPUs without the tensor API (kernel_flash_attn_ext_rows_sg): a threadgroup takes the GQA query heads of one KV
@@ -2381,7 +2399,7 @@ typedef struct {
     uint64_t nb_d1;   // hc_pre output token stride
     int32_t  nt;      // tokens (kernel_hc_pre_mm_mma; the scalar kernel takes them as a function constant)
     int32_t  nsplit;  // kernel_hc_pre_mm_mma: the SCALE input is the sum of nsplit K slices of the down projection,
-    uint64_t nb_rs;   // nb_rs bytes apart (GGML_METAL_FUSION_HC_MIX)
+    uint64_t nb_rs;   // nb_rs bytes apart (GGML_METAL_FUSION_HC_MIX); kernel_hc_pre_mm_big: the row stride of the gamma
 } ggml_metal_kargs_hc_pre_mm;
 
 typedef struct {
@@ -2677,6 +2695,17 @@ typedef struct {
     uint64_t nb_n2;
     int32_t  xh_ld; // FC_HC_POST_NORM + 0: xn as half rows of xh_ld values a token (the skinny mixer down's input)
 } ggml_metal_kargs_hc_post_norm;
+
+// kernel_hc_mix_i8
+typedef struct {
+    int32_t  nt;    // tokens
+    int32_t  nr;    // rows of the down projection
+    int32_t  nkb;   // blocks of 32 inputs
+    float    s_scale;
+    float    s_bias;
+    uint64_t nb_w1;
+    uint64_t nb_s1;
+} ggml_metal_kargs_hc_mix_i8;
 
 // GGML_METAL_FUSION_SHEXP_GATE: dst = moe + sh*sigmoid(dot(w, x)) per token
 typedef struct {

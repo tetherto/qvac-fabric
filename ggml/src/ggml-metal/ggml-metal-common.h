@@ -100,6 +100,8 @@ bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
 // after the half copy of the input (bytes, 0 = none)
 bool   ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate);
 bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct ggml_tensor * down);
+// more tokens than GGML_METAL_MOE_SP_MAX
+bool   ggml_metal_op_moe_sp_past_max(const struct ggml_tensor * gate);
 bool   ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down);
 bool   ggml_metal_op_moe_sp_x_ok(const struct ggml_tensor * op);
 bool   ggml_metal_op_moe_sp_x_supported(const struct ggml_tensor * op);

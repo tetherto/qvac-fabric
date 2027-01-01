@@ -466,6 +466,13 @@ bool ggml_metal_op_moe_sp_x_supported(const struct ggml_tensor * op) {
         src1->ne[2] == ids->ne[1] && src1->nb[0] == sizeof(float) && op->type == GGML_TYPE_F32;
 }
 
+bool ggml_metal_op_moe_sp_past_max(const struct ggml_tensor * gate) {
+    int64_t mn = 0;
+    int64_t mx = 0;
+    ggml_metal_op_moe_sp_range(&mn, &mx);
+    return gate->src[2]->ne[1] > mx;
+}
+
 bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_tensor * down) {
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * up   = glu->src[1];
@@ -487,7 +494,7 @@ bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_t
 
     const int64_t nf = wg->ne[1];
 
-    // past GGML_METAL_MOE_SP_MAX tokens only for a q6_K down projection, which has no int8 tiles: its half kernels
+    // past GGML_METAL_MOE_SP_MAX tokens only for a q6_K down projection without the int8 tiles: its half kernels
     // are slower (M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M q5_K/q6_K layers at 2048 tokens 3.64 -> 2.78 ms)
     int64_t mn = 0;
     int64_t mx = 0;
