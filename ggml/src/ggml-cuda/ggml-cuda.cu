@@ -7203,9 +7203,9 @@ struct ggml_cuda_cutlass_activation_plan {
     }
 
 #ifdef USE_CUDA_GRAPH
-    void allocate_graph(ggml_cuda_graph * graph, bool update_required) {
+    void allocate_graph(ggml_cuda_graph * graph) {
         if (workspace_size != 0) {
-            workspace = (char *) graph->reserve_workspace(workspace_size, update_required);
+            workspace = (char *) graph->reserve_workspace(workspace_size);
         }
     }
 #endif
@@ -8324,11 +8324,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
-    ggml_cuda_cutlass_activation_plan activation_plan =
-        ggml_cuda_build_cutlass_activation_plan(cuda_ctx, cgraph, concurrent_events_active);
+    // a replay launches the captured kernels with their captured workspace, it needs no plan
+    ggml_cuda_cutlass_activation_plan activation_plan;
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        activation_plan = ggml_cuda_build_cutlass_activation_plan(cuda_ctx, cgraph, concurrent_events_active);
+    }
 #ifdef USE_CUDA_GRAPH
     if (use_cuda_graph) {
-        activation_plan.allocate_graph(graph, cuda_graph_update_required);
+        activation_plan.allocate_graph(graph);
     } else {
         activation_plan.allocate_direct(*cuda_ctx);
     }

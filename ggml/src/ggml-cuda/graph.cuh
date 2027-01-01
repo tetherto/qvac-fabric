@@ -80,14 +80,14 @@ struct ggml_cuda_graph {
     }
 
     // chunks captured during an update point at pending_workspace; commit it once every chunk is captured
-    void * reserve_workspace(size_t size, bool update_required) {
+    void * reserve_workspace(size_t size) {
         if (size == 0) {
             return nullptr;
         }
         if (workspace.size >= size) {
             return workspace.data;
         }
-        GGML_ASSERT(update_required && pending_workspace.data == nullptr);
+        GGML_ASSERT(pending_workspace.data == nullptr);
         pending_workspace = owned_buffer(size);
         return pending_workspace.data;
     }
