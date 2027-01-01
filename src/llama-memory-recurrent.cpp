@@ -1222,7 +1222,7 @@ bool llama_memory_recurrent::gdn_cells_stay(uint32_t n_rs) const {
 }
 
 void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens,
-        const int32_t * tree_parent, const int32_t * seq_off) {
+        const int32_t * tree_parent, const int32_t * seq_off, int32_t * next) {
     GGML_ASSERT(gdn_deferred);
     // trees: one per seq, the seqs one after another (the equal split, or ragged with seq_off), each of at most K tokens
     GGML_ASSERT(!tree_parent || gdn_tree);
@@ -1305,6 +1305,20 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
             slot_new[i] = append ? rec_slot[cell_id] : 1 - rec_slot[cell_id];
             last_new[i] = std::min(n_tok, K);
             rows_new[i] = append ? first + n_tok : last_new[i];
+            if (next) {
+                // The second half replays all K pending rows of the first and writes back to the original slot.
+                GGML_ASSERT(n_rs == 1 && n_seqs == 1 && !tree_parent && !seq_off && n_tok/2 >= K);
+                next[0] = K;
+                next[1] = r[2];
+                next[2] = 2*cell_id + rec_slot[cell_id];
+                if (gdn_tree) {
+                    for (uint32_t k = 0; k < K; ++k) {
+                        next[3 + k] = k;
+                        next[3 + K + k] = (int32_t) k - 1;
+                    }
+                }
+                slot_new[i] = rec_slot[cell_id];
+            }
             tree_new[i] = tree_parent != nullptr;
             if (tree_parent && append) {
                 pre_new[i] = (int32_t) replay.size();
@@ -2159,9 +2173,9 @@ int64_t llama_memory_recurrent_context::get_gdn_k() const {
     return mem->gdn_k;
 }
 
-void llama_memory_recurrent_context::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, const llama_ubatch & ubatch) const {
+void llama_memory_recurrent_context::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, const llama_ubatch & ubatch, int32_t * next) const {
     mem->set_input_gdn_deferred(s_copy_base, rec_idx, get_n_rs(), ubatch.n_seqs, ubatch.n_seq_tokens,
-            ubatch.is_tree() ? ubatch.tree_parent : nullptr, ubatch.is_ragged() ? ubatch.seq_off : nullptr);
+            ubatch.is_tree() ? ubatch.tree_parent : nullptr, ubatch.is_ragged() ? ubatch.seq_off : nullptr, next);
 }
 
 int32_t llama_memory_recurrent_context::s_copy_src(int i) const {

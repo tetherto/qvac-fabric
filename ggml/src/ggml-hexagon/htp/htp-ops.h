@@ -137,9 +137,9 @@ enum htp_op_code {
     HTP_OP_INVALID
 };
 
-// ABI 4 includes htp_mm_kernel_params.swiglu and direct SSM_CONV with a third input
-// for the current tokens and a second output for the updated history.
-#define HTP_OPS_ABI_VERSION    4
+// ABI 6 combines the SSM Scan HMX residual tiles with direct SSM_CONV and
+// htp_mm_kernel_params.swiglu.
+#define HTP_OPS_ABI_VERSION    6
 
 #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
 #define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS
