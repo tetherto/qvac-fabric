@@ -234,13 +234,13 @@ template <int C, bool BF16> struct head_part {
 
     __device__ __forceinline__ head_part(const ggml_cuda_gdn_mma_args & a, shared_head<C> & s, int h, int seq) : a(a), s(s) {
         // ragged: the seq's tokens start at token t_beg of a single sequence dimension
-        const int64_t t_beg = a.seq_off ? a.seq_off[seq] : 0;
-        n_tok = a.seq_off ? a.seq_off[seq + 1] - t_beg : a.n_tokens;
+        const int64_t t_beg = a.seq_begin ? a.seq_begin[seq] : 0;
+        n_tok = a.seq_begin ? a.seq_end[seq] - t_beg : a.n_tokens;
         soff  = ((int64_t) seq * a.H + h) * D * D + v0 * D;
-        qoff  = (a.seq_off ? t_beg * a.sq2 : (seq / a.rq3) * a.sq3) + (h % a.H_k) * a.sq1;
-        voff  = (a.seq_off ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
-        goff  = (a.seq_off ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
-        out   = a.dst + ((a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0);
+        qoff  = (a.seq_begin ? t_beg * a.sq2 : (seq / a.rq3) * a.sq3) + (h % a.H_k) * a.sq1;
+        voff  = (a.seq_begin ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
+        goff  = (a.seq_begin ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
+        out   = a.dst + ((a.seq_begin ? t_beg * a.H * D : seq * a.sd3) + h * D + v0);
     }
 
     __device__ __forceinline__ void load_state() {
@@ -524,13 +524,13 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     const float *                                  a_k   = (const float *) a.k.data;
     const float *                                  a_v   = (const float *) a.v.data;
     // ragged: the seq's tokens start at token t_beg of a single sequence dimension
-    const int64_t                                  t_beg = a.seq_off ? a.seq_off[seq] : 0;
-    const int64_t                                  n_tok = a.seq_off ? a.seq_off[seq + 1] - t_beg : a.n_tokens;
-    const int64_t                                  qoff  = a.seq_off ? t_beg * a.sq2 + (h % a.H_k) * a.sq1
-                                                                     : (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
-    const int64_t                                  voff  = (a.seq_off ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
-    const int64_t                                  goff  = (a.seq_off ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
-    float *                                        out   = (float *) a.dst.data + (a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0;
+    const int64_t                                  t_beg = a.seq_begin ? a.seq_begin[seq] : 0;
+    const int64_t                                  n_tok = a.seq_begin ? a.seq_end[seq] - t_beg : a.n_tokens;
+    const int64_t                                  qoff  = a.seq_begin ? t_beg * a.sq2 + (h % a.H_k) * a.sq1
+                                                                       : (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t                                  voff  = (a.seq_begin ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
+    const int64_t                                  goff  = (a.seq_begin ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
+    float *                                        out   = (float *) a.dst.data + (a.seq_begin ? t_beg * a.H * D : seq * a.sd3) + h * D + v0;
     constexpr int                                  STATE_TILES = (D / 16) * (V / N);
     constexpr int                                  PER_WARP    = STATE_TILES / WARPS;
     static_assert(STATE_TILES % WARPS == 0, "state must divide across warps");

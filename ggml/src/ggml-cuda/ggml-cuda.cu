@@ -4937,11 +4937,10 @@ static int ggml_cuda_try_gdn_deferred_cache_fusion(const ggml_cgraph * cgraph, i
     const ggml_tensor * src_v    = gdn->src[2];
     const int64_t       S_v      = src_v->ne[0];
     const int64_t       H        = src_v->ne[1];
-    const int64_t       n_tokens = src_v->ne[2];
-    const int64_t       n_seqs   = src_v->ne[3];
+    const int64_t       n_seqs   = gdn->src[5]->ne[3]; // a ragged block has one sequence axis
     const int64_t       D        = S_v * S_v * H;
 
-    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, ggml_nelements(src_v));
 
     const ggml_tensor * cpy  = nullptr;
     int                 skip = 0;
@@ -9703,11 +9702,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 // the MUSA compiler crashes on the kernel, see gated_delta_net_deferred.cu
                 return false;
 #else
-                const int64_t S_v = op->src[2]->ne[0];
+                const int64_t S_v    = op->src[2]->ne[0];
+                const bool    ragged = ggml_get_op_params_i32(op, 2) != 0;
                 // no tree layout of rec_idx (tree verify) yet
                 return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[0]->nb[0] == sizeof(float) &&
                     op->src[1]->nb[0] == sizeof(float) && op->src[5]->nb[0] == sizeof(float) &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && op->src[7]->ne[0] == 3 &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && op->src[7]->ne[0] == (ragged ? 5 : 3) &&
                     !ggml_gdn_deferred_can_append(op);
 #endif // GGML_USE_MUSA
             }
@@ -9716,9 +9716,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return false;
 #else
                 const int64_t head_dim = ggml_get_op_params_i32(op, 2);
+                const bool    ragged   = ggml_get_op_params_i32(op, 4) != 0;
                 return op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                     head_dim % WARP_SIZE == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0 &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && op->src[3]->ne[0] == 3 &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && op->src[3]->ne[0] == (ragged ? 5 : 3) &&
                     !ggml_gdn_deferred_can_append(op);
 #endif // GGML_USE_MUSA
             }

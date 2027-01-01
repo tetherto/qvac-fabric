@@ -37964,8 +37964,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 11, 1, 3, false, 8, false, true, GDN_STATE_SEPARATE, true));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 11, 2, 8, true));
     // ragged batches (the seqs of different lengths in one sequence axis): verify blocks of uneven drafts, a prompt with
-    // verify blocks, one-token seqs, and the Qwen4-35B-A3B shapes with the base written into the cache
-    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 5, 1, 12 }, { 1, 1 }, { 3, 9, 2, 7 }, { 40, 8, 1, 8 } }) {
+    // verify blocks, one-token seqs, long prompts, and the Qwen4-35B-A3B shapes with the base written into the cache
+    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 5, 1, 12 }, { 1, 1 }, { 3, 9, 2, 7 }, { 40, 8, 1, 8 },
+            { 5, 5, 5, 5, 34, 5, 5, 5 }, { 600, 90, 257 } }) {
         const int64_t n = (int64_t) lens.size();
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 0, n, 3, false, 9, false, false, GDN_STATE_SEPARATE, false, lens));
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 64,  0, n, 2, true,  4, false, false, GDN_STATE_SEPARATE, false, lens));
@@ -39126,6 +39127,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             GDN_STATE_SEPARATE, false, lens));
     }
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 4, 8, false, { 256, 8, 8, 8 }));
+    test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 8, 8, false, { 5, 5, 5, 5, 34, 5, 5, 5 }));
     // Small model configs (fewer heads = less GPU occupancy for autoregressive)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1));   // 4h PP-64
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256

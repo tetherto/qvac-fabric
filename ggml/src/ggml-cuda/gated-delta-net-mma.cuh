@@ -33,8 +33,9 @@ struct ggml_cuda_gdn_mma_args {
     float   scale;
     bool    eligible;
 
-    // ragged: the tokens of seq s are [seq_off[s], seq_off[s + 1]) and sq3/sv3/sb3/sd3 are unused (else null)
-    const int32_t * seq_off;
+    // ragged: the tokens of seq s are [seq_begin[s], seq_end[s]) and sq3/sv3/sb3/sd3 are unused (else null)
+    const int32_t * seq_begin;
+    const int32_t * seq_end;
 };
 
 // whether ggml_cuda_gdn_mma_launch runs a block of this shape
