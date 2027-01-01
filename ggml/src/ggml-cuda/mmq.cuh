@@ -1497,15 +1497,14 @@ static __global__ void mul_mat_q(
             offset_y_scale = 0;
             offset_dst     = 0;
 
-            if (col_low == col_high) {
-                return;
-            }
-
             const int next    = blockIdx.x + gridDim.x*(blockIdx.y + gridDim.y*blockIdx.z) + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
             const int next_jt = next / (gridDim.x*gridDim.y) * gridDim.x + next % gridDim.x;
             if (next_jt < int(ntj.z)) {
                 ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, has_fusion>(
                     x, x_gate, y, tile_spec, next_jt, next / gridDim.x % gridDim.y, nrows_x, stride_row_x, stride_channel_x, ncols_y);
+            }
+            if (col_low == col_high) { // behind the prefetch: the next tile can have columns
+                return;
             }
 
             // __syncthreads(); // There is no previous tile that could cause a race condition.
@@ -1578,7 +1577,14 @@ static __global__ void mul_mat_q(
             offset_y_scale = 0;
             offset_dst     = 0;
 
-            if (col_low == col_high) {
+            const uint32_t next = blockIdx.x + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
+            if (gridDim.x == nsamples_y.z*nchannels_y.z*ntj.z*nti && next < gridDim.x) { // one block per tile
+                int next_jt, next_zt, next_wt, next_it;
+                mmq_get_tile_coords(next, ntj, nchannels_y, nsamples_y, ntiles_per_col, band, next_jt, next_zt, next_wt, next_it);
+                ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, false>(
+                    x, x_gate, y, tile_spec, next_jt, next_it, nrows_x, stride_row_x, stride_channel_x, ncols_y);
+            }
+            if (col_low == col_high) { // behind the prefetch: the next tile can have columns
                 kbc += blocks_per_ne00.z;
                 kbc -= fastmodulo(kbc, blocks_per_ne00);
 
@@ -1586,14 +1592,6 @@ static __global__ void mul_mat_q(
                 kb0_stop  = min(blocks_per_ne00.z, uint32_t(kbc_stop - kbc));
 
                 continue;
-            }
-
-            const uint32_t next = blockIdx.x + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
-            if (gridDim.x == nsamples_y.z*nchannels_y.z*ntj.z*nti && next < gridDim.x) { // one block per tile
-                int next_jt, next_zt, next_wt, next_it;
-                mmq_get_tile_coords(next, ntj, nchannels_y, nsamples_y, ntiles_per_col, band, next_jt, next_zt, next_wt, next_it);
-                ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, false>(
-                    x, x_gate, y, tile_spec, next_jt, next_it, nrows_x, stride_row_x, stride_channel_x, ncols_y);
             }
 
             __syncthreads();

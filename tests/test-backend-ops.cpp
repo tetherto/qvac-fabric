@@ -9579,6 +9579,64 @@ struct test_moe_bf16_experts : public test_case {
     }
 };
 
+// The routed experts of a decode step, a fused gate and up matmul and the down matmul: the few tokens use n_pool of the
+// n_expert experts, so most experts of the bank have no row
+struct test_moe_sparse_experts : public test_case {
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_ff;
+    const int64_t   n_expert;
+    const int64_t   n_used;
+    const int64_t   n_t;
+    const int64_t   n_pool;
+
+    test_moe_sparse_experts(ggml_type type, int64_t n_embd, int64_t n_ff, int64_t n_expert, int64_t n_used, int64_t n_t, int64_t n_pool)
+        : type(type), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_used(n_used), n_t(n_t), n_pool(n_pool) {
+        GGML_ASSERT(n_used <= n_pool && n_pool <= n_expert);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_SPARSE_EXPERTS";
+    }
+
+    std::string vars() override { return VARS_TO_STR7(type, n_embd, n_ff, n_expert, n_used, n_t, n_pool); }
+    bool run_whole_graph() override { return true; }
+    bool repeat_perf_output() override { return false; }
+    double max_nmse_err() override { return type == GGML_TYPE_NVFP4 ? 4e-2 : 1e-3; } // NVFP4: the GPU rounds the inputs to 4 bits
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * 3 * n_embd * n_ff * n_used * n_t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_t);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_t);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert), x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert), x, ids);
+        return ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_expert), ggml_swiglu_split(ctx, gate, up), ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(11);
+        std::vector<int32_t> pool(n_expert);
+        std::iota(pool.begin(), pool.end(), 0);
+        std::shuffle(pool.begin(), pool.end(), rng);
+        pool.resize(n_pool);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ids") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            for (int64_t i = 0; i < n_t; ++i) {
+                std::shuffle(pool.begin(), pool.end(), rng);
+                ggml_backend_tensor_set(t, pool.data(), i * t->nb[1], n_used * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // The weighted sum over the experts of a token and the ADD of the shared expert behind it, with or without a gate per token.
 struct test_moe_shared_expert : public test_case {
     const int64_t n_t;
@@ -37709,6 +37767,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_bf16_experts(type, 600, true, false, true));
         test_cases.emplace_back(new test_moe_bf16_experts(type, 2048, false, false, true));
     }
+    for (ggml_type type : { GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (int64_t n_t : { 17, 40, 64, 600 }) {
+            for (int64_t n_pool : { 8, 24, 64 }) {
+                test_cases.emplace_back(new test_moe_sparse_experts(type, 512, 256, 64, 8, n_t, n_pool));
+            }
+        }
+    }
     for (int64_t n_t : { 100, 256, 1000, 1001, 4096 }) { // 1000: 8 full tiles of 125 tokens, 1001: a tile with one token
         test_cases.emplace_back(new test_mm_gdn_conv(n_t));
     }
@@ -39329,6 +39394,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // QSA attention of Qwen4-35B-A3B (16 q heads over 2 KV heads of 256): each verify token attends to its own list of
     // selected cells (pools of 4 consecutive cells), 8 and 32 verify rows
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512,  1, 8,  GGML_TYPE_F16, 4));
+    // Qwen4-35B-A3B with several users: the verify step of 5 to 8 rows a user reads a third of the experts
+    for (auto [n_t, n_pool] : { std::pair<int64_t, int64_t>{ 24, 64 }, { 40, 88 }, { 56, 112 }, { 64, 113 }, { 256, 200 }, { 1024, 256 } }) {
+        test_cases.emplace_back(new test_moe_sparse_experts(GGML_TYPE_NVFP4, 2048, 512, 256, 8, n_t, n_pool));
+    }
     // lists with a long gap, as in the decode steps of 1, 8 and 40 short sequences
     for (int64_t n_lists : {1, 8, 40}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 2304, 1, n_lists, GGML_TYPE_F16, 4,
