@@ -11,7 +11,7 @@
 // qwen4exp's QSA row lists without fused_kv_rows_grp (Metal): a ubatch of at most LLAMA_QSA_LISTS_SEQ_TOKENS tokens a
 // sequence and LLAMA_QSA_LISTS_MAX_TOKENS in all (decode, drafts, verify blocks) gives each token its own list, the
 // others take the dense mask. the two are graphs of different topologies, which the compute buffers plan per kind
-#define LLAMA_QSA_LISTS_SEQ_TOKENS 8
+#define LLAMA_QSA_LISTS_SEQ_TOKENS 16
 #define LLAMA_QSA_LISTS_MAX_TOKENS 64
 
 static inline bool llama_qsa_lists_shape(uint32_t n_tokens, uint32_t n_seqs_unq) {

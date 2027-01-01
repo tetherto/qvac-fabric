@@ -5263,6 +5263,262 @@ static inline void moe_sp_tile(
     }
 }
 
+// the matrix tile (Splash 1.9.3, runtime/metal/kernels/common/moe_matrix_tile.h, Apache License 2.0): each lane decodes
+// its own weights into the cooperative right operand of matmul2d(16, 32, 32) and reads its two activation rows where they
+// lie, so the K loop has no gather, no weight or activation stage and no barrier but those of the scales, which each lane
+// parses for its row once a super-block. The lanes' elements are those that has_tensor_mmid checks at init: a lane holds
+// columns y + 8 j and rows y + 8 c, and of a 32-input step the inputs 4 kc + 16 s, s = 0..1. A product may take its inputs
+// in any order that both operands share, so q4_K, q5_K and q8_0 put input 8 kc + 4 s there: a lane's inputs and quant
+// bytes are then contiguous
+constant bool FC_moe_sp_mx_v [[function_constant(FC_MOE_SP + 0)]];
+constant bool FC_moe_sp_mx = is_function_constant_defined(FC_moe_sp_mx_v) && FC_moe_sp_mx_v;
+
+#define MOE_MX_R 16
+
+template<bool GU, short WT, short KP, bool CH>
+static inline void moe_mx_tile(
+        constant ggml_metal_kargs_moe_sp & args,
+        device const char * htpe,
+        device const char * hids,
+        device const half * act,
+        device const char * src0,
+        device const char * src0b,
+        device       char * dst,
+        threadgroup  char * smem,
+        threadgroup  half2 * lut,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr bool XQ   = WT == MOE_SP_Q8_0X;
+    constexpr bool KQ   = WT == MOE_I8_Q4_K || WT == MOE_I8_Q5_K; // scales and mins
+    constexpr bool PERM = KQ || XQ;
+    constexpr int  TB   = WT == MOE_I8_Q4_K ? GGML_METAL_R32_TILE_Q4_K : WT == MOE_I8_Q5_K ? GGML_METAL_R32_TILE_Q5_K :
+                          WT == MOE_SP_Q6_K ? GGML_METAL_R32_TILE_Q6_K : GGML_METAL_R32_TILE_IQ4_XS;
+    constexpr int  HEAD = WT == MOE_I8_Q5_K ? GGML_METAL_R32_Q5_K_HEAD : GGML_METAL_R32_Q4_K_HEAD;
+
+    device const uint32_t * tpe  = (device const uint32_t *) htpe;
+    device const int32_t  * ents = (device const int32_t  *) hids;
+
+    const int ex    = (int) tpe[1 + 3*tgpig.z];
+    const int first = (int) tpe[1 + 3*tgpig.z + 1];
+    const int np    = (int) tpe[1 + 3*tgpig.z + 2];
+
+    // gate/up: grid x = column tile; down: two 32-row halves a threadgroup
+    const short hf   = sgitg % 2;
+    const short part = sgitg / 2;
+    const int   rg   = GU ? (int) tgpig.x : (int) tgpig.x*2 + hf;
+
+    const short l  = tiisg;
+    const short kc = (l & 1) + 2*((l >> 3) & 1);
+    const short y  = ((l >> 1) & 3) + 4*((l >> 4) & 1);
+
+    device const char * w0 = XQ ?
+        (GU && hf ? src0b : src0) + (uint64_t) (rg*32 + y)*args.xnb01 :
+        (GU && hf ? src0b : src0) + (uint64_t) ex*args.nb02 + (uint64_t) rg*32*args.nb01;
+
+    const int nu = args.ne00/64;
+    const int u0 = nu*part/KP;
+    const int u1 = nu*(part + 1)/KP;
+
+    // the lane's two rows; the last pair stands in for the rows past the tile's
+    typedef typename metal::conditional<CH && !GU, device coherent(device) const uint2 *, device const uint2 *>::type act_t;
+    act_t px[2];
+    FOR_UNROLL (short c = 0; c < 2; ++c) {
+        const int i = min((int) (y + 8*c), np - 1);
+        const int a = GU ? ents[first + i]/args.ne20 : first + i;
+        px[c] = (act_t) (act + (uint64_t) a*args.ne00 + (PERM ? 8*kc : 4*kc));
+    }
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(MOE_MX_R, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> mm;
+
+    auto cl  = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cr  = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(cl), decltype(cr), float>();
+    FOR_UNROLL (short i = 0; i < 16; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    // the scales of a super-block's sub-blocks: 32 rows x 8 half2 (q4_K, q5_K) or 32 x 16 half (q6_K; iq4_xs 8 of them)
+    threadgroup half * sg = (threadgroup half *) smem + sgitg*(MOE_MX_R*32*2);
+
+    uint2 qh[4]; // q5_K: the super-block's high bits
+
+    for (int u = u0; u < u1; ++u) {
+        const short jp = u%4;
+        device const char * tl = w0 + (uint64_t) (u/4)*TB;
+
+        if (!XQ && (jp == 0 || u == u0)) {
+            // the last units read what this overwrites
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half * at = sg + 16*l;
+            if (KQ) {
+                const uint4  h  = *((device const uint4 *) (tl + HEAD + 16*l));
+                const float2 dd = (float2) as_type<half2>(h.x);
+                FOR_UNROLL (short j = 0; j < 8; ++j) {
+                    const uint2 sm = mmid_mm_scale_min_h(h, j);
+                    ((threadgroup half2 *) at)[j] = half2((half) (dd.x*sm.x), (half) (-dd.y*sm.y));
+                }
+            } else if (WT == MOE_SP_Q6_K) {
+                const uint4 sc = *((device const uint4 *) (tl + GGML_METAL_R32_Q6_K_SC + 16*l));
+                const float d  = (float) *((device const half *) (tl + GGML_METAL_R32_Q6_K_D + 2*l));
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    ((threadgroup half4 *) at)[j] = (half4) (d*float4(as_type<char4>(sc[j])));
+                }
+            } else {
+                const uint2 h   = *((device const uint2 *) (tl + GGML_METAL_R32_IQ4_XS_HEAD + 8*l));
+                const float d   = (float) as_type<half2>(h.x).x;
+                const uint  shs = h.x >> 16;
+                FOR_UNROLL (short j = 0; j < 8; ++j) {
+                    const int ls = ((h.y >> 4*j) & 0xF) | (((shs >> 2*j) & 3) << 4);
+                    at[j] = (half) (d*(ls - 32));
+                }
+            }
+            if (WT == MOE_I8_Q5_K) {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    qh[j] = *((device const uint2 *) (tl + GGML_METAL_R32_KQ_QH + 32*l + 8*j));
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // q4_K, q5_K: one load for both steps (their low and high nibbles)
+        uint2 q[4];
+        if (KQ) {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                q[j] = *((device const uint2 *) (tl + GGML_METAL_R32_KQ_UNIT*jp + 32*l + 8*j));
+            }
+        }
+
+        FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
+            const short sb = 2*jp + hh;
+
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                half4 v0, v1;
+                if (KQ) {
+                    const half2 k = ((threadgroup const half2 *) (sg + 16*(y + 8*j)))[sb];
+                    uint2 b = (q[j] >> 4*hh) & 0x0F0F0F0F;
+                    if (WT == MOE_I8_Q5_K) {
+                        b |= ((qh[j] >> sb) & 0x01010101) << 4;
+                    }
+                    v0 = (mmid_sp_bytes(b.x) - 1024.0h)*k.x + k.y;
+                    v1 = (mmid_sp_bytes(b.y) - 1024.0h)*k.x + k.y;
+                } else if (WT == MOE_SP_Q6_K) {
+                    // sub-block sb of 32 values: ql group g = 2*(jp/2) + hh, its low or high nibbles; qh bits 2*(sb % 4)
+                    const uint2 ql = *((device const uint2 *) (tl + 1024*(2*(jp/2) + hh) + 32*l + 8*j));
+                    const uint2 q2 = *((device const uint2 *) (tl + GGML_METAL_R32_Q6_K_QH + 1024*(jp/2) + 32*l + 8*j));
+                    const uint2 b  = ((ql >> 4*(jp%2)) & 0x0F0F0F0F) | (((q2 >> 2*(sb%4)) & 0x03030303) << 4);
+                    const half2 k  = ((threadgroup const half2 *) (sg + 16*(y + 8*j)))[sb];
+                    v0 = (mmid_sp_bytes(b.x) - 1056.0h)*k.x;
+                    v1 = (mmid_sp_bytes(b.y) - 1056.0h)*k.y;
+                } else if (WT == MOE_I8_IQ4_XS) {
+                    const uchar4 b = *((device const uchar4 *) (tl + GGML_METAL_R32_IQ4_XS_SUB*sb + 16*l + 4*j));
+                    const half   k = sg[16*(y + 8*j) + sb];
+                    const half2 t0 = lut[b.x], t1 = lut[b.y], t2 = lut[b.z], t3 = lut[b.w];
+                    v0 = k*half4(t0.x, t1.x, t2.x, t3.x);
+                    v1 = k*half4(t0.y, t1.y, t2.y, t3.y);
+                } else {
+                    device const char * b = w0 + (uint64_t) (8*j)*args.xnb01 + (uint64_t) (2*u + hh)*34;
+                    const half   k = *((device const half *) b);
+                    const uint2  x = as_type<uint2>(ushort4(((device const packed_ushort4 *) (b + 2 + 8*kc))[0]));
+                    v0 = half4(as_type<char4>(x.x))*k;
+                    v1 = half4(as_type<char4>(x.y))*k;
+                }
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    cr[     4*j + e] = v0[e];
+                    cr[16 + 4*j + e] = v1[e];
+                }
+            }
+
+            FOR_UNROLL (short c = 0; c < 2; ++c) {
+                act_t at = px[c] + u*16 + hh*8;
+                const half4 v0 = as_type<half4>(at[0]);
+                const half4 v1 = as_type<half4>(at[PERM ? 1 : 4]);
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    cl[    4*c + e] = v0[e];
+                    cl[8 + 4*c + e] = v1[e];
+                }
+            }
+
+            mm.run(cl, cr, acc);
+        }
+    }
+
+    // the sums [16][32] a simdgroup, then the K parts added by the up simdgroup (gate/up) or the part-0 simdgroup of each
+    // half (down)
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float * pk = (threadgroup float *) sg;
+    FOR_UNROLL (short h = 0; h < 2; ++h) {
+        FOR_UNROLL (short c = 0; c < 2; ++c) {
+            *((threadgroup float4 *) (pk + (y + 8*c)*32 + 16*h + 4*kc)) =
+                float4(acc[8*h + 4*c], acc[8*h + 4*c + 1], acc[8*h + 4*c + 2], acc[8*h + 4*c + 3]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup const float * pk0 = (threadgroup const float *) smem;
+    constexpr int PKS = MOE_MX_R*32;
+
+    if (GU) {
+        if (sgitg != 1) {
+            return;
+        }
+        for (int i = 0; i < np; ++i) {
+            float g = 0.0f;
+            float v = 0.0f;
+            FOR_UNROLL (short p = 0; p < KP; ++p) {
+                g += pk0[(2*p    )*PKS + i*32 + l];
+                v += pk0[(2*p + 1)*PKS + i*32 + l];
+            }
+            const half o = (half) (g/(1.0f + exp(-g))*v);
+            if (CH) {
+                ((device coherent(device) half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + l] = o;
+            } else {
+                ((device half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + l] = o;
+            }
+        }
+    } else {
+        if (part != 0) {
+            return;
+        }
+        for (int i = 0; i < np; ++i) {
+            const int p = ents[first + i];
+            float s = 0.0f;
+            FOR_UNROLL (short k = 0; k < KP; ++k) {
+                s += pk0[(2*k + hf)*PKS + i*32 + l];
+            }
+            ((device float *) dst)[(uint64_t) p*args.ne0 + rg*32 + l] = s;
+        }
+    }
+}
+
+// a tile on the pass's kernel: the matrix tile, or with GGML_METAL_MOE_SP_MX=0 the staged one (8 rows for at most 8 pairs,
+// Splash's moe_live_rows: most tiles of 9-16-token steps)
+template<bool GU, short WT, short R, short KP, bool CH>
+static inline void moe_sp_run(
+        constant ggml_metal_kargs_moe_sp & args,
+        device const char * htpe,
+        device const char * hids,
+        device const half * act,
+        device const char * src0,
+        device const char * src0b,
+        device       char * dst,
+        threadgroup  char * smem,
+        threadgroup  half2 * lut,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const int np = (int) ((device const uint32_t *) htpe)[1 + 3*tgpig.z + 2];
+    if (FC_moe_sp_mx) {
+        moe_mx_tile<GU, WT, KP, CH>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
+    } else if (R > 8 && np <= 8) {
+        moe_sp_tile<GU, WT, 8, KP, CH>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
+    } else {
+        moe_sp_tile<GU, WT, R, KP, CH>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
+    }
+}
+
 template<bool GU, short WT, short R, short KP>
 kernel void kernel_moe_sp(
         constant ggml_metal_kargs_moe_sp & args,
@@ -5292,21 +5548,11 @@ kernel void kernel_moe_sp(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // a tile of at most 8 pairs on 8-row matmuls (Splash's moe_live_rows): most tiles of 9-16-token steps
-    const bool r8 = R > 8 && (int) tpe[1 + 3*tgpig.z + 2] <= 8;
     // GGML_OP_MUL_MAT_ID_X: the extra expert's tiles read its q8_0 rows
     if ((int) tpe[1 + 3*tgpig.z] == args.x_id) {
-        if (r8) {
-            moe_sp_tile<GU, MOE_SP_Q8_0X, 8, KP>(args, htpe, hids, act, srcx, srcxb, dst, smem, lut, tgpig, tiisg, sgitg);
-        } else {
-            moe_sp_tile<GU, MOE_SP_Q8_0X, R, KP>(args, htpe, hids, act, srcx, srcxb, dst, smem, lut, tgpig, tiisg, sgitg);
-        }
-        return;
-    }
-    if (r8) {
-        moe_sp_tile<GU, WT, 8, KP>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
+        moe_sp_run<GU, MOE_SP_Q8_0X, R, KP, false>(args, htpe, hids, act, srcx, srcxb, dst, smem, lut, tgpig, tiisg, sgitg);
     } else {
-        moe_sp_tile<GU, WT, R, KP>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
+        moe_sp_run<GU, WT, R, KP, false>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
     }
 }
 
@@ -5371,34 +5617,19 @@ kernel void kernel_moe_sp_ch(
     auto down = [&](uint x, uint y) {
         const uint3 g = uint3(x, 0, y);
         if ((int) tpe[1 + 3*y] == args.dn.x_id) {
-            if (R > 8 && (int) tpe[1 + 3*y + 2] <= 8) {
-                moe_sp_tile<false, MOE_SP_Q8_0X, 8, KP, true>(args.dn, htpe, hids, (device const half *) glu, srcxd, srcxd, dst, smem, lut, g, tiisg, sgitg);
-            } else {
-                moe_sp_tile<false, MOE_SP_Q8_0X, R, KP, true>(args.dn, htpe, hids, (device const half *) glu, srcxd, srcxd, dst, smem, lut, g, tiisg, sgitg);
-            }
-            return;
-        }
-        if (R > 8 && (int) tpe[1 + 3*y + 2] <= 8) {
-            moe_sp_tile<false, WD, 8, KP, true>(args.dn, htpe, hids, (device const half *) glu, src0d, src0d, dst, smem, lut, g, tiisg, sgitg);
+            moe_sp_run<false, MOE_SP_Q8_0X, R, KP, true>(args.dn, htpe, hids, (device const half *) glu, srcxd, srcxd, dst, smem, lut, g, tiisg, sgitg);
         } else {
-            moe_sp_tile<false, WD, R, KP, true>(args.dn, htpe, hids, (device const half *) glu, src0d, src0d, dst, smem, lut, g, tiisg, sgitg);
+            moe_sp_run<false, WD, R, KP, true>(args.dn, htpe, hids, (device const half *) glu, src0d, src0d, dst, smem, lut, g, tiisg, sgitg);
         }
     };
 
     if (tgid < ngu*live) {
         const uint y = tgid/ngu;
         const uint3 g = uint3(tgid % ngu, 0, y);
-        const bool r8 = R > 8 && (int) tpe[1 + 3*y + 2] <= 8;
         if ((int) tpe[1 + 3*y] == args.gu.x_id) {
-            if (r8) {
-                moe_sp_tile<true, MOE_SP_Q8_0X, 8, KP, true>(args.gu, htpe, hids, act, srcxg, srcxu, glu, smem, lut, g, tiisg, sgitg);
-            } else {
-                moe_sp_tile<true, MOE_SP_Q8_0X, R, KP, true>(args.gu, htpe, hids, act, srcxg, srcxu, glu, smem, lut, g, tiisg, sgitg);
-            }
-        } else if (r8) {
-            moe_sp_tile<true, WG, 8, KP, true>(args.gu, htpe, hids, act, src0g, src0u, glu, smem, lut, g, tiisg, sgitg);
+            moe_sp_run<true, MOE_SP_Q8_0X, R, KP, true>(args.gu, htpe, hids, act, srcxg, srcxu, glu, smem, lut, g, tiisg, sgitg);
         } else {
-            moe_sp_tile<true, WG, R, KP, true>(args.gu, htpe, hids, act, src0g, src0u, glu, smem, lut, g, tiisg, sgitg);
+            moe_sp_run<true, WG, R, KP, true>(args.gu, htpe, hids, act, src0g, src0u, glu, smem, lut, g, tiisg, sgitg);
         }
 
         device atomic_uint * tc = cnt + y*(1 + ndn);

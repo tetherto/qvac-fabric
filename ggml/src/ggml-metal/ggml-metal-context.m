@@ -603,6 +603,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
             }
 
+            // the GPU still runs a graph (a decode step queued behind another, or behind the drafter's): the encoder is ahead of it, and
+            // nothing runs across two command buffers at once
+            if (ggml_metal_device_is_busy(ctx->dev)) {
+                n_nodes_chunk = 2048;
+            }
+
             // the GPU idles while the first chunk is encoded: commit it after a few nodes
             const int n_nodes_chunk0 = 32;
 
@@ -641,6 +647,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+            }
+
+            if (ctx->cmd_buf_last) {
+                ggml_metal_device_set_cmd_buf_last(ctx->dev, ctx->cmd_buf_last);
             }
 
             return GGML_STATUS_SUCCESS;

@@ -484,6 +484,10 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
 void * ggml_metal_device_get_obj  (ggml_metal_device_t dev); // id<MTLDevice>
 void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQueue>
 
+// the last command buffer of a graph (id<MTLCommandBuffer>), and whether the GPU has yet to finish it
+void ggml_metal_device_set_cmd_buf_last(ggml_metal_device_t dev, void * cmd_buf);
+bool ggml_metal_device_is_busy         (ggml_metal_device_t dev);
+
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev);
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset);
