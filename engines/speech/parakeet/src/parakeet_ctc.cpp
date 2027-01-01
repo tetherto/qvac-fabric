@@ -1759,7 +1759,8 @@ static bool build_sortformer_cpu_weights(ParakeetCtcModel::Impl * impl,
 //   - subsampling / depthwise conv kernels: consumed by conv ops,
 //   - Sortformer head weights: cloned via tensor_get on Mali-Vulkan.
 
-static bool repack_allowlisted(const char * name) {
+static bool repack_allowlisted(const ggml_tensor * t) {
+    const char * name = ggml_get_name(t);
     // encoder.blk.*.conv.pw{1,2}.weight are eligible because
     // conformer_conv_graph uses the 2D weight directly (no reshape) when the
     // GGUF already stores it squeezed to (d_model, N).
@@ -1831,9 +1832,9 @@ static bool cpu_extra_buft_supports_mul_mat(ggml_backend_dev_t dev,
 // signal a real ggml_tallocr placement leaves -- so the later
 // ggml_backend_alloc_ctx_tensors_from_buft_size sweep skips them exactly like
 // the real allocation pass would. Returns no buffers.
-static std::vector<ggml_backend_buffer_t> alloc_cpu_repack_weights(
+std::vector<ggml_backend_buffer_t> alloc_cpu_repack_weights(
         ggml_context * ctx, ggml_backend_t backend_cpu, bool verbose,
-        size_t * measure_bytes = nullptr) {
+        bool (*eligible)(const ggml_tensor *), size_t * measure_bytes) {
     std::vector<ggml_backend_buffer_t> buffers;
 
     ggml_backend_dev_t cpu_dev = ggml_backend_get_device(backend_cpu);
@@ -1857,7 +1858,7 @@ static std::vector<ggml_backend_buffer_t> alloc_cpu_repack_weights(
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             if (t->data || t->view_src)                     continue; // claimed by an earlier buft
             if (!ggml_is_quantized(t->type))                continue;
-            if (!repack_allowlisted(ggml_get_name(t)))      continue;
+            if (!eligible(t))                               continue;
             if (!cpu_extra_buft_supports_mul_mat(cpu_dev, buft, t)) continue;
             group.push_back(t);
             group_bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
@@ -2971,11 +2972,11 @@ static int load_from_gguf_impl(const std::string & gguf_path,
     // GPU backend, when Core ML owns the encoder, or for packed-affine carriers.
     if (impl->backend_active == impl->backend_cpu && !owns_encoder && impl->affine_weights.empty()) {
         if (measure) {
-            alloc_cpu_repack_weights(impl->ctx, impl->backend_cpu, verbose,
+            alloc_cpu_repack_weights(impl->ctx, impl->backend_cpu, verbose, repack_allowlisted,
                                      &measure->repack_bytes);
         } else {
             impl->weights_extra_buffers =
-                alloc_cpu_repack_weights(impl->ctx, impl->backend_cpu, verbose);
+                alloc_cpu_repack_weights(impl->ctx, impl->backend_cpu, verbose, repack_allowlisted);
         }
     }
 

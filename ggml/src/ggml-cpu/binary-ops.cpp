@@ -90,6 +90,19 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
         const src0_t * src0_ptr = (const src0_t *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
         const src1_t * src1_ptr = (const src1_t *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
 
+#ifdef GGML_USE_ACCELERATE
+        // Broadcast channel biases without a vDSP call per element.
+        if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+            if (op == op_add && ne10 == 1 && !params->use_ref) {
+                const float bias = src1_ptr[0];
+                for (int64_t i = 0; i < ne00; ++i) {
+                    dst_ptr[i] = src0_ptr[i] + bias;
+                }
+                continue;
+            }
+        }
+#endif
+
         if (is_src1_contiguous_rows) {
             // src1 is broadcastable across src0 and dst in i1, i2, i3
             const int64_t nr0 = ne00 / ne10;

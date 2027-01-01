@@ -15,8 +15,13 @@
 #include <cctype>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace parakeet {
+
+std::vector<ggml_backend_buffer_t> alloc_cpu_repack_weights(
+        ggml_context * ctx, ggml_backend_t backend_cpu, bool verbose,
+        bool (*eligible)(const ggml_tensor *), size_t * measure_bytes = nullptr);
 
 inline bool backend_selection_is_auto(const std::string & requested) {
     return requested.empty() || requested == "auto";

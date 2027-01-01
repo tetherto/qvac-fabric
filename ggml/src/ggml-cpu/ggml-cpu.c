@@ -1304,6 +1304,11 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const bool use_f32_k4 = !params->use_ref && ne00 == 4 && nb01 == 4 * sizeof(float) &&
+        src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && num_rows_per_vec_dot == 1;
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
@@ -1331,11 +1336,22 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                 float * dst_col = (float*)((char*)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
 
-                //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
-                //}
-
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
+                int64_t ir0 = iir0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                // Four-element position vectors fit in a single register. Compute four rows per load.
+                if (use_f32_k4) {
+                    const float32x4_t v = vld1q_f32((const float *) src1_col);
+                    for (; ir0 + 3 < MIN(iir0 + blck_0, ir0_end); ir0 += 4) {
+                        const float32x4x4_t a = vld4q_f32((const float *) (src0_row + ir0 * nb01));
+                        float32x4_t sum = vmulq_laneq_f32(a.val[0], v, 0);
+                        sum = vaddq_f32(sum, vmulq_laneq_f32(a.val[1], v, 1));
+                        sum = vaddq_f32(sum, vmulq_laneq_f32(a.val[2], v, 2));
+                        sum = vaddq_f32(sum, vmulq_laneq_f32(a.val[3], v, 3));
+                        vst1q_f32(tmp + (ir0 - iir0), sum);
+                    }
+                }
+#endif
+                for (; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 

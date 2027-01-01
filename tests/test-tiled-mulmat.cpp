@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <initializer_list>
 #include <time.h>
 #include <math.h>
 #include <stdio.h>
@@ -392,7 +393,7 @@ struct bench_row {
 // tiled kernel. std is timed in-process with use_ref=true (bypasses the tiled gate); tiled
 // and repack with use_ref=false (repack's tiled gate declines on the buffer's extra). repack
 // is n/a where no repack kernel exists for the type. Errors are vs the vec-only reference (use_ref).
-static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
+static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type, bool measure = true) {
     bench_row row;
     row.name = ggml_type_name(quant_type);
     row.time_std = row.time_repack = row.time_tiled = 0.0;
@@ -429,6 +430,12 @@ static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, i
     srand(0xBEEF);
     float * src1_data = gen_rand_f32(M * N);
     float * src0_data = gen_rand_f32(N * K);
+    if (!measure) {
+        // Exact Q8 scales avoid backend-specific rounding differences at quantization boundaries.
+        for (int64_t i = 0; i < M * N; ++i) {
+            src1_data[i] = i % 32 == 0 ? 127.0f / 64.0f : roundf(src1_data[i] * 48.0f) / 64.0f;
+        }
+    }
     fill_tensor(src1, src1_data, M, N, GGML_TYPE_F32);
     fill_tensor(src0_std, src0_data, K, N, quant_type);
     if (row.have_repack) {
@@ -436,25 +443,27 @@ static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, i
     }
     free(src1_data); free(src0_data);
 
-    // one warmup + N timings; best (min) wins. The flush buffer is larger than the
-    // whole-chip cache, so its memset evicts L3 and each timed iteration streams DRAM.
-    const size_t flush_size = 256 * 1024 * 1024;
-    void * flush_buf = malloc(flush_size);
-    const int n_reps = 5;
+    if (measure) {
+        // one warmup + N timings; best (min) wins. The flush buffer is larger than the
+        // whole-chip cache, so its memset evicts L3 and each timed iteration streams DRAM.
+        const size_t flush_size = 256 * 1024 * 1024;
+        void * flush_buf = malloc(flush_size);
+        const int n_reps = 5;
 
-    // std in-process (use_ref bypasses the tiled gate; the vec_dot is the same optimized one)
-    cpu_set_use_ref(backend, true);
-    row.time_std = time_graph_compute_best(backend, gf, n_reps, flush_buf, flush_size);
+        // std in-process (use_ref bypasses the tiled gate; the vec_dot is the same optimized one)
+        cpu_set_use_ref(backend, true);
+        row.time_std = time_graph_compute_best(backend, gf, n_reps, flush_buf, flush_size);
 
-    // tiled in-process (the parent holds TILED_MM=1 forced on)
-    cpu_set_use_ref(backend, false);
-    row.time_tiled = time_graph_compute_best(backend, gf, n_reps, flush_buf, flush_size);
+        // tiled in-process (the parent holds TILED_MM=1 forced on)
+        cpu_set_use_ref(backend, false);
+        row.time_tiled = time_graph_compute_best(backend, gf, n_reps, flush_buf, flush_size);
 
-    // repack in-process (the tiled gate declines on the buffer's extra)
-    if (row.have_repack) {
-        row.time_repack = time_graph_compute_best(backend, gf_repack, n_reps, flush_buf, flush_size);
+        // repack in-process (the tiled gate declines on the buffer's extra)
+        if (row.have_repack) {
+            row.time_repack = time_graph_compute_best(backend, gf_repack, n_reps, flush_buf, flush_size);
+        }
+        free(flush_buf);
     }
-    free(flush_buf);
 
     // errors vs the vec-only reference (use_ref)
     float * out_ref    = (float *) malloc(M * K * sizeof(float));
@@ -680,6 +689,17 @@ int main(int argc, char ** argv) {
         return 1;
     }
     cpu_set_n_threads(backend, 8);
+    // Exercise the repacked four-row kernel, GEMV tail and dynamic scheduling fallback.
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        for (int rows : { 4, 7, 16, 17 }) {
+            const bench_row result = bench_three_way(backend, rows, 192, 384, type, false);
+            if (result.have_repack && !(result.rmse_repack <= 1e-3f)) {
+                fprintf(stderr, "repack %s rows=%d rmse=%g\n", result.name, rows, result.rmse_repack);
+                ++n_failed;
+            }
+        }
+    }
+
     // base case, smoke each quant type
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q6_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q5_K);

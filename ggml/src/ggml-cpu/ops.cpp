@@ -8733,6 +8733,30 @@ static void ggml_compute_forward_conv_2d_dw_whcn(
         const float * src_data = (const float *)src->data + i * p.src_w * p.src_h;
         float * dst_data = (float *)dst->data + i * p.dst_w * p.dst_h;
 
+        // Accumulate each tap across the valid contiguous span of an output row.
+        if (!params->use_ref && p.stride_x == 1 && p.dilation_x == 1 && p.dst_w <= INT32_MAX) {
+            for (int64_t y = 0; y < p.dst_h; ++y) {
+                float * row = dst_data + y * p.dst_w;
+                ggml_vec_set_f32((int) p.dst_w, row, 0.0f);
+                for (int64_t ky = 0; ky < p.knl_h; ++ky) {
+                    const int64_t sy = y * p.stride_y + ky * p.dilation_y - p.pad_y;
+                    if (sy < 0 || sy >= p.src_h) continue;
+                    const float * src_row = src_data + sy * p.src_w;
+                    for (int64_t k = 0; k < p.knl_w; ++k) {
+                        const int64_t offset = k - p.pad_x;
+                        const int64_t first = MAX(0, -offset);
+                        const int64_t last = MIN(p.dst_w, p.src_w - offset);
+                        if (first < last) {
+                            const int64_t idx = knl_offset + ky * p.knl_w + k;
+                            const float weight = ggml_conv_2d_dw_knl_f32(knl_base, idx, knl_type);
+                            ggml_vec_mad_f32((int) (last - first), row + first, src_row + (first + offset), weight);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         for (int64_t dst_y = 0; dst_y < p.dst_h; ++dst_y) {
             for (int64_t dst_x = 0; dst_x < p.dst_w; ++dst_x) {
 
