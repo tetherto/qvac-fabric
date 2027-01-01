@@ -179,9 +179,12 @@ jobs:
             required+=(--require "$test_name")
           done
           python3 parakeet/scripts/run-fixture-tests.py --test-dir build-whisper --label gpu "${required[@]}"
-          # CTest hides passing output. Keep the Vulkan memory samples for comparisons across runners.
+          # This job builds ggml from the same tree, so it must exercise the VMA query.
           if [[ "${{ matrix.backend }}" == vulkan ]]; then
-            sed -n '/^gpu truth /p' build-whisper/Testing/Temporary/LastTest.log
+            log=build-whisper/Testing/Temporary/LastTest.log
+            sed -n '/^gpu truth /p' "$log"
+            grep -qE '^gpu truth attempt .*\(VMA\)' "$log" \
+              || { echo "::error::Whisper did not measure live Vulkan allocations"; exit 1; }
           fi
 
       - name: whisper-cli GPU transcription smoke (jfk.wav)
