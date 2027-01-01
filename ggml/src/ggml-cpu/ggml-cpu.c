@@ -593,6 +593,7 @@ struct ggml_threadpool {
     atomic_bool stop;         // Used for stopping the threadpool altogether
     atomic_bool pause;        // Used for pausing the threadpool or individual threads
     atomic_int  abort;        // Used for aborting processing of a graph
+    bool        valid_inputs; // Published by worker 0 at the recurrent input barrier
 
     struct ggml_compute_state * workers;   // per thread state
     int          n_threads;   // Number of threads in the pool
@@ -3467,7 +3468,11 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         // delta, the state, and the base a tree token whose parent is not the previous token restarts from
                         const int64_t S_v = node->src[2]->ne[0];
-                        cur = (S_v + 2 * S_v * S_v) * sizeof(float) * n_tasks;
+                        cur = MAX((S_v + 2 * S_v * S_v) * sizeof(float) * n_tasks, (size_t) node->src[6]->ne[1]);
+                    } break;
+                case GGML_OP_GDN_CONV_DEFERRED:
+                    {
+                        cur = node->src[2]->ne[1]; // one byte per history row during validation
                     } break;
                 case GGML_OP_GATED_DELTA_NET_RAGGED:
                     {
@@ -3594,6 +3599,22 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+
+        // Index tensors can be produced by earlier nodes and change on graph reuse.
+        if (node->op == GGML_OP_SSM_CONV_RAGGED || node->op == GGML_OP_GATED_DELTA_NET_RAGGED ||
+            node->op == GGML_OP_GATED_DELTA_NET_DEFERRED || node->op == GGML_OP_GDN_CONV_DEFERRED) {
+            if (state->ith == 0) {
+                tp->valid_inputs = ggml_validate_recurrent_inputs(node, params.wdata);
+                if (!tp->valid_inputs) {
+                    GGML_LOG_ERROR("%s: invalid %s parameters or sequence indices\n", __func__, ggml_op_name(node->op));
+                    tp->ec = GGML_STATUS_FAILED;
+                }
+            }
+            ggml_barrier(tp);
+            if (!tp->valid_inputs) {
+                break;
+            }
         }
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time

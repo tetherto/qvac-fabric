@@ -488,6 +488,86 @@ static bool run_gated_prompt(ggml_backend_t backend, int n_prompt, int n_seqs, i
     return diff < 1e-3;
 }
 
+static bool check_recurrent_inputs(ggml_backend_t backend) {
+    constexpr int S = 16, K = 2;
+    ggml_context * ctx = ggml_init({ 32 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(), nullptr, true });
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, 3);
+    ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, S);
+    ggml_tensor * st   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, S, 2);
+    ggml_tensor * q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, 1, 3);
+    ggml_tensor * g    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, 3);
+    ggml_tensor * base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, 1, 2);
+    ggml_tensor * off  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+    ggml_tensor * idx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 + 2*K + 2, 2);
+    ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + 1)*S, 4);
+    ggml_tensor * rec  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_gated_delta_net_rec_size(S, 1, S, 1, 1, K), 4);
+    ggml_tensor * ops[] = {
+        ggml_ssm_conv_ragged(ctx, x, st, w, off, false),
+        ggml_gated_delta_net_ragged(ctx, q, q, q, g, g, base, off),
+        ggml_gdn_conv_deferred_ragged(ctx, x, w, hist, idx, K, 0, S, 1e-6f),
+        ggml_gated_delta_net_deferred_ragged(ctx, q, q, q, g, g, base, rec, idx, nullptr, nullptr, K),
+    };
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) {
+        ggml_free(ctx);
+        return false;
+    }
+    bool ok = true;
+    for (ggml_tensor * op : ops) {
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, op);
+        const bool deferred = op == ops[2] || op == ops[3];
+        ggml_tensor * indices = deferred ? idx : off;
+        ggml_tensor * state = op == ops[2] ? hist : rec;
+        const std::vector<int32_t> valid = deferred ?
+            std::vector<int32_t>{ 2, 0, 1, 0, 1, -1, 0, 0, 2,  0, 2, 3, 0, 0, -1, 0, 2, 1 } :
+            std::vector<int32_t>{ 0, 2, 3 };
+        auto check = [&](int field, int32_t value, bool accept) {
+            ggml_backend_buffer_clear(buf, 0);
+            auto data = valid;
+            data[field] = value;
+            ggml_backend_tensor_set(indices, data.data(), 0, ggml_nbytes(indices));
+            memset(op->data, 0x55, ggml_nbytes(op));
+            memset(state->data, 0x55, ggml_nbytes(state));
+            const ggml_status status = ggml_backend_graph_compute(backend, graph);
+            auto unchanged = [](ggml_tensor * t) {
+                const auto * p = (const uint8_t *) t->data;
+                return std::all_of(p, p + ggml_nbytes(t), [](uint8_t b) { return b == 0x55; });
+            };
+            if (accept ? status != GGML_STATUS_SUCCESS :
+                    (status != GGML_STATUS_FAILED || !unchanged(op) || !unchanged(state))) {
+                fprintf(stderr, "%s: unexpected result for field %d = %d\n", ggml_op_name(op->op), field, value);
+                ok = false;
+            }
+        };
+        if (deferred) {
+            check(0, -1, false);  // pending
+            check(0, K + 1, false);
+            check(1, -1, false);  // read row
+            check(11, 4, false);  // write row in the second sequence
+            check(11, 1, false);  // duplicate write
+            check(3, K, false);   // replay path
+            check(6, 1, false);   // parent
+            check(16, 1, false);  // overlapping ranges
+            check(17, 0, false);
+            check(17, 2, false);
+            check(10, 0, true);   // shared read
+            ggml_gdn_deferred_set_append(op, true);
+            check(2, 0, false);   // no room to append
+            check(11, 2, true);
+        } else {
+            check(0, -1, false);
+            check(1, 4, false);
+            check(2, 2, false);
+            check(1, 0, true);    // empty first sequence
+        }
+        check(0, valid[0], true);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -510,6 +590,9 @@ int main() {
         }
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
         printf("%s:\n", ggml_backend_dev_name(dev));
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !check_recurrent_inputs(backend)) {
+            ok = false;
+        }
         for (const bool append : { false, true }) {
             for (size_t j = 0; j < cfgs.size(); ++j) {
                 if (!run_cfg(backend, cfgs[j], 40, 1234 + (uint32_t) j, append)) {
