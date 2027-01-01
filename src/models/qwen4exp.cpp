@@ -1067,7 +1067,7 @@ public:
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == n_group_cur;
         res &= dense             == is_dense(params.cparams, params.sched_per_shape, mctx, n_group_cur, n_top_pool);
-        res &= n_visible         == count_visible(mctx, kpool, n_sel, n_kv, dense);
+        res &= n_visible         == count_visible(mctx, kpool, n_sel, n_kv, n_group_cur, dense);
         res &= attn_rows == nullptr || n_outputs == params.n_outputs;
 
         return res;
@@ -1097,8 +1097,9 @@ public:
 
     // the most cells a token attends to through the n_kv-wide mask: the indexer's budget, or in a dense step those of the
     // longest sequence, so the other sequences of a unified cache cost the flash attention nothing
-    static uint32_t count_visible(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t n_sel, uint32_t n_kv, bool dense) {
-        return dense ? llama_qsa_visible_cells(mctx->get_n_kpool_seq_max(), kpool, n_sel, n_kv) : n_sel;
+    // the attention over cell lists has no such mask, its graphs do not change with the length of the sequences
+    static uint32_t count_visible(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t n_sel, uint32_t n_kv, uint32_t n_group, bool dense) {
+        return dense && n_group == 0 ? llama_qsa_visible_cells(mctx->get_n_kpool_seq_max(), kpool, n_sel, n_kv) : n_sel;
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -1205,7 +1206,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_kv  = llm_graph_input_kpool::graph_n_kv(cparams, mctx_idx, inp->n_group);
     inp->n_top_pool = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
     inp->dense = llm_graph_input_kpool::is_dense(cparams, sched_per_shape, mctx_hyb, inp->n_group, inp->n_top_pool);
-    inp->n_visible = llm_graph_input_kpool::count_visible(mctx_hyb, kpool, inp->n_sel, inp->n_kv, inp->dense);
+    inp->n_visible = llm_graph_input_kpool::count_visible(mctx_hyb, kpool, inp->n_sel, inp->n_kv, inp->n_group, inp->dense);
     if (inp->dense) {
         inp->dense_top_k = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_top_pool, n_tokens);
         ggml_set_input(inp->dense_top_k);
