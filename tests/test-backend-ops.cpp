@@ -38340,6 +38340,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
     }
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 104, 128, 8192, 1, false)); // conv windows of Qwen4-Exp, 8 sequences of different lengths
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
