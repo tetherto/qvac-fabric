@@ -9588,11 +9588,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                        (ggml_are_same_shape(op->src[0], op->src[2]) || op->src[2]->ne[1] == op->src[0]->ne[0]);
             } break;
         case GGML_OP_REPEAT:
-            {
-                // the CUDA REPEAT path only implements F32/F16; other types assert at runtime
-                ggml_type src0_type = op->src[0]->type;
-                return src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16;
-            }
+            return ggml_cuda_repeat_supported(op->src[0]->type);
         case GGML_OP_REPEAT_BACK:
                 return op->type == GGML_TYPE_F32 && (op->src[0]->ne[2]*op->src[0]->ne[3]) <= (1 << 15);
         case GGML_OP_CONCAT:

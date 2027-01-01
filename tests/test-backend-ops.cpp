@@ -32907,6 +32907,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I16, {10, 5, 4, ne3}, {1, 1, 1, 2}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_BF16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
     }
+    for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_I16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_repeat(type, {24, 1, 1, 1}, {1, 2048, 1, 1}));
+        test_cases.emplace_back(new test_repeat(type, {300, 1, 1, 1}, {1, 7, 1, 1}));
+        test_cases.emplace_back(new test_repeat(type, {130, 3, 2, 2}, {2, 3, 2, 2}));
+    }
 
     for (bool view : {false, true}) {
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 1}, view));

@@ -476,7 +476,67 @@ static void ggml_cuda_op_bin_bcast(
     }
 }
 
+static constexpr int REPEAT_COPY_THREADS = 128;
+
+struct repeat_copy_args {
+    uint32_t dst_ne[4];
+    uint32_t src_ne[4];
+    size_t   src_stride[4]; // in elements
+};
+
+// one block writes one segment of one row of dst
+template <typename T>
+static __global__ void k_repeat_copy(const T * __restrict__ src, T * __restrict__ dst, const repeat_copy_args args) {
+    const uint32_t n_segments = (args.dst_ne[0] + REPEAT_COPY_THREADS - 1) / REPEAT_COPY_THREADS;
+    const uint32_t i0         = blockIdx.x % n_segments * REPEAT_COPY_THREADS + threadIdx.x;
+    if (i0 >= args.dst_ne[0]) {
+        return;
+    }
+
+    const uint32_t row = blockIdx.x / n_segments;
+    const uint32_t i1  = row % args.dst_ne[1];
+    const uint32_t i2  = row / args.dst_ne[1] % args.dst_ne[2];
+    const uint32_t i3  = row / args.dst_ne[1] / args.dst_ne[2];
+
+    ggml_cuda_pdl_sync();
+    dst[size_t(row) * args.dst_ne[0] + i0] =
+        src[i3 % args.src_ne[3] * args.src_stride[3] + i2 % args.src_ne[2] * args.src_stride[2] +
+            i1 % args.src_ne[1] * args.src_stride[1] + i0 % args.src_ne[0] * args.src_stride[0]];
+}
+
+// the values are copied as they are, the broadcast kernels pass them through F32
+template <typename T>
+static void repeat_copy_cuda(const ggml_tensor * src, ggml_tensor * dst, cudaStream_t stream) {
+    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_can_repeat(src, dst));
+
+    repeat_copy_args args;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        GGML_ASSERT(dst->ne[i] <= std::numeric_limits<uint32_t>::max() - REPEAT_COPY_THREADS && src->nb[i] % sizeof(T) == 0);
+        args.dst_ne[i]     = dst->ne[i];
+        args.src_ne[i]     = src->ne[i];
+        args.src_stride[i] = src->nb[i] / sizeof(T);
+    }
+    const int64_t n_blocks = (dst->ne[0] + REPEAT_COPY_THREADS - 1) / REPEAT_COPY_THREADS * ggml_nrows(dst);
+    GGML_ASSERT(n_blocks <= std::numeric_limits<int>::max());
+
+    const ggml_cuda_kernel_launch_params launch_params((dim3) n_blocks, REPEAT_COPY_THREADS, 0, stream);
+    ggml_cuda_kernel_launch(k_repeat_copy<T>, launch_params, (const T *) src->data, (T *) dst->data, args);
+}
+
+bool ggml_cuda_repeat_supported(const ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_I32 || type == GGML_TYPE_I16;
+}
+
 void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_type type = dst->src[0]->type;
+    if (type == GGML_TYPE_I32) {
+        repeat_copy_cuda<int32_t>(dst->src[0], dst, ctx.stream());
+        return;
+    }
+    if (type == GGML_TYPE_I16 || type == GGML_TYPE_BF16) {
+        repeat_copy_cuda<int16_t>(dst->src[0], dst, ctx.stream());
+        return;
+    }
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_repeat, 0>>(dst, dst->src[0], dst, nullptr, dst->src[0]->data, dst->data, ctx.stream());
 }
 
