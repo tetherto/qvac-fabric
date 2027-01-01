@@ -9606,8 +9606,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0; no tree windows (ggml_ssm_conv_tree) yet
-            return op->src[0]->ne[1] % 128 == 0 && op->src[2] == nullptr;
+            // assumes d_inner % threads == 0
+            const int64_t d_conv = op->src[1]->ne[0];
+            const bool    tree   = op->src[2] != nullptr; // ggml_ssm_conv_tree
+            return op->src[0]->ne[1] % 128 == 0 && (!tree || (d_conv >= 2 && d_conv <= 5));
         }
         case GGML_OP_SSM_CONV_BACK_SX:
         case GGML_OP_SSM_CONV_BACK_C:

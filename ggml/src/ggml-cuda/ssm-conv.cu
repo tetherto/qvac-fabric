@@ -158,6 +158,66 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
+static constexpr int SSM_CONV_TREE_THREADS = 128; // channels of a block
+static constexpr int SSM_CONV_TREE_TOKENS  = 8;   // tokens of a block, their columns share cache lines
+
+// ggml_ssm_conv_tree: the taps of a token before the last one read the columns that win lists, [d_conv - 1, n_t, n_s]
+template <bool apply_silu, int d_conv>
+static __global__ void ssm_conv_tree_f32(const float * x, const float * w, const float * bias, const int32_t * win, float * y,
+                                         const int64_t n_cols, const int n_t, const int64_t s_x_seq, const int64_t s_w,
+                                         const int64_t s_y_token, const int64_t s_y_seq) {
+    ggml_cuda_pdl_lc();
+    const int     is = blockIdx.z;
+    const int     t0 = blockIdx.x * SSM_CONV_TREE_TOKENS;
+    const int64_t c  = (int64_t) blockIdx.y * SSM_CONV_TREE_THREADS + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    float taps[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; ++j) {
+        taps[j] = w[c * s_w + j];
+    }
+    const float     b   = bias != nullptr ? bias[c] : 0.0f;
+    const float *   x_c = x + is * s_x_seq + c * n_cols;
+    const int32_t * cols = win + (int64_t) is * n_t * (d_conv - 1);
+
+    for (int t = t0; t < min(t0 + SSM_CONV_TREE_TOKENS, n_t); ++t) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < d_conv - 1; ++j) {
+            sum += x_c[cols[(int64_t) t * (d_conv - 1) + j]] * taps[j];
+        }
+        sum += x_c[n_cols - n_t + t] * taps[d_conv - 1];
+        sum += b;
+        y[is * s_y_seq + t * s_y_token + c] = apply_silu ? ggml_cuda_op_silu_single(sum) : sum;
+    }
+}
+
+static void ssm_conv_tree_cuda(const ggml_tensor * conv, const float * bias, const ggml_tensor * out, const bool silu, cudaStream_t stream) {
+    const ggml_tensor * x   = conv->src[0];
+    const ggml_tensor * w   = conv->src[1];
+    const ggml_tensor * win = conv->src[2];
+    const size_t        fs  = sizeof(float);
+
+    const dim3 blocks((out->ne[1] + SSM_CONV_TREE_TOKENS - 1) / SSM_CONV_TREE_TOKENS, out->ne[0] / SSM_CONV_TREE_THREADS, out->ne[2]);
+    const ggml_cuda_kernel_launch_params params(blocks, SSM_CONV_TREE_THREADS, 0, stream);
+
+    auto launch = [&](auto D) {
+        constexpr int d_conv = decltype(D)::value;
+        ggml_cuda_kernel_launch(silu ? ssm_conv_tree_f32<true, d_conv> : ssm_conv_tree_f32<false, d_conv>, params,
+            (const float *) x->data, (const float *) w->data, bias, (const int32_t *) win->data, (float *) out->data,
+            x->ne[0], (int) out->ne[1], x->nb[2] / fs, w->nb[1] / fs, out->nb[1] / fs, out->nb[2] / fs);
+    };
+
+    switch (w->ne[0]) {
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        default: GGML_ABORT("unsupported d_conv %d for the tree conv", (int) w->ne[0]);
+    }
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
@@ -195,6 +255,11 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         GGML_ASSERT(bias->type == GGML_TYPE_F32);
         GGML_ASSERT(ggml_is_contiguous(bias));
         GGML_ASSERT(ggml_nelements(bias) == nr);
+    }
+
+    if (dst->src[2] != nullptr) {
+        ssm_conv_tree_cuda(dst, bias_d, out, fuse_silu, stream);
+        return;
     }
 
     if (fuse_silu) {

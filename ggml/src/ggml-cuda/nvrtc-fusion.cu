@@ -151,7 +151,8 @@ static nf_kind nf_classify(const ggml_tensor * t) {
             return a->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, a) && t->ne[0] <= 32768
                 ? NF_ROW : NF_NONE;
         case GGML_OP_SSM_CONV:
-            return b && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
+            // not the windows of ggml_ssm_conv_tree
+            return b && t->src[2] == nullptr && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
                 b->ne[0] <= 8 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[3] == 1 ? NF_CONV : NF_NONE;
         default:
             return NF_NONE;
