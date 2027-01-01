@@ -38,7 +38,7 @@ on-device compiler (`src/tinyasr/tinyasr_coreml_mil.{h,cpp}`,
   long-running Zapformer streams.
 - Compiles once on-device via `+[MLModel compileModelAtURL:completionHandler:]`
   under a per-key `flock`, publishes atomically with `fsync` + first-writer-wins
-  rename, and caches `<stem>.ane-v2-<sha256>-<osbuild>.mlmodelc` on disk
+  rename, and caches `<stem>.ane-v3-<sha256>-<osbuild>.mlmodelc` on disk
   (~0.45 s MIL compile, ~6 s first ANE compile, **57–80 ms** warm loads
   thereafter). Cache keys hash full GGUF content with SHA-256.
 - Scheduled through the shared `parakeet_coreml` runtime (`engines/speech/coreml`):

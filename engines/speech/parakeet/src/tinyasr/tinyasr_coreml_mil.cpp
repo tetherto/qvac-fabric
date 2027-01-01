@@ -1157,6 +1157,14 @@ CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b
         Var kv_in      = b.add_input(sp + "kv_cache",   { 1, static_cast<int64_t>(nl) * kv_per_layer, 1, left_s });
         Var conv_in    = b.add_input(sp + "conv_cache", { 1, static_cast<int64_t>(nl) * 2 * d, 1, conv_pad });
 
+        auto next_cache = [&](const Var & cache, const Var & current, const Var & full) {
+            // Slicing the concatenated cache at 8x downsampling makes the M2 ANE compiler fall back to CPU.
+            if (ds == 8 && left_s > T_s) {
+                return b.concat({ b.slice_axis(cache, 3, T_s, left_s), current }, 3);
+            }
+            return b.slice_axis(full, 3, T_s, k_len);
+        };
+
         // Precompute CompactRelPositionalEncoding once for this stack: [seq_len2, pos_dim]
         const int seq_len2 = 2 * T_s + left_s - 1;
         const std::vector<float> pos_emb = compute_compact_rel_pos(cfg.pos_dim, T_s, left_s);
@@ -1199,7 +1207,7 @@ CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b
             Var p = qkp_parts[2];
 
             Var k_full = b.concat({ ck_in, k_new }, 3); // [1, H*qd, 1, k_len]
-            Var ck_out = b.slice_axis(k_full, 3, k_len - left_s, k_len);
+            Var ck_out = next_cache(ck_in, k_new, k_full);
 
             Var qh = b.transpose(b.reshape(q, { 1, H, qd, T_s }), { 0, 1, 3, 2 });      // [1, H, T_s, qd]
             Var kh = b.reshape(k_full, { 1, H, qd, k_len });                            // [1, H, qd, k_len]
@@ -1231,7 +1239,7 @@ CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b
             auto na_parts = b.split_axis(na_proj, 1, { na_dim, na_dim, na_dim });
             Var xv = b.mul(na_parts[1], b.tanh_op(na_parts[0]));
             Var xv_full = b.concat({ cna_in, xv }, 3);
-            Var cna_out = b.slice_axis(xv_full, 3, k_len - left_s, k_len);
+            Var cna_out = next_cache(cna_in, xv, xv_full);
             Var aw_h0 = b.slice_axis(aw, 1, 0, 1); // [1, 1, T_s, k_len]
             Var xv_4d = b.reshape(xv_full, { 1, 1, na_dim, k_len });
             Var ctx_na = b.reshape(b.matmul(xv_4d, aw_h0, false, true), { 1, na_dim, 1, T_s });
@@ -1240,7 +1248,7 @@ CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b
             // SelfAttention 1
             Var v1_new = b.linear_1x1(x, ly.sa1_in_w, ly.sa1_in_b);
             Var v1_full = b.concat({ cv1_in, v1_new }, 3);
-            Var cv1_out = b.slice_axis(v1_full, 3, k_len - left_s, k_len);
+            Var cv1_out = next_cache(cv1_in, v1_new, v1_full);
             Var sa1_ctx = b.reshape(b.matmul(b.reshape(v1_full, { 1, H, vd, k_len }), aw, false, true),
                                     { 1, H * vd, 1, T_s });
             x = b.add(x, b.linear_1x1(sa1_ctx, ly.sa1_out_w, ly.sa1_out_b));
@@ -1256,7 +1264,7 @@ CoremlPackageInfo build_zipformer_mil(const TinyAsrModel & model, MilBuilder & b
             // SelfAttention 2
             Var v2_new = b.linear_1x1(x, ly.sa2_in_w, ly.sa2_in_b);
             Var v2_full = b.concat({ cv2_in, v2_new }, 3);
-            Var cv2_out = b.slice_axis(v2_full, 3, k_len - left_s, k_len);
+            Var cv2_out = next_cache(cv2_in, v2_new, v2_full);
             Var sa2_ctx = b.reshape(b.matmul(b.reshape(v2_full, { 1, H, vd, k_len }), aw, false, true),
                                     { 1, H * vd, 1, T_s });
             x = b.add(x, b.linear_1x1(sa2_ctx, ly.sa2_out_w, ly.sa2_out_b));

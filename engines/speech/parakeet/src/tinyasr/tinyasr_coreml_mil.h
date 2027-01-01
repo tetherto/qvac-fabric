@@ -17,7 +17,7 @@ namespace parakeet::tinyasr::detail {
 
 // Bump whenever the emitted MIL graph structure or I/O contract changes so
 // cached `.mlmodelc` bundles rebuild cleanly.
-constexpr int TINYASR_COREML_SCHEMA_VERSION = 2;
+constexpr int TINYASR_COREML_SCHEMA_VERSION = 3;
 
 // Exact IEEE-754 float32 <-> float16 round-to-nearest-even conversion
 // (finite values clamped to +-65504; optional NaN rejection for weight export).
