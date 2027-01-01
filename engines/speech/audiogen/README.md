@@ -1,5 +1,7 @@
 # audiogen-cpp
 
+For experimental desktop generation with [ACE Music](https://acemusic.ai), see the [Flash CLI](src/flash/README.md).
+
 Native [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) and MiniMax-Music3 text-to-music in pure C++ on [ggml](../../../ggml/): caption and lyrics in, stereo audio out, no Python or PyTorch at inference time.
 
 | Property | Value |

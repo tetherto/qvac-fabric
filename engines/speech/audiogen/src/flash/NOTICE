@@ -1,0 +1,16 @@
+ACE Music V1 Flash
+https://acemusic.ai
+https://github.com/ACE-Music/ACE-Music-V1-Flash
+Source revision 9ceb015365da1b90dbeaab9e64f8e75ca6db1e83
+
+The seven headers in upstream/ are derived from src/cpp/src at that revision.
+Fabric changes in audio-decoder.h use im2col + matrix multiplication for hidden
+convolutions and allocate extra graph descriptors. Both audio-decoder.h and
+dit.h check graph execution status and validate decoder geometry and the DiT silence table.
+The Qwen3.5 loop support in Fabric's
+src/models and src/llama-arch.* adapts the loop portion of src/cpp/llama.patch.
+Fabric validates the loop layout, selects up to two visits and keeps this state
+specific to Qwen3.5. The CLI implements the Flash prompt and timeline conventions.
+
+See upstream/LICENSE (Apache-2.0) and upstream/acestep.cpp.LICENSE (MIT).
+The model files carry separate terms and are not included.
