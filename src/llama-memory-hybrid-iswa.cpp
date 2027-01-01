@@ -315,3 +315,7 @@ const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn()
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
 }
+
+uint64_t llama_memory_hybrid_iswa_context::get_graph_layout() const {
+    return ctx_recr->get_graph_layout();
+}

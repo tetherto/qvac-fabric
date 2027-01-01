@@ -2174,10 +2174,52 @@ static void compare_qwen4_packed(size_t seed, float stdev, uint32_t n_rs_seq) {
     printf("Qwen4 packed rollback (n_rs_seq %u) compared %d rows with worst NMSE %g\n", n_rs_seq, compared, worst);
 }
 
+// one more token for each of these sequences; whether the context reused a graph for it
+static bool decode_reuses_graph(llama_context * ctx, std::vector<llama_pos> & pos, const std::vector<llama_seq_id> & seqs) {
+    const int32_t n_reused = llama_perf_context(ctx).n_reused;
+    common_batch batch(ctx);
+    for (llama_seq_id seq : seqs) {
+        batch.add(/*token =*/ 1 + seq, pos[seq]++, seq, true);
+    }
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    return llama_perf_context(ctx).n_reused > n_reused;
+}
+
+// A request that ends moves the recurrent cells of the others. The graph for the usual layout stays in the cache beside
+// the graph of the same shape that moves the cells.
+static void test_graph_cache_keeps_layouts(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+
+    auto params = llama_context_default_params();
+    params.n_ctx = 256;
+    params.n_batch = params.n_ubatch = 64;
+    params.n_seq_max = 3;
+    params.kv_unified = true;
+    params.n_threads = params.n_threads_batch = 2;
+    const scoped_env_var deferred("LLAMA_GDN_DEFERRED", "1"), cached("LLAMA_GRAPH_CACHE_TOKENS", "64"), growth("GGML_SCHED_DEBUG_REALLOC", "0");
+    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+    GGML_ASSERT(ctx);
+
+    std::vector<llama_pos> pos(3, 0);
+    decode_reuses_graph(ctx.get(), pos, { 0, 1, 2 });
+    decode_reuses_graph(ctx.get(), pos, { 0, 1, 2 });
+    GGML_ASSERT(decode_reuses_graph(ctx.get(), pos, { 0, 1, 2 }));
+
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1));
+    pos[0] = 0;
+    decode_reuses_graph(ctx.get(), pos, { 1, 2 });
+    GGML_ASSERT(!decode_reuses_graph(ctx.get(), pos, { 0, 1, 2 }));
+    GGML_ASSERT(decode_reuses_graph(ctx.get(), pos, { 0, 1, 2 }));
+    printf("Graph cache keeps one graph per layout of the recurrent cells\n");
+}
+
 static int test_qwen4_packed(size_t seed, float stdev) {
     for (uint32_t n_rs_seq : { 0u, 7u, 15u }) { // 0: plain decoding, nothing is rolled back
         compare_qwen4_packed(seed, stdev, n_rs_seq);
     }
+    test_graph_cache_keeps_layouts(seed, stdev);
     return 0;
 }
 

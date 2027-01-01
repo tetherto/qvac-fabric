@@ -135,6 +135,8 @@ public:
     const llama_kv_cache_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    uint64_t get_graph_layout() const override;
+
 private:
     // the index of the next ubatch to process
     size_t i_next = 0;
