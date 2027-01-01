@@ -18,6 +18,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
+#endif
+
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
@@ -1824,17 +1828,31 @@ std::array<uint8_t, 32> file_content_sha256(const std::string & model_path) {
     if (!fh) {
         fail("cannot open GGUF file for content digest: " + model_path);
     }
+#if defined(__APPLE__)
+    CC_SHA256_CTX sha;
+    CC_SHA256_Init(&sha);
+#else
     Sha256 sha;
+#endif
     std::vector<char> buf(256u * 1024u);
     while (fh) {
         fh.read(buf.data(), static_cast<std::streamsize>(buf.size()));
         const std::streamsize n = fh.gcount();
+#if defined(__APPLE__)
+        if (n > 0) CC_SHA256_Update(&sha, buf.data(), static_cast<CC_LONG>(n));
+#else
         if (n > 0) sha.update(buf.data(), static_cast<size_t>(n));
+#endif
     }
     if (!fh.eof() && fh.fail()) {
         fail("read error while hashing GGUF file: " + model_path);
     }
+#if defined(__APPLE__)
+    std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest{};
+    CC_SHA256_Final(digest.data(), &sha);
+#else
     auto digest = sha.finish();
+#endif
     if (!memo_key.empty()) {
         std::lock_guard<std::mutex> lk(memo_mu);
         if (memo.size() > 64) memo.clear();
