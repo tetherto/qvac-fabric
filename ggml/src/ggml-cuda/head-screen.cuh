@@ -5,8 +5,8 @@
 // The arg-max of a wide quantized output head whose logits nobody else reads: MUL_MAT -> ARGMAX.
 // A 2-bit copy of the rows rules out almost all of them, the arithmetic of the mat-vec scores the rest.
 
-// whether this build has the kernels
-bool ggml_cuda_head_screen_available();
+// whether this build has the kernels and the device can run them
+bool ggml_cuda_head_screen_available(int device);
 
 // GGML_CUDA_HEAD_SCREEN=0 turns the screening off
 bool ggml_cuda_head_screen_enabled();

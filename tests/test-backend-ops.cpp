@@ -31925,10 +31925,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_head_screen_cuda(GGML_TYPE_Q8_0, 1, use));
     }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
-        for (int64_t n : { 1, 2, 3, 4, 7, 8, 9, 40, 64, 65 }) {
+        for (int64_t n : { 1, 2, 3, 4, 7, 8, 9, 28, 40, 64, 65 }) {
             test_cases.emplace_back(new test_head_screen_cuda(type, n));
         }
-        for (int64_t n : { 1, 8, 12, 64, 72 }) {
+        for (int64_t n : { 1, 8, 12, 28, 64, 72 }) {
             test_cases.emplace_back(new test_draft_shortlist_cuda(type, n));
         }
         test_cases.emplace_back(new test_head_screen_cuda(type, 5, test_head_screen::unread, /*rewrite =*/ true));

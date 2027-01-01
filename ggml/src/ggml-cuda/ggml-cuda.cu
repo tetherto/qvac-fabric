@@ -8307,7 +8307,7 @@ static bool ggml_cuda_can_estimate_head(const ggml_tensor * node) {
 // Makes the copy of the head here, so that a captured graph does not make it again in each replay
 static void ggml_cuda_plan_head_screen(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const bool concurrent_events_active) {
     ctx.head_screen.planned.clear();
-    const bool enabled = !concurrent_events_active && !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available() && ggml_cuda_head_screen_enabled();
+    const bool enabled = !concurrent_events_active && !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available(ctx.device) && ggml_cuda_head_screen_enabled();
     for (int i = 0; enabled && i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
@@ -10155,8 +10155,8 @@ static uint64_t ggml_backend_cuda_head_screen_count(ggml_backend_t backend) {
 
 // whether the backend can compute the arg-max of an output head without its logits
 static bool ggml_backend_cuda_head_screen_supported(ggml_backend_t backend) {
-    GGML_UNUSED(backend);
-    return !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available();
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available(ctx->device);
 }
 
 // the bytes of the copy that the context holds or that it would make of this head
