@@ -177,11 +177,11 @@ ggml_tensor * zip_bypass(ggml_context * ctx, ggml_tensor * orig, ggml_tensor * x
 }
 
 // Zipformer FeedforwardModule: out_proj(SwooshL(in_proj(x)))
-ggml_tensor * zip_ffn(ggml_context * ctx, ggml_tensor * x,
+ggml_tensor * zip_ffn(ggml_context * ctx, bool cpu, ggml_tensor * x,
                       ggml_tensor * in_w, ggml_tensor * in_b,
                       ggml_tensor * out_w, ggml_tensor * out_b) {
     ggml_tensor * h = linear(ctx, x, in_w, in_b);
-    h = swoosh_l(ctx, h);
+    h = swoosh_l(ctx, h, cpu);
     return linear(ctx, h, out_w, out_b);
 }
 
@@ -260,7 +260,7 @@ ggml_tensor * zip_self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * a
 }
 
 // Zipformer ConvolutionModule (ChunkCausalDepthwiseConv1d, offline or streaming)
-ggml_tensor * zip_conv_module(ggml_context * ctx, ggml_tensor * x,
+ggml_tensor * zip_conv_module(ggml_context * ctx, bool cpu, ggml_tensor * x,
                               const ZipformerConvWeights & cw,
                               int dim, int kernel, int chunk_size_s,
                               ggml_tensor * cached_conv_in,   // [left_pad, dim] or null
@@ -271,11 +271,15 @@ ggml_tensor * zip_conv_module(ggml_context * ctx, ggml_tensor * x,
     const int left_pad = kernel / 2;
 
     ggml_tensor * proj = linear(ctx, x, cw.in_w, cw.in_b); // [2*dim, T]
-    const size_t nb1 = proj->nb[1];
-    const size_t esz = ggml_element_size(proj);
-    ggml_tensor * a = ggml_cont(ctx, ggml_view_2d(ctx, proj, dim, T, nb1, 0));
-    ggml_tensor * g = ggml_cont(ctx, ggml_view_2d(ctx, proj, dim, T, nb1, (size_t) dim * esz));
-    ggml_tensor * gated = ggml_mul(ctx, a, ggml_sigmoid(ctx, g)); // [dim, T]
+    ggml_tensor * gated;
+    if (cpu) {
+        gated = ggml_siglu(ctx, proj);
+    } else {
+        const size_t offset = (size_t) dim * ggml_element_size(proj);
+        ggml_tensor * a = ggml_cont(ctx, ggml_view_2d(ctx, proj, dim, T, proj->nb[1], 0));
+        ggml_tensor * g = ggml_cont(ctx, ggml_view_2d(ctx, proj, dim, T, proj->nb[1], offset));
+        gated = ggml_mul(ctx, a, ggml_sigmoid(ctx, g));
+    }
 
     // Transpose to planar [T, dim] for 1D depthwise conv along dim0.
     ggml_tensor * xt = ggml_cont(ctx, ggml_transpose(ctx, gated)); // [T, dim]
@@ -337,12 +341,12 @@ ggml_tensor * zip_conv_module(ggml_context * ctx, ggml_tensor * x,
 
     ggml_tensor * y = ggml_add(ctx, x_chunk, x_causal); // [T, dim]
     y = ggml_cont(ctx, ggml_transpose(ctx, y));         // [dim, T]
-    y = swoosh_r(ctx, y);
+    y = swoosh_r(ctx, y, cpu);
     return linear(ctx, y, cw.out_w, cw.out_b);
 }
 
 // Zipformer RelPositionMultiheadAttentionWeights
-ggml_tensor * zip_attn_weights(ggml_context * ctx, ggml_tensor * x, ggml_tensor * pos_emb,
+ggml_tensor * zip_attn_weights(ggml_context * ctx, bool cpu, ggml_tensor * x, ggml_tensor * pos_emb,
                                int num_heads, int q_dim, int p_dim,
                                ggml_tensor * in_w, ggml_tensor * in_b, ggml_tensor * pos_w,
                                ggml_tensor * attn_mask,        // [k_len, T] or [k_len, 1] additive mask or null
@@ -351,31 +355,30 @@ ggml_tensor * zip_attn_weights(ggml_context * ctx, ggml_tensor * x, ggml_tensor 
 {
     const int T = (int) x->ne[1];
     const int Q_tot = num_heads * q_dim;
-    const int P_tot = num_heads * p_dim;
     const int L = cached_key_in ? (int) cached_key_in->ne[1] : 0;
+    const int k_len = L + T;
+    ggml_tensor * proj = linear(ctx, x, in_w, in_b);
+    const size_t key_offset = (size_t) Q_tot * proj->nb[0];
 
-    ggml_tensor * proj = linear(ctx, x, in_w, in_b); // [2*Q_tot + P_tot, T]
-    const size_t nb1 = proj->nb[1];
-    const size_t esz = ggml_element_size(proj);
-
-    ggml_tensor * q = ggml_cont(ctx, ggml_view_2d(ctx, proj, Q_tot, T, nb1, 0));
-    ggml_tensor * k = ggml_cont(ctx, ggml_view_2d(ctx, proj, Q_tot, T, nb1, (size_t) Q_tot * esz));
-    ggml_tensor * p = ggml_cont(ctx, ggml_view_2d(ctx, proj, P_tot, T, nb1, (size_t) (2 * Q_tot) * esz));
-
-    int k_len = T;
+    // Each head is [dim, time] with a time stride spanning the packed projection.
+    auto heads = [&](ggml_tensor * src, int dim, int frames, size_t offset) {
+        ggml_tensor * view = ggml_view_3d(ctx, src, dim, frames, num_heads,
+                                          src->nb[1], (size_t) dim * src->nb[0], offset);
+        return cpu ? view : ggml_cont(ctx, view);
+    };
+    ggml_tensor * qh = heads(proj, q_dim, T, 0);
+    ggml_tensor * ph = heads(proj, p_dim, T, 2 * key_offset);
+    ggml_tensor * kh;
     if (cached_key_in) {
-        k = ggml_concat(ctx, cached_key_in, k, 1); // [Q_tot, L + T]
-        k_len = L + T;
-        ggml_tensor * next_cache = ggml_cont(ctx, ggml_view_2d(ctx, k, Q_tot, L,
-                                                               k->nb[1],
-                                                               (size_t) (k_len - L) * k->nb[1]));
-        if (cached_key_out) *cached_key_out = next_cache;
+        ggml_tensor * k = ggml_view_2d(ctx, proj, Q_tot, T, proj->nb[1], key_offset);
+        k = ggml_concat(ctx, cached_key_in, cpu ? k : ggml_cont(ctx, k), 1);
+        if (cached_key_out) {
+            *cached_key_out = ggml_cont(ctx, ggml_view_2d(ctx, k, Q_tot, L, k->nb[1], (size_t) T * k->nb[1]));
+        }
+        kh = heads(k, q_dim, k_len, 0);
+    } else {
+        kh = heads(proj, q_dim, T, key_offset);
     }
-
-    // Reshape q:[QD, H, T] -> permute [QD, T, H], k:[QD, H, k_len] -> [QD, k_len, H]
-    ggml_tensor * qh = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, q, q_dim, num_heads, T), 0, 2, 1, 3));
-    ggml_tensor * kh = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, k, q_dim, num_heads, k_len), 0, 2, 1, 3));
-    ggml_tensor * ph = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, p, p_dim, num_heads, T), 0, 2, 1, 3));
 
     // Content scores: mul_mat(kh[QD, k_len, H], qh[QD, T, H]) -> [k_len, T, H]
     ggml_tensor * scores = ggml_mul_mat(ctx, kh, qh);
@@ -383,9 +386,13 @@ ggml_tensor * zip_attn_weights(ggml_context * ctx, ggml_tensor * x, ggml_tensor 
     // Position scores: pos_emb [pos_dim, seq_len2] -> linear_pos -> [H*PD, seq_len2]
     const int seq_len2 = (int) pos_emb->ne[1];
     ggml_tensor * pe = ggml_mul_mat(ctx, pos_w, pos_emb); // [H*PD, seq_len2]
-    ggml_tensor * peh = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, pe, p_dim, num_heads, seq_len2), 0, 2, 1, 3)); // [PD, seq_len2, H]
+    ggml_tensor * peh = heads(pe, p_dim, seq_len2, 0);
+    // Keep position vectors packed for the four-element CPU dot product.
+    if (cpu && p_dim == 4) {
+        peh = ggml_cont(ctx, peh);
+    }
     ggml_tensor * pscores = ggml_mul_mat(ctx, peh, ph); // [seq_len2, T, H]
-    pscores = rel_pos_shift(ctx, pscores, T, L); // [k_len, T, H]
+    pscores = rel_pos_shift(ctx, pscores, T, L, !cpu); // [k_len, T, H]
 
     scores = ggml_add(ctx, scores, pscores);
     return ggml_soft_max_ext(ctx, scores, attn_mask, 1.0f, 0.0f);
@@ -400,14 +407,15 @@ ggml_tensor * zip_subsampling(ggml_context * ctx, const TinyAsrModel & model,
                               ggml_tensor ** cn_cache_out, // updated [19, 3, 128, 1] or null
                               std::vector<GraphHostInput> * host_inputs) {
     const auto & sub = model.subsampling();
+    const bool cpu = ::parakeet::backend_is_cpu(model.backend());
 
     // 3 Conv2D layers + SwooshR
     ggml_tensor * x = conv2d_f32(ctx, sub.conv0_w, sub.conv0_b, fbank_in, /*sw=*/1, /*sh=*/1, /*pw=*/1, /*ph=*/0);
-    x = swoosh_r(ctx, x);
+    x = swoosh_r(ctx, x, cpu);
     x = conv2d_f32(ctx, sub.conv1_w, sub.conv1_b, x, /*sw=*/2, /*sh=*/2, /*pw=*/0, /*ph=*/0);
-    x = swoosh_r(ctx, x);
+    x = swoosh_r(ctx, x, cpu);
     x = conv2d_f32(ctx, sub.conv2_w, sub.conv2_b, x, /*sw=*/2, /*sh=*/1, /*pw=*/0, /*ph=*/0);
-    x = swoosh_r(ctx, x);
+    x = swoosh_r(ctx, x, cpu);
     // x: [W=19, H=T_conv, C=128, 1]
     const int W = (int) x->ne[0];
     const int H = (int) x->ne[1];
@@ -437,14 +445,19 @@ ggml_tensor * zip_subsampling(ggml_context * ctx, const TinyAsrModel & model,
     // [W, T_out, C, 1] -> permute [C, W, T_out, 1] -> reshape [C, W*T_out]
     ggml_tensor * dw_c = ggml_cont(ctx, ggml_permute(ctx, dw, 1, 2, 0, 3));
     ggml_tensor * h = linear(ctx, ggml_reshape_2d(ctx, dw_c, C, (int64_t) W * T_out), sub.cn_pw1_w, sub.cn_pw1_b);
-    h = swoosh_l(ctx, h);
+    h = swoosh_l(ctx, h, cpu);
     h = linear(ctx, h, sub.cn_pw2_w, sub.cn_pw2_b);
     h = ggml_reshape_4d(ctx, h, C, W, T_out, 1);
 
-    // Add residual in [C, W, T_out, 1] layout, then permute to [W, C, T_out, 1] so reshape [W*C, T_out] matches PyTorch (T, C*W)!
-    ggml_tensor * bypass_c = ggml_cont(ctx, ggml_permute(ctx, bypass, 1, 2, 0, 3));
-    h = ggml_add(ctx, bypass_c, h);
-    ggml_tensor * h_wct = ggml_cont(ctx, ggml_permute(ctx, h, 1, 0, 2, 3)); // [W, C, T_out, 1]
+    ggml_tensor * h_wct;
+    if (cpu) {
+        h_wct = ggml_cont(ctx, ggml_permute(ctx, h, 1, 0, 2, 3));
+        h_wct = ggml_add(ctx, h_wct, ggml_permute(ctx, bypass, 0, 2, 1, 3));
+    } else {
+        ggml_tensor * bypass_c = ggml_cont(ctx, ggml_permute(ctx, bypass, 1, 2, 0, 3));
+        h = ggml_add(ctx, bypass_c, h);
+        h_wct = ggml_cont(ctx, ggml_permute(ctx, h, 1, 0, 2, 3));
+    }
     ggml_tensor * flat = ggml_reshape_2d(ctx, h_wct, (int64_t) W * C, T_out);
 
     ggml_tensor * out = linear(ctx, flat, sub.out_w, sub.out_b);
@@ -635,6 +648,7 @@ std::vector<float> zipformer_encode_offline(const TinyAsrModel & model,
     if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) return {};
 
     const auto & cfg = model.config();
+    const bool cpu = ::parakeet::backend_is_cpu(model.backend());
     const int T_50 = (n_frames - 7) / 2;
     if (T_50 <= 0) return {};
 
@@ -696,11 +710,11 @@ std::vector<float> zipformer_encode_offline(const TinyAsrModel & model,
                 const auto & ly = st.layers[(size_t) l];
                 ggml_tensor * src_orig = x;
 
-                ggml_tensor * aw = zip_attn_weights(ctx, x, pos_emb, H, qd, pd,
+                ggml_tensor * aw = zip_attn_weights(ctx, cpu, x, pos_emb, H, qd, pd,
                                                     ly.aw_in_w, ly.aw_in_b, ly.aw_pos_w,
                                                     attn_mask, nullptr, nullptr);
 
-                x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
+                x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
 
                 ggml_tensor * aw_h0 = ggml_view_3d(ctx, aw, aw->ne[0], aw->ne[1], 1, aw->nb[1], aw->nb[2], 0);
                 x = ggml_add(ctx, x, zip_nonlin_attn(ctx, x, aw_h0, ly.na_in_w, ly.na_in_b,
@@ -710,20 +724,20 @@ std::vector<float> zipformer_encode_offline(const TinyAsrModel & model,
                                                    ly.sa1_in_w, ly.sa1_in_b, ly.sa1_out_w, ly.sa1_out_b,
                                                    nullptr, nullptr));
 
-                x = ggml_add(ctx, x, zip_conv_module(ctx, x, ly.c1, d, kernel, chunk_s,
+                x = ggml_add(ctx, x, zip_conv_module(ctx, cpu, x, ly.c1, d, kernel, chunk_s,
                                                      nullptr, nullptr, nullptr, &host_inputs));
 
-                x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
+                x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
                 x = zip_bypass(ctx, src_orig, x, ly.byp_mid);
 
                 x = ggml_add(ctx, x, zip_self_attn(ctx, x, aw, H, vd,
                                                    ly.sa2_in_w, ly.sa2_in_b, ly.sa2_out_w, ly.sa2_out_b,
                                                    nullptr, nullptr));
 
-                x = ggml_add(ctx, x, zip_conv_module(ctx, x, ly.c2, d, kernel, chunk_s,
+                x = ggml_add(ctx, x, zip_conv_module(ctx, cpu, x, ly.c2, d, kernel, chunk_s,
                                                      nullptr, nullptr, nullptr, &host_inputs));
 
-                x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff3_in_w, ly.ff3_in_b, ly.ff3_out_w, ly.ff3_out_b));
+                x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff3_in_w, ly.ff3_in_b, ly.ff3_out_w, ly.ff3_out_b));
                 x = bias_norm(ctx, x, ly.norm_bias, ly.norm_scale);
                 x = zip_bypass(ctx, src_orig, x, ly.byp);
             }
@@ -762,6 +776,7 @@ std::vector<float> zipformer_encode_offline(const TinyAsrModel & model,
 
 EncoderMemory zipformer_measure_encoder(const TinyAsrModel & model, int n_frames, int chunk_size) {
     const auto & cfg = model.config();
+    const bool cpu = ::parakeet::backend_is_cpu(model.backend());
     const int T_50 = (n_frames - 7) / 2;
     if (T_50 <= 0) return {};
 
@@ -813,26 +828,26 @@ EncoderMemory zipformer_measure_encoder(const TinyAsrModel & model, int n_frames
             for (int l = 0; l < nl; ++l) {
                 const auto & ly = st.layers[(size_t) l];
                 ggml_tensor * src_orig = x;
-                ggml_tensor * aw = zip_attn_weights(ctx, x, pos_emb, H, qd, pd,
+                ggml_tensor * aw = zip_attn_weights(ctx, cpu, x, pos_emb, H, qd, pd,
                                                     ly.aw_in_w, ly.aw_in_b, ly.aw_pos_w,
                                                     attn_mask, nullptr, nullptr);
-                x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
+                x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
                 ggml_tensor * aw_h0 = ggml_view_3d(ctx, aw, aw->ne[0], aw->ne[1], 1, aw->nb[1], aw->nb[2], 0);
                 x = ggml_add(ctx, x, zip_nonlin_attn(ctx, x, aw_h0, ly.na_in_w, ly.na_in_b,
                                                      ly.na_out_w, ly.na_out_b, nullptr, nullptr));
                 x = ggml_add(ctx, x, zip_self_attn(ctx, x, aw, H, vd,
                                                    ly.sa1_in_w, ly.sa1_in_b, ly.sa1_out_w, ly.sa1_out_b,
                                                    nullptr, nullptr));
-                x = ggml_add(ctx, x, zip_conv_module(ctx, x, ly.c1, d, kernel, chunk_s,
+                x = ggml_add(ctx, x, zip_conv_module(ctx, cpu, x, ly.c1, d, kernel, chunk_s,
                                                      nullptr, nullptr, nullptr, nullptr));
-                x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
+                x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
                 x = zip_bypass(ctx, src_orig, x, ly.byp_mid);
                 x = ggml_add(ctx, x, zip_self_attn(ctx, x, aw, H, vd,
                                                    ly.sa2_in_w, ly.sa2_in_b, ly.sa2_out_w, ly.sa2_out_b,
                                                    nullptr, nullptr));
-                x = ggml_add(ctx, x, zip_conv_module(ctx, x, ly.c2, d, kernel, chunk_s,
+                x = ggml_add(ctx, x, zip_conv_module(ctx, cpu, x, ly.c2, d, kernel, chunk_s,
                                                      nullptr, nullptr, nullptr, nullptr));
-                x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff3_in_w, ly.ff3_in_b, ly.ff3_out_w, ly.ff3_out_b));
+                x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff3_in_w, ly.ff3_in_b, ly.ff3_out_w, ly.ff3_out_b));
                 x = bias_norm(ctx, x, ly.norm_bias, ly.norm_scale);
                 x = zip_bypass(ctx, src_orig, x, ly.byp);
             }
@@ -878,6 +893,7 @@ ggml_tensor * build_zipformer_streaming_graph(ggml_context * ctx,
                                               std::vector<GraphHostInput> * host_inputs,
                                               std::vector<GraphHostOutput> * host_outputs) {
     const auto & cfg = model.config();
+    const bool cpu = ::parakeet::backend_is_cpu(model.backend());
     const int T_50 = (chunk_fbank_frames - 7) / 2 - 3;
 
     ggml_tensor * fb_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, cfg.n_mels, chunk_fbank_frames, 1, 1);
@@ -992,11 +1008,11 @@ ggml_tensor * build_zipformer_streaming_graph(ggml_context * ctx,
 
             ggml_tensor * src_orig = x;
 
-            ggml_tensor * aw = zip_attn_weights(ctx, x, pos_emb, H, qd, pd,
+            ggml_tensor * aw = zip_attn_weights(ctx, cpu, x, pos_emb, H, qd, pd,
                                                 ly.aw_in_w, ly.aw_in_b, ly.aw_pos_w,
                                                 attn_mask, ck_in, &ck_out);
 
-            x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
+            x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
 
             ggml_tensor * aw_h0 = ggml_view_3d(ctx, aw, aw->ne[0], aw->ne[1], 1, aw->nb[1], aw->nb[2], 0);
             x = ggml_add(ctx, x, zip_nonlin_attn(ctx, x, aw_h0, ly.na_in_w, ly.na_in_b,
@@ -1006,20 +1022,20 @@ ggml_tensor * build_zipformer_streaming_graph(ggml_context * ctx,
                                                ly.sa1_in_w, ly.sa1_in_b, ly.sa1_out_w, ly.sa1_out_b,
                                                cv1_in, &cv1_out));
 
-            x = ggml_add(ctx, x, zip_conv_module(ctx, x, ly.c1, d, kernel, -1,
+            x = ggml_add(ctx, x, zip_conv_module(ctx, cpu, x, ly.c1, d, kernel, -1,
                                                  cc1_in, &cc1_out, valid_mask_tc, host_inputs));
 
-            x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
+            x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
             x = zip_bypass(ctx, src_orig, x, ly.byp_mid);
 
             x = ggml_add(ctx, x, zip_self_attn(ctx, x, aw, H, vd,
                                                ly.sa2_in_w, ly.sa2_in_b, ly.sa2_out_w, ly.sa2_out_b,
                                                cv2_in, &cv2_out));
 
-            x = ggml_add(ctx, x, zip_conv_module(ctx, x, ly.c2, d, kernel, -1,
+            x = ggml_add(ctx, x, zip_conv_module(ctx, cpu, x, ly.c2, d, kernel, -1,
                                                  cc2_in, &cc2_out, valid_mask_tc, host_inputs));
 
-            x = ggml_add(ctx, x, zip_ffn(ctx, x, ly.ff3_in_w, ly.ff3_in_b, ly.ff3_out_w, ly.ff3_out_b));
+            x = ggml_add(ctx, x, zip_ffn(ctx, cpu, x, ly.ff3_in_w, ly.ff3_in_b, ly.ff3_out_w, ly.ff3_out_b));
             x = bias_norm(ctx, x, ly.norm_bias, ly.norm_scale);
             x = zip_bypass(ctx, src_orig, x, ly.byp);
 

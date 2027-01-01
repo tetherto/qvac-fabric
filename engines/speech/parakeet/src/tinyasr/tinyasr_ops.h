@@ -20,8 +20,27 @@ inline ggml_tensor * linear(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w
     return y;
 }
 
+// Use only on CPU projections whose original values are no longer needed.
+template<bool Left>
+inline void zip_swoosh_cpu(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void *) {
+    const int64_t n = ggml_nelements(src);
+    const int64_t block = (n + nth - 1) / nth;
+    const int64_t end = std::min(n, block * (ith + 1));
+    const float * x = static_cast<const float *>(src->data);
+    float * y = static_cast<float *>(dst->data);
+    for (int64_t i = block * ith; i < end; ++i) {
+        const float v = x[i];
+        const float shifted = v - (Left ? 4.0f : 1.0f);
+        const float sp = shifted > 20.0f ? shifted : std::log1p(std::exp(shifted));
+        y[i] = sp + std::fma(-0.08f, v, Left ? -0.035f : -0.313261687f);
+    }
+}
+
 // SwooshL(x) = log(1 + exp(x - 4)) - 0.08 * x - 0.035
-inline ggml_tensor * swoosh_l(ggml_context * ctx, ggml_tensor * x) {
+inline ggml_tensor * swoosh_l(ggml_context * ctx, ggml_tensor * x, bool cpu_inplace = false) {
+    if (cpu_inplace && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
+        return ggml_map_custom1_inplace(ctx, x, zip_swoosh_cpu<true>, GGML_N_TASKS_MAX, nullptr);
+    }
     ggml_tensor * shifted = ggml_scale_bias(ctx, x, 1.0f, -4.0f);
     ggml_tensor * sp = ggml_softplus(ctx, shifted);
     ggml_tensor * lin = ggml_scale_bias(ctx, x, -0.08f, -0.035f);
@@ -29,7 +48,10 @@ inline ggml_tensor * swoosh_l(ggml_context * ctx, ggml_tensor * x) {
 }
 
 // SwooshR(x) = log(1 + exp(x - 1)) - 0.08 * x - 0.313261687
-inline ggml_tensor * swoosh_r(ggml_context * ctx, ggml_tensor * x) {
+inline ggml_tensor * swoosh_r(ggml_context * ctx, ggml_tensor * x, bool cpu_inplace = false) {
+    if (cpu_inplace && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
+        return ggml_map_custom1_inplace(ctx, x, zip_swoosh_cpu<false>, GGML_N_TASKS_MAX, nullptr);
+    }
     ggml_tensor * shifted = ggml_scale_bias(ctx, x, 1.0f, -1.0f);
     ggml_tensor * sp = ggml_softplus(ctx, shifted);
     ggml_tensor * lin = ggml_scale_bias(ctx, x, -0.08f, -0.313261687f);
@@ -178,7 +200,7 @@ inline ggml_tensor * dw_conv1d_planar(ggml_context * ctx,
 // Input pos_scores: [seq_len2, seq_len, num_heads] where seq_len2 = 2*seq_len + left_context - 1.
 // Output: [k_len, seq_len, num_heads] where k_len = seq_len + left_context,
 //         out[j, t, h] = in[(seq_len - 1 - t) + j, t, h].
-inline ggml_tensor * rel_pos_shift(ggml_context * ctx, ggml_tensor * pos_scores, int seq_len, int left_context) {
+inline ggml_tensor * rel_pos_shift(ggml_context * ctx, ggml_tensor * pos_scores, int seq_len, int left_context, bool contiguous = true) {
     if (seq_len <= 1) {
         return pos_scores;
     }
@@ -190,7 +212,7 @@ inline ggml_tensor * rel_pos_shift(ggml_context * ctx, ggml_tensor * pos_scores,
     const size_t nb2 = pos_scores->nb[2];
     const size_t offset = (size_t) (seq_len - 1) * nb0;
     ggml_tensor * shifted = ggml_view_3d(ctx, pos_scores, k_len, seq_len, H, nb1, nb2, offset);
-    return ggml_cont(ctx, shifted);
+    return contiguous ? ggml_cont(ctx, shifted) : shifted;
 }
 
 // Compute Zipformer CompactRelPositionalEncoding table on host.

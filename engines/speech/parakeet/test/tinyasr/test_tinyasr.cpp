@@ -7,6 +7,8 @@
 #include "tinyasr/tinyasr_encoder.h"
 #include "tinyasr/tinyasr_fbank.h"
 #include "tinyasr/tinyasr_model.h"
+#include "tinyasr/tinyasr_ops.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -71,6 +73,29 @@ void test_fbank_batch_vs_stream() {
     }
     std::printf("[fbank] batch vs stream (%d frames): max_diff=%g\n", n_batch, max_diff);
     require(max_diff < 1e-5f, "fbank stream vs batch divergence");
+}
+
+void test_zipformer_swoosh() {
+    const float values[] = {-100.0f, -4.0f, -0.1f, 0.0f, 1.0f, 4.0f, 21.0f, 24.0f, 100.0f};
+    constexpr int n = sizeof(values) / sizeof(values[0]);
+    for (auto op : {swoosh_l, swoosh_r}) {
+        ggml_context * ctx = ggml_init({1024 * 1024, nullptr, false});
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor * y = ggml_dup_tensor(ctx, x);
+        std::memcpy(x->data, values, sizeof(values));
+        std::memcpy(y->data, values, sizeof(values));
+        ggml_tensor * ref = op(ctx, x, false);
+        ggml_tensor * fused = op(ctx, y, true);
+        require(fused->data == y->data, "swoosh should reuse projection storage");
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 32, false);
+        ggml_build_forward_expand(graph, ref);
+        ggml_build_forward_expand(graph, fused);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 4) == GGML_STATUS_SUCCESS, "swoosh graph failed");
+        for (int i = 0; i < n; ++i) {
+            require(std::fabs(ggml_get_f32_1d(ref, i) - ggml_get_f32_1d(fused, i)) < 1e-5f, "swoosh mismatch");
+        }
+        ggml_free(ctx);
+    }
 }
 
 void test_zipformer_unit_and_streaming(const std::string & path) {
@@ -958,6 +983,7 @@ int main() {
         tinyasr_fixtures::write_synth_zapformer(zap_path);
 
         test_fbank_batch_vs_stream();
+        test_zipformer_swoosh();
         test_zipformer_unit_and_streaming(zip_path);
         test_zapformer_unit_and_streaming(zap_path);
         test_hotwords_logprobs_and_hardening(zip_path);
