@@ -73,6 +73,9 @@ python engines/speech/parakeet/scripts/convert-tinyasr-to-gguf.py \
 With `q4_0`, encoder block linear matrices use `Q4_0` while embeddings,
 subsampling output, and joiner matrices stay at `Q8_0`/`F16`. Convolutions,
 norms, biases, stack orthogonal projections, and positional tables stay `F32`.
+On supported CPUs, GGML repacks eligible Q4_0 and Q8_0 encoder matrices at
+load time. Different CPU kernels can change close decoding decisions, so
+compare accuracy on your target hardware when choosing a quantization.
 
 | Pack | Arch | `f32` | `q8_0` | `q4_0` |
 |---|---|---:|---:|---:|
