@@ -3965,13 +3965,14 @@ struct test_argmax_special : public test_case {
     // equal maxima: i_hi is read by a lower thread than i_lo for every power-of-two stride up to 1024
     const int64_t i_lo;
     const int64_t i_hi;
+    const bool ties_only; // the tie rule also holds on CUDA, whose arg-max of a row without a number above -FLT_MAX is -1
 
     std::string vars() override {
-        return VARS_TO_STR3(ne, i_lo, i_hi);
+        return VARS_TO_STR4(ne, i_lo, i_hi, ties_only);
     }
 
-    test_argmax_special(std::array<int64_t, 4> ne, int64_t i_lo, int64_t i_hi)
-        : ne(ne), i_lo(i_lo), i_hi(i_hi) {}
+    test_argmax_special(std::array<int64_t, 4> ne, int64_t i_lo, int64_t i_hi, bool ties_only)
+        : ne(ne), i_lo(i_lo), i_hi(i_hi), ties_only(ties_only) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -3985,7 +3986,7 @@ struct test_argmax_special : public test_case {
 
     bool skip_backend(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "Vulkan") != 0 && strcmp(name, "MTL") != 0;
+        return strcmp(name, "Vulkan") != 0 && strcmp(name, "MTL") != 0 && !(ties_only && strcmp(name, "CUDA") == 0);
     }
 
     // the CPU keeps the last of equal maxima; a NaN restarts its running maximum, so i_hi after the NaN wins
@@ -4019,7 +4020,7 @@ struct test_argmax_special : public test_case {
 
     void set_rows(ggml_tensor * a, std::default_random_engine & rng) const {
         for (int64_t r = 0; r < ggml_nrows(a); r++) {
-            const std::vector<float> data = make_row(row_kind(r % ROW_KIND_COUNT), rng);
+            const std::vector<float> data = make_row(ties_only ? ROW_TIE : row_kind(r % ROW_KIND_COUNT), rng);
             ggml_backend_tensor_set(a, data.data(), r * a->nb[1], a->ne[0] * sizeof(float));
         }
     }
@@ -32743,11 +32744,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
-    test_cases.emplace_back(new test_argmax_special({100,  4, 1, 1}, 31, 64));
-    test_cases.emplace_back(new test_argmax_special({1024, 4, 1, 1}, 63, 512));
-    test_cases.emplace_back(new test_argmax_special({2049, 4, 1, 1}, 1023, 2048));
-    for (int64_t rows : {1, 4, 16}) {
-        test_cases.emplace_back(new test_argmax_special({248320, rows, 1, 1}, 1023, 247808));
+    for (bool ties_only : {false, true}) {
+        test_cases.emplace_back(new test_argmax_special({100,  4, 1, 1}, 31, 64, ties_only));
+        test_cases.emplace_back(new test_argmax_special({1024, 4, 1, 1}, 63, 512, ties_only));
+        test_cases.emplace_back(new test_argmax_special({2049, 4, 1, 1}, 1023, 2048, ties_only));
+        for (int64_t rows : {1, 4, 16}) {
+            test_cases.emplace_back(new test_argmax_special({248320, rows, 1, 1}, 1023, 247808, ties_only));
+        }
     }
 
     test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {1073, 1, 1, 1}, {1, 1088, 1, 1}));

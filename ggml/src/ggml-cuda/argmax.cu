@@ -5,6 +5,14 @@
 #include "common.cuh"
 #include "sum.cuh"
 
+// the last of equal maxima, as on the other backends
+static __device__ __forceinline__ void argmax_keep_better(float & maxval, int & argmax, const float val, const int col) {
+    if (val > maxval || (val == maxval && col > argmax)) {
+        maxval = val;
+        argmax = col;
+    }
+}
+
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
     const int64_t row = blockIdx.x;
 
@@ -13,21 +21,12 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
     const float * rowx = x + row * ncols;
 
     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
-        const float val = rowx[col];
-        if (val > maxval) {
-            maxval = val;
-            argmax = col;
-        }
+        argmax_keep_better(maxval, argmax, rowx[col], col);
     }
 
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
-        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
-        if (val > maxval) {
-            maxval = val;
-            argmax = col;
-        }
+        argmax_keep_better(maxval, argmax, ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE), ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE));
     }
 
     const int n_warps = blockDim.x / WARP_SIZE;
@@ -51,12 +50,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
             }
 #pragma unroll
             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-                const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
-                const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
-                if (val > maxval) {
-                    maxval = val;
-                    argmax = col;
-                }
+                argmax_keep_better(maxval, argmax, ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE), ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE));
             }
         }
     }
