@@ -1,4 +1,5 @@
 #include "supertonic_internal.h"
+#include "host_tensor.h"
 
 #include "backend_selection.h"
 #include "backend_util.h"
@@ -1360,10 +1361,8 @@ voice_host_cache::get_or_load(const std::string & voice_name,
             "have validated the voice before this call)");
     }
     entry e;
-    e.ttl.resize((size_t) ggml_nelements(ttl_tensor));
-    ggml_backend_tensor_get(ttl_tensor, e.ttl.data(), 0, ggml_nbytes(ttl_tensor));
-    e.dp.resize((size_t) ggml_nelements(dp_tensor));
-    ggml_backend_tensor_get(dp_tensor, e.dp.data(), 0, ggml_nbytes(dp_tensor));
+    read_host_tensor(ttl_tensor, e.ttl);
+    read_host_tensor(dp_tensor, e.dp);
     auto inserted = by_name_.emplace(voice_name, std::move(e));
     return inserted.first->second;
 }
@@ -2111,6 +2110,13 @@ static void bind_vocoder_weights(supertonic_model & model) {
     v.final_norm_b = require_source_tensor(model, "vocoder:tts.ae.decoder.final_norm.norm.bias");
     v.final_norm_running_mean = require_source_tensor(model, "vocoder:tts.ae.decoder.final_norm.norm.running_mean");
     v.final_norm_running_var = require_source_tensor(model, "vocoder:tts.ae.decoder.final_norm.norm.running_var");
+    // Both estimation and loading depend on the 512-channel normalization.
+    for (const auto * tensor : {v.final_norm_g, v.final_norm_b,
+                                v.final_norm_running_mean, v.final_norm_running_var}) {
+        if (host_tensor_count<float>(tensor) != 512) {
+            throw std::runtime_error("vocoder final_norm.* size mismatch (expected 512 each)");
+        }
+    }
     v.head1_w = require_source_tensor(model, "vocoder:tts.ae.decoder.head.layer1.net.weight");
     v.head1_b = require_source_tensor(model, "vocoder:tts.ae.decoder.head.layer1.net.bias");
     v.head_prelu = require_source_tensor(model, "vocoder:node:/decoder/head/act/PRelu#1");
@@ -2640,11 +2646,9 @@ static bool load_supertonic_gguf_impl(const std::string & path,
 
         {
             ggml_tensor * unicode = require_tensor(model, "supertonic/unicode_indexer");
-            model.unicode_indexer.resize((size_t) ggml_nelements(unicode));
-            if (!measure) {
-                ggml_backend_tensor_get(unicode, model.unicode_indexer.data(), 0, ggml_nbytes(unicode));
-            } else {
-                measure->host_bytes += (uint64_t) ggml_nelements(unicode) * sizeof(int32_t);
+            read_host_tensor(unicode, model.unicode_indexer, measure != nullptr);
+            if (measure) {
+                measure->host_bytes += model.unicode_indexer.size() * sizeof(int32_t);
             }
         }
 
@@ -2737,6 +2741,8 @@ static bool load_supertonic_gguf_impl(const std::string & path,
             voice.name = voice_name;
             voice.ttl = require_tensor(model, "supertonic/voices/" + voice_name + "/ttl");
             voice.dp  = require_tensor(model, "supertonic/voices/" + voice_name + "/dp");
+            host_tensor_count<float>(voice.ttl);
+            host_tensor_count<float>(voice.dp);
             model.voices[voice_name] = voice;
         }
 
@@ -2766,12 +2772,8 @@ static bool load_supertonic_gguf_impl(const std::string & path,
         {
             ggml_tensor * theta_src = require_source_tensor(model,
                 "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.theta");
-            model.vector_rope_theta.resize((size_t) ggml_nelements(theta_src));
-            if (!measure) {
-                ggml_backend_tensor_get(theta_src,
-                                        model.vector_rope_theta.data(),
-                                        0, ggml_nbytes(theta_src));
-            } else {
+            read_host_tensor(theta_src, model.vector_rope_theta, measure != nullptr);
+            if (measure) {
                 measure->host_bytes += (uint64_t) ggml_nbytes(theta_src);
             }
         }
@@ -2786,20 +2788,11 @@ static bool load_supertonic_gguf_impl(const std::string & path,
         // the 4 reads + CPU compute + 2 uploads that the old path
         // did.  See AUDIT_SUPERTONIC_OPENCL.md F2.
         if (!measure) {
-            auto download = [](ggml_tensor * t, std::vector<float> & out) {
-                out.resize((size_t) ggml_nelements(t));
-                ggml_backend_tensor_get(t, out.data(), 0, ggml_nbytes(t));
-            };
             std::vector<float> gamma, beta, mean, var;
-            download(model.vocoder.final_norm_g, gamma);
-            download(model.vocoder.final_norm_b, beta);
-            download(model.vocoder.final_norm_running_mean, mean);
-            download(model.vocoder.final_norm_running_var,  var);
-            if (gamma.size() != 512 || beta.size() != 512 ||
-                mean.size() != 512  || var.size()  != 512) {
-                throw std::runtime_error(
-                    "vocoder final_norm.* size mismatch (expected 512 each)");
-            }
+            read_host_tensor(model.vocoder.final_norm_g, gamma);
+            read_host_tensor(model.vocoder.final_norm_b, beta);
+            read_host_tensor(model.vocoder.final_norm_running_mean, mean);
+            read_host_tensor(model.vocoder.final_norm_running_var,  var);
             std::vector<float> bn_scale_pre(512), bn_shift_pre(512);
             for (int c = 0; c < 512; ++c) {
                 bn_scale_pre[c] = gamma[c] / std::sqrt(var[c] + 1e-5f);
@@ -2877,10 +2870,8 @@ static bool load_supertonic_gguf_impl(const std::string & path,
                 auto it = model.source_tensors.find(name);
                 if (it == model.source_tensors.end() || !it->second) return;
                 std::vector<float> & dst = model.text_encoder_ln_weights[name];
-                dst.resize((size_t) ggml_nelements(it->second));
-                if (!measure) {
-                    ggml_backend_tensor_get(it->second, dst.data(), 0, ggml_nbytes(it->second));
-                } else {
+                read_host_tensor(it->second, dst, measure != nullptr);
+                if (measure) {
                     measure->host_bytes += (uint64_t) ggml_nbytes(it->second);
                 }
             };
@@ -2916,12 +2907,8 @@ static bool load_supertonic_gguf_impl(const std::string & path,
             for (int i = 0; i < 2; ++i) {
                 auto it = model.source_tensors.find(kTanhKSources[i]);
                 if (it == model.source_tensors.end() || !it->second) continue;
-                model.speech_tanh_k_cache[i].resize((size_t) ggml_nelements(it->second));
-                if (!measure) {
-                    ggml_backend_tensor_get(it->second,
-                                            model.speech_tanh_k_cache[i].data(),
-                                            0, ggml_nbytes(it->second));
-                } else {
+                read_host_tensor(it->second, model.speech_tanh_k_cache[i], measure != nullptr);
+                if (measure) {
                     measure->host_bytes += (uint64_t) ggml_nbytes(it->second);
                 }
             }

@@ -149,7 +149,8 @@ struct synthetic_writer {
     }
 };
 
-std::string write_tiny_supertonic_gguf() {
+std::string write_tiny_supertonic_gguf(ggml_type index_type = GGML_TYPE_I32,
+                                      int64_t norm_width = 512) {
     namespace fs = std::filesystem;
     const std::string path =
         (fs::temp_directory_path() / "test-supertonic-fit-tiny.gguf").string();
@@ -175,10 +176,14 @@ std::string write_tiny_supertonic_gguf() {
 
     // Tensors the loader requires by GGUF name (no source map entry).
     {
-        ggml_tensor * t = ggml_new_tensor_1d(w.ctx, GGML_TYPE_I32, 16);
+        ggml_tensor * t = ggml_new_tensor_1d(w.ctx, index_type, 16);
         ggml_set_name(t, "supertonic/unicode_indexer");
-        int32_t * d = (int32_t *) t->data;
-        for (int i = 0; i < 16; ++i) d[i] = i;
+        if (index_type == GGML_TYPE_I32) {
+            int32_t * d = (int32_t *) t->data;
+            for (int i = 0; i < 16; ++i) d[i] = i;
+        } else {
+            ggml_set_zero(t);
+        }
         gguf_add_tensor(w.g, t);
     }
     w.add_f16("supertonic/voices/F1/ttl", { 256, 50 });
@@ -211,7 +216,7 @@ std::string write_tiny_supertonic_gguf() {
     voc("vocoder:tts.ae.decoder.final_norm.norm.weight", { 512 });
     voc("vocoder:tts.ae.decoder.final_norm.norm.bias", { 512 });
     voc("vocoder:tts.ae.decoder.final_norm.norm.running_mean", { 512 });
-    voc("vocoder:tts.ae.decoder.final_norm.norm.running_var", { 512 });
+    voc("vocoder:tts.ae.decoder.final_norm.norm.running_var", { norm_width });
     voc("vocoder:tts.ae.decoder.head.layer1.net.weight", { 8 });
     voc("vocoder:tts.ae.decoder.head.layer1.net.bias", { 8 });
     voc("vocoder:node:/decoder/head/act/PRelu#1", { 8 });
@@ -246,7 +251,23 @@ std::string write_tiny_supertonic_gguf() {
     return path;
 }
 
+void expect_rejected_by_both_loaders(const std::string & path, const std::string & reason) {
+    supertonic_model mm, real;
+    supertonic_fit_load_measure fm;
+    if (load_supertonic_gguf_metadata_only(path, mm, 0, -1, supertonic_precision::Auto, 0, {}, fm)) {
+        fail("metadata-only load accepted " + reason);
+        free_supertonic_model(mm);
+    }
+    if (load_supertonic_gguf(path, real, 0)) {
+        fail("real load accepted " + reason);
+        free_supertonic_model(real);
+    }
+    std::remove(path.c_str());
+}
+
 void run_synthetic_gates() {
+    expect_rejected_by_both_loaders(write_tiny_supertonic_gguf(GGML_TYPE_F32), "F32 Unicode index");
+    expect_rejected_by_both_loaders(write_tiny_supertonic_gguf(GGML_TYPE_I32, 511), "short final_norm");
     const std::string path = write_tiny_supertonic_gguf();
 
     // 1. Weight-sizing parity: metadata-only twin vs a real load of the same

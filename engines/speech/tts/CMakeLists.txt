@@ -4833,6 +4833,12 @@ if (TTS_CPP_BUILD_TESTS)
     tts_cpp_apply_ccache(test-supertonic-vulkan-env-overrides)
     tts_cpp_register_test(test-supertonic-vulkan-env-overrides LABEL "unit")
 
+    add_executable(test-host-tensor test/test_host_tensor.cpp)
+    target_link_libraries(test-host-tensor PRIVATE ggml)
+    target_include_directories(test-host-tensor PRIVATE src)
+    tts_cpp_apply_ccache(test-host-tensor)
+    tts_cpp_register_test(test-host-tensor LABEL "unit")
+
     # round 7 — voice ttl/dp host cache
     # (`tts_cpp::supertonic::detail::voice_host_cache`).  Standalone
     # helper extracted from Engine::Impl::synthesize() so the

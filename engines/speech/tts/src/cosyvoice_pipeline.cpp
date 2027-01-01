@@ -10,6 +10,7 @@
 
 #include "backend_selection.h"
 #include "backend_util.h"
+#include "host_tensor.h"
 #include "cosyvoice_fit_internal.h"
 #include "fit_price.h"
 #include "gguf_stream.h"
@@ -1668,8 +1669,8 @@ static ggml_tensor * snake(ggml_context * ctx, ggml_tensor * x, ggml_tensor * al
 }
 static std::vector<float> invert_alpha_cpu(const model_ctx & m, const std::string & name) {
     ggml_tensor * t = T(m, name);
-    std::vector<float> a(ggml_nelements(t));
-    ggml_backend_tensor_get(t, a.data(), 0, ggml_nbytes(t));
+    std::vector<float> a;
+    tts_cpp::read_host_tensor(t, a);
     std::vector<float> inv(a.size());
     for (size_t i = 0; i < a.size(); ++i) inv[i] = 1.0f / (a[i] + 1e-9f);
     return inv;

@@ -23,6 +23,7 @@
 
 #include "backend_selection.h"
 #include "backend_util.h"
+#include "host_tensor.h"
 #include "conv_columns.h"
 #include "chatterbox_coreml.h"
 #include "chatterbox_fit_internal.h"
@@ -933,8 +934,8 @@ static const float * cached_cpu_weights_f32(const ggml_tensor * t) {
         }
     }
     // Read outside the lock (the get is ~ms-scale on a GPU backend).
-    std::vector<float> staged(ggml_nelements(t));
-    ggml_backend_tensor_get(t, staged.data(), 0, ggml_nbytes(t));
+    std::vector<float> staged;
+    tts_cpp::read_host_tensor(t, staged);
 
     std::lock_guard<std::mutex> lk(g_synth_caches_mu);
     auto [it, inserted] = g_weight_cpu_mirror.try_emplace(t, std::move(staged));
@@ -2152,8 +2153,8 @@ static ggml_tensor * snake(ggml_context * ctx, ggml_tensor * x,
 
 static std::vector<float> invert_alpha_cpu(const model_ctx & m, const std::string & name) {
     ggml_tensor * t = find_tensor(m, name);
-    std::vector<float> a(ggml_nelements(t));
-    ggml_backend_tensor_get(t, a.data(), 0, ggml_nbytes(t));
+    std::vector<float> a;
+    tts_cpp::read_host_tensor(t, a);
     std::vector<float> inv(a.size());
     for (size_t i = 0; i < a.size(); ++i) inv[i] = 1.0f / (a[i] + 1e-9f);
     return inv;
@@ -2963,12 +2964,9 @@ static int s3gen_synthesize_impl(
         ggml_tensor * t_emb = find_tensor(m, "s3gen/builtin/embedding");
         ggml_tensor * t_pt  = find_tensor(m, "s3gen/builtin/prompt_token");
         ggml_tensor * t_pf  = find_tensor(m, "s3gen/builtin/prompt_feat");
-        emb_data.resize(ggml_nelements(t_emb));
-        pt_data.resize(ggml_nelements(t_pt));
-        pf_data.resize(ggml_nelements(t_pf));
-        ggml_backend_tensor_get(t_emb, emb_data.data(), 0, ggml_nbytes(t_emb));
-        ggml_backend_tensor_get(t_pt,  pt_data.data(),  0, ggml_nbytes(t_pt));
-        ggml_backend_tensor_get(t_pf,  pf_data.data(),  0, ggml_nbytes(t_pf));
+        tts_cpp::read_host_tensor(t_emb, emb_data);
+        tts_cpp::read_host_tensor(t_pt, pt_data);
+        tts_cpp::read_host_tensor(t_pf, pf_data);
         // prompt_feat is stored ggml ne=[80, 500] = numpy (500, 80).
         pf_rows = (int)t_pf->ne[1];
         vlog("  built-in voice: embedding=(%zu,) prompt_token=(%zu,) prompt_feat=(%d, %lld)\n",
