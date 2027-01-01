@@ -2154,6 +2154,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<int64_t>      dflash2_seed;
     bool                      split_draft_warned = false; // the split-draft warning is logged once per context
     bool                      radv_gfx1151 = false;       // the fixed packed step costs are fitted on this device only
+    bool                      replays_graphs = false;     // the target's backend captures a graph and launches it again as a whole
 
     // the narrower tier of the default draft vocabulary (QWEN_DRAFT_VOCAB_NARROW): on while every sequence of the
     // step's draft can take it, by its tokens at its last draft() call. The target verifies every proposal, so a tier
@@ -2204,6 +2205,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         radv_gfx1151 = params.radv_gfx1151.value_or(false);
+        replays_graphs = params.draft.ctx_tgt != nullptr && common_model_has_device_of(llama_get_model(params.draft.ctx_tgt), "CUDA");
         // DSpine also reports its lattice width here and reuses the DFlash2 lattice path
         is_dflash2 = !llama_model_is_dspine(llama_get_model(this->params.ctx_dft));
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
@@ -2414,6 +2416,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         return is_dflash2 && !(params.probabilistic && dp.result_q) ? dp.rate_policy : nullptr;
     }
 
+    std::vector<size_t> choose_widths(const std::vector<common_spec_draft_rate *> & policies, bool jointly) const {
+        if (jointly) {
+            return common_spec_draft_rate::choose_packed(policies);
+        }
+        std::vector<size_t> widths;
+        for (const auto * policy : policies) {
+            widths.push_back(policy->choose(params.widths));
+        }
+        if (replays_graphs && params.widths.empty()) {
+            common_spec_draft_rate::round_packed(policies, widths);
+        }
+        return widths;
+    }
+
     // the longest proposal a request that the rate policy sizes may make
     int32_t rate_width(const common_speculative_draft_params & dp, int32_t n_draft_max) const {
         return dp.n_max >= 0 ? std::min(dp.n_max, n_draft_max) : n_draft_max;
@@ -2593,29 +2609,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr,
                             greedy_rate_policy(dp));
                     if (auto * rate = greedy_rate_policy(dp)) {
-                        if (!common_spec_draft_rate::prices_jointly(radv_gfx1151, n_seq, params.widths)) {
-                            const size_t k = rate->choose(params.widths);
-                            result.resize(k);
-                            rate->probs.resize(k);
-                        } else {
-                            policies.push_back(rate);
-                            proposals.push_back(&result);
-                        }
+                        policies.push_back(rate);
+                        proposals.push_back(&result);
                     }
                 }
             }
 
-            if (policies.size() == 1) {
-                const size_t k = policies.front()->choose(params.widths);
-                proposals.front()->resize(k);
-                policies.front()->probs.resize(k);
-            } else if (!policies.empty()) {
-                ++packed_chunks;
-                const auto widths = common_spec_draft_rate::choose_packed(policies);
-                for (size_t i = 0; i < widths.size(); ++i) {
-                    proposals[i]->resize(widths[i]);
-                    policies[i]->probs.resize(widths[i]);
-                }
+            const bool jointly = policies.size() > 1 && common_spec_draft_rate::prices_jointly(radv_gfx1151, n_seq, params.widths);
+            packed_chunks += jointly;
+            const std::vector<size_t> widths = choose_widths(policies, jointly);
+            for (size_t i = 0; i < widths.size(); ++i) {
+                proposals[i]->resize(widths[i]);
+                policies[i]->probs.resize(widths[i]);
             }
 
             std::fill(i_block_beg.begin(), i_block_beg.end(), -1);

@@ -191,6 +191,41 @@ static void test_packed_widens_uncertain_drafts() {
     assert(rows >= 24);
 }
 
+static std::vector<std::size_t> round_widths(std::vector<common_spec_draft_rate> & policies, std::vector<std::size_t> widths) {
+    std::vector<common_spec_draft_rate *> refs;
+    for (auto & policy : policies) {
+        refs.push_back(&policy);
+    }
+    common_spec_draft_rate::round_packed(refs, widths);
+    return widths;
+}
+
+// a packed step takes its rows, the anchors included, in multiples of four
+static void test_round_packed() {
+    using widths = std::vector<std::size_t>;
+    std::vector<common_spec_draft_rate> policies(4, common_spec_draft_rate(false));
+    for (auto & policy : policies) {
+        policy.probs.assign(7, 0.85f);
+    }
+    policies[1].probs.assign(7, 0.995f);
+    policies[2].probs.assign(7, 0.3f);
+    assert(round_widths(policies, { 3, 3, 3, 3 }) == widths({ 3, 3, 3, 3 }));
+    // one row over: without the least likely draft
+    assert(round_widths(policies, { 3, 4, 3, 3 }) == widths({ 3, 4, 2, 3 }));
+    // two or three rows over: with the most likely further drafts
+    assert(round_widths(policies, { 3, 4, 3, 4 }) == widths({ 3, 6, 3, 4 }));
+    assert(round_widths(policies, { 3, 5, 3, 4 }) == widths({ 3, 6, 3, 4 }));
+    assert(round_widths(policies, { 7, 7, 6, 7 }) == widths({ 7, 7, 7, 7 }));
+    assert(round_widths(policies, { 0, 0, 0, 0 }) == widths({ 0, 0, 0, 0 }));
+    // no further drafts: without the three least likely ones
+    policies[3].probs.resize(6);
+    assert(round_widths(policies, { 7, 7, 7, 6 }) == widths({ 7, 7, 4, 6 }));
+    // the probabilities stay, the caller cuts them to the widths
+    assert(policies[2].probs.size() == 7);
+    policies.pop_back();
+    assert(round_widths(policies, { 3, 3, 4 }) == widths({ 3, 3, 4 }));
+}
+
 // a tree keeps the nodes that pay for their rows, and more of them once the learned rate is lower
 static void test_choose_nodes() {
     common_spec_draft_rate policy(false);
@@ -248,6 +283,7 @@ int main() {
     test_packed_step_cost();
     test_packed_skips_weak_drafts();
     test_packed_widens_uncertain_drafts();
+    test_round_packed();
     test_split_draft_warning_once();
     test_joint_pricing_only_on_radv_gfx1151();
     test_other_devices_keep_the_learned_rate();
