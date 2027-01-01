@@ -16,7 +16,9 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #ifdef GGML_WEBGPU_GPU_PROFILE
@@ -29,6 +31,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -90,6 +93,9 @@ static inline uint32_t ggml_webgpu_u32_from_f32(float value) {
 #define WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN      10u
 #define WEBGPU_RUNTIME_WAIT_TIMEOUT_MS           30000u
 #define WEBGPU_RUNTIME_WAIT_TIMEOUT_NS           (WEBGPU_RUNTIME_WAIT_TIMEOUT_MS * 1e6)
+#define WEBGPU_WAIT_NUDGE_MS                     1.0
+#define WEBGPU_WAIT_FIRST_NUDGE_MAX_MS           16.0
+#define WEBGPU_IDLE_WAIT_TIMER_MS                50
 #define WEBGPU_PARAMS_BUF_SIZE_BYTES             256  // enough for 64 parameters
 #define WEBGPU_SET_ROWS_ERROR_BUF_SIZE_BYTES     4
 #define WEBGPU_STORAGE_BUF_BINDING_MULT          4    // a storage buffer binding size must be a multiple of 4
@@ -113,6 +119,9 @@ static void ggml_webgpu_create_buffer(wgpu::Device &    device,
                                       size_t            size,
                                       wgpu::BufferUsage usage,
                                       const char *      label);
+
+// Bumped whenever a buffer is created or freed; cached bind groups older than it are dropped.
+static std::atomic<uint64_t> ggml_webgpu_buffer_generation{ 0 };
 
 // Slot-based parameter arena for compute graph encoding. Each encoded kernel
 // gets a unique uniform-buffer slice within the current batch, and the slot
@@ -144,6 +153,27 @@ struct webgpu_param_arena {
     }
 
     void reset() { next_slot = 0; }
+
+    std::vector<uint8_t> staging;
+    size_t               dirty_begin = SIZE_MAX;
+    size_t               dirty_end   = 0;
+
+    void stage(size_t offset, const void * data, size_t size) {
+        if (staging.size() < slot_stride * slot_count) {
+            staging.resize(slot_stride * slot_count);
+        }
+        std::memcpy(staging.data() + offset, data, size);
+        dirty_begin = std::min(dirty_begin, offset);
+        dirty_end   = std::max(dirty_end, offset + size);
+    }
+
+    void flush(wgpu::Queue & queue) {
+        if (dirty_end > dirty_begin) {
+            queue.WriteBuffer(buffer, dirty_begin, staging.data() + dirty_begin, dirty_end - dirty_begin);
+        }
+        dirty_begin = SIZE_MAX;
+        dirty_end   = 0;
+    }
 
     void cleanup() {
         if (buffer) {
@@ -192,6 +222,13 @@ struct webgpu_global_context_struct {
     wgpu::Queue    queue;
     uint32_t       command_submit_batch_size = WEBGPU_DEFAULT_COMMAND_SUBMIT_BATCH_SIZE;
     uint32_t       max_inflight_batches      = UINT32_MAX;
+    // Waits are answered from a slow timer, unless something is submitted meanwhile
+    bool           nudge_waits               = false;
+    double         last_queue_wait_ms        = 0.0;
+
+    // Submissions so far and how many are known complete; equal means the queue is idle.
+    std::atomic<uint64_t> submissions{ 0 };
+    std::atomic<uint64_t> completed_submissions{ 0 };
 
     webgpu_capabilities  capabilities;
     // Shared buffer to move data from device to host
@@ -266,7 +303,12 @@ struct webgpu_context_struct {
     wgpu::Buffer             set_rows_host_error_buf;
     wgpu::CommandEncoder     active_command_encoder;
     wgpu::ComputePassEncoder active_compute_pass;
+    WGPUComputePipeline      pass_pipeline        = nullptr;
     bool                     batch_compute_passes = true;
+
+    // Cleared when any buffer is created or freed.
+    std::unordered_map<std::string, wgpu::BindGroup> bind_group_cache;
+    uint64_t                                         bind_group_cache_generation = 0;
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
     // Profiling: per-shader GPU time in ms
@@ -369,6 +411,7 @@ static void ggml_webgpu_create_buffer(wgpu::Device &    device,
                                       size_t            size,
                                       wgpu::BufferUsage usage,
                                       const char *      label) {
+    ggml_webgpu_buffer_generation.fetch_add(1, std::memory_order_relaxed);
     wgpu::BufferDescriptor buffer_desc;
     buffer_desc.size             = size;
     buffer_desc.usage            = usage;
@@ -526,38 +569,88 @@ static uint32_t ggml_backend_webgpu_get_command_submit_batch_size() {
     return WEBGPU_DEFAULT_COMMAND_SUBMIT_BATCH_SIZE;
 }
 
+static void ggml_webgpu_mark_completed(webgpu_global_context & ctx, uint64_t submission) {
+    uint64_t seen = ctx->completed_submissions.load(std::memory_order_acquire);
+    while (seen < submission && !ctx->completed_submissions.compare_exchange_weak(seen, submission)) {
+    }
+}
+
+// Firefox before 164 answers GPU waits only from a 100 ms timer or a later submit (Mozilla bug 1870699), so there an
+// empty submit follows every WEBGPU_WAIT_NUDGE_MS of waiting. The first one comes after first_ms: browsers slow down
+// long chains of 1 ms timers to 4 ms, so the time a wait is known to need is better spent in one step.
+static wgpu::WaitStatus ggml_webgpu_wait_any(webgpu_global_context & ctx, wgpu::Future future, double first_ms = 0.0) {
+    if (!ctx->nudge_waits) {
+        return ctx->instance.WaitAny(future, WEBGPU_RUNTIME_WAIT_TIMEOUT_NS);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(WEBGPU_RUNTIME_WAIT_TIMEOUT_MS);
+    double     step_ms  = std::min(std::max(first_ms, WEBGPU_WAIT_NUDGE_MS), WEBGPU_WAIT_FIRST_NUDGE_MAX_MS);
+    while (true) {
+        const wgpu::WaitStatus status = ctx->instance.WaitAny(future, (uint64_t) (step_ms * 1e6));
+        if (status != wgpu::WaitStatus::TimedOut || std::chrono::steady_clock::now() >= deadline) {
+            return status;
+        }
+        ctx->queue.Submit(0, nullptr);
+        step_ms = WEBGPU_WAIT_NUDGE_MS;
+    }
+}
+
+#ifdef __EMSCRIPTEN__
+// The first wait ends on the timer, if there is one, so the second spans a whole period. The queue is idle for both.
+static bool ggml_webgpu_waits_need_nudge(webgpu_global_context & ctx) {
+    auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 2; i++) {
+        start = std::chrono::steady_clock::now();
+        ctx->instance.WaitAny(ctx->queue.OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous,
+                                                             [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {}),
+                              WEBGPU_RUNTIME_WAIT_TIMEOUT_NS);
+    }
+    return std::chrono::steady_clock::now() - start > std::chrono::milliseconds(WEBGPU_IDLE_WAIT_TIMER_MS);
+}
+#endif
+
 static void ggml_backend_webgpu_wait_queue(webgpu_global_context & ctx) {
+    const uint64_t target = ctx->submissions.load(std::memory_order_acquire);
+    if (ctx->completed_submissions.load(std::memory_order_acquire) >= target) {
+        return;
+    }
     wgpu::QueueWorkDoneStatus callback_status = wgpu::QueueWorkDoneStatus::Error;
     std::string               callback_message;
 
-    const wgpu::WaitStatus wait_status = ctx->instance.WaitAny(
+    const auto             wait_start  = std::chrono::steady_clock::now();
+    const wgpu::WaitStatus wait_status = ggml_webgpu_wait_any(
+        ctx,
         ctx->queue.OnSubmittedWorkDone(
             wgpu::CallbackMode::AllowSpontaneous,
             [&callback_status, &callback_message](wgpu::QueueWorkDoneStatus status, wgpu::StringView message) {
                 callback_status  = status;
                 callback_message = std::string(message);
             }),
-        WEBGPU_RUNTIME_WAIT_TIMEOUT_NS);
+        0.75 * ctx->last_queue_wait_ms);
+    ctx->last_queue_wait_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
 
     ggml_backend_webgpu_check_wait_status(wait_status, callback_status, wgpu::QueueWorkDoneStatus::Success,
                                           "Queue wait", "Queue work", callback_message.c_str());
+    ggml_webgpu_mark_completed(ctx, target);
 }
 
 static void ggml_backend_webgpu_map_buffer(webgpu_global_context & ctx,
                                            wgpu::Buffer &          buffer,
                                            wgpu::MapMode           mode,
                                            size_t                  offset,
-                                           size_t                  size) {
+                                           size_t                  size,
+                                           double                  first_ms = 0.0) {
     wgpu::MapAsyncStatus callback_status = wgpu::MapAsyncStatus::Error;
     std::string          callback_message;
 
-    const wgpu::WaitStatus wait_status = ctx->instance.WaitAny(
-        buffer.MapAsync(mode, offset, size, wgpu::CallbackMode::AllowSpontaneous,
-                        [&callback_status, &callback_message](wgpu::MapAsyncStatus status, wgpu::StringView message) {
-                            callback_status  = status;
-                            callback_message = std::string(message);
-                        }),
-        WEBGPU_RUNTIME_WAIT_TIMEOUT_NS);
+    const wgpu::WaitStatus wait_status = ggml_webgpu_wait_any(
+        ctx, buffer.MapAsync(
+                 mode, offset, size, wgpu::CallbackMode::AllowSpontaneous,
+                 [&callback_status, &callback_message](wgpu::MapAsyncStatus status, wgpu::StringView message) {
+                     callback_status  = status;
+                     callback_message = std::string(message);
+                 }),
+        first_ms);
 
     ggml_backend_webgpu_check_wait_status(wait_status, callback_status, wgpu::MapAsyncStatus::Success,
                                           "Buffer map wait", "Buffer map", callback_message.c_str());
@@ -571,7 +664,11 @@ static void ggml_backend_webgpu_submit_commands(webgpu_context &          ctx,
         num_inflight_batches = 0;
     }
 
+    // Submission ids must follow queue order, see get_tensor.
+    std::lock_guard<std::recursive_mutex> lock(ctx->global_ctx->mutex);
+    ctx->param_arena.flush(ctx->global_ctx->queue);
     ctx->global_ctx->queue.Submit(1, &commands);
+    ctx->global_ctx->submissions.fetch_add(1, std::memory_order_acq_rel);
     num_inflight_batches++;
 }
 
@@ -584,12 +681,49 @@ static void ggml_backend_webgpu_debug(webgpu_global_context & ctx) {
     encoder.CopyBufferToBuffer(ctx->debug_dev_buf, 0, ctx->debug_host_buf, 0, ctx->debug_host_buf.GetSize());
     wgpu::CommandBuffer commands = encoder.Finish();
     ctx->queue.Submit(1, &commands);
+    ctx->submissions.fetch_add(1, std::memory_order_acq_rel);
     ggml_backend_webgpu_map_buffer(ctx, ctx->debug_host_buf, wgpu::MapMode::Read, 0, ctx->debug_host_buf.GetSize());
     const float * debug_data = (const float *) ctx->debug_host_buf.GetConstMappedRange();
     std::cout << "debug[0]: " << debug_data[0] << "\n";
     ctx->debug_host_buf.Unmap();
 }
 #endif
+
+static wgpu::BindGroup ggml_webgpu_cached_bind_group(webgpu_context &                          ctx,
+                                                     const webgpu_pipeline &                   pipeline,
+                                                     const std::vector<wgpu::BindGroupEntry> & entries) {
+    // A reused decode graph asks for the same bind groups every token.
+    const uint64_t generation = ggml_webgpu_buffer_generation.load(std::memory_order_relaxed);
+    if (ctx->bind_group_cache_generation != generation || ctx->bind_group_cache.size() > 16384) {
+        ctx->bind_group_cache.clear();
+        ctx->bind_group_cache_generation = generation;
+    }
+    std::string key;
+    const auto  append = [&key](const void * data, size_t size) {
+        key.append(static_cast<const char *>(data), size);
+    };
+    const auto pipeline_handle = pipeline.pipeline.Get();
+    append(&pipeline_handle, sizeof(pipeline_handle));
+    for (const wgpu::BindGroupEntry & entry : entries) {
+        const auto buffer_handle = entry.buffer.Get();
+        append(&entry.binding, sizeof(entry.binding));
+        append(&buffer_handle, sizeof(buffer_handle));
+        append(&entry.offset, sizeof(entry.offset));
+        append(&entry.size, sizeof(entry.size));
+    }
+    const auto found = ctx->bind_group_cache.find(key);
+    if (found != ctx->bind_group_cache.end()) {
+        return found->second;
+    }
+    wgpu::BindGroupDescriptor desc;
+    desc.layout                = pipeline.pipeline.GetBindGroupLayout(0);
+    desc.entryCount            = entries.size();
+    desc.entries               = entries.data();
+    desc.label                 = pipeline.name.c_str();
+    wgpu::BindGroup bind_group = ctx->global_ctx->device.CreateBindGroup(&desc);
+    ctx->bind_group_cache.emplace(std::move(key), bind_group);
+    return bind_group;
+}
 
 static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &                          ctx,
                                                          const std::vector<webgpu_dispatch_desc> & dispatches) {
@@ -608,18 +742,13 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
         entries.push_back(ggml_webgpu_make_bind_group_entry(params_binding_num, ctx->param_arena.buffer, param_offset,
                                                             ctx->param_arena.slot_size));
 
-        wgpu::BindGroupDescriptor bind_group_desc;
-        bind_group_desc.layout     = dispatch.pipeline.pipeline.GetBindGroupLayout(0);
-        bind_group_desc.entryCount = entries.size();
-        bind_group_desc.entries    = entries.data();
-        bind_group_desc.label      = dispatch.pipeline.name.c_str();
-        bind_groups.push_back(ctx->global_ctx->device.CreateBindGroup(&bind_group_desc));
+        bind_groups.push_back(ggml_webgpu_cached_bind_group(ctx, dispatch.pipeline, entries));
         param_offsets.push_back(param_offset);
     }
 
     for (size_t i = 0; i < param_offsets.size(); i++) {
-        ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, param_offsets[i], dispatches[i].params.data(),
-                                           dispatches[i].params.size() * sizeof(uint32_t));
+        ctx->param_arena.stage(param_offsets[i], dispatches[i].params.data(),
+                               dispatches[i].params.size() * sizeof(uint32_t));
     }
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
@@ -646,7 +775,10 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
 #else
     for (size_t i = 0; i < dispatches.size(); i++) {
         if (ctx->batch_compute_passes) {
-            ctx->active_compute_pass.SetPipeline(dispatches[i].pipeline.pipeline);
+            if (ctx->pass_pipeline != dispatches[i].pipeline.pipeline.Get()) {
+                ctx->active_compute_pass.SetPipeline(dispatches[i].pipeline.pipeline);
+                ctx->pass_pipeline = dispatches[i].pipeline.pipeline.Get();
+            }
             ctx->active_compute_pass.SetBindGroup(0, bind_groups[i]);
             ctx->active_compute_pass.DispatchWorkgroups(dispatches[i].workgroups.first, dispatches[i].workgroups.second,
                                                         1);
@@ -726,6 +858,7 @@ static void ggml_backend_webgpu_buffer_memset(webgpu_global_context & ctx,
         wgpu::CommandBuffer              command  = encoder.Finish();
         std::vector<wgpu::CommandBuffer> commands = { command };
         ctx->queue.Submit(commands.size(), commands.data());
+        ctx->submissions.fetch_add(1, std::memory_order_acq_rel);
 
         offset += chunk_size;
         size -= chunk_size;
@@ -3999,6 +4132,7 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
     ctx->active_command_encoder = ctx->global_ctx->device.CreateCommandEncoder();
     if (ctx->batch_compute_passes) {
         ctx->active_compute_pass = ctx->active_command_encoder.BeginComputePass();
+        ctx->pass_pipeline       = nullptr;
     }
 
     while (node_idx < cgraph->n_nodes) {
@@ -4026,6 +4160,7 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
             ctx->active_command_encoder = ctx->global_ctx->device.CreateCommandEncoder();
             if (ctx->batch_compute_passes) {
                 ctx->active_compute_pass = ctx->active_command_encoder.BeginComputePass();
+                ctx->pass_pipeline       = nullptr;
             }
             ctx->param_arena.reset();
             commands.clear();
@@ -4100,8 +4235,7 @@ static void ggml_backend_webgpu_device_event_synchronize(ggml_backend_dev_t dev,
     if (!event_ctx->recorded) {
         return;
     }
-    wgpu::WaitStatus status =
-        event_ctx->global_ctx->instance.WaitAny(event_ctx->future, WEBGPU_RUNTIME_WAIT_TIMEOUT_NS);
+    wgpu::WaitStatus status = ggml_webgpu_wait_any(event_ctx->global_ctx, event_ctx->future);
     if (status == wgpu::WaitStatus::TimedOut) {
         GGML_ABORT("ggml_webgpu: event_synchronize timed out after %u ms\n", WEBGPU_RUNTIME_WAIT_TIMEOUT_MS);
     }
@@ -4179,6 +4313,7 @@ static ggml_backend_i ggml_backend_webgpu_i = {
 /* GGML Backend Buffer Interface */
 
 static void ggml_backend_webgpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_webgpu_buffer_generation.fetch_add(1, std::memory_order_relaxed);
     ggml_backend_webgpu_buffer_context * ctx = static_cast<ggml_backend_webgpu_buffer_context *>(buffer->context);
     if (ctx != nullptr && ctx->buffer != nullptr) {
         ctx->buffer.Destroy();
@@ -4346,6 +4481,7 @@ static void ggml_backend_webgpu_buffer_set_tensor_n(ggml_backend_buffer_t       
 
         wgpu::CommandBuffer commands = encoder.Finish();
         ctx->queue.Submit(1, &commands);
+        ctx->submissions.fetch_add(1, std::memory_order_acq_rel);
 
         src.clear();
         descs.clear();
@@ -4425,6 +4561,7 @@ static void ggml_backend_webgpu_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     // Submit the command buffer to the queue
     buf_ctx->global_ctx->queue.Submit(1, &commands);
+    const uint64_t copy_submission = buf_ctx->global_ctx->submissions.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     // Map the staging buffer to read the data
     ggml_backend_webgpu_map_buffer(buf_ctx->global_ctx, buf_ctx->global_ctx->get_tensor_staging_buf,
@@ -4435,6 +4572,8 @@ static void ggml_backend_webgpu_buffer_get_tensor(ggml_backend_buffer_t buffer,
     // Copy the data from the mapped range to the output buffer
     std::memcpy(data, (const void *) ((const char *) mapped_range + local_offset), size);
     buf_ctx->global_ctx->get_tensor_staging_buf.Unmap();
+    // The queue runs in order, so the finished copy also finished everything submitted before it.
+    ggml_webgpu_mark_completed(buf_ctx->global_ctx, copy_submission);
     WEBGPU_CPU_PROFILE_TOTAL_END(get_tensor, buf_ctx->global_ctx);
 }
 
@@ -4527,6 +4666,7 @@ static void ggml_backend_webgpu_buffer_get_tensor_n(ggml_backend_buffer_t       
 
         // Submit the command buffer to the queue
         global_ctx->queue.Submit(1, &commands);
+        global_ctx->submissions.fetch_add(1, std::memory_order_acq_rel);
 
         // Map the staging buffer to read the data
         ggml_backend_webgpu_map_buffer(global_ctx, global_ctx->get_tensor_staging_buf, wgpu::MapMode::Read, 0,
@@ -5001,6 +5141,9 @@ static void create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
                               WEBGPU_PARAMS_BUF_SIZE_BYTES, wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Uniform,
                               "memset_params_buf");
     ctx->webgpu_global_ctx->queue = ctx->webgpu_global_ctx->device.GetQueue();
+#ifdef __EMSCRIPTEN__
+    ctx->webgpu_global_ctx->nudge_waits = ggml_webgpu_waits_need_nudge(ctx->webgpu_global_ctx);
+#endif
 
     GGML_LOG_INFO(
         "ggml_webgpu: adapter_info: vendor_id: %u | vendor: %s | architecture: %s | device_id: %u | name: %s | "
