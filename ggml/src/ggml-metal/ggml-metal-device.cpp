@@ -1127,6 +1127,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_blocks(ggml_metal_library_t lib, const ggml_tensor * op, bool prep) {
+    char base[256];
+    char name[256];
+
+    const int K = ggml_get_op_params_i32(op, 0);
+
+    snprintf(base, 256, "kernel_gdn_blocks_%s", prep ? "prep" : "scan");
+    snprintf(name, 256, "%s_K=%d", base, K);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, K, FC_GATED_DELTA_NET_DEFERRED + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred_scan(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];

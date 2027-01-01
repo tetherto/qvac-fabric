@@ -165,6 +165,46 @@ size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tenso
     return (size_t) B*Hv*((T + 7)/8)*(128*8 + 8*8 + 8*8)*sizeof(float);
 }
 
+bool ggml_metal_gdn_blocks_ok(const struct ggml_tensor * op) {
+    // GGML_METAL_GDN_BLOCKS=0 keeps the token by token scan; GGML_METAL_GDN_BLOCKS_MIN: tokens of the batch from which the
+    // blocks are used. M5 Ultra, 32 v heads, token scan -> blocks, us: 128 tokens 59 -> 66, 256 103 -> 71, 512 200 -> 127,
+    // 2048 758 -> 377, 8192 2994 -> 1493
+    static const bool on = getenv("GGML_METAL_GDN_BLOCKS") == nullptr || atoi(getenv("GGML_METAL_GDN_BLOCKS")) != 0;
+    static const int  mn = getenv("GGML_METAL_GDN_BLOCKS_MIN") ? atoi(getenv("GGML_METAL_GDN_BLOCKS_MIN")) : 256;
+
+    const struct ggml_tensor * q = op->src[0];
+    const struct ggml_tensor * k = op->src[1];
+    const struct ggml_tensor * v = op->src[2];
+
+    const int64_t K = ggml_get_op_params_i32(op, 0);
+
+    // the kernels write and read the elements of the matmul's cooperative tensors by the lane layout has_tensor_mmid checks
+    return on && ggml_metal_has_tensor_mmid() && op->op == GGML_OP_GATED_DELTA_NET_DEFERRED &&
+        v->ne[0] == 128 && op->src[3]->ne[0] == 1 && q->ne[1] == k->ne[1] && v->ne[1] <= 4*k->ne[1] &&
+        v->ne[2] >= mn && v->ne[2] > K && ggml_metal_view_offs_aligned16(q) && ggml_metal_view_offs_aligned16(k) &&
+        q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 &&
+        k->nb[1] % 16 == 0 && k->nb[2] % 16 == 0 && k->nb[3] % 16 == 0;
+}
+
+// the blocks of the scratch: a ragged batch's seqs start at block tok_off/16 + the seq's index
+static int64_t ggml_metal_gdn_blocks_n(const struct ggml_tensor * op) {
+    const int64_t B = GGML_METAL_GDN_BLOCK;
+    const int64_t T = op->src[2]->ne[2];
+    const int64_t n = op->src[5]->ne[3];
+
+    return ggml_get_op_params_i32(op, 2) ? T/B + n : n*((T + B - 1)/B);
+}
+
+size_t ggml_metal_gdn_blocks_size_kq(const struct ggml_tensor * op) {
+    return ggml_metal_gdn_blocks_ok(op) ?
+        (size_t) ggml_metal_gdn_blocks_n(op)*op->src[1]->ne[1]*2*GGML_METAL_GDN_BLOCK*128*sizeof(ggml_fp16_t) : 0;
+}
+
+size_t ggml_metal_gdn_blocks_size(const struct ggml_tensor * op) {
+    return ggml_metal_gdn_blocks_ok(op) ? ggml_metal_gdn_blocks_size_kq(op) +
+        (size_t) ggml_metal_gdn_blocks_n(op)*op->src[2]->ne[1]*GGML_METAL_GDN_BLOCK_SOL_SIZE : 0;
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];

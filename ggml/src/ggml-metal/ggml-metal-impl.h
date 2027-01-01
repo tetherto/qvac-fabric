@@ -1900,6 +1900,10 @@ typedef struct {
 // the most tokens of a seq that kernel_gated_delta_net_verify takes: a lane of a simdgroup keeps a token's path coefficient
 #define GGML_METAL_GDN_VERIFY_NT_MAX 32
 
+// kernel_gdn_blocks_prep / _scan: the tokens of a block and the bytes of a head's block solve
+#define GGML_METAL_GDN_BLOCK          16
+#define GGML_METAL_GDN_BLOCK_SOL_SIZE 2128
+
 // the zeroed counts of the deferred GDN's gated norm (the last threadgroup of a head to finish makes it), owned by the
 // context: GGML_METAL_GDN_CNT_SLOTS slots of GGML_METAL_GDN_CNT_PER_SLOT counts (seqs x heads), the slot of a dispatch
 // its graph node modulo the slots. the last threadgroup zeroes its count again
