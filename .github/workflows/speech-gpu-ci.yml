@@ -179,6 +179,10 @@ jobs:
             required+=(--require "$test_name")
           done
           python3 parakeet/scripts/run-fixture-tests.py --test-dir build-whisper --label gpu "${required[@]}"
+          # CTest hides passing output. Keep the Vulkan memory samples for comparisons across runners.
+          if [[ "${{ matrix.backend }}" == vulkan ]]; then
+            sed -n '/^gpu truth /p' build-whisper/Testing/Temporary/LastTest.log
+          fi
 
       - name: whisper-cli GPU transcription smoke (jfk.wav)
         env:
