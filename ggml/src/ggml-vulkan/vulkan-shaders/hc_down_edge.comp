@@ -6,7 +6,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-#include "integer_dot.glsl"
+#extension GL_EXT_integer_dot_product : require
 #include "hc_down_layout.glsl"
 #include "hc_down_weight.glsl"
 

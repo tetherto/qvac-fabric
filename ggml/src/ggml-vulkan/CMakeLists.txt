@@ -212,7 +212,8 @@ add_custom_command(
     VERBATIM)
 
 set(sources "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-shader-sources.cpp")
-file(GLOB_RECURSE includes CONFIGURE_DEPENDS "${_ggml_vk_input_dir}/*.glsl")
+file(GLOB_RECURSE includes CONFIGURE_DEPENDS "${_ggml_vk_input_dir}/*.glsl" "${_ggml_vk_input_dir}/*.h")
+list(APPEND includes ${CMAKE_CURRENT_SOURCE_DIR}/ggml-vulkan-mmid-routed.h ${CMAKE_CURRENT_SOURCE_DIR}/ggml-vulkan-q8-wmma.h)
 add_custom_command(
     OUTPUT ${sources}
     COMMAND ${CMAKE_COMMAND} -DINPUT_DIR=${_ggml_vk_input_dir} -DOUTPUT=${sources}

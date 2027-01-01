@@ -114,6 +114,8 @@ const uint32_t GK = FA_SHARED_MR_GROUP_KEYS;
 const uint32_t MR_NO_KEY = 0xFFFFFFFFu;
 
 
+#define MR_NEG_INF uintBitsToFloat(0xFF800000u)
+
 // 2-bit mask_opt state of 64-key block j for this workgroup's tokens
 uint32_t block_bits(const uint32_t j, const uint32_t mo_offset) {
     return (data_mask_opt[mo_offset + j / 16] >> ((j % 16) * 2)) & 0x3;
