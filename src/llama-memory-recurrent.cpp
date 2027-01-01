@@ -140,25 +140,28 @@ llama_memory_recurrent::llama_memory_recurrent(
     rs_idx.assign(n_seq_max, 0);
 
     // the deferred gated delta net commit replaces the per-position ssm state snapshots: the accepted rows of a
-    // speculative verify are replayed instead. on by default for qwen4exp where all its layers run on Metal (the backend
-    // it was measured on), opt-in with LLAMA_GDN_DEFERRED=1 elsewhere and for the other archs whose graphs implement it;
-    // LLAMA_GDN_DEFERRED=0 keeps the snapshots
+    // speculative verify are replayed instead. on by default for qwen4exp where all its layers run on Metal or CUDA (the
+    // backends it was measured on), opt-in with LLAMA_GDN_DEFERRED=1 elsewhere and for the other archs whose graphs
+    // implement it; LLAMA_GDN_DEFERRED=0 keeps the snapshots
     {
         const char * env = getenv("LLAMA_GDN_DEFERRED");
         const bool arch_ok  = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
-        // the states are offloaded and every layer kept by the filter runs on Metal
-        bool all_mtl = offload;
+        // the states are offloaded and every layer kept by the filter runs on Metal (on CUDA)
+        bool all_mtl  = offload;
+        bool all_cuda = offload;
         bool has_layers = false;
-        for (int32_t il = 0; all_mtl && il < n_layer; ++il) {
+        for (int32_t il = 0; il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
             has_layers = true;
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
-            all_mtl = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+            all_mtl  = all_mtl  && reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL")  == 0;
+            all_cuda = all_cuda && reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
         }
-        all_mtl = all_mtl && has_layers;
-        const int  mode     = env ? atoi(env) : (model.arch == LLM_ARCH_QWEN4EXP && all_mtl ? 1 : 0);
+        all_mtl  = all_mtl  && has_layers;
+        all_cuda = all_cuda && has_layers;
+        const int  mode     = env ? atoi(env) : (model.arch == LLM_ARCH_QWEN4EXP && (all_mtl || all_cuda) ? 1 : 0);
         // without offload the records live in host memory, so the deferred ops would run on the CPU
         if (!offload && env && mode != 0) {
             LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored when the recurrent states are not offloaded\n", __func__);

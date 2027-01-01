@@ -21,15 +21,16 @@
 
 // the deferred gdn commit is requested for an arch that implements it (by default for qwen4exp, else with
 // LLAMA_GDN_DEFERRED=1; LLAMA_GDN_DEFERRED=0 turns it off). only a guess before a context exists: the default also needs
-// every layer on Metal with the states offloaded, and init can turn it off, so the cases that have a context ask
+// every layer on Metal or CUDA with the states offloaded, and init can turn it off, so the cases that have a context ask
 // gdn_deferred_active() instead
 static bool gdn_deferred_requested(const llama_model * model) {
     char arch_name[64] = {};
     llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
     const llm_arch arch = llama_arch_from_string(arch_name);
     const char * env = getenv("LLAMA_GDN_DEFERRED");
-    // the default of llama_memory_recurrent: qwen4exp with its layers on Metal
-    const int mode = env ? atoi(env) : (arch == LLM_ARCH_QWEN4EXP && ggml_backend_reg_by_name("MTL") != nullptr ? 1 : 0);
+    // the default of llama_memory_recurrent: qwen4exp with its layers on Metal or CUDA
+    const bool has_default = ggml_backend_reg_by_name("MTL") != nullptr || ggml_backend_reg_by_name("CUDA") != nullptr;
+    const int  mode        = env ? atoi(env) : (arch == LLM_ARCH_QWEN4EXP && has_default ? 1 : 0);
     return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) && mode != 0;
 }
 
