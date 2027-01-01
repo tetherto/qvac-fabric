@@ -5,8 +5,6 @@
 
 #extension GL_EXT_control_flow_attributes : enable
 
-#define FLT_MAX 3.402823466e+38F
-
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
@@ -14,9 +12,115 @@ layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 
-shared FLOAT_TYPE tmpmax[BLOCK_SIZE];
-shared uint tmp[BLOCK_SIZE];
+#if ARGMAX_SPLIT
+// 0: a workgroup scans one chunk of a row, 1: a workgroup merges the chunks of a row
+layout (constant_id = 1) const uint MERGE = 0;
+layout (binding = 2) buffer Parts {uvec2 parts[];}; // {key, column} of each chunk
+const uint CHUNK = BLOCK_SIZE * 8;
+#endif
 
+// below the key of every value that is not NaN, and above it
+const uint KEY_NONE = 0;
+const uint KEY_NAN = 0xFFFFFFFFu;
+
+shared uint tmpkey[BLOCK_SIZE];
+shared uint tmp[BLOCK_SIZE];
+shared uint row_has_nan;
+
+bool is_nan_bits(const uint bits) {
+    return (bits & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+// compares like the float, with -0.0 equal to +0.0: integer compares hold without NaN/Inf-preserving float controls
+uint order_key(const uint bits) {
+    const uint b = bits == 0x80000000u ? 0u : bits;
+    return (b & 0x80000000u) != 0 ? ~b : b | 0x80000000u;
+}
+
+// the CPU loop: a NaN restarts its running maximum, so a row with a NaN is scanned in order by one thread
+uint argmax_in_order(const uint row) {
+    uint kmax = KEY_NONE;
+    uint acol = 0;
+    bool restart = false;
+    for (uint i = 0; i < p.KX; ++i) {
+        const uint bits = floatBitsToUint(float(data_a[row*p.KX + i]));
+        if (is_nan_bits(bits)) {
+            restart = true;
+        } else if (restart || order_key(bits) >= kmax) {
+            kmax = order_key(bits);
+            acol = i;
+            restart = false;
+        }
+    }
+    return acol;
+}
+
+// the last maximum of this thread's stride of the columns [col, end) of the row; returns whether the stride holds a NaN
+bool scan_stride(const uint row, const uint col, const uint end, out uint kmax, out uint acol) {
+    kmax = KEY_NONE;
+    acol = 0;
+    bool has_nan = false;
+    for (uint i = col; i < end; i += BLOCK_SIZE) {
+        const uint bits = floatBitsToUint(float(data_a[row*p.KX + i]));
+        if (is_nan_bits(bits)) {
+            has_nan = true;
+        } else if (order_key(bits) >= kmax) {
+            kmax = order_key(bits);
+            acol = i;
+        }
+    }
+    return has_nan;
+}
+
+// equal maxima keep the larger index
+void reduce_strides(const uint col) {
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        if (col < s) {
+            const uint other = tmpkey[col + s];
+            if (other > tmpkey[col] || (other == tmpkey[col] && tmp[col + s] > tmp[col])) {
+                tmpkey[col] = other;
+                tmp[col] = tmp[col + s];
+            }
+        }
+        barrier();
+    }
+}
+
+#if ARGMAX_SPLIT
+void scan_chunk(const uint row, const uint chunk, const uint col) {
+    uint kmax;
+    uint acol;
+    const uint begin = chunk * CHUNK;
+    tmpkey[col] = scan_stride(row, begin + col, min(begin + CHUNK, p.KX), kmax, acol) ? KEY_NAN : kmax;
+    tmp[col] = acol;
+    barrier();
+    reduce_strides(col);
+    if (col == 0) {
+        parts[row * ((p.KX + CHUNK - 1) / CHUNK) + chunk] = uvec2(tmpkey[0], tmp[0]);
+    }
+}
+
+void merge_chunks(const uint row, const uint col) {
+    const uint n_chunks = (p.KX + CHUNK - 1) / CHUNK;
+    const uvec2 part = col < n_chunks ? parts[row * n_chunks + col] : uvec2(KEY_NONE, 0);
+    tmpkey[col] = part.x;
+    tmp[col] = part.y;
+    barrier();
+    reduce_strides(col);
+    if (col == 0) {
+        data_d[row] = D_TYPE(tmpkey[0] == KEY_NAN ? argmax_in_order(row) : tmp[0]);
+    }
+}
+
+void main() {
+    if (MERGE == 0) {
+        scan_chunk(gl_WorkGroupID.y, gl_WorkGroupID.x, gl_LocalInvocationID.x);
+    } else {
+        merge_chunks(gl_WorkGroupID.y, gl_LocalInvocationID.x);
+    }
+}
+#else
+// the index of the last maximum of the row, as the CPU backend returns it
 void main() {
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
     const uint col = gl_LocalInvocationID.x;
@@ -25,36 +129,24 @@ void main() {
         return;
     }
 
-    A_TYPE amax = -FLT_MAX;
-    uint acol = col;
-
-    if (col < p.KX) {
-        amax = data_a[row*p.KX + col];
+    if (col == 0) {
+        row_has_nan = 0;
     }
-
-    for (uint i = col + BLOCK_SIZE; i < p.KX; i += BLOCK_SIZE) {
-        A_TYPE val = data_a[row*p.KX + i];
-        if (val > amax) {
-            amax = val;
-            acol = i;
-        }
-    }
-
-    tmp[col] = acol;
-    tmpmax[col] = amax;
-
     barrier();
-    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
-        if (col < s && col + s < p.KX) {
-            if (tmpmax[col] < tmpmax[col + s]) {
-                tmpmax[col] = tmpmax[col + s];
-                tmp[col] = tmp[col + s];
-            }
-        }
-        barrier();
+
+    uint kmax;
+    uint acol;
+    if (scan_stride(row, col, p.KX, kmax, acol)) {
+        atomicOr(row_has_nan, 1);
     }
+    tmpkey[col] = kmax;
+    tmp[col] = acol;
+    barrier();
+
+    reduce_strides(col);
 
     if (col == 0) {
-        data_d[row] = D_TYPE(tmp[0]);
+        data_d[row] = D_TYPE(row_has_nan != 0 ? argmax_in_order(row) : tmp[0]);
     }
 }
+#endif

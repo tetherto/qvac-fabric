@@ -9,6 +9,9 @@
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+#define MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN 0x80
+#define MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN 0x100
+#define MAT_VEC_FUSION_FLAGS_K_ROTATE 0x200
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)
@@ -32,7 +35,11 @@ layout (binding = 1) readonly buffer BV2 {B_TYPEV2 data_b_v2[];};
 layout (binding = 1) readonly buffer BV4 {B_TYPEV4 data_b_v4[];};
 #endif
 
+#ifdef HEAD_SCREEN
+layout (binding = 2) buffer D {D_TYPE data_d[];};
+#else
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#endif
 
 layout (binding = 3) readonly buffer Fuse0 {D_TYPE data_fuse0[];};
 layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};

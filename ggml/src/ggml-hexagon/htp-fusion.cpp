@@ -213,6 +213,107 @@ static bool fuse_rms_norm_scale(const ggml_hexagon_session * sess, htp_opnode & 
     return true;
 }
 
+static constexpr int64_t HTP_NORM_AFFINE_PLANE_ALIGN = 128 / sizeof(float);
+
+static bool htp_is_norm_term(const ggml_tensor * term) {
+    return term->type == GGML_TYPE_F32 && ggml_is_contiguous(term);
+}
+
+static bool htp_is_row_term(const ggml_tensor * term, const ggml_tensor * dst) {
+    return htp_is_norm_term(term) && term->ne[0] == dst->ne[0] && ggml_nelements(term) == term->ne[0] &&
+           term->ne[0] % HTP_NORM_AFFINE_PLANE_ALIGN == 0;
+}
+
+static bool htp_is_channel_term(const ggml_tensor * term, const ggml_tensor * dst) {
+    return htp_is_norm_term(term) && term->ne[0] == 1 && term->ne[1] == 1 && term->ne[2] == dst->ne[2] && term->ne[3] == 1;
+}
+
+static ggml_tensor htp_tensor_with_rows_of(const ggml_tensor * dst, const ggml_tensor * rows) {
+    ggml_tensor shaped = *dst;
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        shaped.ne[i] = rows->ne[i];
+        shaped.nb[i] = rows->nb[i];
+    }
+    return shaped;
+}
+
+static bool htp_norm_affine_accepts(const htp_opnode & prev, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = prev.inputs[0];
+    return src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ggml_nelements(src0) == ggml_nelements(dst);
+}
+
+static bool htp_norm_affine_find_plane(const htp_opnode & prev, const ggml_tensor * dst, const ggml_tensor * weight, int32_t * plane) {
+    const ggml_tensor * src0 = prev.inputs[0];
+    if (htp_is_row_term(weight, dst)) {
+        *plane = HTP_NORM_AFFINE_PLANE_ROW;
+        return src0->ne[0] == dst->ne[0];
+    }
+    if (htp_is_channel_term(weight, dst)) {
+        *plane = (int32_t) (dst->ne[0] * dst->ne[1]);
+        return *plane % HTP_NORM_AFFINE_PLANE_ALIGN == 0 && src0->ne[0] % *plane == 0;
+    }
+    return false;
+}
+
+static bool htp_norm_affine_absorb(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur, const ggml_tensor * term) {
+    const ggml_tensor * src0   = prev.inputs[0];
+    const ggml_tensor * weight = prev.opcode == HTP_OP_NORM ? term : prev.inputs[1];
+    const ggml_tensor   dst    = htp_tensor_with_rows_of(cur.node, src0);
+    if (htp_inputs_overlap_unsafe(prev, &dst, term)) return false;
+
+    struct htp_unary_kernel_params kparams;
+    if (!htp_kparams_solve_norm_affine(sess, src0, weight, &dst, &kparams)) return false;
+
+    prev.opcode = HTP_OP_NORM_AFFINE;
+    if (term) {
+        prev.inputs.push_back(term);
+    }
+    prev.outputs = { prev.add_dummy(dst) };
+    prev.fused.push_back(cur.node);
+    prev.set_kparams(kparams);
+    return true;
+}
+
+static bool fuse_norm_mul(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_NORM) return false;
+
+    const ggml_tensor * weight = nullptr;
+    if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &weight)) return false;
+
+    int32_t plane = 0;
+    if (!htp_norm_affine_accepts(prev, cur.node) || !htp_norm_affine_find_plane(prev, cur.node, weight, &plane)) return false;
+    if (!htp_norm_affine_absorb(sess, prev, cur, weight)) return false;
+
+    prev.params[HTP_NORM_AFFINE_PARAM_PLANE]      = plane;
+    prev.params[HTP_NORM_AFFINE_PARAM_ACTIVATION] = HTP_NORM_ACTIVATION_NONE;
+    return true;
+}
+
+static bool htp_norm_affine_is_open(const htp_opnode & prev) {
+    return prev.opcode == HTP_OP_NORM_AFFINE && prev.params[HTP_NORM_AFFINE_PARAM_ACTIVATION] == HTP_NORM_ACTIVATION_NONE;
+}
+
+static bool fuse_norm_affine_add(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (!htp_norm_affine_is_open(prev) || prev.inputs.size() != HTP_NORM_AFFINE_TERMS) return false;
+
+    const ggml_tensor * bias = nullptr;
+    if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &bias)) return false;
+
+    if (!htp_norm_affine_accepts(prev, cur.node) || !htp_is_norm_term(bias) || !ggml_are_same_shape(bias, prev.inputs[1])) return false;
+    return htp_norm_affine_absorb(sess, prev, cur, bias);
+}
+
+static bool fuse_norm_affine_silu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (!htp_norm_affine_is_open(prev) || prev.params[HTP_NORM_AFFINE_PARAM_PLANE] == HTP_NORM_AFFINE_PLANE_ROW) return false;
+    if (!htp_match_consumer(prev, cur, /*commutative=*/ false)) return false;
+    if (!htp_norm_affine_accepts(prev, cur.node)) return false;
+    if (!htp_norm_affine_absorb(sess, prev, cur, nullptr)) return false;
+
+    prev.params[HTP_NORM_AFFINE_PARAM_ACTIVATION] = HTP_NORM_ACTIVATION_SILU;
+    return true;
+}
+
 static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_MUL_MAT) return false;
 
@@ -577,6 +678,30 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
     return true;
 }
 
+static bool htp_is_cast_of(const ggml_tensor * cast, ggml_type src_type, ggml_type dst_type) {
+    return cast->op == GGML_OP_CPY && cast->src[1] == cast && cast->type == dst_type && cast->src[0]->type == src_type;
+}
+
+static bool fuse_cpy_round_bf16(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_CPY || !prev.fused.empty() || !prev.node || !cur.node) return false;
+    if (!htp_is_cast_of(prev.node, GGML_TYPE_F32, GGML_TYPE_BF16) || !htp_is_cast_of(cur.node, GGML_TYPE_BF16, GGML_TYPE_F32)) return false;
+    if (cur.src0() != prev.dst()) return false;
+    if (!htp_match_consumer(prev, cur, /*commutative=*/ false)) return false;
+
+    const ggml_tensor * src = prev.src0();
+    const ggml_tensor * dst = cur.dst();
+    if (htp_inplace_overlap_unsafe(dst, src)) return false;
+
+    struct htp_copy_kernel_params kparams;
+    if (!htp_kparams_solve_cpy_round_bf16(sess, src, dst, &kparams)) return false;
+
+    prev.inputs  = { src };
+    prev.outputs = { dst };
+    prev.fused.push_back(cur.node);
+    prev.set_kparams(kparams);
+    return true;
+}
+
 static bool fuse_ssm_conv_silu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_SSM_CONV) return false;
 
@@ -886,18 +1011,31 @@ int htp_fusion_max(const struct ggml_cgraph * graph, int idx) {
     return f;
 }
 
+// The cast's src[1] self-reference plus the single BF16 -> F32 reader.
+static constexpr int32_t HTP_CAST_USES_WITH_ONE_READER = 2;
+
+static bool htp_is_bf16_cast_with_one_reader(const struct ggml_cgraph * graph, int idx) {
+    const ggml_tensor * node = graph->nodes[idx];
+    return node->op == GGML_OP_CPY && node->src[0] && htp_is_cast_of(node, GGML_TYPE_F32, GGML_TYPE_BF16) &&
+           ggml_node_has_n_uses(graph, idx, HTP_CAST_USES_WITH_ONE_READER);
+}
+
 void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
     for (int i = 0; i < graph->n_nodes; i++) {
         ggml_tensor * node = graph->nodes[i];
         ggml_hexagon_tensor_clear_flags(node, HTP_TENSOR_FUSEABLE);
 
         const ggml_op op = node->op;
-        if ((op == GGML_OP_RMS_NORM || op == GGML_OP_SCALE || op == GGML_OP_REPEAT ||
+        if ((op == GGML_OP_RMS_NORM || op == GGML_OP_SCALE || op == GGML_OP_REPEAT || op == GGML_OP_NORM ||
              op == GGML_OP_UNARY    || op == GGML_OP_ADD   || op == GGML_OP_SUB    ||
              op == GGML_OP_MUL      || op == GGML_OP_DIV   || op == GGML_OP_MUL_MAT_ID ||
              op == GGML_OP_SSM_CONV ||
              (op == GGML_OP_MUL_MAT && !htp_is_hadamard(node))) &&
             ggml_node_has_n_uses(graph, i, 1)) {
+            ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+        }
+
+        if (htp_is_bf16_cast_with_one_reader(graph, i)) {
             ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
         }
     }
@@ -913,9 +1051,11 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
             return (htp_fusion_enabled(HTP_FUSE_ALLREDUCE_ADD) && fuse_allreduce_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ADD)   && fuse_mul_mat_add(sess, prev, cur))   ||
                    (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_ADD) && fuse_rms_norm_mul_add(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_NORM_AFFINE)   && fuse_norm_affine_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)     && fuse_binary_nx(sess, prev, cur));
         case HTP_OP_MUL:
             return (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)   && fuse_rms_norm_mul(sess, prev, cur))   ||
+                   (htp_fusion_enabled(HTP_FUSE_NORM_AFFINE)    && fuse_norm_mul(sess, prev, cur))       ||
                    (htp_fusion_enabled(HTP_FUSE_UNARY_MUL_GLU)  && fuse_unary_mul_glu(sess, prev, cur))  ||
                    (htp_fusion_enabled(HTP_FUSE_MUL_MUL_SCALAR) && fuse_mul_mul_scalar(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)      && fuse_binary_nx(sess, prev, cur));
@@ -927,7 +1067,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                    (htp_fusion_enabled(HTP_FUSE_UNARY_SCALE)    && fuse_unary_scale(sess, prev, cur));
         case HTP_OP_UNARY_SILU:
             return (htp_fusion_enabled(HTP_FUSE_SSM_CONV_SILU) && fuse_ssm_conv_silu(sess, prev, cur)) ||
-                   (htp_fusion_enabled(HTP_FUSE_UNARY_SCALE)   && fuse_scale_unary(sess, prev, cur));
+                   (htp_fusion_enabled(HTP_FUSE_UNARY_SCALE)   && fuse_scale_unary(sess, prev, cur))   ||
+                   (htp_fusion_enabled(HTP_FUSE_NORM_AFFINE)  && fuse_norm_affine_silu(sess, prev, cur));
         case HTP_OP_UNARY_EXP:
         case HTP_OP_UNARY_SIGMOID:
         case HTP_OP_UNARY_GELU:
@@ -939,7 +1080,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
         case HTP_OP_GET_ROWS:
             return htp_fusion_enabled(HTP_FUSE_REPEAT_GET_ROWS) && fuse_repeat_get_rows(sess, prev, cur);
         case HTP_OP_CPY:
-            return htp_fusion_enabled(HTP_FUSE_GDN_CPY) && fuse_gdn_cpy(sess, prev, cur);
+            return (htp_fusion_enabled(HTP_FUSE_GDN_CPY)    && fuse_gdn_cpy(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_ROUND_BF16) && fuse_cpy_round_bf16(sess, prev, cur));
         case HTP_OP_MUL_MAT:
             return htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX) && fuse_mm_nx(sess, prev, cur, false);
         case HTP_OP_MUL_MAT_ID:

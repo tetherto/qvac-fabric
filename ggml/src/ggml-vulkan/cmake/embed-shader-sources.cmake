@@ -2,20 +2,21 @@
 #
 # Usage: cmake -DINPUT_DIR=<vulkan-shaders dir> -DOUTPUT=<cpp file> -P embed-shader-sources.cmake
 
-file(GLOB files "${INPUT_DIR}/*.comp" "${INPUT_DIR}/*.glsl")
+file(GLOB_RECURSE files RELATIVE "${INPUT_DIR}" "${INPUT_DIR}/*.comp" "${INPUT_DIR}/*.glsl" "${INPUT_DIR}/*.h")
+list(APPEND files ../ggml-vulkan-mmid-routed.h ../ggml-vulkan-q8-wmma.h)
 list(SORT files)
 
 set(arrays "")
 set(entries "")
-foreach(file ${files})
-    get_filename_component(name ${file} NAME)
+foreach(name ${files})
     string(MAKE_C_IDENTIFIER ${name} id)
-    file(READ ${file} hex HEX)
+    file(READ "${INPUT_DIR}/${name}" hex HEX)
     # Write the bytes as 0x.. values, 32 per line. A string literal would hit MSVC's length limit.
     string(REGEX REPLACE "(................................................................)" "\\1\n" hex "${hex}")
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," hex "${hex}")
     string(APPEND arrays "static const unsigned char src_${id}[] = {\n${hex}0x00\n};\n")
-    string(APPEND entries "    { \"${name}\", src_${id}, sizeof(src_${id}) - 1 },\n")
+    string(REGEX REPLACE "^\\.\\./" "" key "${name}")
+    string(APPEND entries "    { \"${key}\", src_${id}, sizeof(src_${id}) - 1 },\n")
 endforeach()
 
 file(WRITE ${OUTPUT}

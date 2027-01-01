@@ -1,0 +1,22 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Dense F32 rows to F16 rows that lie further apart, see ggml_vk_f16_row_padding. Lengths are in vec4s.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform parameter { uint columns, rows, stride; } p;
+layout(binding = 0) readonly buffer S { vec4 src[]; };
+layout(binding = 1) writeonly buffer D { f16vec4 dst[]; };
+
+const uint STEPS = 4; // the host dispatches one workgroup per STEPS * 128 vec4s
+
+void main() {
+    [[unroll]] for (uint i = 0; i < STEPS; ++i) {
+        const uint idx = (gl_WorkGroupID.x * STEPS + i) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+        if (idx < p.columns * p.rows) {
+            dst[idx / p.columns * p.stride + idx % p.columns] = f16vec4(src[idx]);
+        }
+    }
+}

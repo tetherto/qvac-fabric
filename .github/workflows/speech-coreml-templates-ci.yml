@@ -1,0 +1,271 @@
+# Core ML generation templates: the extraction and cross-seed gates and
+# the generator tripwire, on the self-hosted Apple-silicon
+# lane with the coremltools venv pinned by
+# parakeet/scripts/requirements-coreml.txt.
+#
+# For every */coreml-templates/<id>/ in the tree,
+# coreml/python/coreml_template.py report runs the template's
+# unchanged exporter on random production-geometry twins (A and B in f32,
+# Q quantised and dequantised by ggml for the exporter) and compares the
+# exporter's weight.bin, blob by blob, with the one the C++ generator writes
+# from the same twin (qvac-coreml-tool verify), and the exporter's spec with
+# the generated one (patches applied). golden.py check regenerates each template's weight.bin from
+# twin A and compares it with coreml/test/golden.txt.
+#
+# Path-filtered: the exporters, the templates, the shared runtime and the venv
+# pin. Some exporters (Chatterbox CFM) take minutes per conversion.
+name: Core ML templates CI
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'engines/speech/coreml/**'
+      - 'engines/speech/*/coreml-templates/**'
+      - 'engines/speech/*/scripts/export-*-coreml.py'
+      - 'engines/speech/*/scripts/**/export-*-coreml.py'
+      - 'engines/speech/tts/scripts/chatterbox_coreml_models.py'
+      - 'engines/speech/tts/coreml-provided/**'
+      - 'engines/speech/parakeet/scripts/requirements-coreml.txt'
+      - 'engines/speech/tts/scripts/audio8_reference.py'
+      - 'engines/speech/tts/test/audio8/check_codec_q8_twin.py'
+      - 'engines/speech/tts/test/audio8/decoder-reference-gguf.json'
+      - 'engines/speech/tts/test/check_cosyvoice_tier_twins.py'
+      - 'engines/speech/tts/test/cosyvoice3-flow-reference-gguf.json'
+      - 'engines/speech/tts/scripts/convert-cosyvoice3-*-to-gguf.py'
+      - '.github/workflows/speech-coreml-templates-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
+  pull_request:
+    paths:
+      - 'engines/speech/coreml/**'
+      - 'engines/speech/*/coreml-templates/**'
+      - 'engines/speech/*/scripts/export-*-coreml.py'
+      - 'engines/speech/*/scripts/**/export-*-coreml.py'
+      - 'engines/speech/tts/scripts/chatterbox_coreml_models.py'
+      - 'engines/speech/tts/coreml-provided/**'
+      - 'engines/speech/parakeet/scripts/requirements-coreml.txt'
+      - 'engines/speech/tts/scripts/audio8_reference.py'
+      - 'engines/speech/tts/test/audio8/check_codec_q8_twin.py'
+      - 'engines/speech/tts/test/audio8/decoder-reference-gguf.json'
+      - 'engines/speech/tts/test/check_cosyvoice_tier_twins.py'
+      - 'engines/speech/tts/test/cosyvoice3-flow-reference-gguf.json'
+      - 'engines/speech/tts/scripts/convert-cosyvoice3-*-to-gguf.py'
+      - '.github/workflows/speech-coreml-templates-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coreml-templates-ci-${{ (github.ref == 'refs/heads/master' && github.run_id) || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: engines/speech
+
+jobs:
+  runner_names:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/speech-reusable-runner-names.yml
+
+  authorize:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-authorize-self-hosted.yml
+
+  gates:
+    name: template gates
+    needs: [runner_names, authorize]
+    if: needs.authorize.outputs.allowed == 'true'
+    runs-on: ${{ needs.runner_names.outputs.macos_arm64_gpu }}
+    # The 6-bit 0.6B encoder templates' (TDT, CTC, Unified RNN-T) three twins
+    # each run a palettizing export (k-means in parallel workers) and its
+    # generation.
+    timeout-minutes: 240
+    steps:
+      - name: Manual Workspace Cleanup
+        run: rm -rf "$GITHUB_WORKSPACE" && mkdir -p "$GITHUB_WORKSPACE"
+        shell: bash
+        working-directory: .
+
+      - uses: actions/checkout@v4
+
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
+
+      - name: Resolve the in-tree ggml revision
+        id: ggml
+        run: echo "sha=$(git rev-parse HEAD:ggml)" >> "$GITHUB_OUTPUT"
+
+      # Same install and key as tts-ci.yml build-test-macos.
+      - name: Cache ggml install
+        id: ggml-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/ggml-install
+          key: ggml-install-metal-macos-26-${{ steps.ggml.outputs.sha }}
+
+      - name: Build ggml (in-tree ggml)
+        if: steps.ggml-cache.outputs.cache-hit != 'true'
+        run: |
+          cmake -S "$GITHUB_WORKSPACE/ggml" -B ggml-src/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_LLAMAFILE=OFF \
+            -DGGML_BUILD_TESTS=OFF \
+            -DGGML_BUILD_EXAMPLES=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/ggml-install"
+          cmake --build ggml-src/build -j4
+          cmake --install ggml-src/build
+
+      - name: Build qvac-coreml-tool
+        run: |
+          cmake -S coreml -B build-coreml -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/ggml-install"
+          cmake --build build-coreml --target qvac-coreml-tool -j4
+          echo "QVAC_COREML_TOOL=$PWD/build-coreml/qvac-coreml-tool" >> "$GITHUB_ENV"
+
+      - name: Install the pinned coremltools venv
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          sw_vers
+          coreml_python="$(command -v python3.11 || command -v python3)"
+          "$coreml_python" -m venv .venv-coreml-templates
+          .venv-coreml-templates/bin/python -m pip install -r parakeet/scripts/requirements-coreml.txt
+
+      # coreml_template.py's own checks, including `suggest` on the toy
+      # exporter. QVAC_COREML_REQUIRE_COREMLTOOLS turns a missing requirement
+      # into a failure instead of a skip.
+      - name: coreml_template.py unit checks
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          QVAC_COREML_REQUIRE_COREMLTOOLS: '1'
+        run: |
+          set -o pipefail
+          .venv-coreml-templates/bin/python -B coreml/python/test_coreml_template.py 2>&1 | tee template-py.log
+          if grep -q "skipped" template-py.log; then
+            echo "::error::a coreml_template.py check was skipped"
+            exit 1
+          fi
+
+      # The harness on the test-only toy templates (routing fixtures, not a
+      # gate on any model): extract reproduced, exporter and generator agree.
+      - name: Harness self-check (toy templates)
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
+            --template-dir coreml/test/toy-templates/toy-stateless \
+            --template-dir coreml/test/toy-templates/toy-multi \
+            --template-dir coreml/test/toy-templates/toy-state
+
+      - name: Extraction and cross-seed gates (every template in the tree)
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
+            --all --allow-empty --json template-gates.json
+
+      # Twin Q in q8_0 plus another block type the model ships: Sortformer
+      # v2.1 ships q8_0 and q4_0, so its twin Q mixes both (the step above
+      # covers q8_0 alone).
+      - name: Cross-seed gate, Sortformer v2.1 twin Q in q8_0 and q4_0
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
+            --template-dir parakeet/coreml-templates/sortformer-diar-f410 \
+            --quant-types q8_0,q4_0 --json template-gates-sortformer.json
+
+      # The Chatterbox encoder and CFM recipes also accept q5_0 and q4_0 (the
+      # S3Gen converter's other block types): twin Q of each holds q4_0 on every
+      # tensor that admits it (31 encoder, 350 CFM tensors), checked from the
+      # types the twin really holds.
+      - name: Cross-seed gate, Chatterbox encoder and CFM twin Q in q4_0
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
+            --template-dir tts/coreml-templates/chatterbox-enc \
+            --template-dir tts/coreml-templates/chatterbox-cfm-b1 \
+            --template-dir tts/coreml-templates/chatterbox-cfm-b2 \
+            --quant-types q4_0 --json template-gates-chatterbox-q4.json
+          python3 - template-gates-chatterbox-q4.json <<'PY'
+          import json, re, sys
+          want = {"chatterbox-enc": 31, "chatterbox-cfm-b1": 350, "chatterbox-cfm-b2": 350}
+          seen = {}
+          for r in json.load(open(sys.argv[1])):
+              if r.get("twin") != "Q":
+                  continue
+              held = dict((t, int(n)) for t, n in re.findall(r"(\w+) x(\d+)", r.get("verified_types", "")))
+              print(r["template"], r.get("verified_types"))
+              seen[r["template"]] = held.get("q4_0", 0) == want[r["template"]] and "q8_0" not in held
+          sys.exit(0 if seen == {k: True for k in want} else 1)
+          PY
+
+      # The EOU encoder's matrices accept every block type ggml reads. Its
+      # twin Q mixes two legacy types (q8_0 and q4_0), then a K-quant and an
+      # IQ type (q4_k and iq4_xs; twin writes no type that needs an
+      # importance matrix to quantise). Each step also fails unless the twin
+      # really held both types.
+      - name: Cross-seed gates, EOU encoder twin Q in q8_0 + q4_0 and in q4_k + iq4_xs
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          for types in q8_0,q4_0 q4_k,iq4_xs; do
+            out="template-gates-eou-${types/,/-}.json"
+            .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
+              --template-dir parakeet/coreml-templates/parakeet-eou-120m-f1301 \
+              --quant-types "$types" --json "$out"
+            python3 - "$out" "$types" <<'PY'
+          import json, sys
+          results, types = json.load(open(sys.argv[1])), sys.argv[2].split(",")
+          held = next((r.get("verified_types", "") for r in results if r.get("twin") == "Q"), "")
+          missing = [t for t in types if f"{t} x" not in held]
+          if missing:
+              sys.exit(f"twin Q holds {held or 'nothing'}: no tensor in {', '.join(missing)}")
+          print(f"twin Q holds {held}")
+          PY
+          done
+
+      # The Audio8 codec template on a decoder laid out like the Q8_0 storage
+      # tier: the post-transformer's matrices in q8_0, the synthesis inputs at
+      # the converter's f16/f32 (twin from the whole decoder's manifest).
+      - name: Audio8 codec template, decoder in the Q8_0 tier
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B tts/test/audio8/check_codec_q8_twin.py --tool "$QVAC_COREML_TOOL"
+
+      # The CosyVoice3 templates on twins laid out like the converters' lower
+      # tiers at production geometry: the front-end on a whole flow GGUF in
+      # the Q8_0 and in the Q4_0 tier (its speaker projection in the block
+      # type), the F0 and HiFT templates on a HiFT GGUF in the F16 tier.
+      - name: CosyVoice3 templates on the converters' Q8_0, Q4_0 and F16 tiers
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B tts/test/check_cosyvoice_tier_twins.py --tool "$QVAC_COREML_TOOL"
+
+      - name: Generator tripwire (golden.txt)
+        run: python3 -B coreml/python/golden.py check --tool "$QVAC_COREML_TOOL"
+
+      - name: Upload gate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coreml-template-gates
+          path: |
+            engines/speech/template-gates.json
+            engines/speech/template-gates-sortformer.json
+            engines/speech/template-gates-chatterbox-q4.json
+            engines/speech/template-gates-eou-*.json
+            engines/speech/template-py.log
+          if-no-files-found: ignore

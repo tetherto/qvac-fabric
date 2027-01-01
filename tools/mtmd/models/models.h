@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,12 @@
 struct mtmd_graph_siglip : mtmd_graph {
     mtmd_graph_siglip(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
+    // No support_batch(): batching is unreachable for the models on this graph, not just
+    // unimplemented. VisionPsy and idefics3 both put a text delimiter (<row_R_col_C>)
+    // between every slice, and the batch loops in mtmd-cli.cpp / server-context.cpp break
+    // the batch on any text chunk, so a grid always encodes as n_chunks = 1 regardless.
+    // Enabling it here buys nothing until the prompt layout changes, which the model
+    // defines. Measured: identical n_chunks with --image-tile-mode batched.
 };
 
 struct mtmd_graph_gemma4v : mtmd_graph {
@@ -64,6 +71,7 @@ struct mtmd_graph_qwen2vl : mtmd_graph {
 struct mtmd_graph_qwen3vl : mtmd_graph_qwen2vl {
     mtmd_graph_qwen3vl(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph_qwen2vl(ctx, img) {}
     ggml_cgraph * build() override;
+    bool support_batch() const override { return true; }
 };
 
 struct mtmd_graph_magevl : mtmd_graph {
@@ -487,10 +495,17 @@ struct mtmd_graph_qwen3tts_spkenc : mtmd_graph {
 };
 
 struct mtmd_graph_qwen3tts_gen : mtmd_graph {
-    mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process, int top_k, float top_p)
-        : mtmd_graph(ctx, img), gen_process(gen_process), top_k(top_k), top_p(top_p) {}
+    mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process,
+                          int top_k, float top_p, float temp, int64_t wav_frames, bool split_dac,
+                          std::vector<uint8_t> * compute_meta)
+        : mtmd_graph(ctx, img, compute_meta), gen_process(gen_process), top_k(top_k), top_p(top_p), temp(temp),
+          wav_frames(wav_frames), split_dac(split_dac), backend(ctx->backends.backend) {}
     ggml_cgraph * build() override;
 
+    // which sub-graph build() constructs, fixed at graph-build time
+    mtmd_subctx_gen_process gen_process;
+    ggml_cgraph * build_codes();
+    ggml_cgraph * build_wav();
     // MTMD_SUBCTX_GEN_PROCESS_TOKENIZE: reference clip -> codes and their talker input rows
     ggml_cgraph * build_ref_encoder();
     static ggml_tensor * nearest_code(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * codebook);
@@ -503,32 +518,47 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
     static constexpr int   ref_enc_n_head     = 8;
     static constexpr float ref_enc_eps        = 1e-5f;
     static constexpr float ref_enc_rope_theta = 10000.0f;
-
-    // which sub-graph build() constructs, fixed at graph-build time
-    mtmd_subctx_gen_process gen_process;
+    // power of two, so the scaling is exact
+    static constexpr float htp_residual_scale = 1.0f / 32.0f;
 
     // sampling params, fixed at graph-build time (GEN_CODE only)
     int   top_k;
     float top_p;
+    float temp;
+    int64_t wav_frames;
+    bool split_dac;
+    ggml_backend_t backend;
 
     //
     // code_gen: backbone hidden state + sampled code0 -> 16 RVQ codes
     // MTP-style code predictor, one token per codebook
     //
     struct code_gen : mtmd_graph {
-        code_gen(const mtmd_graph & parent, int top_k, float top_p)
-            : mtmd_graph(parent), top_k(top_k), top_p(top_p) {}
+        code_gen(const mtmd_graph & parent, int top_k, float top_p, float temp = 1.0f)
+            : mtmd_graph(parent), top_k(top_k), top_p(top_p), temp(temp) {}
         ggml_cgraph * build() override { GGML_ABORT("call prefill()/step() instead"); }
 
         int   top_k;
         float top_p;
+        float temp;
+        // the residual carries x * residual_scale, so it fits in F16 on backends that convert it
+        // the RMS norms cancel the scale
+        float residual_scale = 1.0f;
+        ggml_tensor * positions = nullptr;
+        ggml_tensor * attention_mask = nullptr;
 
         ggml_tensor * cache_set(ggml_tensor * cache, int row_idx, ggml_tensor * value) const;
         ggml_tensor * do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const;
 
+        // fish_s2: positions and mask rows made in the graph, without the inputs below
         ggml_tensor * const_i32(ggml_tensor * anchor, float value) const;
         ggml_tensor * causal_mask_row(int64_t n_kv_pad, int pos) const;
+        // views of the positions and attention_mask inputs
+        ggml_tensor * position(int pos, int count = 1) const;
+        ggml_tensor * causal_mask_rows(int pos, int count = 1) const;
         ggml_tensor * project_in(ggml_tensor * cur) const;
+        ggml_tensor * scale_residual(ggml_tensor * cur) const;
+        ggml_tensor * norm_residual(ggml_tensor * cur, ggml_tensor * weight) const;
 
         ggml_tensor * layer_forward(
                 ggml_tensor * cur,
@@ -538,7 +568,6 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
                 ggml_tensor *& k_cache_layer,
                 ggml_tensor *& v_cache_layer,
                 int64_t n_kv_pad,
-                int pos,
                 int il) const;
 
         void prefill(
@@ -564,6 +593,10 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
         code2wav(const mtmd_graph & parent) : mtmd_graph(parent) {}
         ggml_cgraph * build() override { GGML_ABORT("call decode() instead"); }
 
+        using enable_conv_1d_mm_fn = bool (*)(ggml_backend_t, ggml_tensor *);
+        enable_conv_1d_mm_fn enable_conv_1d_mm = nullptr;
+        ggml_backend_t conv_backend = nullptr;
+
         // state_in: previous call's persisted state, by slot name (see list_c2w_state_slots())
         std::map<std::string, ggml_tensor *> state_in;
         // state_out: this call's state to persist, added to the graph outputs by build()
@@ -572,6 +605,7 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
         // stateful conv ops: read/update their state via state_in/state_out[state_name]
         ggml_tensor * causal_conv1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int dilation, const std::string & state_name) const;
         ggml_tensor * causal_conv1d_dw(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, const std::string & state_name, int dilation = 1) const;
+        ggml_tensor * conv1d(ggml_tensor * x, ggml_tensor * w, int dilation) const;
         ggml_tensor * causal_conv_transpose1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, const std::string & state_name) const;
         ggml_tensor * snake(ggml_tensor * x, ggml_tensor * alpha, ggml_tensor * beta) const;
 
@@ -585,7 +619,7 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
         bool gelu_erf = false;
 
         // inp_codes [1, n_codes] I32 -> this frame's audio samples [n_samples] F32, clamped to [-1, 1]
-        ggml_tensor * decode(ggml_tensor * inp_codes) const;
+        ggml_tensor * decode(ggml_tensor * inp_codes, bool split_dac = false) const;
     };
 };
 
@@ -598,7 +632,6 @@ struct c2w_state_slot;
 struct mtmd_graph_pockettts_seanet : mtmd_graph {
     mtmd_graph_pockettts_seanet(const mtmd_graph & parent) : mtmd_graph(parent) {}
     ggml_cgraph * build() override { GGML_ABORT("call encode()/decode() instead"); }
-
     // qwen3tts reference codes: the output is quantized, so the im2col is F32 (the kernels must be F32 too)
     bool f32_im2col = false;
     // qwen3tts reference codes: pad_replicate also repeats the last frame on the right, like MimiConv1d
@@ -718,7 +751,7 @@ struct c2w_state_slot {
     int64_t     ne1;
     bool        in_place = false; // graph writes the slot directly, no state_in/state_out copy
 };
-std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
+std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model, bool split_dac = false);
 
 // drama3: tower KV slots, then list_c2w_state_slots()
 std::vector<c2w_state_slot> list_drama3_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
@@ -1137,8 +1170,17 @@ struct mtmd_graph_cohere_asr_v2 : mtmd_graph {
     // full attention over the clip, longer audio is cut at a quiet point before this length
     static constexpr int max_chunk_seconds = 35;
 
-    mtmd_graph_cohere_asr_v2(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+    const bool align;
+    const bool embeddings;
+    const bool direct_subsampling;
+    mtmd_graph_cohere_asr_v2(mtmd_subcontext * ctx, const mtmd_image_f32 & img,
+                            bool align, bool embeddings);
     ggml_cgraph * build() override;
+    static bool uses_direct_subsampling(std::string_view backend_registry);
+    ggml_tensor * subsampling_conv(ggml_tensor * input) const;
+    ggml_tensor * boundary_logits(ggml_tensor * mel, ggml_tensor * encoder) const;
+    ggml_tensor * boundary_conv(ggml_tensor * input, const mtmd_model::cohere_alignment_head::affine & layer,
+                                int dilation) const;
 };
 
 struct mtmd_graph_exaone4_5 : mtmd_graph {

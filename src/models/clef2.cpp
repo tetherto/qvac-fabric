@@ -60,7 +60,7 @@ llama_model_clef2::graph::graph(const llm_graph_params & params) : llama_model_q
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(nullptr, cur, il);
         } else {
-            cur = build_layer_attn(nullptr, nullptr, inp_kpool, cur, inp_pos, il);
+            cur = build_layer_attn(nullptr, nullptr, inp_kpool, cur, inp_pos, nullptr, il);
         }
 
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);

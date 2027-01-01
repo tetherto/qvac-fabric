@@ -43,6 +43,8 @@ struct mock_memory : public llama_memory_i {
         return it == ranges.end() ? -1 : it->second.second;
     }
 
+    uint32_t seq_token_count(llama_seq_id) const override { GGML_ASSERT(false && "not implemented"); }
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override { return {}; }
 
     void state_write(llama_io_write_i &, llama_seq_id, llama_state_seq_flags) const override { GGML_ASSERT(false && "not implemented"); }
@@ -62,9 +64,10 @@ struct batch_builder {
             llama_seq_id n_seq_max = 4,
             uint32_t n_pos_per_embd = 1,
             llama_token n_vocab = 0,
-            uint32_t n_embd_inp_enc = 0)
+            uint32_t n_embd_inp_enc = 0,
+            size_t n_tokens_max = 64)
         : n_embd(n_embd),
-          b(/*n_tokens_max*/ 64, n_embd, n_embd_inp_enc > 0 ? n_embd_inp_enc : n_embd, n_seq_max, mem, n_vocab, n_pos_per_embd) {}
+          b(n_tokens_max, n_embd, n_embd_inp_enc > 0 ? n_embd_inp_enc : n_embd, n_seq_max, mem, n_vocab, n_pos_per_embd) {}
 
     // one embedding row for batch index i, values 100*i + k so ubatch contents can be traced back
     std::vector<float> row(int32_t i, uint32_t width) const {
@@ -559,6 +562,17 @@ static void test_mixed(testing & t) {
     });
 }
 
+// checks that the ubatch rows hold the batch_builder embeddings of the given batch indices
+static void assert_embd_rows(testing & t, const llama_ubatch & ub, uint32_t n_embd, std::initializer_list<int32_t> rows) {
+    t.assert_equal(rows.size(), (size_t) ub.n_tokens);
+    uint32_t i = 0;
+    for (const int32_t row : rows) {
+        t.assert_equal(100.0f*row,     ub.embd[i*n_embd]);
+        t.assert_equal(100.0f*row + 1, ub.embd[i*n_embd + 1]);
+        ++i;
+    }
+}
+
 static void test_split(testing & t) {
     llama_vocab vocab;
 
@@ -685,6 +699,44 @@ static void test_split(testing & t) {
         t.assert_equal(1, ub.seq_idx[1]);
     });
 
+    t.test("split_embd_rows_disjoint", [&](testing & t) {
+        batch_builder bb;
+        for (int i = 0; i < 4; ++i) {
+            bb.add(i, {0}, i == 3);
+        }
+        for (int i = 0; i < 2; ++i) {
+            bb.add(i, {1}, i == 1);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        // the first ubatch interleaves both sequences, so its rows are gathered, not contiguous
+        const llama_ubatch ub0 = ba.split_equal(8, false, 0);
+        const llama_ubatch ub1 = ba.split_equal(8, false, 0);
+        assert_embd_rows(t, ub0, bb.n_embd, {0, 1, 4, 5});
+        assert_embd_rows(t, ub1, bb.n_embd, {2, 3});
+    });
+
+    t.test("split_embd_storage_reused", [&](testing & t) {
+        batch_builder bb;
+        for (int i = 0; i < 3; ++i) {
+            bb.add(i, {0}, i == 2);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const llama_ubatch ub0 = ba.split_simple(3);
+        assert_embd_rows(t, ub0, bb.n_embd, {0, 1, 2});
+
+        bb.b.embd[bb.b.tokens[0].embd_off] = -1.0f;
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const llama_ubatch ub1 = ba.split_simple(3);
+        t.assert_true("the next batch reuses the embeddings storage", ub1.embd == ub0.embd);
+        t.assert_equal("the next batch rows are copied", -1.0f, ub1.embd[0]);
+        t.assert_equal(100.0f*2, ub1.embd[2*bb.n_embd]);
+    });
+
     t.test("split_seq_per_sequence", [&](testing & t) {
         batch_builder bb;
         for (llama_seq_id s = 0; s < 3; ++s) {
@@ -705,6 +757,49 @@ static void test_split(testing & t) {
 
         t.assert_equal(0u, ba.split_seq(8).n_tokens);
         t.assert_equal(6u, ba.get_n_used());
+    });
+
+    // the last step of the llama-context "ragged" case: 70, 1 and 80 tokens of seqs 0, 1, 2 in a ubatch of 16. seqs 0 and
+    // 2 are long sets (more than the default LLAMA_RAGGED_LONG, 64): they share a ubatch with each other, never with the
+    // short seq 1, which split_ragged puts in a ubatch of its own
+    t.test("split_ragged_long_short", [&](testing & t) {
+        if (getenv("LLAMA_RAGGED_LONG") != nullptr) {
+            return; // the case is for the default class threshold
+        }
+        mock_memory mem;
+        mem.ranges[0] = {0, 19};
+        mem.ranges[1] = {0, 11};
+        mem.ranges[2] = {0, 29};
+
+        const std::pair<llama_pos, llama_pos> ranges[3] = { {20, 90}, {12, 13}, {30, 110} };
+        batch_builder bb(2, &mem, 4, 1, 0, 0, 256);
+        for (llama_seq_id s = 0; s < 3; ++s) {
+            for (llama_pos p = ranges[s].first; p < ranges[s].second; ++p) {
+                bb.add(p, {s}, p + 1 == ranges[s].second);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        uint32_t n_tokens = 0;
+        uint32_t n_seq1   = 0; // ubatches with seq 1
+        bool     long_together = false;
+        for (llama_ubatch ub = ba.split_ragged(16); ub.n_tokens > 0; ub = ba.split_ragged(16)) {
+            n_tokens += ub.n_tokens;
+            bool has[3] = {};
+            for (uint32_t i = 0; i < ub.n_seqs_unq; ++i) {
+                has[ub.seq_id_unq[i]] = true;
+            }
+            if (has[1]) {
+                ++n_seq1;
+                t.assert_true("the short seq has a ubatch of its own", !has[0] && !has[2]);
+            }
+            long_together = long_together || (has[0] && has[2]);
+        }
+        t.assert_equal(151u, n_tokens);
+        t.assert_equal(1u, n_seq1);
+        t.assert_true("the long seqs share a ubatch", long_together);
     });
 
     t.test("ubatch_reserve", [&](testing & t) {
@@ -940,6 +1035,34 @@ static void test_keep_tail(testing & t) {
         t.assert_equal(4u, ub.n_tokens);
         t.assert_equal(1, ub.seq_id[0][0]);
         t.assert_equal(7u, ba.get_n_used());
+    });
+
+    t.test("groups_most_common_length", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4);
+        make_batch(bb, {4, 4, 3, 4});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        // a verify step with one draft cut short: the three seqs of 4 go together, the seq of 3 follows. expanding all
+        // four to 3 tokens would leave the others 1 < n_keep_tail and emit them one per ubatch
+        llama_ubatch ub = ba.split_equal(32, false, 4);
+        t.assert_equal("the seqs of the most common length", 12u, ub.n_tokens);
+        t.assert_equal(3u, ub.n_seqs);
+        t.assert_equal(4u, ub.n_seq_tokens);
+        if (ub.n_tokens == 12) {
+            t.assert_equal(0, ub.seq_id[0][0]);
+            t.assert_equal(1, ub.seq_id[4][0]);
+            t.assert_equal(3, ub.seq_id[8][0]);
+        }
+
+        ub = ba.split_equal(32, false, 4);
+        t.assert_equal("the shorter seq alone", 3u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+        t.assert_equal(2, ub.seq_id[0][0]);
+
+        t.assert_equal(15u, ba.get_n_used());
+        t.assert_equal(0u, ba.split_equal(32, false, 4).n_tokens);
     });
 }
 

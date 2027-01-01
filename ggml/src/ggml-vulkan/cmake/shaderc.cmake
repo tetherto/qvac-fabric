@@ -35,6 +35,9 @@ function(ggml_vk_add_shaderc)
         endif()
     endforeach()
     set(init "${CMAKE_CURRENT_BINARY_DIR}/shaderc-toolchain.cmake")
+    # Escape "@" so that paths such as "pkg@1.0_dep@2.0" are not treated as @VAR@ references.
+    set(at "@")
+    string(REPLACE "@" "@at@" cache "${cache}")
     file(CONFIGURE OUTPUT "${init}" CONTENT "${cache}" @ONLY)
 
     set(archive "${CMAKE_STATIC_LIBRARY_PREFIX}shaderc_combined${CMAKE_STATIC_LIBRARY_SUFFIX}")

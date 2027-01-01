@@ -9,8 +9,10 @@
 #import "ggml-metal-fusion.h"
 
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
 
 #import <Metal/Metal.h>
+#include <stdio.h>
 
 #undef MIN
 #undef MAX
@@ -44,6 +46,10 @@ struct ggml_metal {
     int debug_graph;
 
     struct ggml_metal_fusion_info * finfo;
+
+    // the zeroed counts of the deferred GDN's gated norm (see GGML_METAL_GDN_CNT_SLOTS) and of the skinny mat-muls' K
+    // slices (GGML_METAL_SK_CNT_SLOTS)
+    id<MTLBuffer> gdn_cnt;
 
     // capture state
     int capture_compute;
@@ -141,6 +147,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
 
+#if TARGET_OS_IPHONE
+        if (getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil) {
+            res->use_concurrency = false;
+        }
+#endif
+
         {
             const char * val = getenv("GGML_METAL_GRAPH_DEBUG");
             res->debug_graph = val ? atoi(val) : 0;
@@ -188,12 +200,25 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
+        {
+            id<MTLDevice> mtl_device = ggml_metal_device_get_obj(dev);
+            const size_t size = (size_t) GGML_METAL_CTX_BUF_BYTES;
+            res->gdn_cnt = [mtl_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            if (res->gdn_cnt) {
+                memset(res->gdn_cnt.contents, 0, size);
+            }
+        }
+
         return res;
     }
 }
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    if (ctx->gdn_cnt) {
+        [ctx->gdn_cnt release];
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -372,12 +397,16 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+
+        // Prefer no-copy wrapping of the destination host buffer (zero-copy DMA into caller memory).
+        // newBufferWithBytesNoCopy requires the pointer and length to be page-aligned; on
+        // paravirtualized GPUs (e.g. GitHub Actions macos runners) and for arbitrary
+        // caller-provided buffers this often isn't the case, in which case the call returns nil.
+        // Fall back to a temporary device-allocated buffer + blocking memcpy when that happens.
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
                                                           length:size
                                                          options:MTLResourceStorageModeShared
                                                      deallocator:nil];
-
-        GGML_ASSERT(buf_dst);
 
         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
         if (bid_src.metal == nil) {
@@ -386,32 +415,45 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 
         bid_src.offs += offset;
 
-        // queue the copy operation into the queue of the Metal context
-        // this will be queued at the end, after any currently ongoing GPU operations
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
-        [encoder copyFromBuffer:bid_src.metal
-                   sourceOffset:bid_src.offs
-                       toBuffer:buf_dst
-              destinationOffset:0
-                           size:size];
+        if (buf_dst != nil) {
+            [encoder copyFromBuffer:bid_src.metal
+                       sourceOffset:bid_src.offs
+                           toBuffer:buf_dst
+                  destinationOffset:0
+                               size:size];
 
-        [encoder endEncoding];
-        [cmd_buf commit];
+            [encoder endEncoding];
+            [cmd_buf commit];
 
-        [ctx->buf_refs addObject:buf_dst];
-        [buf_dst release];
+            [ctx->buf_refs addObject:buf_dst];
+            [buf_dst release];
 
-        // do not wait here for completion
-        //[cmd_buf waitUntilCompleted];
+            // do not wait here for completion - remember the command buffer for later
+            [ctx->cmd_bufs_ext addObject:cmd_buf];
+            ctx->cmd_buf_last = cmd_buf;
 
-        // instead, remember a reference to the command buffer and wait for it later if needed
-        [ctx->cmd_bufs_ext addObject:cmd_buf];
-        ctx->cmd_buf_last = cmd_buf;
+            [cmd_buf retain];
+        } else {
+            id<MTLBuffer> buf_tmp = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            GGML_ASSERT(buf_tmp);
 
-        [cmd_buf retain];
+            [encoder copyFromBuffer:bid_src.metal
+                       sourceOffset:bid_src.offs
+                           toBuffer:buf_tmp
+                  destinationOffset:0
+                               size:size];
+
+            [encoder endEncoding];
+            [cmd_buf commit];
+            [cmd_buf waitUntilCompleted];
+
+            memcpy(data, [buf_tmp contents], size);
+            [buf_tmp release];
+        }
     }
 }
 
@@ -500,24 +542,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     @autoreleasepool {
         ctx->gf = gf;
 
-        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
-        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
-        // into and the encoders fuse the same nodes as with a single command buffer
-        {
-            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
-            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
-
-            int i = 0;
-            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
-                while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
-                }
-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
-            }
-            ctx->cb_start[n_cb] = gf->n_nodes;
-        }
-
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;
         }
@@ -569,10 +593,13 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 
+            // the GPU idles while the first chunk is encoded: commit it after a few nodes
+            const int n_nodes_chunk0 = 32;
+
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
+                while (i1 < MIN(i0 + (i0 == 0 ? n_nodes_chunk0 : n_nodes_chunk), gf->n_nodes)) {
                     i1 += ggml_metal_fusion_max(gf, i1);
                 }
                 i1 = MIN(i1, gf->n_nodes);
@@ -582,7 +609,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [cmd_buf enqueue];
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
-                        ctx->use_concurrency, false, ctx->debug_graph);
+                        ctx->use_concurrency, false, ctx->debug_graph,
+                        (struct ggml_metal_buffer_id) { (void *) ctx->gdn_cnt, 0 });
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -606,6 +634,26 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
 
             return GGML_STATUS_SUCCESS;
+        }
+
+        // not before the chunked path above, which does not read it: the fusion probes of the first n_main nodes took
+        // 25-33 us between the inputs and the first commit of a Qwen4-35B-A3B tree verify on an M5 Ultra
+        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
+        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
+        // into and the encoders fuse the same nodes as with a single command buffer
+        {
+            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
+            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+
+            int i = 0;
+            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+                while (i < target) {
+                    i += ggml_metal_fusion_max(gf, i);
+                }
+                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+            }
+            ctx->cb_start[n_cb] = gf->n_nodes;
         }
 
         // the main thread commits the first few commands immediately
@@ -752,6 +800,11 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
     }
 }
 
+bool ggml_metal_event_is_ordered(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    // the signals are committed right after they are encoded
+    return ggml_metal_event_get_queue(ev) == ggml_metal_device_get_queue(ctx->dev);
+}
+
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
@@ -767,6 +820,29 @@ void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
         [cmd_buf retain];
     }
 }
+
+#ifdef GGML_METAL_CUSTOM_OPS
+void ggml_metal_shared_event(ggml_metal_t ctx, void * event, uint64_t value, bool wait) {
+    @autoreleasepool {
+        id<MTLSharedEvent> ev = (id<MTLSharedEvent>) event;
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+
+        if (wait) {
+            [cmd_buf encodeWaitForEvent:ev value:value];
+        } else {
+            [cmd_buf encodeSignalEvent:ev value:value];
+        }
+
+        [cmd_buf commit];
+
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
+
+        [cmd_buf retain];
+    }
+}
+#endif
 
 ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
     return ctx->ev_cpy;
@@ -792,6 +868,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
     }
 
     ctx->encode_async = Block_copy(^(size_t iter) {
+      @autoreleasepool {
         const int cb_idx = iter;
         const int n_cb_l = ctx->n_cb;
 
@@ -814,7 +891,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx_end,
             ctx->use_concurrency,
             ctx->capture_compute == 0,
-            ctx->debug_graph);
+            ctx->debug_graph,
+            (struct ggml_metal_buffer_id) { (void *) ctx->gdn_cnt, 0 });
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -830,6 +908,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];
         }
+      } // @autoreleasepool
     });
 }
 
@@ -849,3 +928,5 @@ bool ggml_metal_supports_family(ggml_metal_t ctx, int family) {
 void ggml_metal_capture_next_compute(ggml_metal_t ctx) {
     ctx->capture_compute = 1;
 }
+
+int ggml_metal_get_n_cb(ggml_metal_t ctx) { return ctx->n_cb; }

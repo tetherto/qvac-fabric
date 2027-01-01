@@ -10,9 +10,11 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "llama-coreml-ffn.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "unicode.h"
+#include "chat.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1025,6 +1027,10 @@ std::filesystem::path fs_get_cache_file(const std::string & filename) {
     return cache_directory / filename;
 }
 
+std::string common_coreml_ffn_cache(const common_params & params) {
+    return params.coreml_ffn_cache.empty() ? (fs_get_cache_directory() / "coreml-ffn").string() : params.coreml_ffn_cache;
+}
+
 //
 // TTY utils
 //
@@ -1151,6 +1157,10 @@ struct common_init_result::impl {
 
     std::vector<common_sampler_ptr> samplers;
     std::vector<llama_sampler_seq_config> samplers_seq_config;
+
+    // automatic backend sampling: one paused argmax chain per sequence, attached for the context lifetime
+    std::vector<llama_sampler_ptr>        samplers_argmax;
+    std::vector<llama_sampler_seq_config> samplers_argmax_seq_config;
 };
 
 static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NAMES = {
@@ -1268,19 +1278,65 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    const int64_t fit_start_us = llama_time_us();
+    const auto fit_status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+        params.prefetch_weights_auto,
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+        params.moe_cache_auto_explicit);
+    if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        // Keep the user's scalar settings for subsequent draft and MTP contexts.
+        COM_INF("fit completed in %.2f seconds: n_gpu_layers = %d, n_ctx = %u, moe_cache_size = %zu, prefetch_weights = %s\n",
+                (llama_time_us() - fit_start_us) * 1e-6, mparams.n_gpu_layers, cparams.n_ctx,
+                (size_t) cparams.moe_cache_size, cparams.prefetch_weights ? "on" : "off");
+    } else {
+        COM_WRN("fit %s after %.2f seconds; continuing with original parameters\n",
+                fit_status == COMMON_PARAMS_FIT_STATUS_FAILURE ? "failed" : "encountered an error",
+                (llama_time_us() - fit_start_us) * 1e-6);
+    }
 }
+
+static void common_init_argmax_samplers(
+        uint32_t n_seq_max,
+        std::vector<llama_sampler_ptr> & samplers,
+        std::vector<llama_sampler_seq_config> & configs) {
+    samplers.resize(n_seq_max);
+    configs.resize(n_seq_max);
+    for (uint32_t i = 0; i < n_seq_max; ++i) {
+        samplers[i].reset(common_sampler_init_argmax_backend());
+        configs[i] = { (llama_seq_id) i, samplers[i].get() };
+    }
+}
+
+static void common_pause_samplers(llama_context * lctx, const std::vector<llama_sampler_seq_config> & configs) {
+    for (const auto & config : configs) {
+        llama_set_sampler_active(lctx, config.seq_id, false);
+    }
+}
+
+// the chains are part of the creation reserve, so resuming one later changes neither the graph nor the reserve
+static bool common_use_argmax_samplers(const common_params & params) {
+    return params.sampling.backend_sampling_auto && !params.sampling.backend_sampling;
+}
+
+common_init_result::common_init_result() : pimpl(new impl{}) {}
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+
+    // a draft model for another model aborts on a ggml assert once it is fitted or loaded next to this one
+    const std::string draft_mismatch = common_speculative_draft_mismatch(params, params.model.path);
+    if (!draft_mismatch.empty()) {
+        COM_ERR("the draft model '%s' does not match the model '%s': %s\n",
+                params.speculative.draft.mparams.path.c_str(), params.model.path.c_str(), draft_mismatch.c_str());
+        return;
+    }
 
     common_fit_apply(params, mparams, cparams);
 
@@ -1393,11 +1449,19 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    if (common_use_argmax_samplers(params)) {
+        common_init_argmax_samplers(cparams.n_seq_max, pimpl->samplers_argmax, pimpl->samplers_argmax_seq_config);
+        cparams.samplers   = pimpl->samplers_argmax_seq_config.data();
+        cparams.n_samplers = pimpl->samplers_argmax_seq_config.size();
+    }
+
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
         return;
     }
+
+    common_pause_samplers(lctx, pimpl->samplers_argmax_seq_config);
 
     pimpl->context.reset(lctx);
 
@@ -1421,6 +1485,13 @@ common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
     return pimpl->samplers[seq_id].get();
 }
 
+llama_sampler * common_init_result::sampler_argmax(llama_seq_id seq_id) {
+    if (seq_id < 0 || seq_id >= (int) pimpl->samplers_argmax.size()) {
+        return nullptr;
+    }
+    return pimpl->samplers_argmax[seq_id].get();
+}
+
 void common_init_result::reset_samplers() {
     for (int i = 0; i < (int) pimpl->samplers.size(); ++i) {
         llama_sampler_reset(common_sampler_get(pimpl->samplers[i].get()));
@@ -1439,18 +1510,59 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
-    common_init_result_ptr res(new common_init_result(params, model_only));
-
-    llama_model * model = res->model();
-    if (model == NULL) {
-        COM_ERR("failed to load model '%s'\n", params.model.path.c_str());
-        return res;
+void common_set_coreml_ffn(const common_params & params, const llama_model * model, llama_context * lctx) {
+    if (!params.coreml_ffn) {
+        return;
     }
-
-    if (model_only) {
-        return res;
+    if (!llama_supports_coreml_ffn()) {
+        COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
+        return;
     }
+    auto ffn_params = llama_coreml_ffn_default_params();
+    const std::string cache = common_coreml_ffn_cache(params);
+    ffn_params.cache_dir = cache.c_str();
+    char architecture[32] = {};
+    const int32_t hidden = llama_model_n_embd(model);
+    const int32_t n_layer = llama_model_n_layer(model);
+    // Qwen3.5-0.8B, 2B, 4B and 9B, whose programs also take 64-row chunks
+    const bool qwen35 = ((n_layer == 24 && (hidden == 1024 || hidden == 2048)) || (n_layer == 32 && (hidden == 2560 || hidden == 4096))) &&
+        llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+        std::strcmp(architecture, "qwen35") == 0;
+    if (params.coreml_ffn_packages > 0) {
+        ffn_params.metal_channels = params.coreml_ffn_metal;
+        ffn_params.n_packages     = params.coreml_ffn_packages;
+    } else if (qwen35) {
+        ffn_params.metal_channels = hidden;
+        ffn_params.n_packages     = 1;
+    }
+    if (params.coreml_ffn_min_tokens > 0) {
+        ffn_params.min_tokens = params.coreml_ffn_min_tokens;
+    } else if (qwen35) {
+        // measured on an M4, decode batches included: the sidecar beats Metal from 32 rows on 2B, 4B and 9B, and
+        // from 64 rows on 0.8B, which loses at 32
+        ffn_params.min_tokens = hidden == 1024 ? 64 : 32;
+    }
+    COM_INF("Core ML FFN: trying split %dx%d from %d tokens with cache %s (the first run exports and compiles the programs)\n",
+        ffn_params.metal_channels, ffn_params.n_packages, ffn_params.min_tokens, cache.c_str());
+    char error[512];
+    if (!llama_set_coreml_ffn(lctx, &ffn_params, error, sizeof(error))) {
+        COM_WRN("Core ML FFN could not be enabled: %s; using Metal\n", error);
+    }
+}
+
+bool common_model_has_metal_device(const llama_model * model) {
+    for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
+        ggml_backend_dev_t dev = llama_model_get_device(model, i);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+common_init_result_ptr common_init_from_model_and_params(llama_model* model, common_init_result_ptr res, common_params & params) {
+    const llama_vocab * vocab = llama_model_get_vocab(model);
 
     llama_context * lctx = res->context();
     if (lctx == NULL) {
@@ -1458,12 +1570,20 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         return res;
     }
 
-    const llama_vocab * vocab = llama_model_get_vocab(model);
-
     if (params.ctx_shift && !llama_memory_can_shift(llama_get_memory(lctx))) {
         COM_WRN("%s", "KV cache shifting is not supported for this context, disabling KV cache shifting\n");
         params.ctx_shift = false;
     }
+
+    if (!params.coreml_model.empty()) {
+        if (!llama_supports_coreml()) {
+            COM_WRN("%s", "Core ML is unavailable in this build; enable -DLLAMA_COREML=ON; using ggml\n");
+        } else if (!llama_set_coreml_model(lctx, params.coreml_model.c_str(), params.coreml_max_inflight)) {
+            COM_WRN("%s", "Core ML embedding sidecar could not be configured; using ggml\n");
+        }
+    }
+
+    common_set_coreml_ffn(params, model, lctx);
 
     if (!params.control_vectors.empty()) {
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
@@ -1549,6 +1669,36 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         }
+
+        // Metal builds a kernel's pipeline on its first use, so the first prompt paid for the pipelines of the
+        // prefill kernels (mat-mat, expert tiles, chunked recurrent kernels): a prefill-sized warmup batch moves them
+        // to startup. Qwen4-35B-A3B on an M5 Ultra: the first ~1k-token prompt took 5-9 ms longer than the next.
+        // LLAMA_WARMUP_PREFILL=<n tokens> sets the size (0: off), the default is COMMON_WARMUP_PREFILL_DEFAULT with
+        // Metal layers. The batch goes to one sequence, so it is capped by the ubatch and the per-sequence context
+        // (-c 2048 -np 8 without a unified KV cache gives 256 cells per sequence)
+        {
+            // the default n_ubatch (common_params::n_ubatch): a full prompt ubatch, so its kernels are the prefill ones
+            constexpr int32_t COMMON_WARMUP_PREFILL_DEFAULT = 512;
+
+            const char * env = getenv("LLAMA_WARMUP_PREFILL");
+            int32_t n_wp = 0;
+            if (env != nullptr) {
+                n_wp = atoi(env);
+            } else if (params.n_gpu_layers != 0 && common_model_has_metal_device(model)) {
+                n_wp = COMMON_WARMUP_PREFILL_DEFAULT;
+            }
+            n_wp = std::min<int32_t>(n_wp, (int32_t) llama_n_ubatch(lctx));
+            n_wp = std::min<int32_t>(n_wp, (int32_t) llama_n_ctx_seq(lctx));
+            if (n_wp > (int32_t) tmp.size() && llama_model_has_decoder(model) && !llama_model_has_encoder(model)) {
+                llama_memory_clear(llama_get_memory(lctx), true);
+                std::vector<llama_token> wp(n_wp, tmp[0]);
+                common_batch batch = common_batch_get_one(lctx, wp);
+                std::vector<float> zeros;
+                common_batch_set_zero_state(batch, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
+        }
+
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);
@@ -1558,6 +1708,113 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     }
 
     return res;
+}
+
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+    common_init_result_ptr res(new common_init_result(params, model_only));
+
+    llama_model * model = res->model();
+    if (model == NULL) {
+        COM_ERR("failed to load model '%s'\n", params.model.path.c_str());
+        return res;
+    }
+
+    if (model_only) {
+        return res;
+    }
+
+    return common_init_from_model_and_params(model, std::move(res), params);
+}
+
+// Compat overload for callers that have already loaded a model externally
+// and don't have a params.model.path the file-based constructor can open.
+common_init_result_ptr common_init_from_model_and_params(llama_model * model, common_params & params) {
+    if (model == nullptr) {
+        // Mirror common_init_from_params: on load failure return a *valid* empty
+        // result (model()/context() == nullptr), never a null pointer. Callers
+        // adopt this result and inspect model()/context() to detect failure
+        // (e.g. and then throw); returning a null common_init_result_ptr here
+        // makes those callers dereference null and crash.
+        return common_init_result_ptr(new common_init_result());
+    }
+
+    // Adopt the externally-loaded model into an empty result. Do NOT use the
+    // file-based constructor here: it would load a throwaway model from
+    // params.model.path and build a context (and samplers) bound to it, and the
+    // pimpl->model.reset(model) below would then free that file model while its
+    // context/samplers still referenced it -- a heap-use-after-free in
+    // ~llama_context, plus a duplicated logit-bias/sampler setup.
+    common_init_result_ptr res(new common_init_result());
+    auto & pimpl = res->pimpl;
+    pimpl->model.reset(model);
+
+    auto cparams = common_context_params_to_llama(params);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    for (auto & la : params.lora_adapters) {
+        llama_adapter_lora_ptr lora;
+        lora.reset(llama_adapter_lora_init(model, la.path.c_str()));
+        if (lora == nullptr) {
+            LOG_ERR("%s: failed to load lora adapter '%s'\n", __func__, la.path.c_str());
+            return res;
+        }
+
+        char buf[1024];
+        la.ptr = lora.get();
+        llama_adapter_meta_val_str(la.ptr, "adapter.lora.task_name", buf, sizeof(buf));
+        la.task_name = buf;
+        llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
+        la.prompt_prefix = buf;
+        pimpl->lora.emplace_back(std::move(lora));
+    }
+
+    common_init_sampler_from_model(model, params.sampling);
+
+    if (params.sampling.ignore_eos && llama_vocab_eos(vocab) == LLAMA_TOKEN_NULL) {
+        LOG_WRN("%s: warning: vocab does not have an EOS token, ignoring --ignore-eos\n", __func__);
+        params.sampling.ignore_eos = false;
+    }
+
+    for (llama_token i = 0; i < llama_vocab_n_tokens(vocab); i++) {
+        if (llama_vocab_is_eog(vocab, i)) {
+            LOG_INF("%s: added %s logit bias = %f\n", __func__, common_token_to_piece(vocab, i).c_str(), -INFINITY);
+            params.sampling.logit_bias_eog.push_back({i, -INFINITY});
+        }
+    }
+
+    if (params.sampling.ignore_eos) {
+        params.sampling.logit_bias.insert(
+                params.sampling.logit_bias.end(),
+                params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
+    }
+
+    pimpl->samplers.resize(cparams.n_seq_max);
+    pimpl->samplers_seq_config.resize(cparams.n_seq_max);
+    for (int i = 0; i < (int) cparams.n_seq_max; ++i) {
+        pimpl->samplers[i].reset(common_sampler_init(model, params.sampling));
+        pimpl->samplers_seq_config[i] = { i, common_sampler_get(pimpl->samplers[i].get()) };
+    }
+
+    if (params.sampling.backend_sampling) {
+        cparams.samplers   = pimpl->samplers_seq_config.data();
+        cparams.n_samplers = pimpl->samplers_seq_config.size();
+    }
+
+    if (common_use_argmax_samplers(params)) {
+        common_init_argmax_samplers(cparams.n_seq_max, pimpl->samplers_argmax, pimpl->samplers_argmax_seq_config);
+        cparams.samplers   = pimpl->samplers_argmax_seq_config.data();
+        cparams.n_samplers = pimpl->samplers_argmax_seq_config.size();
+    }
+
+    llama_context * lctx = llama_init_from_model(model, cparams);
+    if (lctx == NULL) {
+        LOG_ERR("%s: failed to create context with externally-loaded model\n", __func__);
+        return res;
+    }
+    common_pause_samplers(lctx, pimpl->samplers_argmax_seq_config);
+    pimpl->context.reset(lctx);
+
+    return common_init_from_model_and_params(model, std::move(res), params);
 }
 
 common_init_result::~common_init_result() = default;
@@ -1575,6 +1832,30 @@ std::string common_get_model_endpoint() {
         endpoint += '/';
     }
     return endpoint;
+}
+
+bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    using is_radv_gfx1151_t = bool (*)(ggml_backend_dev_t);
+    auto fn = (is_radv_gfx1151_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_device_is_radv_gfx1151");
+    return fn != nullptr && fn(dev);
+}
+
+static bool common_model_devices_are_radv_gfx1151(const llama_model * model, int32_t n_devices) {
+    for (int32_t i = 0; i < n_devices; ++i) {
+        if (!common_device_is_radv_gfx1151(llama_model_get_device(model, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_model_is_radv_gfx1151(const llama_model * model) {
+    const int32_t n_devices = model != nullptr ? llama_model_n_devices(model) : 0;
+    return n_devices > 0 && llama_model_all_layers_on_devices(model) && common_model_devices_are_radv_gfx1151(model, n_devices);
 }
 
 char * common_get_model_or_exit(int argc, char * argv[]) {
@@ -1707,7 +1988,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
-    mparams.use_extra_bufts = !params.no_extra_bufts;
+
+    // Disable weight repacking for training loads, backward ops can't read
+    // repacked layouts.
+    mparams.use_extra_bufts = !params.no_extra_bufts && !params.training;
+    mparams.training        = params.training;
     mparams.no_host         = params.no_host;
 
     if (params.kv_overrides.empty()) {
@@ -1776,13 +2061,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
+    cparams.training          = params.training;
     cparams.kv_unified        = params.kv_unified;
+    cparams.prefetch_weights  = params.prefetch_weights;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_auto      = params.fit_params && params.moe_cache_auto;
 
     return cparams;
 }
@@ -2212,6 +2500,39 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
     return true;
 }
 
+int32_t common_spec_lookup_n() {
+    static const int32_t n = [] {
+        const char * s = getenv("LLAMA_SPEC_LOOKUP_N");
+        return s ? std::max(0, std::min(atoi(s), COMMON_SPEC_LOOKUP_N_MAX)) : 0;
+    }();
+    return n;
+}
+
+const common_spec_tree_env & common_spec_tree_env_get() {
+    static const common_spec_tree_env env = [] {
+        const auto read = [](const char * name, int32_t & dst) {
+            const char * s = getenv(name);
+            if (s == nullptr) {
+                return;
+            }
+            char * end = nullptr;
+            const long long v = std::strtoll(s, &end, 10);
+            if (end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+                LOG_WRN("%s: %s=\"%s\" is not an integer, ignored\n", "common_spec_tree_env_get", name, s);
+                return;
+            }
+            dst = (int32_t) v;
+        };
+        common_spec_tree_env res;
+        read("LLAMA_SPEC_TREE", res.mode);
+        read("LLAMA_SPEC_TREE_N", res.n);
+        res.mode = res.mode < 0 ? -1 : res.mode > 0 ? 1 : 0;
+        res.n    = std::max(res.n, 0);
+        return res;
+    }();
+    return env;
+}
+
 common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx)) {
     const auto rope_type = llama_model_rope_type(llama_get_model(ctx));
     n_pos = rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE ? GGML_MROPE_SECTIONS : 1;
@@ -2349,6 +2670,13 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
+        }
+        if (t.tree_parent != -2) {
+            // a parent before the sub-batch is the token before it
+            const int32_t parent = t.tree_parent >= off ? t.tree_parent - off : -1;
+            if (!llama_batch_ext_set_tree_parent(res, idx, parent)) {
+                GGML_ABORT("%s: failed to set the tree parent %d of the entry at index %d\n", __func__, parent, i);
+            }
         }
     }
 

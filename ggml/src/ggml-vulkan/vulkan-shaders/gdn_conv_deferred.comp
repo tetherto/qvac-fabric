@@ -1,0 +1,131 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// causal depthwise conv (d_conv = 4) + SiLU with a deferred conv-state commit, see ggml_gdn_conv_deferred. one workgroup
+// per (head of HEAD_DIM channels, token, seq), one invocation per channel; the leading n_norm heads are L2-normalized
+
+layout(constant_id = 0) const uint HEAD_DIM = 128;
+// 1: rec_idx has the tree layout, {pending, read_row, write_row, path[K], parents[K]}
+layout(constant_id = 1) const uint TREE = 0;
+const uint N_IDX = 3u;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint C;
+    uint n_tokens;
+    uint K;
+    uint n_norm;
+    float eps;
+    uint sx1, sx2;
+    uint s1, s2;
+    uint s_hist;
+    uint x_off;
+    uint packed_seqs;
+    uint append; // sequences with write_row == read_row record behind their pending rows
+};
+
+layout(binding = 0) readonly buffer XBuf    { float data_x[];    };
+layout(binding = 1) readonly buffer WBuf    { float data_w[];    };
+layout(binding = 2)          buffer HistBuf { float data_hist[]; };
+layout(binding = 3) readonly buffer IdxBuf  { int   data_idx[];  };
+layout(binding = 4)          buffer DstBuf  { float data_dst[];  };
+
+shared float sh[HEAD_DIM];
+
+// The history column of window column i, counted after the pending rows of the sequence.
+uint window_column(uint idx, uint pending, uint i) {
+    const uint e = pending + i;
+    return TREE != 0 && e >= 3 ? 3 + uint(data_idx[idx + N_IDX + e - 3]) : e;
+}
+
+// The token before token t on its path, -1 in front of the block. A block of more than K tokens is a chain.
+int previous_token(uint idx, uint count, int t) {
+    return TREE != 0 && t >= 0 && count <= K ? min(data_idx[idx + N_IDX + K + t], t - 1) : t - 1;
+}
+
+void main() {
+    const uint ih = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint is = gl_WorkGroupID.z;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint c  = ih * HEAD_DIM + tid;
+
+    // Dispatch each packed token once. Workgroups share one sequence
+    // lookup across all channels of a head. The offsets are increasing.
+    const bool packed_rows = packed_seqs != 0;
+    const uint n_idx = N_IDX + (TREE != 0 ? 2 * K : 0);
+    if (packed_rows) {
+        uint end = packed_seqs;
+        while (is + 1 < end) {
+            const uint mid = (is + end) / 2;
+            if (uint(data_idx[mid * (n_idx + 2) + n_idx]) <= t) {
+                is = mid;
+            } else {
+                end = mid;
+            }
+        }
+    }
+    const uint idx = (packed_rows ? n_idx + 2 : n_idx) * is;
+    const uint batch = packed_rows ? 0u : is;
+    const uint off = packed_rows ? uint(data_idx[idx + n_idx]) : 0u;
+    const uint count = packed_rows ? uint(data_idx[idx + n_idx + 1]) : n_tokens;
+    // A token outside every sequence range writes nothing: the whole workgroup agrees.
+    if (t < off || t - off >= count || off + (t - off) >= n_tokens) {
+        return;
+    }
+    t -= off;
+    const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
+    const uint h_in    = uint(data_idx[idx + 1]) * s_hist;
+    const uint h_out   = uint(data_idx[idx + 2]) * s_hist;
+
+    const uint xs = x_off + batch * sx2 + off * sx1 + c;
+
+    // the last four conv inputs on the path of token t: new inputs, then the window
+    float ci[4];
+    int e = int(t);
+    [[unroll]] for (int j = 3; j >= 0; --j) {
+        ci[j] = e < 0 ? data_hist[h_in + window_column(idx, pending, uint(3 + e)) * C + c] : data_x[xs + uint(e) * sx1];
+        e = previous_token(idx, count, e);
+    }
+
+    float sumf = 0.0;
+    sumf += ci[0] * data_w[4 * c + 0];
+    sumf += ci[1] * data_w[4 * c + 1];
+    sumf += ci[2] * data_w[4 * c + 2];
+    sumf += ci[3] * data_w[4 * c + 3];
+
+    float y = sumf / (1.0 + exp(-sumf));
+
+    if (ih < n_norm) {
+        sh[tid] = y * y;
+        barrier();
+        [[unroll]] for (uint s = HEAD_DIM / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                sh[tid] += sh[tid + s];
+            }
+            barrier();
+        }
+        y *= 1.0 / sqrt(sh[0] + eps);
+    }
+
+    data_dst[(off + t) * s1 + batch * s2 + c] = y;
+
+    // the window columns and the replayed rows stay, see ggml_gdn_deferred_set_append
+    if (append != 0 && h_in == h_out) {
+        data_hist[h_out + (window_column(idx, pending, 2) + 1 + t) * C + c] = ci[3];
+        return;
+    }
+
+    // keep the last R + 3 conv input columns, i.e. column i - (count - R) for i >= count - R
+    const uint i0 = count - min(count, K);
+    if (t + 3 >= i0) {
+        data_hist[h_out + (t + 3 - i0) * C + c] = ci[3];
+    }
+    if (t == 0) {
+        for (uint i = i0; i < 3; ++i) {
+            data_hist[h_out + (i - i0) * C + c] = ci[i];
+        }
+    }
+}

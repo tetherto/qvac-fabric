@@ -81,9 +81,8 @@ static void ggml_vk_comm_free_buffers(ggml_backend_vk_comm_context * comm) {
 }
 
 static ggml_backend_buffer_t ggml_vk_comm_alloc_private(vk_comm_device & d, size_t size) {
-    constexpr auto coherent = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
     vk_device & device = d.ctx->device;
-    vk_buffer buf = ggml_vk_create_buffer_check(device, size, coherent | vk::MemoryPropertyFlagBits::eHostCached, coherent);
+    vk_buffer buf = ggml_vk_create_buffer_host_storage(device, size);
     auto ctx = std::make_unique<ggml_backend_vk_buffer_context>(device, std::move(buf), device->name);
     auto * buffer = ggml_backend_buffer_init(ggml_backend_get_default_buffer_type(d.backend), ggml_backend_vk_buffer_interface, ctx.get(), size);
     ctx.release();
@@ -163,7 +162,7 @@ static void ggml_vk_comm_submit(ggml_backend_vk_context * ctx, vk_context & c, v
         c->seqs.back().back().signal_semaphores.push_back({ signal, value });
     }
     ggml_vk_submit(c, {});
-    ctx->submit_pending = true;
+    ggml_vk_note_submit(ctx);
     ctx->compute_ctx.reset();
 }
 
@@ -295,8 +294,8 @@ static void ggml_vk_comm_relay_thread(ggml_backend_vk_comm_context * comm, size_
                 }
                 const auto * send = static_cast<const ggml_backend_vk_buffer_context *>(source.host_buf[src]->context);
                 const auto * recv = static_cast<const ggml_backend_vk_buffer_context *>(source.host_buf[dst]->context);
-                std::memcpy(static_cast<char *>(recv->dev_buffer->ptr) + offset,
-                            static_cast<const char *>(send->dev_buffer->ptr) + offset, size);
+                std::memcpy(static_cast<char *>(recv->dev_buffer->info.pMappedData) + offset,
+                            static_cast<const char *>(send->dev_buffer->info.pMappedData) + offset, size);
             }
             target.ctx->device->device.signalSemaphore({ target.bridge.go, r });
         }
@@ -447,7 +446,7 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
             return false;
         }
         const ggml_backend_vk_context * ctx = comm->devs[i].ctx;
-        if (!ctx->compute_ctx.expired() && !ctx->compute_ctx.lock()->out_memcpys.empty()) {
+        if (!ctx->pending_host_reads.empty() || (!ctx->compute_ctx.expired() && !ctx->compute_ctx.lock()->out_memcpys.empty())) {
             return false;
         }
     }
