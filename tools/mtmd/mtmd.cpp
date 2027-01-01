@@ -356,10 +356,16 @@ struct mtmd_image_tokens {
     }
 
     bool can_batch_with(const mtmd_image_tokens & other) const {
-        // Video and tiled chunks carry their own layout. Only batch independent still images.
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS &&
-            !batch_f32.is_video && !other.batch_f32.is_video &&
-            grid_x == 1 && grid_y == 1 && other.grid_x == 1 && other.grid_y == 1;
+        // Each video or tile group already has its own layout.
+        if (pos == MTMD_POS_TYPE_CANVAS || pos != other.pos || nx != other.nx || ny != other.ny ||
+                batch_f32.is_video || other.batch_f32.is_video ||
+                batch_f32.entries.size() != 1 || other.batch_f32.entries.size() != 1) {
+            return false;
+        }
+        // Some projectors flatten the token grid. The encoder also needs equal pixel dimensions.
+        const auto & a = batch_f32.entries.front();
+        const auto & b = other.batch_f32.entries.front();
+        return a.nx() == b.nx() && a.ny() == b.ny();
     }
 
     mtmd_image_tokens clone() {
@@ -3578,6 +3584,12 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
         }
     } else {
         LOG_ERR("%s: unsupported chunk type\n", __func__);
+        return 1;
+    }
+
+    if (batch->entries.size() > 1 && mtmd_input_chunk_get_n_tokens(batch_chunk.get()) != (size_t) batch->n_tokens()) {
+        LOG_ERR("%s: combining chunks changed the output token count\n", __func__);
+        batch->output_embd.clear();
         return 1;
     }
 

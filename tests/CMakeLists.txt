@@ -858,6 +858,10 @@ endif()
 if (LLAMA_MTMD)
     llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
+    llama_build_and_test(test-mtmd-image-batch.cpp LABEL behavior LINK mtmd
+        ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
+    target_include_directories(test-mtmd-image-batch PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
+
     # QVAC-21914: clip flash-attention AUTO budget arithmetic (pure CPU).
     llama_build_and_test(test-clip-fa-cutoff.cpp LINK mtmd)
     target_include_directories(test-clip-fa-cutoff PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
