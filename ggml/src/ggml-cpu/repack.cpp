@@ -4674,6 +4674,18 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+        // For small, evenly divisible GEMMs, hand each worker a full aligned
+        // column range instead of scheduling four smaller chunks per worker.
+        if (INTER_SIZE == 8 && NB_COLS == 4 && (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0) &&
+            ne12 == 1 && ne11 >= 4 && ne11 <= 16 && ne00 <= 1024 && ne01 <= 1024 && ne01 % (nth * NB_COLS) == 0) {
+            const int64_t width = ne01 / nth;
+            ggml_barrier(params->threadpool);
+            forward_mul_mat_one_chunk(params, dst, ith * width, (ith + 1) * width, 0, ne11);
+            return;
+        }
+#endif
+
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
 
