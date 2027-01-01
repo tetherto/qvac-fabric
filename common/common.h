@@ -1084,6 +1084,12 @@ struct common_gguf_info {
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
 
+#if defined(__ANDROID__) && defined(GGML_USE_HEXAGON)
+// Return the matching v79 device without changing its settings.
+ggml_backend_dev_t common_hexagon_qwen35_match(const std::string & path, const std::vector<ggml_backend_dev_t> & devices);
+void common_hexagon_enable_default_polling(ggml_backend_dev_t dev);
+#endif
+
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
     common_init_result(common_params & params, bool model_only = false);

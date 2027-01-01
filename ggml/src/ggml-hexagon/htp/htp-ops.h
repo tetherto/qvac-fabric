@@ -137,8 +137,9 @@ enum htp_op_code {
     HTP_OP_INVALID
 };
 
-// ABI 5 reserves additional per-worker VTCM for SSM Scan HMX residual tiles.
-#define HTP_OPS_ABI_VERSION    5
+// ABI 6 combines the SSM Scan HMX residual tiles with direct SSM_CONV and
+// htp_mm_kernel_params.swiglu.
+#define HTP_OPS_ABI_VERSION    6
 
 #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
 #define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS

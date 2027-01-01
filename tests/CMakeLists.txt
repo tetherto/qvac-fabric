@@ -1274,6 +1274,11 @@ endforeach()
 
 set_tests_properties(test-hexagon-conv-taps PROPERTIES ENVIRONMENT "GGML_HEXAGON_DMA64=0")
 
+if (ANDROID AND GGML_HEXAGON AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-hexagon-qwen35-defaults.cpp LABEL behavior)
+    set_tests_properties(test-hexagon-qwen35-defaults PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
+
 llama_build_and_test(test-coreml-ffn.cpp LINK llama)
 if (LLAMA_COREML_FFN)
     add_executable(test-metal-custom test-metal-custom.mm)
