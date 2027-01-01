@@ -11489,11 +11489,17 @@ static std::vector<int32_t> gdn_deferred_rising_path(std::mt19937 & rng, int64_t
 
 // turns rec_idx rows of gdn_deferred_rec_idx(_ragged) into appends: every seq reads and writes the same row, and its
 // pending rows leave room for its tokens (see ggml_gdn_deferred_set_append). With tree the even seqs are chains, the odd
-// ones keep their random parents behind a path with holes
-static void gdn_deferred_append_rec_idx(std::mt19937 & rng, std::vector<int32_t> & idx, int64_t n_seqs, int64_t K, bool tree, int64_t max_tokens) {
-    const size_t n_idx = idx.size() / n_seqs;
-    GGML_ASSERT(max_tokens <= K);
+// ones keep their random parents behind a path with holes. A seq of more than K tokens commits its state as before
+static void gdn_deferred_append_rec_idx(std::mt19937 & rng, std::vector<int32_t> & idx, const std::vector<int64_t> & seq_lens, int64_t K, bool tree) {
+    const int64_t n_seqs     = seq_lens.size();
+    const size_t  n_idx      = idx.size() / n_seqs;
+    const int64_t max_tokens = std::accumulate(seq_lens.begin(), seq_lens.end(), int64_t(0),
+        [K](int64_t longest, int64_t n) { return n <= K ? std::max(longest, n) : longest; });
+    GGML_ASSERT(max_tokens > 0);
     for (int64_t s = 0; s < n_seqs; ++s) {
+        if (seq_lens[s] > K) {
+            continue;
+        }
         int32_t * r = idx.data() + n_idx * s;
         r[0] = (int32_t) (r[0] % (K - max_tokens + 1));
         r[2] = r[1];
@@ -11774,8 +11780,7 @@ struct test_gated_delta_net_deferred : public test_case {
                     gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending, n_seq_tokens) :
                     gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
                 if (append) {
-                    gdn_deferred_append_rec_idx(rng, idx, n_seqs, K, tree,
-                        seq_lens.empty() ? n_seq_tokens : *std::max_element(seq_lens.begin(), seq_lens.end()));
+                    gdn_deferred_append_rec_idx(rng, idx, seq_lens.empty() ? std::vector<int64_t>(n_seqs, n_seq_tokens) : seq_lens, K, tree);
                 }
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
@@ -11830,8 +11835,7 @@ struct test_gdn_conv_deferred : public test_case {
                 std::vector<int32_t> idx = seq_lens.empty() ?
                     gdn_deferred_rec_idx(rng, n_seqs, K, tree, false, n_tokens) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
                 if (append) {
-                    gdn_deferred_append_rec_idx(rng, idx, n_seqs, K, tree,
-                        seq_lens.empty() ? n_tokens : *std::max_element(seq_lens.begin(), seq_lens.end()));
+                    gdn_deferred_append_rec_idx(rng, idx, seq_lens.empty() ? std::vector<int64_t>(n_seqs, n_tokens) : seq_lens, K, tree);
                 }
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
@@ -38312,12 +38316,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 6, 2, false, 16, true, true, src,
             true, { 1, 4, 2, 7, 1, 3 }, false, 1, false, true));
+        // a prompt next to the blocks that are appended
+        for (int64_t n : { 20, 300 }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 4, 2, false, 16, true, true, src,
+                false, { 3, n, 1, 5 }, false, 1, false, true));
+        }
     }
     for (bool tree : { false, true }) {
         for (int64_t n : { 1, 3, 5 }) {
             test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, n, 4, 16, tree, {}, true));
         }
         test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 6, 16, tree, { 1, 4, 2, 7, 1, 3 }, true));
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 4, 16, tree, { 3, 20, 1, 5 }, true));
     }
     test_cases.emplace_back(new test_gated_delta_net_deferred_bounds());
     test_cases.emplace_back(new test_gdn_conv_deferred_bounds());

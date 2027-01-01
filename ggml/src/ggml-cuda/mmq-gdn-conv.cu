@@ -238,7 +238,7 @@ static bool is_supported_conv(const ggml_tensor * conv, const ggml_tensor * mm) 
     const int           K = ggml_get_op_params_i32(conv, 0);
     return x->view_offs == 0 && x->nb[0] == sizeof(float) && x->nb[1] == mm->nb[1] && x->ne[1] == mm->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 &&
         x->ne[0] % GDN_HEAD == 0 && ggml_get_op_params_i32(conv, 2) == GDN_HEAD && conv->src[1]->ne[0] == GDN_TAPS + 1 &&
-        !gdn_rec_idx_layout_of(conv).ragged && mm->ne[1] >= K + GDN_TAPS && !ggml_gdn_deferred_can_append(conv);
+        !gdn_rec_idx_layout_of(conv).ragged && mm->ne[1] >= K + GDN_TAPS; // blocks of more than K tokens are never appended
 }
 
 int ggml_cuda_match_mm_gdn_conv(const ggml_cgraph * cgraph, const int i_mm, const int device) {

@@ -9,6 +9,7 @@ struct gdn_rec_idx_layout {
     int  K;
     bool tree;
     bool ragged;
+    bool append; // see ggml_gdn_deferred_set_append
 };
 
 static constexpr int GDN_REC_IDX_PATH   = 3;
@@ -19,7 +20,8 @@ static inline gdn_rec_idx_layout gdn_rec_idx_layout_of(const ggml_tensor * dst) 
     const bool is_conv = dst->op == GGML_OP_GDN_CONV_DEFERRED;
     const bool ragged  = ggml_get_op_params_i32(dst, is_conv ? 4 : 2) != 0;
     const int  size    = dst->src[is_conv ? 3 : 7]->ne[0];
-    return { size, ggml_get_op_params_i32(dst, 0), size - (ragged ? GDN_REC_IDX_RAGGED : 0) > GDN_REC_IDX_PATH, ragged };
+    const bool tree    = size - (ragged ? GDN_REC_IDX_RAGGED : 0) > GDN_REC_IDX_PATH;
+    return { size, ggml_get_op_params_i32(dst, 0), tree, ragged, ggml_gdn_deferred_can_append(dst) };
 }
 
 // the tokens of each seq that a launch computes: all of them, or those before or from the recorded ones (the last K)
@@ -45,6 +47,16 @@ static __device__ __forceinline__ gdn_tokens gdn_tokens_of_seq(const int32_t * r
 // the recorded row that the replay applies as number i
 static __device__ __forceinline__ int gdn_replayed_row(const int32_t * row, const gdn_rec_idx_layout & layout, const int i) {
     return layout.tree ? row[GDN_REC_IDX_PATH + i] : i;
+}
+
+// whether the block of a seq goes behind its replayed rows and leaves the base as it is
+static __device__ __forceinline__ bool gdn_appends(const int32_t * row, const gdn_rec_idx_layout & layout) {
+    return layout.append && row[1] == row[2];
+}
+
+// the first row that an appended block records
+static __device__ __forceinline__ int gdn_append_row(const int32_t * row, const gdn_rec_idx_layout & layout, const int pending) {
+    return pending > 0 ? gdn_replayed_row(row, layout, pending - 1) + 1 : 0;
 }
 
 // the history column that holds column i of the conv window, n_taps columns behind the replayed rows

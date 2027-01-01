@@ -91,6 +91,7 @@ static __device__ __forceinline__ void gdn_all_gather(float (&x)[n], const float
 // block, writing the new base when the block reaches it and recording the last n_record rows.
 // the base may be written in place: each warp reads its columns before writing them and no other warp touches them.
 // without replay the state already has the pending rows; a block of no tokens only stores the replayed base.
+// an appended block is recorded behind the pending rows and keeps the base, so the first launch computes all of it.
 // TREE: a token that does not continue the token before it starts from the replayed base and its path again.
 // q, k and v are stored in type T.
 template <int S_v, bool KDA, bool TREE, typename T>
@@ -99,7 +100,7 @@ gated_delta_net_deferred_cuda(
         const T * q, const T * k, const T * v, const float * g, const float * beta,
         const float * state, float * rec, const int32_t * rec_idx, const float * dt, const float * a,
         const ggml_cuda_f32_values attn_out, float * base_out,
-        int64_t H, int64_t H_k, int n_tokens_x, gdn_rec_idx_layout layout, gdn_part part, int64_t s_attn,
+        int64_t H, int64_t H_k, int n_tokens_x, gdn_rec_idx_layout layout, gdn_part launch_part, int64_t s_attn,
         int64_t sq1, int64_t sq2, int64_t sq3,
         int64_t sk1, int64_t sk2, int64_t sk3,
         int64_t sv1, int64_t sv2, int64_t sv3,
@@ -126,6 +127,13 @@ gated_delta_net_deferred_cuda(
     // before the first read: the previous kernels may write the base state
     ggml_cuda_pdl_sync();
 
+    const int32_t * idx    = rec_idx + layout.size * seq;
+    const bool      append = gdn_appends(idx, layout);
+    const gdn_part  part   = append ? gdn_part::all : launch_part;
+    if (append && launch_part == gdn_part::tail) {
+        return;
+    }
+
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
     float s_shard[COLS][rows_per_lane];
     const float * s_in = state + seq * ss3 + h * ss2 + col0 * ss1;
@@ -137,7 +145,6 @@ gated_delta_net_deferred_cuda(
         }
     }
 
-    const int32_t *  idx      = rec_idx + layout.size * seq;
     const bool       replay   = part != gdn_part::tail;
     const int        pending  = replay ? max(0, min(idx[0], layout.K)) : 0;
     const gdn_tokens tokens   = gdn_tokens_of_seq(idx, layout, n_tokens_x, part);
@@ -145,8 +152,24 @@ gated_delta_net_deferred_cuda(
     const int        n_record = part == gdn_part::all || part == gdn_part::tail ? layout.K : 0;
     const bool       is_tree  = TREE && gdn_is_tree(layout, gdn_tokens_of_seq(idx, layout, n_tokens_x, gdn_part::all).n);
 
-    const float * rec_in  = rec + (int64_t) idx[1] * s_rec;
-    float *       rec_out = rec + (int64_t) idx[2] * s_rec;
+    const float * rec_in    = rec + (int64_t) idx[1] * s_rec;
+    float *       rec_out   = rec + (int64_t) idx[2] * s_rec;
+    const int     first_row = append ? gdn_append_row(idx, layout, pending) : 0;
+
+    float * base = base_out + (seq * H + h) * S_v * S_v + col0 * S_v;
+
+    auto store_base = [&]() {
+#pragma unroll
+        for (int c = 0; c < COLS; c++) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                base[c * S_v + r * warp_size + lane] = s_shard[c][r];
+            }
+        }
+    };
+    if (append && base != s_in) {
+        store_base();
+    }
 
     // one recurrence step, the same arithmetic as gated_delta_net_cuda
     auto step = [&](const float * k_reg, const float * v_cols, const float * g_ptr, float g_val, float beta_val) {
@@ -197,22 +220,12 @@ gated_delta_net_deferred_cuda(
 
     const int t_base = n_tokens - min(n_tokens, n_record);
 
-    float * base = base_out + (seq * H + h) * S_v * S_v + col0 * S_v;
     ggml_cuda_f32_values attn = attn_out + (seq * s_attn + (tokens.first * H + h) * S_v);
 
     const float dt_h = dt ? dt[h] : 0.0f;
     const float a_h  = a  ? a[h]  : 0.0f;
 
-    auto store_base = [&]() {
-#pragma unroll
-        for (int c = 0; c < COLS; c++) {
-#pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                base[c * S_v + r * warp_size + lane] = s_shard[c][r];
-            }
-        }
-    };
-    if (t_base == 0) {
+    if (t_base == 0 && !append) {
         store_base();
     }
 
@@ -301,7 +314,7 @@ gated_delta_net_deferred_cuda(
         const float beta_val = beta_of(t_x);
 
         if (t >= t_base) {
-            const int rr = t - t_base;
+            const int rr = first_row + t - t_base;
             if (h < H_k && col0 == 0) {
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
@@ -635,7 +648,7 @@ void ggml_cuda_op_gated_delta_net_deferred(ggml_backend_cuda_context & ctx, ggml
     ggml_cuda_gdn_mma_args       head        = gdn_deferred_mma_args(dst, base_out, base_out, 0, n_head, bf16, attn_out.bf16);
     const ggml_cuda_gdn_mma_args tail        = gdn_deferred_mma_args(dst, base_out, nullptr, n_head, n_tail, bf16, attn_out.bf16);
     const bool                   head_on_mma = ggml_cuda_gdn_mma_supported(ctx.device, head);
-    const bool                   tail_on_mma = !ragged && !(layout.tree && n_tokens <= K) && ggml_cuda_gdn_mma_supported(ctx.device, tail);
+    const bool                   tail_on_mma = !ragged && !((layout.tree || layout.append) && n_tokens <= K) && ggml_cuda_gdn_mma_supported(ctx.device, tail);
     if (!head_on_mma && !tail_on_mma) {
         run(gdn_part::all);
         return;
@@ -733,11 +746,13 @@ static __global__ void gdn_conv_deferred_cuda(
     dst[blockIdx.y * s1 + is * s2 + c] = y;
 
     // keep the last R + 3 conv input columns, i.e. column i - (n_tokens - R) for i >= n_tokens - R
-    const int i0 = n_tokens - min(n_tokens, layout.K);
+    // append: the window and the replayed rows stay, the inputs go behind them
+    const bool append = gdn_appends(idx, layout);
+    const int  i0     = append ? -gdn_append_row(idx, layout, pending) : n_tokens - min(n_tokens, layout.K);
     if (t + 3 >= i0) {
         h_out[(int64_t) (t + 3 - i0) * C + c] = ci[3];
     }
-    if (t == 0) {
+    if (t == 0 && !append) {
         for (int i = i0; i < 3; ++i) {
             h_out[(int64_t) (i - i0) * C + c] = ci[i];
         }
