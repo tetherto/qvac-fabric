@@ -352,7 +352,7 @@ struct Engine::Impl {
             : options.backend;
 
         model = std::make_unique<detail::TinyAsrModel>(
-            options.model_path, ggml_use_gpu, options.n_threads, ggml_backend);
+            options.model_path, ggml_use_gpu, options.n_threads, ggml_backend, /*metadata_only=*/false, /*repack=*/true);
         const auto & cfg = model->config();
         fbank = std::make_unique<detail::FbankExtractor>(cfg.sample_rate, cfg.n_mels);
 

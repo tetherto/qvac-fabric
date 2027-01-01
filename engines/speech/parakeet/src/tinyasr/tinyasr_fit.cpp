@@ -87,7 +87,7 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
                                    options.use_gpu,
                                    options.n_threads,
                                    is_coreml ? (options.use_gpu ? std::string("auto") : std::string("cpu")) : options.backend,
-                                   /*metadata_only=*/true);
+                                   /*metadata_only=*/true, /*repack=*/true);
         const int lang_id = model.resolve_language(request.language);
 #ifdef PARAKEET_USE_COREML
         if (is_coreml && !coreml_disabled) {

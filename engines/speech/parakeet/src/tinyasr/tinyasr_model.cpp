@@ -16,6 +16,7 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
@@ -368,8 +369,19 @@ int ModelConfig::total_layers() const noexcept {
     return s;
 }
 
+// Only direct matrix operands can use CPU repack. Core ML export needs readable weights.
+static bool repack_linear(const ggml_tensor * t) {
+    if (t->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(t)) return false;
+    const std::string_view name = ggml_get_name(t);
+    if (name.substr(0, 5) != "enc.s") return false;
+    for (std::string_view suffix : { ".in.weight", ".out.weight", ".sa.qkp.weight", ".sa.vg.weight" }) {
+        if (name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix) return true;
+    }
+    return false;
+}
+
 TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_threads,
-                           const std::string & requested_backend, bool metadata_only)
+                           const std::string & requested_backend, bool metadata_only, bool repack)
     : n_threads_(std::max(1, n_threads)), metadata_only_(metadata_only) {
     LoadedFileStat stat_before;
     const bool ok_before = capture_file_stat(model_path, stat_before);
@@ -882,7 +894,12 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
 
         // Measure or allocate all GGUF tensors on the selected backend's weight buffer.
         ggml_backend_buffer_type_t buft = ::parakeet::weight_buffer_type(backend_);
-        measured_weights_bytes_ = ggml_backend_alloc_ctx_tensors_from_buft_size(weights_ctx_, buft);
+        const bool repack_cpu = repack && ::parakeet::backend_is_cpu(backend_);
+        size_t repack_bytes = 0;
+        if (repack_cpu && metadata_only_) {
+            alloc_cpu_repack_weights(weights_ctx_, backend_, false, repack_linear, &repack_bytes);
+        }
+        measured_weights_bytes_ = fitutil::sat_add(repack_bytes, ggml_backend_alloc_ctx_tensors_from_buft_size(weights_ctx_, buft));
 
         std::ifstream fh;
         if (metadata_only_) {
@@ -922,6 +939,9 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
                 }
             }
 
+            if (repack_cpu) {
+                repack_buffers_ = alloc_cpu_repack_weights(weights_ctx_, backend_, false, repack_linear);
+            }
             weights_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(weights_ctx_, buft);
             if (!weights_buf_) {
                 fail("failed to allocate weight buffer on backend " + backend_name_);
@@ -938,7 +958,7 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
                 if (!fh.seekg((std::streamoff) offset)) {
                     fail(std::string("cannot seek to tensor: ") + name);
                 }
-                if (is_host) {
+                if (is_host && t->buffer == weights_buf_) {
                     if (nbytes > 0 && !fh.read(static_cast<char *>(t->data), (std::streamsize) nbytes)) {
                         fail(std::string("short read on tensor: ") + name);
                     }
@@ -1086,6 +1106,7 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
         cleanup_gf();
     } catch (...) {
         cleanup_gf();
+        for (auto buf : repack_buffers_) ggml_backend_buffer_free(buf);
         if (weights_buf_) { ggml_backend_buffer_free(weights_buf_); weights_buf_ = nullptr; }
         if (weights_ctx_) { ggml_free(weights_ctx_); weights_ctx_ = nullptr; }
         if (cpu_backend_) { ggml_backend_free(cpu_backend_); cpu_backend_ = nullptr; }
@@ -1095,6 +1116,7 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
 }
 
 TinyAsrModel::~TinyAsrModel() {
+    for (auto buf : repack_buffers_) ggml_backend_buffer_free(buf);
     if (weights_buf_) ggml_backend_buffer_free(weights_buf_);
     if (weights_ctx_) ggml_free(weights_ctx_);
     if (cpu_backend_) ggml_backend_free(cpu_backend_);

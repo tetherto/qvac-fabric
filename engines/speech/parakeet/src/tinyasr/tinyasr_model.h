@@ -251,7 +251,7 @@ struct HostDecoderJoinerWeights {
 class TinyAsrModel {
 public:
     TinyAsrModel(const std::string & model_path, bool use_gpu, int n_threads,
-                 const std::string & requested_backend, bool metadata_only = false);
+                 const std::string & requested_backend, bool metadata_only = false, bool repack = false);
     ~TinyAsrModel();
     TinyAsrModel(const TinyAsrModel &) = delete;
     TinyAsrModel & operator=(const TinyAsrModel &) = delete;
@@ -297,6 +297,7 @@ private:
 
     ggml_context * weights_ctx_ = nullptr;
     ggml_backend_buffer_t weights_buf_ = nullptr;
+    std::vector<ggml_backend_buffer_t> repack_buffers_;
     bool metadata_only_ = false;
     uint64_t measured_weights_bytes_ = 0;
     uint64_t host_dj_bytes_ = 0;
