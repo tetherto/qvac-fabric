@@ -197,9 +197,14 @@ void main() {
         return;
     }
 
+#if defined(ROUND_BF16)
+    const float x = bf16_to_fp32(uint32_t(data_a[get_aoffset() + idx]));
+    data_d[get_doffset() + idx] = bf16_to_fp32(fp32_to_bf16(OP(x)));
+#else
     const uint a_idx = get_aoffset() + src0_idx(idx);
     const uint d_idx = get_doffset() + dst_idx(idx);
 
     data_d[d_idx] = D_TYPE(OP(float(data_a[a_idx])));
+#endif
 #endif
 }

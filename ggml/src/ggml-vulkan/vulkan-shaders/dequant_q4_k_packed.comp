@@ -1,0 +1,37 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer A { A_TYPE_PACKED32 a[]; };
+layout(binding = 1) writeonly buffer D { f16vec4 d[]; };
+
+vec2 pair6(uint word) {
+    return vec2(uvec2(word, word >> 8u) & 63u);
+}
+
+void decode(uint block, uint lane) {
+    const uint group = lane / 8u;
+    const uint shift = (group & 1u) * 16u;
+    const uint x = a[block].scales[0] >> shift;
+    const uint y = a[block].scales[1] >> shift;
+    const uint z = a[block].scales[2] >> shift;
+    const vec2 dm = vec2(a[block].dm);
+    const vec2 scale = dm.x * pair6(group < 2u ? x : (z & 0x0f0fu) | ((x & 0xc0c0u) >> 2u));
+    const vec2 bias = dm.y * pair6(group < 2u ? y : ((z & 0xf0f0u) >> 4u) | ((y & 0xc0c0u) >> 2u));
+    const uint qs = a[block].qs[lane];
+    const uint out_idx = block * (QUANT_K / 4u) + group * 16u + lane % 8u;
+    const uint nibble = 0x0f0f0f0fu;
+    d[out_idx]      = f16vec4(scale.x * vec4(unpack8(qs & nibble)) - bias.x);
+    d[out_idx + 8u] = f16vec4(scale.y * vec4(unpack8((qs >> 4u) & nibble)) - bias.y);
+}
+
+void main() {
+    const uint lanes = 32u;
+    const uint blocks = 32u;
+    const uint first = gl_WorkGroupID.x * blocks;
+    const uint end = min(first + blocks, p.nel / QUANT_K);
+    for (uint i = first + gl_LocalInvocationID.x / lanes; i < end; i += gl_WorkGroupSize.x / lanes) {
+        decode(i, gl_LocalInvocationID.x % lanes);
+    }
+}

@@ -26,6 +26,7 @@
 
 #include "types.glsl"
 #include "flash_attn_base.glsl"
+#include "flash_attn_shared.h"
 #if !defined(BFLOAT16)
 #include "dequant_funcs_cm2.glsl"
 #endif
@@ -385,6 +386,12 @@ void main() {
 
     init_indices();
 
+#ifdef FA_FIXED_STRIDES
+    q_stride = HSK;
+    k_stride = HSK;
+    v_stride = HSV;
+#endif
+
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tensorLayoutQ = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     tensorLayoutNV<2, Clamp> tensorLayoutK = createTensorLayoutNV(2, Clamp);
     tensorLayoutNV<2, Clamp> tensorLayoutV = createTensorLayoutNV(2, Clamp);
@@ -475,20 +482,22 @@ void main() {
 
     coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> O = coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(0);
 
-    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> L, M;
-
-
-    L = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
+    const bool compact = (Flags & FA_SHARED_FLAG_COMPACT_SOFTMAX) != 0;
+    const uint compact_cols = 16;
+    const uint softmax_cols = compact ? compact_cols : Bc;
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator> M;
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator> L =
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator>(0);
 #if defined(ACC_TYPE_MAX)
-    M = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(-ACC_TYPE_MAX / ACC_TYPE(2));
+    M = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator>(-ACC_TYPE_MAX / ACC_TYPE(2));
 #else
-    M = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(NEG_FLT_MAX_OVER_2);
+    M = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator>(NEG_FLT_MAX_OVER_2);
 #endif
 
     coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> slopeMat = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(1.0);
 
     // ALiBi
-    if (p.max_bias > 0.0f) {
+    if (!compact && p.max_bias > 0.0f) {
         coopMatPerElementNV(slopeMat, slopeMat, perElemOpComputeSlope, iq2);
     }
 
@@ -513,6 +522,7 @@ void main() {
     for (uint32_t j = start_j; j < end_j; ++j) {
 
         coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> mv = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
+        bool add_mask = MASK_ENABLE;
         if (MASK_ENABLE && !USE_SPARSE) {
 
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
@@ -524,7 +534,7 @@ void main() {
                 // skip this block
                 continue;
             }
-            // Only load if the block is not all zeros
+            add_mask = !compact || mask_opt_bits != MASK_OPT_ALL_ZERO;
             if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
 
@@ -686,7 +696,7 @@ void main() {
 
         if (MASK_ENABLE && USE_SPARSE) {
             coopMatPerElementNV(S, S, faAddSparseMask, j);
-        } else if (MASK_ENABLE) {
+        } else if (add_mask) {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> mva = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(mv);
             if (USE_BIAS) {
                 coopMatPerElementNV(mva, mva, faAddBias, j);
@@ -705,19 +715,21 @@ void main() {
             coopMatPerElementNV(S, S, replacePadding, ACC_TYPE_NEG, R, C);
         }
 
-        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> rowmax, P, rowsum, eM;
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator> rowmax, eM;
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> P, Mrow;
 
         coopMatReduceNV(rowmax, S, gl_CooperativeMatrixReduceRowNV, maxReduce);
 
-        rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FATTN_KQ_MAX_OFFSET);
+        rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator>(FATTN_KQ_MAX_OFFSET);
 
-        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> Mold = M;
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator> Mold = M;
 
         // M = max(rowmax, Mold)
         // P = e^(S - M)
         // eM = e^(Mold - M)
         coopMatPerElementNV(M, rowmax, Max, Mold);
-        coopMatPerElementNV(P, S - M, Exp);
+        coopMatReduceNV(Mrow, M, gl_CooperativeMatrixReduceRowNV, smearReduce);
+        coopMatPerElementNV(P, S - Mrow, Exp);
         coopMatPerElementNV(eM, Mold - M, Exp);
 
         // Clear padding elements to 0, so they don't contribute to rowsum
@@ -734,9 +746,9 @@ void main() {
         coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P_A = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
 
         // compute rowsum by multiplying by matrix of all ones.
-        coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB> One = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB>(1.0);
+        coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, softmax_cols, gl_MatrixUseB> One = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, softmax_cols, gl_MatrixUseB>(1.0);
 
-        rowsum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0.0);
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator> rowsum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, softmax_cols, gl_MatrixUseAccumulator>(0.0);
         rowsum = coopMatMulAdd(P_A, One, rowsum);
 
         coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, HSV_pad, gl_MatrixUseB> V;

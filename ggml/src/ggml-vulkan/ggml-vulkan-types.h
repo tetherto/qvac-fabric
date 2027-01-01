@@ -531,6 +531,10 @@ static constexpr uint32_t FA_FLAG_MR_PREP      = 1u << 23; // host only: build t
 static constexpr uint32_t FA_FLAG_MR_BITS      = FA_SHARED_FLAG_MR_BITS; // with MR_PREP: the mask is read as cell bits
 static constexpr uint32_t FA_FLAG_MR_GATE      = FA_SHARED_FLAG_MR_GATE; // with MR_PREP: store the gated output as f16 rows
 static constexpr uint32_t FA_FLAG_DIRECT       = 1u << 24; // host only: build the pipeline from flash_attn_cm1_direct
+static constexpr uint32_t FA_FLAG_FIXED_STRIDES = 1u << 29;
+static_assert((FA_FLAG_FIXED_STRIDES & (FA_SHARED_FLAG_DIRECT_FULL_K | FA_SHARED_FLAG_COMPACT_SOFTMAX)) == 0);
+static_assert((FA_SHARED_FLAG_DIRECT_FULL_K & (FA_FLAG_DIRECT | FA_FLAG_MR_BITS | FA_FLAG_MR_GATE)) == 0);
+static_assert((FA_SHARED_FLAG_COMPACT_SOFTMAX & (FA_FLAG_DIRECT | FA_FLAG_MR_BITS | FA_FLAG_MR_GATE | FA_SHARED_FLAG_DIRECT_FULL_K)) == 0);
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -1082,6 +1086,8 @@ struct vk_device_struct {
     uint32_t storage_bindings = MAX_PARAMETER_COUNT;
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
+    vk_pipeline pipeline_q4_k_predecoded;
+    vk_pipeline pipeline_dequant_q4_k_packed;
     vk_pipeline pipeline_mmid_routed[GGML_TYPE_COUNT];
     vk_pipeline pipeline_mmid_routed_slots[GGML_TYPE_COUNT]; // unweighted packed f16 for HC combine
     vk_pipeline pipeline_mmid_routed_pair[GGML_TYPE_COUNT][2]; // output f32, staged f16
@@ -1201,6 +1207,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_repeat_i16;
     vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
     vk_pipeline pipeline_round_bf16_f32;
+    vk_pipeline pipeline_round_gelu_erf_f32;
+    vk_pipeline pipeline_round_binary_f32;
     vk_pipeline pipeline_narrow_rows;
     vk_pipeline pipeline_attn_gate_f16;
     vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;

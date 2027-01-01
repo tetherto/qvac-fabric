@@ -13,18 +13,24 @@
 #include <iostream>
 #include <vector>
 
+#ifdef ROUND_BF16_TEST_METAL
+static constexpr const char * kGeluFusion = "CPY+UNARY+CPY+CPY";
+#else
+static constexpr const char * kGeluFusion = "ROUND_GELU_ERF";
+#endif
+
 struct fusion_api {
     void * info;
     void (*set)(void *, bool);
     int (*stats)(void *, const char **, uint64_t *, int);
-    uint64_t count(bool gelu = false) {
+    uint64_t count(const char * label = nullptr) {
         int n = stats(info, nullptr, nullptr, 0);
         std::vector<const char *> labels(n);
         std::vector<uint64_t> counts(n);
         stats(info, labels.data(), counts.data(), n);
         uint64_t sum = 0;
         for (int i = 0; i < n; ++i) {
-            if (!gelu || std::strcmp(labels[i], "CPY+UNARY+CPY+CPY") == 0) sum += counts[i];
+            if (!label || std::strcmp(labels[i], label) == 0) sum += counts[i];
         }
         return sum;
     }
@@ -33,6 +39,7 @@ struct fusion_api {
 enum test_mode {
     ROUND, KEEP_DOWN, SHARE_DOWN, TRANSPOSE,
     GELU, KEEP_UP, KEEP_ACT, SILU, SHARE_UP, SHARE_ACT, TRANSPOSE_BF16, GELU_TANH,
+    GELU_UNRETAINED, GELU_KEEP_STORED, GELU_SHARE_STORED,
 };
 
 // Enumerate every BF16 encoding, placed in the high half of an F32 word.
@@ -73,13 +80,17 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, test_mode mode,
     auto * src = mode == TRANSPOSE ? ggml_transpose(ctx, input) : input;
     auto * down = ggml_cast(ctx, src, GGML_TYPE_BF16);
     auto * up = ggml_cast(ctx, mode == TRANSPOSE_BF16 ? ggml_transpose(ctx, down) : down, GGML_TYPE_F32);
-    if (mode == KEEP_DOWN || activation) ggml_set_output(down);
+    const bool keep_down = mode == KEEP_DOWN || (activation && mode != GELU_UNRETAINED);
+    if (keep_down) ggml_set_output(down);
     auto * out = mode == SHARE_DOWN ? ggml_add(ctx, up, ggml_cast(ctx, down, GGML_TYPE_F32)) : up;
     if (activation) {
         auto * act = mode == SILU ? ggml_silu(ctx, up) : mode == GELU_TANH ? ggml_gelu(ctx, up) : ggml_gelu_erf(ctx, up);
         if (mode == KEEP_UP) ggml_set_output(up);
         if (mode == KEEP_ACT) ggml_set_output(act);
-        out = ggml_cast(ctx, ggml_cast(ctx, act, GGML_TYPE_BF16), GGML_TYPE_F32);
+        auto * stored = ggml_cast(ctx, act, GGML_TYPE_BF16);
+        if (mode == GELU_KEEP_STORED) ggml_set_output(stored);
+        out = ggml_cast(ctx, stored, GGML_TYPE_F32);
+        if (mode == GELU_SHARE_STORED) out = ggml_add(ctx, out, ggml_cast(ctx, stored, GGML_TYPE_F32));
         if (mode == SHARE_UP) out = ggml_add(ctx, out, up);
         if (mode == SHARE_ACT) out = ggml_add(ctx, out, act);
     }
@@ -95,7 +106,7 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, test_mode mode,
         0x7f800001u, 0x7fffffffu, 0xffc00001u};
     for (size_t i = 0; i < count; ++i) {
         uint32_t bits = i < sizeof(edges)/sizeof(edges[0]) ? edges[i] : uint32_t(i*2654435761u);
-        if (activation && i < kAllBf16Patterns) bits = uint32_t(i) << kBf16Shift;
+        if (activation && mode != GELU_UNRETAINED && i < kAllBf16Patterns) bits = uint32_t(i) << kBf16Shift;
         std::memcpy(&values[i], &bits, sizeof(bits));
     }
     ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
@@ -111,17 +122,20 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, test_mode mode,
         const auto generic = generic_round(backend, values);
         GGML_ASSERT(std::memcmp(generic.data(), reference.data(), count*sizeof(float)) == 0);
     }
-    auto before = api.count(activation);
+    const char * label = activation ? kGeluFusion : nullptr;
+    auto before = api.count(label);
     api.set(api.info, true);
     ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
     GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(backend);
     ggml_backend_tensor_get(out, actual.data(), 0, actual.size()*sizeof(float));
     for (size_t i = 0; i < count; ++i) {
+#ifdef ROUND_BF16_TEST_METAL
         // Metal may canonicalize NaN payloads when GELU and the BF16 cast share a kernel.
         if (mode == GELU && std::isnan(reference[i]) && std::isnan(actual[i])) {
             continue;
         }
+#endif
         if (std::memcmp(&reference[i], &actual[i], sizeof(float)) != 0) {
             uint32_t a, b;
             std::memcpy(&a, &reference[i], sizeof(a));
@@ -130,13 +144,13 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, test_mode mode,
             GGML_ASSERT(false);
         }
     }
-    auto fused = api.count(activation) - before;
+    auto fused = api.count(label) - before;
     if (activation) {
-        GGML_ASSERT(fused == (mode == GELU && round_fusion ? 1 : 0));
+        GGML_ASSERT(fused == ((mode == GELU || mode == GELU_UNRETAINED) && round_fusion ? 1 : 0));
     } else {
         GGML_ASSERT(mode == ROUND && round_fusion ? fused > 0 : fused == 0);
     }
-    if (mode == KEEP_DOWN || activation) {
+    if (keep_down) {
         std::vector<uint8_t> actual_down(saved_down.size());
         ggml_backend_tensor_get(down, actual_down.data(), 0, actual_down.size());
         GGML_ASSERT(saved_down == actual_down);
@@ -145,6 +159,69 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, test_mode mode,
     ggml_gallocr_free(alloc);
     ggml_free(ctx);
 }
+
+#ifdef ROUND_BF16_TEST_VULKAN
+enum binary_case { MATCHING, ROW, COLUMN, KEEP_BINARY, SHARE_BINARY, STRIDED, BEFORE_GELU };
+
+static void set_binary_input(ggml_tensor * tensor, int seed) {
+    std::vector<float> data(ggml_nelements(tensor));
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = float(int((i * seed) % 521) - 260) / 113.f;
+    }
+    ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
+}
+
+static std::vector<uint32_t> compute_binary(ggml_backend_t backend, ggml_cgraph * graph,
+                                            ggml_tensor * a, ggml_tensor * b, ggml_tensor * out) {
+    set_binary_input(a, 17);
+    set_binary_input(b, 31);
+    GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    std::vector<uint32_t> bits(ggml_nelements(out));
+    ggml_backend_tensor_get(out, bits.data(), 0, ggml_nbytes(out));
+    return bits;
+}
+
+static void run_binary(ggml_backend_t backend, fusion_api & api, ggml_op op, binary_case mode, bool round, bool gelu) {
+    constexpr int width = 257;
+    constexpr int rows = 7;
+    auto * ctx = ggml_init({1 << 20, nullptr, true});
+    auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+    auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mode == COLUMN ? 1 : mode == STRIDED ? rows : width,
+                                 mode == ROW ? 1 : mode == STRIDED ? width : rows);
+    ggml_set_input(a);
+    ggml_set_input(b);
+    auto * rhs = mode == STRIDED ? ggml_transpose(ctx, b) : b;
+    auto * x = op == GGML_OP_MUL ? ggml_mul(ctx, a, rhs) : ggml_add(ctx, a, rhs);
+    if (mode == KEEP_BINARY) ggml_set_output(x);
+    auto * out = ggml_cast(ctx, ggml_cast(ctx, x, GGML_TYPE_BF16), GGML_TYPE_F32);
+    if (mode == SHARE_BINARY) out = ggml_add(ctx, out, x);
+    if (mode == BEFORE_GELU) out = ggml_cast(ctx, ggml_cast(ctx, ggml_gelu_erf(ctx, out), GGML_TYPE_BF16), GGML_TYPE_F32);
+    ggml_set_output(out);
+    auto * graph = ggml_new_graph_custom(ctx, 32, false);
+    ggml_build_forward_expand(graph, out);
+    auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, graph));
+    api.set(api.info, false);
+    const auto reference = compute_binary(backend, graph, a, b, out);
+    const char * label = op == GGML_OP_ADD ? "ROUND_ADD_3" : "ROUND_MUL";
+    const auto before = api.count(label);
+    const auto before_gelu = api.count(kGeluFusion);
+    api.set(api.info, true);
+    GGML_ASSERT(compute_binary(backend, graph, a, b, out) == reference);
+    const bool eligible = mode == MATCHING || mode == ROW || (mode == BEFORE_GELU && !gelu);
+    GGML_ASSERT(api.count(label) - before == (round && eligible ? 1 : 0));
+    GGML_ASSERT(api.count(kGeluFusion) - before_gelu == (gelu && mode == BEFORE_GELU ? 1 : 0));
+    ggml_gallocr_free(alloc);
+    ggml_free(ctx);
+}
+
+static void test_binary_rounding(ggml_backend_t backend, fusion_api & api, bool round, bool gelu) {
+    for (auto mode : { MATCHING, ROW, COLUMN, KEEP_BINARY, SHARE_BINARY, STRIDED, BEFORE_GELU }) {
+        run_binary(backend, api, GGML_OP_ADD, mode, round, gelu);
+        run_binary(backend, api, GGML_OP_MUL, mode, round, gelu);
+    }
+}
+#endif
 
 int main() {
 #ifdef ROUND_BF16_TEST_METAL
@@ -193,11 +270,18 @@ int main() {
     }
 #ifdef ROUND_BF16_TEST_METAL
     const bool gelu_fusion = round_fusion && std::getenv("GGML_METAL_FUSION_ROUND_GELU_ERF_DISABLE") == nullptr;
+#else
+    const char * gelu_toggle = std::getenv("GGML_VK_FUSE_ROUND_GELU_ERF");
+    const bool gelu_fusion = round_fusion && (!gelu_toggle || std::atoi(gelu_toggle) != 0);
+    test_binary_rounding(backend, api, round_fusion, gelu_fusion);
+    for (auto mode : { GELU_UNRETAINED, GELU_KEEP_STORED, GELU_SHARE_STORED }) {
+        run(backend, api, 1025, mode, gelu_fusion);
+    }
+#endif
     for (int n : { int(kAllBf16Patterns), int(kAllBf16Patterns + 3) }) {
         for (auto mode : { GELU, KEEP_UP, KEEP_ACT, SILU, SHARE_UP, SHARE_ACT, TRANSPOSE_BF16, GELU_TANH }) {
             run(backend, api, n, mode, gelu_fusion);
         }
     }
-#endif
     ggml_backend_free(backend);
 }

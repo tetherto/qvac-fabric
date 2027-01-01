@@ -778,7 +778,8 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_FUSE_PLE_GATE` | 0: run the gate of the per-layer embedding block as separate passes; default on for Strix Halo |
 | `GGML_VK_FUSE_PLE_INJECT` | 0: run the conv and the adds of the per-layer embedding block as separate passes; default on for Strix Halo |
 | `GGML_VK_FUSE_PLE_TAP` | 0: disable the PLE tap fusion; default on |
-| `GGML_VK_FUSE_ROUND_BF16` | 0: run F32 -> BF16 -> F32 casts separately; default on |
+| `GGML_VK_FUSE_ROUND_BF16` | Set to 0 to run F32 -> BF16 -> F32 casts separately and disable their fusion with GELU_ERF, ADD and MUL. Defaults to on. |
+| `GGML_VK_FUSE_ROUND_GELU_ERF` | Set to 0 to disable only the fusion of a BF16 input cast, GELU_ERF and the output BF16 round trip. Requires `GGML_VK_FUSE_ROUND_BF16` and defaults to on. |
 | `GGML_VK_FUSE_SELECT_MASK` | 0: disable the select-mask fusion; default on |
 | `GGML_VK_FUSE_SHORT_CONV` | 0: disable the short-conv fusion; default on |
 | `GGML_VK_FUSE_SHORT_CONV_DYN` | 0: run the dynamic-tap short convs as separate passes; default on |

@@ -1,0 +1,20 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_binary_head.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = get_idx();
+    if (idx >= p.ne) {
+        return;
+    }
+
+    const bool broadcast = p.ne11 == 1 && p.ne12 == 1 && p.ne13 == 1;
+    const uint b_idx = broadcast ? fastmod(idx, p.ne10) : idx;
+    const float a = data_a[get_aoffset() + idx];
+    const float b = data_b[get_boffset() + b_idx];
+    const float result = p.param3 != 0 ? a * b : a + b;
+    data_d[get_doffset() + idx] = bf16_to_fp32(fp32_to_bf16(result));
+}

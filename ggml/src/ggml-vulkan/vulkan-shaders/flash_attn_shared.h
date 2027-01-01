@@ -18,4 +18,7 @@
 #define FA_SHARED_FLAG_MR_GATE       67108864
 #define FA_SHARED_F16_ROW_PADDING    32
 
+#define FA_SHARED_FLAG_DIRECT_FULL_K   (1u << 27)
+#define FA_SHARED_FLAG_COMPACT_SOFTMAX (1u << 28)
+
 #endif

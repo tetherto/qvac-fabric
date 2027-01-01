@@ -20,6 +20,7 @@
 
 #include "types.glsl"
 #include "flash_attn_base.glsl"
+#include "flash_attn_shared.h"
 #if defined(LLAMA_UPSTREAM_FA_MIXED_TYPES) && !defined(BFLOAT16)
 #include "flash_attn_dequant.glsl"
 #endif
@@ -642,11 +643,14 @@ void main() {
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, MatBc, 16, gl_MatrixUseA> KMat;
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> QMat;
 
-        [[unroll]] for (uint32_t kv_pass = 0; kv_pass < kv_passes; ++kv_pass) {
-            if (USE_KV_ROWS && (kv_pass == 0) != kv_tile_dense) {
+        const bool direct_full_k = (Flags & FA_SHARED_FLAG_DIRECT_FULL_K) != 0;
+        const uint k_passes = direct_full_k ? 2 : kv_passes;
+        [[unroll]] for (uint32_t kv_pass = 0; kv_pass < k_passes; ++kv_pass) {
+            if ((USE_KV_ROWS && (kv_pass == 0) != kv_tile_dense) ||
+                (direct_full_k && (kv_pass == 0) != (j < KV / Bc))) {
                 continue;
             }
-            const bool kv_gather = USE_SPARSE || kv_pass == 1;
+            const bool kv_gather = USE_SPARSE || (USE_KV_ROWS && kv_pass == 1);
 
             [[unroll]] for (uint32_t d = 0; d < d_tiles; ++d) {
                 // If SHMEM_STAGING is set, a Bc * HSK_pad size tile of K is loaded to shmem
@@ -656,7 +660,8 @@ void main() {
                 if (SHMEM_STAGING == 0) {
                 // For quants we always need to dequant into kvsh; for f16/bf16 we can load
                 // directly from global memory when alignment / bounds allow it.
-                const bool stage_k = USE_DECODE_K || KV_bounds_check || kv_gather || d * 16 + 16 > HSK;
+                const bool direct_k = direct_full_k && kv_pass == 0;
+                const bool stage_k = USE_DECODE_K || (KV_bounds_check && !direct_k) || kv_gather || d * 16 + 16 > HSK;
                 if (stage_k) {
                     barrier();
                     [[unroll]] for (uint32_t idx = 0; idx < Bc * MatBr / 4; idx += gl_WorkGroupSize.x) {
@@ -974,10 +979,8 @@ void main() {
                 // If not, V is loaded directly from global memory if aligned, otherwise
                 // staged through a Bc * MatBr size staging buffer.
                 // If V is a quant type, then it is always staged for dequantization.
+                const bool stage_v = USE_DECODE_V || (KV_bounds_check && !V_TRANSPOSED) || kv_gather || mask_v;
                 if (SHMEM_STAGING == 0) {
-                // For quants we always preload via kvsh. For f16/bf16 we only preload when
-                // alignment / bounds force it (otherwise we coopMatLoad direct from data_vv4).
-                const bool stage_v = USE_DECODE_V || KV_bounds_check || kv_gather || mask_v;
                 if (stage_v) {
                     [[unroll]] for (uint32_t i = 0; i < v_loads_per_thread; ++i) {
                         const uint idx = i * gl_WorkGroupSize.x + tid;
@@ -1016,14 +1019,16 @@ void main() {
                     }
                 }
                 }
-                barrier();
+                if (!direct_full_k || stage_v || hsv_tile != 0) {
+                    barrier();
+                }
 
                 const uint o_offset = gl_SubgroupID * MatBr / 4;
 
                 if (hsv_offset < HSV_pad) {
                     [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / MatBc; ++bc_chunk) {
                         if (SHMEM_STAGING == 0) {
-                        if (!USE_DECODE_V && !KV_bounds_check && !kv_gather && !mask_v) {
+                        if (!stage_v) {
                             // F16/BF16 values can be loaded directly from global memory
                             const uint v_tile_row = fa_kv_tile_row0(j) + bc_chunk * MatBc;
                             if (V_TRANSPOSED) {
