@@ -8,6 +8,29 @@
 #include <limits>
 #include <vector>
 
+// The longest draft of one request. A causal drafter can decode blocks past the trained size, with less reliable drafts
+// at the end. They pay for some steps after one that accepted a whole trained block.
+struct common_spec_draft_limit {
+    static constexpr int32_t N_LONG_STEPS = 8;
+
+    int32_t n_trained    = 0; // drafts of a trained block
+    int32_t n_long       = 0; // drafts of the longest block, 0: trained blocks only
+    int32_t n_long_steps = 0; // steps left with the longest block
+
+    void observe(int32_t n_accepted) {
+        n_long_steps = n_accepted >= n_trained ? N_LONG_STEPS : std::max(0, n_long_steps - 1);
+    }
+
+    void reset() {
+        n_long_steps = 0;
+    }
+
+    // alone: no other request drafts in this step, all blocks of a step have the size of the longest one
+    int32_t n_max(bool alone) const {
+        return alone && n_long_steps > 0 ? std::max(n_long, n_trained) : n_trained;
+    }
+};
+
 // Greedy DFlash2 width policy. Costs are fixed; only acceptance and the long-run rate learn.
 struct common_spec_draft_rate {
     explicit common_spec_draft_rate(bool flat) {

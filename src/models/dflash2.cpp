@@ -171,7 +171,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     }
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
-    const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+    const int64_t block_size = std::min<int64_t>(tokens_per_block, std::max(hparams.dflash_block_size, g.cparams.draft_block));
     const int64_t row_used   = top_k + top_k * top_k;
 
     // Only the selector consumes the head when no logits were requested.

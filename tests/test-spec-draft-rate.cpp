@@ -212,7 +212,36 @@ static void test_packed_rows() {
     assert(common_spec_draft_rate::packed_rows(2, std::vector<double>(6, 1.0)) == 6);
 }
 
+static void observe_steps(common_spec_draft_limit & limit, int32_t n_steps, int32_t n_accepted) {
+    for (int32_t i = 0; i < n_steps; ++i) {
+        limit.observe(n_accepted);
+    }
+}
+
+// drafts past the trained block only for a request that drafts alone, some steps long after a whole accepted block
+static void test_draft_limit() {
+    const int32_t n_steps = common_spec_draft_limit::N_LONG_STEPS;
+    common_spec_draft_limit limit{ /*n_trained =*/ 7, /*n_long =*/ 11 };
+    observe_steps(limit, n_steps, 6);
+    assert(limit.n_max(true) == 7);
+    limit.observe(7);
+    assert(limit.n_max(true) == 11 && limit.n_max(false) == 7);
+    observe_steps(limit, n_steps - 1, 6);
+    assert(limit.n_max(true) == 11);
+    limit.observe(6);
+    assert(limit.n_max(true) == 7);
+    limit.observe(11);
+    assert(limit.n_max(true) == 11);
+    limit.reset();
+    assert(limit.n_max(true) == 7);
+
+    common_spec_draft_limit trained_only{ /*n_trained =*/ 5, /*n_long =*/ 0 };
+    trained_only.observe(5);
+    assert(trained_only.n_max(true) == 5);
+}
+
 int main() {
+    test_draft_limit();
     test_packed();
     test_choose_nodes();
     test_packed_rows();

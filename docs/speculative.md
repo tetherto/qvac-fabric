@@ -182,6 +182,10 @@ The width is chosen per sequence, without the shared `n-auto` controller, when e
 In every other case the shared `n-auto` controller sets one model width: a sampled request, a sequence that does not qualify, several concurrent generators with an equal-width verifier or with `--spec-draft-widths`, or a server started without the confidence flag.
 Without the confidence flag, neither fixed widths nor `n-auto` change.
 
+With the confidence flag, `--spec-draft-n-max` may be larger than the trained block of a causal DFlash2 drafter yields, up to twice the block size minus 1 (15 for a block of 8).
+A request that drafts alone then gets up to that many drafts in the 8 steps after one that accepted a whole trained block. All other drafts keep the trained size.
+With `--spec-draft-n-max 11`, Qwen4-35B-A3B on a DGX Spark wrote code 2.4% faster than with 7 (48 prompts) and other texts at the same speed.
+
 Greedy requests draft a tree instead of a chain where the target verifies trees: Qwen4 with the deferred GDN commit, on Metal and Vulkan.
 CUDA verifies trees too, but drafts chains unless `LLAMA_SPEC_TREE=1` is set: chains were faster with several requests.
 A tree holds the most likely tokens of the block, also second choices, and the target keeps the one path that matches.

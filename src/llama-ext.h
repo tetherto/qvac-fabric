@@ -210,6 +210,11 @@ LLAMA_API bool llama_spec_accept_set  (struct llama_context * ctx, const struct 
 // tree_dev (llama_set_tree_dev with the same n_nodes). n_nodes 0: off. false (and no change) when n_nodes exceeds the
 // drafter's selector width (dflash.selector_top_k): the caller builds its trees on the host
 LLAMA_API bool llama_set_spec_tree    (struct llama_context * ctx, int32_t n_nodes, const float * cal, int32_t n_cal);
+
+// A draft context (DFlash2) that decodes blocks of up to n_tokens tokens, past the block its model was trained with. Each
+// row of a causal block depends on the rows before it only, so the first drafts stay the same. false (and no change) for a
+// drafter that is not causal and for fewer tokens than the trained block
+LLAMA_API bool llama_set_draft_block  (struct llama_context * ctx, int32_t n_tokens);
 LLAMA_API void llama_spec_accept_clear(struct llama_context * ctx);
 
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0

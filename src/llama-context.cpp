@@ -2219,6 +2219,19 @@ bool llama_context::set_draft_vocab(const int32_t * ranges, int32_t n_ranges) {
     return true;
 }
 
+bool llama_context::set_draft_block(int32_t n_tokens) {
+    const bool is_causal_dflash2 = model.arch == LLM_ARCH_DFLASH && model.dflash_selector_hidden && model.hparams.causal_attn &&
+            !llama_model_is_dspine(&model);
+    if (!is_causal_dflash2 || n_tokens < (int32_t) model.hparams.dflash_block_size) {
+        return false;
+    }
+    if (cparams.draft_block != (uint32_t) n_tokens) {
+        cparams.draft_block = n_tokens;
+        sched_need_reserve  = true;
+    }
+    return true;
+}
+
 bool llama_context::sched_reserve_pending() const {
     return sched_need_reserve;
 }
@@ -4497,10 +4510,10 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::n_tokens_reserve() const {
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-    // a block drafter decodes at most one noise block of dflash_block_size tokens per sequence;
-    // context injections are reserved separately
+    // a block drafter decodes at most one noise block per sequence, of dflash_block_size tokens or the longer ones of
+    // set_draft_block; context injections are reserved separately
     if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other && model.hparams.dflash_block_size > 0) {
-        return llama_block_reserve_tokens(n_tokens, cparams.n_seq_max, model.hparams.dflash_block_size);
+        return llama_block_reserve_tokens(n_tokens, cparams.n_seq_max, std::max(model.hparams.dflash_block_size, cparams.draft_block));
     }
     return n_tokens;
 }
@@ -7147,6 +7160,10 @@ bool llama_spec_accept_set(llama_context * ctx, const llama_spec_accept_seq * se
 
 void llama_spec_accept_clear(llama_context * ctx) {
     ctx->spec_accept_clear();
+}
+
+bool llama_set_draft_block(llama_context * ctx, int32_t n_tokens) {
+    return ctx->set_draft_block(n_tokens);
 }
 
 bool llama_set_draft_vocab(llama_context * ctx, const int32_t * ranges, int32_t n_ranges) {

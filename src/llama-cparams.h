@@ -44,6 +44,7 @@ struct llama_cparams {
     bool     output_logits      = true;  // false: a batch with arg-max outputs may leave its logits out (llama_set_output_logits)
 
     std::vector<int32_t> draft_vocab; // [begin, end) token id pairs a DFlash2 drafter may propose, empty = all
+    uint32_t             draft_block = 0; // tokens of the longest block a DFlash2 drafter decodes, 0 = the trained block
 
     float rope_freq_base;
     float rope_freq_scale;
