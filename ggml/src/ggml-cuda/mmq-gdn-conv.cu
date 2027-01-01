@@ -114,7 +114,7 @@ static __global__ void mul_mat_q_gdn_conv(const mm_gdn_conv_args a) {
     float sums[GDN_J*GDN_HEAD / GDN_NTHREADS] = {0.0f};
     mul_mat_q_accumulate<type, GDN_J, false, GDN_PREC, false>(
         sums, a.w, nullptr, head*GDN_HEAD*a.stride_row_w, a.y + col0*(sizeof(block_q8_1_mmq)/sizeof(int)), a.stride_row_w,
-        a.n_tokens, GDN_HEAD - 1, 0, a.blocks_per_row);
+        a.n_tokens, GDN_HEAD - 1, 0, a.blocks_per_row, /*prefetch_x =*/ jt == 0);
 
     // the tiles are done, so their shared memory can hold the conv inputs
     extern __shared__ int data_mul_mat_q[];

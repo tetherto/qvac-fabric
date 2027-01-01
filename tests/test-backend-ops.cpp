@@ -34953,6 +34953,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, false, 132, 129, 256));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 199, 67, 256));
     }
+    // Q8_0 rows whose stride is a multiple of 16 bytes or not, the last tile has 4 rows
+    for (int64_t k : { 2048, 2080 }) {
+        for (int64_t n : { 8, 64, 300 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, k, {1, 1}, {1, 1}));
+        }
+    }
     // int8 MUL_MAT_ID with a few rows per expert (128 experts, 8 used, 64 tokens), M not a multiple of 128
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 160, 64, 256));
