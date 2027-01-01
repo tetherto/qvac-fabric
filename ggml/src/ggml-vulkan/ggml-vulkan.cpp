@@ -33286,7 +33286,16 @@ void ggml_backend_vk_get_device_description(int device, char * description, size
     ggml_vk_get_device_description(dev_idx, description, description_size);
 }
 
-void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total) {
+struct ggml_vk_memory_stats {
+    size_t free;
+    size_t total;
+    uint64_t budget;
+    uint64_t usage;
+    uint64_t blocks;
+    uint64_t live;
+};
+
+static ggml_vk_memory_stats ggml_vk_get_memory_stats(int device, const VmaBudget * allocations = nullptr) {
     GGML_ASSERT(device < (int) vk_instance.device_indices.size());
     GGML_ASSERT(device < (int) vk_instance.device_supports_membudget.size());
 
@@ -33301,25 +33310,54 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
     }
     vkdev.getMemoryProperties2(&memprops);
 
-    *total = 0;
-    *free = 0;
+    ggml_vk_memory_stats stats = {};
 
     for (uint32_t i = 0; i < memprops.memoryProperties.memoryHeapCount; ++i) {
         const vk::MemoryHeap & heap = memprops.memoryProperties.memoryHeaps[i];
 
         if (is_integrated_gpu || (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
-            *total += heap.size;
+            stats.total += heap.size;
+            if (allocations) {
+                stats.blocks += allocations[i].statistics.blockBytes;
+                stats.live   += allocations[i].statistics.allocationBytes;
+            }
 
             if (membudget_supported && i < budgetprops.heapUsage.size()) {
+                stats.budget += budgetprops.heapBudget[i];
+                stats.usage  += budgetprops.heapUsage[i];
                 // Driver may report heapBudget > heap.size so we add a safeguard here
                 // See https://github.com/ggml-org/llama.cpp/issues/29277
                 const vk::DeviceSize budget = std::min(budgetprops.heapBudget[i], heap.size);
-                *free += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
+                stats.free += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
             } else {
-                *free += heap.size;
+                stats.free += heap.size;
             }
         }
     }
+    return stats;
+}
+
+void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total) {
+    const auto stats = ggml_vk_get_memory_stats(device);
+    *free  = stats.free;
+    *total = stats.total;
+}
+
+// A load can reuse an existing VMA block without increasing driver heap usage.
+// Count live suballocations on the actual device heaps, independently of the
+// caller's buffer classification. Only diagnostics need the allocator snapshot.
+static uint64_t ggml_backend_vk_device_memory_stats(ggml_backend_dev_t dev, size_t * free,
+                                                    uint64_t * budget, uint64_t * usage, uint64_t * blocks) {
+    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    const auto device = ggml_vk_get_device(ctx->device);
+    VmaBudget allocations[VK_MAX_MEMORY_HEAPS] = {};
+    vmaGetHeapBudgets(device->allocator, allocations);
+    const auto stats = ggml_vk_get_memory_stats(ctx->device, allocations);
+    *free   = stats.free;
+    *budget = stats.budget;
+    *usage  = stats.usage;
+    *blocks = stats.blocks;
+    return stats.live;
 }
 
 static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {
@@ -36044,6 +36082,9 @@ static uint32_t ggml_backend_vk_glu_mul_mat_vec_cols(ggml_backend_t backend, ggm
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_device_memory_stats_v1") == 0) {
+        return (void *) ggml_backend_vk_device_memory_stats;
+    }
     if (strcmp(name, "ggml_backend_vk_fusion_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_enabled;
     }
