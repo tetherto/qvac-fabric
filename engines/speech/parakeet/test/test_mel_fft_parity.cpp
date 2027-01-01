@@ -741,6 +741,27 @@ int section_scratch_bounded_and_releasable(const parakeet::MelConfig & cfg) {
     return 0;
 }
 
+static int test_window_bounds() {
+    using namespace parakeet;
+    MelConfig cfg = make_test_cfg();
+    cfg.normalize = MelNormalize::None;
+    const auto signal = make_hann_window(cfg.n_fft);
+    for (int length : {0, cfg.n_fft - 1, cfg.n_fft, cfg.n_fft + 1}) {
+        cfg.win_length = length;
+        cfg.window.assign(length, 1.0f);
+        const bool valid = length > 0 && length <= cfg.n_fft;
+        std::vector<float> mel;
+        int frames = 0;
+        IncrementalMelState state;
+        if ((compute_log_mel(signal.data(), cfg.n_fft, cfg, mel, frames) == 0) != valid ||
+            (append_log_mel(signal.data(), cfg.n_fft, true, cfg, state, mel, frames) == 0) != valid) {
+            std::fprintf(stderr, "unexpected mel result for window length %d\n", length);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(int /*argc*/, char ** /*argv*/) {
     using namespace parakeet;
 
@@ -753,6 +774,7 @@ int main(int /*argc*/, char ** /*argv*/) {
     rc |= section_repeated_call_invariance(cfg, signal);
     rc |= section_reused_state_after_table_change(cfg, signal);
     rc |= section_incremental_state_after_table_change(cfg, signal);
+    rc |= test_window_bounds();
     rc |= section_incremental_short_input_parity(cfg);
     rc |= section_per_feature_cmvn();
     rc |= section_per_feature_valid_frame_zeroing();
