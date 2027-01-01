@@ -43,15 +43,46 @@ static constexpr __host__ __device__ int gdn_deferred_cols(const int S_v) {
     return S_v / GDN_DEFERRED_WARPS < GDN_DEFERRED_COLS_MAX ? S_v / GDN_DEFERRED_WARPS : GDN_DEFERRED_COLS_MAX;
 }
 
-// warp_reduce_sum of each value
+// Returns warp_reduce_sum(x[lane / (warp_size / n)]), and overwrites x. The lanes add the same pairs in the same order, but a
+// lane passes the half of the sums that it does not own to its partner: 9 shuffles for 8 sums of 32 lanes in place of 40.
 template <int warp_size, int n>
-static __device__ __forceinline__ void gdn_reduce_sums(float (&x)[n]) {
+static __device__ __forceinline__ float gdn_reduce_scatter(float (&x)[n], const int lane) {
+    static_assert(n <= warp_size && warp_size % n == 0, "each sum needs the same number of lanes");
+    int offset = warp_size / 2;
 #pragma unroll
-    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+    for (int m = n / 2; m > 0; m >>= 1) {
+        const bool upper = (lane & offset) != 0;
 #pragma unroll
-        for (int c = 0; c < n; c++) {
-            x[c] += ggml_cuda_shfl_xor(x[c], offset, warp_size);
+        for (int c = 0; c < m; c++) {
+            const float own   = upper ? x[c + m] : x[c];
+            const float other = upper ? x[c] : x[c + m];
+            x[c] = own + ggml_cuda_shfl_xor(other, offset, warp_size);
         }
+        offset >>= 1;
+    }
+#pragma unroll
+    for (int o = warp_size / n / 2; o > 0; o >>= 1) {
+        x[0] += ggml_cuda_shfl_xor(x[0], o, warp_size);
+    }
+    return x[0];
+}
+
+// The inverse of the scatter: each lane gets the value of lane c * (warp_size / n) as x[c].
+template <int warp_size, int n>
+static __device__ __forceinline__ void gdn_all_gather(float (&x)[n], const float own, const int lane) {
+    x[0] = own;
+    int offset = warp_size / n;
+#pragma unroll
+    for (int m = 1; m < n; m <<= 1) {
+        const bool upper = (lane & offset) != 0;
+#pragma unroll
+        for (int c = 0; c < m; c++) {
+            const float mine  = x[c];
+            const float other = ggml_cuda_shfl_xor(mine, offset, warp_size);
+            x[c]     = upper ? other : mine;
+            x[c + m] = upper ? mine : other;
+        }
+        offset <<= 1;
     }
 }
 
@@ -88,6 +119,7 @@ gated_delta_net_deferred_cuda(
     static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
     static_assert(S_v % (GDN_DEFERRED_WARPS * COLS) == 0, "S_v must be a multiple of the columns of a block");
     constexpr int rows_per_lane = S_v / warp_size;
+    constexpr int lanes_per_col = warp_size / COLS;
 
     const uint32_t hk = fastmodulo(h, hk_magic);
 
@@ -132,7 +164,7 @@ gated_delta_net_deferred_cuda(
                 kv[c] += KDA ? g_exp[r] * s_shard[c][r] * k_reg[r] : s_shard[c][r] * k_reg[r];
             }
         }
-        gdn_reduce_sums<warp_size>(kv);
+        gdn_all_gather<warp_size>(kv, gdn_reduce_scatter<warp_size>(kv, lane), lane);
 #pragma unroll
         for (int c = 0; c < COLS; c++) {
             const float delta = (v_cols[c] - (KDA ? kv[c] : g_exp[0] * kv[c])) * beta_val;
@@ -308,12 +340,9 @@ gated_delta_net_deferred_cuda(
                 attn_cols[c] += s_shard[c][r] * q_reg[r];
             }
         }
-        gdn_reduce_sums<warp_size>(attn_cols);
-#pragma unroll
-        for (int c = 0; c < COLS; c++) {
-            if (lane == c) {
-                attn.store(col0 + c, attn_cols[c] * scale);
-            }
+        const float attn_col = gdn_reduce_scatter<warp_size>(attn_cols, lane);
+        if (lane % lanes_per_col == 0) {
+            attn.store(col0 + lane / lanes_per_col, attn_col * scale);
         }
         attn = attn + S_v * H;
     }
