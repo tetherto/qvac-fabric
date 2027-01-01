@@ -141,6 +141,41 @@ bool gpu_allocation_delta(const gpu_memory_sample & before, const gpu_memory_sam
     return true;
 }
 
+void check_gpu_delta_accounting() {
+    constexpr size_t mib = 1u << 20;
+    const gpu_memory_sample before = { 896 * mib, 1024 * mib, 128 * mib, true };
+    const gpu_memory_sample higher = { 768 * mib, 1088 * mib, 320 * mib, true };
+    const gpu_memory_sample lower  = { 640 * mib,  960 * mib, 320 * mib, true };
+    uint64_t delta = 0;
+    expect(gpu_allocation_delta(before, higher, delta) && delta == 192 * mib,
+           "a rising Vulkan budget hid part of the allocation");
+    expect(gpu_allocation_delta(before, lower, delta) && delta == 192 * mib,
+           "a falling Vulkan budget inflated the allocation");
+    expect(judge_gpu_delta(delta, 192 * mib).passed(), "rejected the actual device charge");
+
+    // Free fell by 256 MiB, enough to mask a 64 MiB host buffer charged to the device.
+    expect(judge_gpu_delta(delta, 256 * mib).too_few, "accepted a host buffer as device memory");
+    expect(gpu_allocation_delta({ before.free_bytes }, { lower.free_bytes }, delta) && delta == 256 * mib,
+           "missing heap usage must fall back to the free-memory drop");
+    expect(gpu_allocation_delta({ 1 }, { 2 }, delta) && delta == 0, "increasing free memory must not wrap");
+
+    const gpu_memory_sample no_budget = { 0, 0, before.usage, true };
+    expect(!gpu_allocation_delta(before, {}, delta), "accepted missing final usage");
+    expect(!gpu_allocation_delta({}, before, delta), "accepted missing initial usage");
+    expect(!gpu_allocation_delta(before, no_budget, delta), "accepted zero final budget");
+    expect(!gpu_allocation_delta(no_budget, before, delta), "accepted zero initial budget");
+    expect(!gpu_allocation_delta(lower, before, delta), "accepted decreasing process usage");
+
+    const auto check_bounds = [](uint64_t charged, uint64_t low, uint64_t high) {
+        expect(judge_gpu_delta(low, charged).passed() && judge_gpu_delta(low - 1, charged).too_few,
+               "incorrect lower bound for charge " + std::to_string(charged));
+        expect(judge_gpu_delta(high, charged).passed() && judge_gpu_delta(high + 1, charged).too_many,
+               "incorrect upper bound for charge " + std::to_string(charged));
+    };
+    check_bounds(192 * mib, 160 * mib, 448 * mib);     // 32 and 256 MiB floors
+    check_bounds(2048 * mib, 1792 * mib, 2560 * mib); // 1/8 and 1/4 of the charge
+}
+
 bool sample_loaded_gpu(ggml_backend_dev_t dev, const std::string & model_path, bool flash_attn, gpu_memory_sample & after) {
     whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu    = true;
@@ -250,6 +285,8 @@ int main(int argc, char ** argv) {
             return 77;
         }
     }
+
+    check_gpu_delta_accounting();
 
     whisper_fit_options opts = whisper_fit_default_options();
     opts.model_path    = model_path.c_str();
