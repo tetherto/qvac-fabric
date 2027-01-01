@@ -320,6 +320,20 @@ void test_hotwords_logprobs_and_hardening(const std::string & zip_path) {
         try { fn(); } catch (const std::exception &) { threw = true; }
         require(threw, msg);
     };
+    stream->reset(hw_req);
+    stream->accept_waveform(pcm.data(), pcm.size(), 16000);
+    expect_throw([&]() { stream->finalize_full_context(pcm.data(), pcm.size() - 1, 16000); }, "short second pass");
+    expect_throw([&]() { stream->finalize_full_context(pcm.data(), pcm.size(), 8000); }, "wrong second pass rate");
+    const Result full = stream->finalize_full_context(pcm.data(), pcm.size(), 16000);
+    require(full.text == r_hw1.text && full.encoder_frames == r_hw1.encoder_frames &&
+            full.mean_log_prob == r_hw1.mean_log_prob, "second pass matches offline with hotwords");
+    require(stream->finalize().encode_ms == full.encode_ms && stream->partial().text == full.text,
+            "cache full-context finalization");
+    stream->reset(req);
+    stream->accept_waveform(pcm.data(), pcm.size(), 16000);
+    eng.cancel();
+    require(stream->finalize_full_context(pcm.data(), pcm.size(), 16000).cancelled, "cancel second pass");
+    stream->reset(req);
     std::vector<float> nan_pcm = pcm;
     nan_pcm[100] = std::numeric_limits<float>::quiet_NaN();
     expect_throw([&]() { (void) eng.transcribe(nan_pcm.data(), nan_pcm.size(), 16000, req); }, "reject NaN offline");

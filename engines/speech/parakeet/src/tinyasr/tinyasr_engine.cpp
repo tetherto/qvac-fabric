@@ -276,6 +276,9 @@ qcm::LoadResult load_tinyasr_coreml_slot(const qcm::LoadRequest & req) {
 } // namespace
 
 struct Engine::Impl {
+    Result offline(const float * pcm, size_t samples, const TranscribeRequest & request,
+                   int lang_id, uint64_t start_gen);
+
     Options options;
     std::unique_ptr<detail::TinyAsrModel> model;
     std::unique_ptr<detail::FbankExtractor> fbank;
@@ -494,8 +497,8 @@ struct Stream::Impl {
     uint64_t start_cancel_gen = 0;
 
     int lang_id = 0;
-    int beam_size = 1;
-    int max_symbols_per_step = 10;
+    TranscribeRequest request;
+    size_t accepted_samples = 0;
 
     detail::FbankStream fbank_stream;
     detail::EncoderStreamState enc_state;
@@ -522,10 +525,9 @@ struct Stream::Impl {
         : engine(std::move(eng)),
           start_cancel_gen(engine->cancel_gen.load(std::memory_order_relaxed)),
           lang_id(engine->model->resolve_language(req.language)),
-          beam_size(req.beam_size),
-          max_symbols_per_step(req.max_symbols_per_step),
+          request(req),
           fbank_stream(*engine->fbank),
-          decoder(*engine->model, lang_id, beam_size, max_symbols_per_step, req.hotwords, req.hotword_score) {
+          decoder(*engine->model, lang_id, req.beam_size, req.max_symbols_per_step, req.hotwords, req.hotword_score) {
         enc_state.init(*engine->model);
         attach_coreml_if_ready();
     }
@@ -814,6 +816,7 @@ void Stream::accept_waveform(const float * pcm, size_t samples, int sample_rate)
     impl_->fbank_ms += elapsed_ms(t0);
 
     impl_->process_available_chunks();
+    impl_->accepted_samples += samples;
 }
 
 Result Stream::partial() const {
@@ -873,23 +876,45 @@ Result Stream::finalize(float tail_silence_s) {
     return impl_->final_result;
 }
 
+Result Stream::finalize_full_context(const float * pcm, size_t samples, int sample_rate) {
+    if (!impl_) fail("stream moved from");
+    std::lock_guard<std::mutex> lock(impl_->stream_mutex);
+    if (impl_->lifecycle == Impl::Lifecycle::Finalized) return impl_->final_result;
+    if (impl_->lifecycle == Impl::Lifecycle::Failed) fail("stream failed; call reset() before finalizing");
+    if (impl_->is_cancelled()) {
+        impl_->cancelled = true;
+        impl_->final_result = impl_->snapshot(/*finalized=*/true);
+    } else {
+        if (!pcm || !samples || samples != impl_->accepted_samples ||
+            sample_rate != impl_->engine->model->config().sample_rate) {
+            fail("full-context finalization requires the complete original waveform at the model sample rate");
+        }
+        validate_pcm(pcm, samples);
+        impl_->final_result = impl_->engine->offline(pcm, samples, impl_->request, impl_->lang_id,
+                                                     impl_->start_cancel_gen);
+    }
+    impl_->lifecycle = Impl::Lifecycle::Finalized;
+    return impl_->final_result;
+}
+
 void Stream::reset(const TranscribeRequest & request) {
     if (!impl_) fail("stream moved from");
     std::lock_guard<std::mutex> lock(impl_->stream_mutex);
     validate_request(request);
+    const int lang_id = impl_->engine->model->resolve_language(request.language);
+    impl_->request = request;
+    impl_->accepted_samples = 0;
     impl_->lifecycle = Impl::Lifecycle::Active;
     impl_->final_result = Result{};
     impl_->start_cancel_gen = impl_->engine->cancel_gen.load(std::memory_order_relaxed);
     impl_->cancelled = false;
-    impl_->lang_id = impl_->engine->model->resolve_language(request.language);
-    impl_->beam_size = request.beam_size;
-    impl_->max_symbols_per_step = request.max_symbols_per_step;
+    impl_->lang_id = lang_id;
     impl_->fbank_stream.reset();
     impl_->enc_state.init(*impl_->engine->model);
     impl_->used_coreml = false;
     impl_->chunk_started = false;
     impl_->attach_coreml_if_ready();
-    impl_->decoder.reset(impl_->lang_id, impl_->beam_size, impl_->max_symbols_per_step,
+    impl_->decoder.reset(impl_->lang_id, request.beam_size, request.max_symbols_per_step,
                          request.hotwords, request.hotword_score);
     impl_->clear_pending();
     impl_->fbank_ms = 0.0;
@@ -934,15 +959,20 @@ Result Engine::transcribe(const float * pcm, size_t samples, int sample_rate, co
         return stream->finalize();
     }
 
+    return impl_->offline(pcm, samples, request, lang_id, start_gen);
+}
+
+Result Engine::Impl::offline(const float * pcm, size_t samples, const TranscribeRequest & request,
+                             int lang_id, uint64_t start_gen) {
     Result res;
-    res.language = impl_->model->config().lang_codes[(size_t) lang_id];
-    res.backend = impl_->model->backend_name();
+    res.language = model->config().lang_codes[(size_t) lang_id];
+    res.backend = model->backend_name();
 
     const auto t_fb = Clock::now();
     int n_frames = 0;
-    const std::vector<float> feats = impl_->fbank->compute(pcm, samples, n_frames);
+    const std::vector<float> feats = fbank->compute(pcm, samples, n_frames);
     res.fbank_ms = elapsed_ms(t_fb);
-    if (impl_->cancel_gen.load(std::memory_order_relaxed) != start_gen) {
+    if (cancel_gen.load(std::memory_order_relaxed) != start_gen) {
         res.cancelled = true;
         return res;
     }
@@ -954,30 +984,30 @@ Result Engine::transcribe(const float * pcm, size_t samples, int sample_rate, co
     int out_frames = 0;
     std::vector<float> enc_out;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (impl_->model->config().arch == Arch::Zipformer) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (model->config().arch == Arch::Zipformer) {
             enc_out = detail::zipformer_encode_offline(
-                *impl_->model, feats.data(), n_frames, lang_id, out_frames, -1, &impl_->cancel_gen, start_gen);
+                *model, feats.data(), n_frames, lang_id, out_frames, -1, &cancel_gen, start_gen);
         } else {
             enc_out = detail::zapformer_encode_offline(
-                *impl_->model, feats.data(), n_frames, lang_id, out_frames, -1, &impl_->cancel_gen, start_gen);
+                *model, feats.data(), n_frames, lang_id, out_frames, -1, &cancel_gen, start_gen);
         }
     }
     res.encode_ms = elapsed_ms(t_enc);
 
-    if (impl_->cancel_gen.load(std::memory_order_relaxed) != start_gen) {
+    if (cancel_gen.load(std::memory_order_relaxed) != start_gen) {
         res.cancelled = true;
         return res;
     }
 
     const auto t_dec = Clock::now();
-    detail::TransducerDecoder dec(*impl_->model, lang_id, request.beam_size, request.max_symbols_per_step,
+    detail::TransducerDecoder dec(*model, lang_id, request.beam_size, request.max_symbols_per_step,
                                   request.hotwords, request.hotword_score);
-    const bool dec_ok = dec.decode_frames(enc_out.data(), out_frames, &impl_->cancel_gen, start_gen);
+    const bool dec_ok = dec.decode_frames(enc_out.data(), out_frames, &cancel_gen, start_gen);
     dec.extract_result(res, /*finalized=*/true);
     res.decode_ms = elapsed_ms(t_dec);
-    res.backend = impl_->model->backend_name();
-    if (!dec_ok || impl_->cancel_gen.load(std::memory_order_relaxed) != start_gen) {
+    res.backend = model->backend_name();
+    if (!dec_ok || cancel_gen.load(std::memory_order_relaxed) != start_gen) {
         res.cancelled = true;
     }
     return res;

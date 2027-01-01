@@ -94,6 +94,23 @@ build-parakeet/tinyasr --model tinyasr-ja.q8_0.gguf --audio speech-ja.wav --lang
 build-parakeet/tinyasr --model tinyasr-en-es-it-pt.q8_0.gguf --audio jfk.wav --lang en --backend coreml --coreml-sync --stream
 ```
 
+## Optional full-context final pass
+
+Use `--stream --second-pass` to process chunks and then decode the original
+recording with bidirectional GGML. With `--backend coreml --coreml-sync`,
+Core ML handles streaming and the CPU runs the final pass. CLI speed includes
+both passes. The stage timings and backend in the result describe the final pass.
+
+For live captions, read `stream->partial()` during capture. Retain the original
+mono samples and call `stream->finalize_full_context(pcm.data(), pcm.size(), sample_rate)`
+in place of `stream->finalize()`. The first finalization caches its result until
+`reset()`. The stream checks the sample count and rate. The caller must supply
+the same waveform, without extra silence. Cancellation applies to both passes.
+
+Use this for bounded utterances. Budget for the retained audio, live stream state
+and offline inference at the full utterance length. The streaming memory estimate
+alone does not cover this mode. For continuous audio, use ordinary `finalize()`.
+
 ## C++ API & memory fit
 
 Headers: [`include/parakeet/tinyasr.h`](../include/parakeet/tinyasr.h) and

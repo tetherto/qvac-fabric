@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -75,7 +76,7 @@ void print_usage() {
     std::fprintf(stderr,
         "usage: %s --model tinyasr.gguf --audio speech.wav [--lang en] [--beam 1]\n"
         "       [--hotwords \"term1,term2\"] [--hotword-score 1.5]\n"
-        "       [--stream] [--stream-chunk-ms 320] [--tokens] [--out result.json]\n"
+        "       [--stream [--second-pass]] [--stream-chunk-ms 320] [--tokens] [--out result.json]\n"
         "       [--threads 4] [--gpu] [--backend auto|cpu|metal|coreml|ane|npu|cuda|vulkan|opencl|hexagon]\n"
         "       [--coreml-sync] [--coreml-cache-dir dir] [--backends-dir dir]\n",
         PROGRAM);
@@ -110,6 +111,7 @@ bool parse_args(int argc, const char * const * argv, CliArgs & args) {
             }
         }
         else if (flag == "--stream")          args.stream = true;
+        else if (flag == "--second-pass")     args.second_pass = true;
         else if (flag == "--stream-chunk-ms") args.stream_chunk_ms = parse_int_in_range(flag, next(), 20, 60000);
         else if (flag == "--tokens")          args.print_tokens = true;
         else if (flag == "--out")             args.out_path = next();
@@ -124,6 +126,10 @@ bool parse_args(int argc, const char * const * argv, CliArgs & args) {
             std::fprintf(stderr, "[%s] unknown flag: %s\n", PROGRAM, flag.c_str());
             return false;
         }
+    }
+    if (args.second_pass && !args.stream) {
+        std::fprintf(stderr, "[%s] --second-pass requires --stream\n", PROGRAM);
+        return false;
     }
     return !args.options.model_path.empty() && !args.audio_path.empty();
 }
@@ -146,6 +152,7 @@ int run(const CliArgs & args) {
         std::fprintf(stderr, "[%s] arch=%s %s backend=%s\n",
                      PROGRAM, arch_str, engine.is_tdt() ? "tdt" : "rnnt", engine.backend_name());
 
+        const auto start = std::chrono::steady_clock::now();
         Result res;
         if (args.stream) {
             auto stream = engine.create_stream(args.request);
@@ -157,11 +164,14 @@ int run(const CliArgs & args) {
                 const size_t count = std::min(step, pcm.size() - pos);
                 stream->accept_waveform(pcm.data() + pos, count, sample_rate);
             }
-            res = stream->finalize();
+            res = args.second_pass ? stream->finalize_full_context(pcm.data(), pcm.size(), sample_rate)
+                                   : stream->finalize();
         } else {
             res = engine.transcribe(pcm.data(), pcm.size(), sample_rate, args.request);
         }
 
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
         if (res.cancelled) {
             std::fprintf(stderr, "[%s] cancelled\n", PROGRAM);
             return 1;
@@ -179,7 +189,11 @@ int run(const CliArgs & args) {
         }
 
         const double dur_s = (double) pcm.size() / (double) sample_rate;
-        const double total_ms = res.fbank_ms + res.encode_ms + res.decode_ms;
+        const double total_ms = args.second_pass ? wall_ms : res.fbank_ms + res.encode_ms + res.decode_ms;
+        if (args.second_pass) {
+            std::fprintf(stderr, "[%s] both passes %.1f ms, stage timings below cover the final pass only\n",
+                         PROGRAM, wall_ms);
+        }
         const double rtfx = total_ms > 0.0 ? (dur_s * 1000.0) / total_ms : 0.0;
         std::fprintf(stderr,
             "[%s] %.2fs audio, lang=%s, %d frames, %zu tokens (fbank %.1f ms, encode %.1f ms, decode %.1f ms, %.1fx RT)\n",

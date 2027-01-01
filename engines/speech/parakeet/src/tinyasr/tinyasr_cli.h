@@ -12,6 +12,7 @@ struct CliArgs {
     std::string audio_path;
     std::string out_path;
     bool stream = false;
+    bool second_pass = false;
     int stream_chunk_ms = 320;
     bool print_tokens = false;
 };

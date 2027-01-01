@@ -105,6 +105,11 @@ public:
     // again on an already-finalized stream returns the cached final Result.
     Result finalize(float tail_silence_s = 0.64f);
 
+    // Re-decode the entire utterance with offline GGML using caller-retained PCM.
+    // Supply the same audio accepted since reset, without tail padding. The first
+    // successful finalization wins. Timings and backend describe the final pass.
+    Result finalize_full_context(const float * pcm, size_t samples, int sample_rate);
+
     // Clear streaming state and begin a new utterance (optionally changing language).
     void reset(const TranscribeRequest & request = {});
 
