@@ -38145,6 +38145,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 9, 1, 1, false, false, /*K=*/1));
 
     // gdn + cache cpy fusion (K > 1)
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 16, 7, 2, 1, false, 4, false)); // fewer columns than a block can hold
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 16, 3, 2, 2, true, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 32, 1, 1, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 32, 4, 1, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 32, 7, 2, 1, false, 4, false));
@@ -39421,7 +39423,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, n, 1, 8));
     }
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 8, 8, 2, false, 8, false, true));
-    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 256, 8, 8, 8 }, { 256, 1, 1, 1 }, { 64, 1, 1, 1, 1, 1, 1, 1 } }) {
+    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 256, 8, 8, 8 }, { 256, 1, 1, 1 }, { 64, 1, 1, 1, 1, 1, 1, 1 }, { 5, 4, 6, 3, 5, 7, 2, 5 } }) {
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 8, false, true,
             GDN_STATE_SEPARATE, false, lens));
     }
