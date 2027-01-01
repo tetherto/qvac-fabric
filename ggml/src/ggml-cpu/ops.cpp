@@ -8733,6 +8733,22 @@ static void ggml_compute_forward_conv_2d_dw_whcn(
         const float * src_data = (const float *)src->data + i * p.src_w * p.src_h;
         float * dst_data = (float *)dst->data + i * p.dst_w * p.dst_h;
 
+        // Planar 1D convolution: accumulate each tap over a contiguous range of output frames.
+        if (p.src_h == 1 && p.dst_h == 1 && p.knl_h == 1 && p.pad_y == 0 &&
+            p.stride_x == 1 && p.dilation_x == 1 && p.dst_w <= INT32_MAX) {
+            ggml_vec_set_f32((int) p.dst_w, dst_data, 0.0f);
+            for (int64_t k = 0; k < p.knl_w; ++k) {
+                const int64_t offset = k - p.pad_x;
+                const int64_t first = MAX(0, -offset);
+                const int64_t last = MIN(p.dst_w, p.src_w - offset);
+                if (first < last) {
+                    const float weight = ggml_conv_2d_dw_knl_f32(knl_base, knl_offset + k, knl_type);
+                    ggml_vec_mad_f32((int) (last - first), dst_data + first, src_data + (first + offset), weight);
+                }
+            }
+            continue;
+        }
+
         for (int64_t dst_y = 0; dst_y < p.dst_h; ++dst_y) {
             for (int64_t dst_x = 0; dst_x < p.dst_w; ++dst_x) {
 
