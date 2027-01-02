@@ -694,14 +694,15 @@ float HotwordTrie::lookup_bonus(int state, int32_t token_id) const noexcept {
 }
 
 TransducerDecoder::TransducerDecoder(const TinyAsrModel & model, int lang_id, int beam_size, int max_symbols_per_step,
-                                     const std::vector<std::string> & hotwords, float hotword_score)
+                                     const std::vector<std::string> & hotwords, float hotword_score, bool chunked)
     : model_(model) {
-    reset(lang_id, beam_size, max_symbols_per_step, hotwords, hotword_score);
+    reset(lang_id, beam_size, max_symbols_per_step, hotwords, hotword_score, chunked);
 }
 
 void TransducerDecoder::reset(int lang_id, int beam_size, int max_symbols_per_step,
-                              const std::vector<std::string> & hotwords, float hotword_score) {
+                              const std::vector<std::string> & hotwords, float hotword_score, bool chunked) {
     lang_id_ = lang_id;
+    chunked_ = chunked;
     beam_size_ = std::max(1, beam_size);
     max_symbols_per_step_ = std::max(1, max_symbols_per_step);
     allowed_ids_ = model_.allowed_token_ids(lang_id_);
@@ -746,7 +747,9 @@ void TransducerDecoder::init_hypothesis(Hypothesis & hyp) const {
     hyp.hw_pending = 0.0f;
 
     // The released runtime starts with blank in every context slot (model.rs start state).
-    hyp.ctx.assign((size_t) cfg.context_size, cfg.blank_id);
+    // With chunked encoder output, empty slots (-1) before the blank give fewer word errors.
+    hyp.ctx.assign((size_t) cfg.context_size, chunked_ ? -1 : cfg.blank_id);
+    hyp.ctx.back() = cfg.blank_id;
 
     // Optional v7 LSTM initializes by stepping through blank_id (SOS).
     if (dj.lstm_hidden > 0) {
@@ -1313,6 +1316,11 @@ bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_f
         }
         // Still on this frame after the last round: move on by one frame.
         for (Hypothesis & hyp : cur) push_merge(next, std::move(hyp));
+        // Chunked encoder output is less certain, waiting hypotheses that skip it would win with too few tokens.
+        if (tdt && chunked_ && next.size() > B) {
+            std::stable_sort(next.begin(), next.end(), [](const Hypothesis & x, const Hypothesis & y) { return x.log_prob > y.log_prob; });
+            next.resize(B);
+        }
         hyps_ = std::move(next);
     }
     return true;

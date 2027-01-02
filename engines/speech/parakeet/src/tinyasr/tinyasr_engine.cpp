@@ -535,7 +535,7 @@ struct Stream::Impl {
           lang_id(engine->model->resolve_language(req.language)),
           request(req),
           fbank_stream(*engine->fbank),
-          decoder(*engine->model, lang_id, req.beam_size, req.max_symbols_per_step, req.hotwords, req.hotword_score) {
+          decoder(*engine->model, lang_id, req.beam_size, req.max_symbols_per_step, req.hotwords, req.hotword_score, /*chunked=*/true) {
         enc_state.init(*engine->model);
         attach_coreml_if_ready();
     }
@@ -929,7 +929,7 @@ void Stream::reset(const TranscribeRequest & request) {
     impl_->chunk_started = false;
     impl_->attach_coreml_if_ready();
     impl_->decoder.reset(impl_->lang_id, request.beam_size, request.max_symbols_per_step,
-                         request.hotwords, request.hotword_score);
+                         request.hotwords, request.hotword_score, /*chunked=*/true);
     impl_->clear_pending();
     impl_->fbank_ms = 0.0;
     impl_->encode_ms = 0.0;
@@ -1017,7 +1017,7 @@ Result Engine::Impl::offline(const float * pcm, size_t samples, const Transcribe
 
     const auto t_dec = Clock::now();
     detail::TransducerDecoder dec(*model, lang_id, request.beam_size, request.max_symbols_per_step,
-                                  request.hotwords, request.hotword_score);
+                                  request.hotwords, request.hotword_score, request.streaming_chunks);
     const bool dec_ok = dec.decode_frames(enc_out.data(), out_frames, &cancel_gen, start_gen);
     dec.extract_result(res, /*finalized=*/true);
     res.decode_ms = elapsed_ms(t_dec);

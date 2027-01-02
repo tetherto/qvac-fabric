@@ -794,6 +794,13 @@ void test_tdt_beam_exact_and_multilingual_hotwords(const std::string & valid_zap
         dec.extract_result(r, true);
         require(r.tokens.size() == 1 && r.tokens[0].id == 16,
                 "TDT beam must keep hypotheses that wait for a later frame");
+
+        // With chunked encoder output all hypotheses compete after each frame.
+        TransducerDecoder chunked(model, 0, /*beam=*/2, /*max_sym=*/1, {}, 1.5f, /*chunked=*/true);
+        require(chunked.decode_frames(enc.data(), 3), "chunked beam decode");
+        chunked.extract_result(r, true);
+        require(r.tokens.size() == 2 && r.tokens[0].id == 16 && r.tokens[1].id == 18,
+                "chunked TDT beam must not favor hypotheses that skip a frame");
     }
 
     // 3. Multilingual duplicate-piece hotwords + incomplete prefix rollback on finalize() vs partial().

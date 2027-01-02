@@ -110,10 +110,11 @@ private:
 class TransducerDecoder {
 public:
     TransducerDecoder(const TinyAsrModel & model, int lang_id, int beam_size, int max_symbols_per_step,
-                      const std::vector<std::string> & hotwords = {}, float hotword_score = 1.5f);
+                      const std::vector<std::string> & hotwords = {}, float hotword_score = 1.5f, bool chunked = false);
 
+    // chunked: the encoder output has limited right context.
     void reset(int lang_id, int beam_size, int max_symbols_per_step,
-               const std::vector<std::string> & hotwords = {}, float hotword_score = 1.5f);
+               const std::vector<std::string> & hotwords = {}, float hotword_score = 1.5f, bool chunked = false);
 
     // Feed encoded frames: enc_out is row-major [n_frames, encoder_out_dim].
     // Returns false if interrupted by cancellation (`cancel_gen->load() != start_gen`).
@@ -156,6 +157,7 @@ private:
     const TinyAsrModel & model_;
     int lang_id_ = 0;
     int beam_size_ = 1;
+    bool chunked_ = false;
     int max_symbols_per_step_ = 10;
     std::vector<int32_t> allowed_ids_;
     std::vector<float> allowed_w_; // packed [allowed_ids_.size(), joiner_dim]
