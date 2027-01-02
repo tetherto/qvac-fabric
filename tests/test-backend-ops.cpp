@@ -34860,6 +34860,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, k, {1, 1}, {1, 1}));
         }
     }
+    // Q8_0 rows of fewer than 2048 values, which that kernel takes on DGX Spark from 2048 rows on: 2 to 40 columns up to K = 512, else 8 to 16
+    for (int64_t m : {2047, 2100}) {
+        for (int64_t k : {256, 384, 512, 640, 1280, 1920}) {
+            for (int64_t n : {2, 7, 8, 9, 16, 17, 25, 40, 41}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
     // few-row MMQ edge kernel for Q8_0 and IQ4_NL rows that end with half a unit and are only 8 or 2 byte aligned:
     // the Inkling 2 expert down projection (K = 1152), K = 1.5 and 8.5 units, a view of 8.5 units in rows of 9 units
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
