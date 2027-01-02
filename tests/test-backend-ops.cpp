@@ -394,6 +394,18 @@ static double nmse(const float * a, const float * b, size_t n) {
     return mse_a_b / mse_a_0;
 }
 
+// nmse over the finite values of a, for results with masked values: one infinite value makes the nmse of all NaN, which passes every limit
+static double nmse_finite(const float * a, const float * b, size_t n) {
+    std::vector<float> fa, fb;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(a[i])) {
+            fa.push_back(a[i]);
+            fb.push_back(b[i]);
+        }
+    }
+    return nmse(fa.data(), fb.data(), fa.size());
+}
+
 // difference between 2 sets (Jaccard distance, 0 - no difference, 1 - no overlap)
 template <typename T>
 static double jdst(const T * a, const T * b, size_t n) {
@@ -28026,6 +28038,8 @@ struct test_lightning_indexer : public test_case {
 
     // the GPU kernels round Q and K to F16, which puts the NMSE at 0.5-3e-7;
     // over fewer than 128 outputs it varies up to ~150x between runs
+    double err(const float * a, const float * b, size_t n) override { return nmse_finite(a, b, n); }
+
     double max_nmse_err() override {
         return kv * nb * ns < 128 ? 1e-4 : 1e-6;
     }
@@ -28235,6 +28249,8 @@ struct test_lightning_indexer_rows : public test_case {
         return VARS_TO_STR8(hsk, nh, kv, n_store, nb, ns, type_K, rows_skew);
     }
 
+    double err(const float * a, const float * b, size_t n) override { return nmse_finite(a, b, n); }
+
     double max_nmse_err() override {
         return kv * nb * ns < 128 ? 1e-4 : 1e-6;
     }
@@ -28301,6 +28317,7 @@ struct test_lightning_indexer_rows_route : public test_case {
     const int64_t kv, n_store, nb, ns;
     const bool strided, padded;
     bool vulkan = false;
+    bool rounds_queries = false; // CUDA rounds the queries of larger batches to F16 if the keys are F16, the reference has F32 keys
     ggml_tensor * candidate = nullptr, * reference = nullptr;
     backend_dispatch_counter count{"ggml_backend_vk_indexer_rows_count"};
     backend_dispatch_counter fast_count{"ggml_backend_vk_indexer_rows_fast_count"};
@@ -28313,15 +28330,18 @@ struct test_lightning_indexer_rows_route : public test_case {
     std::string vars() override { return VARS_TO_STR5(kv, nb, ns, strided, padded); }
     bool run_whole_graph() override { return true; }
     bool serial_test() override { return true; }
-    bool bytewise_reference() override { return true; }
+    bool bytewise_reference() override { return !rounds_queries; }
+    double max_nmse_err() override { return 1e-6; }
+    double err(const float * a, const float * b, size_t n) override { return nmse_finite(a, b, n); }
     bool skip_backend(ggml_backend_t backend) override {
         const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
         vulkan = strcmp(reg, "Vulkan") == 0;
+        rounds_queries = strcmp(reg, "CUDA") == 0 && nb >= 8;
         const char * require = getenv("GGML_TEST_VK_REQUIRE_INDEXER_ROWS");
         if (vulkan && require && atoi(require) != 0 && !ggml_backend_supports_op(backend, candidate)) {
             GGML_ABORT("Vulkan indexer rows route required but unsupported: %s", vars().c_str());
         }
-        return false; // CPU and CUDA run the same bitwise comparison; Metal reports the op unsupported
+        return false; // CPU and CUDA run the same comparison; Metal reports the op unsupported
     }
     std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return { candidate, reference }; }
 
