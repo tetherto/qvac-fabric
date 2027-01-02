@@ -969,6 +969,43 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
+static constexpr int GGML_CUDA_CACHE_SECTOR = 32; // bytes
+
+// The nthreads threads of the block bring nrows rows of nbytes_row bytes into the L1 cache, row_ptr(i) is the address of row i.
+// No address behind the end of a row is touched, so the last sector of a row that starts inside of a sector can be left out.
+template <int nrows, int nbytes_row, int nthreads, typename F>
+static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_rows(F && row_ptr) {
+    constexpr int nsectors_row = (nbytes_row + GGML_CUDA_CACHE_SECTOR - 1) / GGML_CUDA_CACHE_SECTOR;
+    constexpr int nsectors     = nrows*nsectors_row;
+
+    const int tid = threadIdx.y*ggml_cuda_get_physical_warp_size() + threadIdx.x;
+#pragma unroll
+    for (int is0 = 0; is0 < nsectors; is0 += nthreads) {
+        const int is = is0 + tid;
+        if (is < nsectors) {
+            ggml_cuda_prefetch_l1(row_ptr(is / nsectors_row) + (is % nsectors_row)*GGML_CUDA_CACHE_SECTOR);
+        }
+    }
+}
+
+// Prefetches the tile of x that starts at block kbx0 and the two halves of its tile of y.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles(
+        const char * __restrict__ x, const char * __restrict__ x_gate, const int kbx0, const int * __restrict__ y,
+        const int stride_row_x, const int ncols_y, const int tile_x_i_max) {
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+    constexpr int nthreads        = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
+    constexpr int bs              = ggml_cuda_type_traits<type>::bs;
+    constexpr int blocks_per_iter = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1) / ggml_cuda_type_traits<type>::qk;
+    constexpr int nbytes_y        = J*sizeof(block_q8_1_mmq);
+
+    ggml_cuda_mmq_prefetch_rows<I, blocks_per_iter*bs, nthreads>([&](const int i) {
+        return (const char *) ggml_cuda_mmq_x_row<char[bs], has_fusion>(x, x_gate, kbx0, min(i, tile_x_i_max), stride_row_x);
+    });
+    ggml_cuda_mmq_prefetch_rows<1, nbytes_y, nthreads>([&](const int) { return (const char *) y; });
+    ggml_cuda_mmq_prefetch_rows<1, nbytes_y, nthreads>([&](const int) { return (const char *) ((const block_q8_1_mmq *) y + ncols_y); });
+}
+
 // Adds the product of a tile of x and a tile of y over the blocks [kb0_start, kb0_stop) of K to sum, the accumulators of the
 // outputs that this thread owns. has_fusion: x and x_gate are the up and gate weights.
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
@@ -1013,6 +1050,16 @@ static __device__ __forceinline__ void mul_mat_q_accumulate(
         }
 
         __syncthreads();
+
+#if __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+        // The DRAM of DGX Spark limits the tiles: the next step is read while this one is multiplied. In front of the barrier
+        // the prefetches would delay the whole block.
+        const int kb0_next = kb0 + blocks_per_iter;
+        if (kb0_next < kb0_stop) {
+            ggml_cuda_mmq_prefetch_tiles<type, J, fallback, prec_src1, has_fusion>(
+                x, x_gate, offset_x + kb0_next, y + ncols_y * (kb0_next * qk / ne_block) * sz, stride_row_x, ncols_y, tile_x_i_max);
+        }
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
 
         vec_dot(tile_x, tile_y, sum, 0);
 

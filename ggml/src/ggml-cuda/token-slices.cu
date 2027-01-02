@@ -14,6 +14,8 @@ static constexpr int64_t TOKEN_SLICE_MAX_WEIGHT_BYTES = 4 * 1024 * 1024;
 // a matmul with fewer rows or tokens than this has too few tiles for all SMs
 static constexpr int64_t TOKEN_SLICE_MIN_MATMUL_ROWS = 4096;
 static constexpr int64_t TOKEN_SLICE_MATMUL_GRANULARITY = 256;
+// with fewer tokens the kernels for a few rows are as fast as those of the mixers
+static constexpr int64_t MIXER_KERNEL_MIN_TOKENS = 32;
 
 bool ggml_cuda_token_chain::is_temporary(const ggml_tensor * t) const {
     return std::find(temporary.begin(), temporary.end(), t) != temporary.end();
@@ -224,6 +226,13 @@ static int64_t bytes_per_token(const std::vector<const ggml_tensor *> & tensors,
     return n;
 }
 
+static int skip_views(const ggml_cgraph * cgraph, int i, int last) {
+    while (i <= last && is_view(cgraph->nodes[i])) {
+        ++i;
+    }
+    return i;
+}
+
 static bool has_matmul(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain) {
     return std::any_of(cgraph->nodes + chain.first, cgraph->nodes + chain.last + 1,
                        [](const ggml_tensor * t) { return t->op == GGML_OP_MUL_MAT; });
@@ -232,6 +241,14 @@ static bool has_matmul(const ggml_cgraph * cgraph, const ggml_cuda_token_chain &
 static int64_t get_slice(int64_t token_bytes, int64_t granularity) {
     const int64_t slice = TOKEN_SLICE_CACHE_BYTES / token_bytes;
     return std::max(slice - slice % granularity, granularity);
+}
+
+// whether one kernel can run the whole chain, which saves passes over the streams for any number of tokens
+static bool has_mixer_kernel(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain) {
+    int up;
+    int pre;
+    return ggml_cuda_match_hc_up_pre(cgraph, chain, up, pre) ||
+        (cgraph->nodes[chain.first]->op == GGML_OP_DSV4_HC_POST && is_fused_norm(cgraph, skip_views(cgraph, chain.first + 1, chain.last), chain));
 }
 
 bool ggml_cuda_match_token_chain(const ggml_cgraph * cgraph, int first, ggml_cuda_token_chain & chain) {
@@ -254,13 +271,14 @@ bool ggml_cuda_match_token_chain(const ggml_cgraph * cgraph, int first, ggml_cud
     chain.last = find_last_reader(cgraph, first, end);
 
     const token_chain_memory mem = get_memory(cgraph, chain);
-    // results that fit into the cache as a whole gain nothing
-    if (bytes_per_token(mem.reused, chain.n_tokens) * chain.n_tokens <= TOKEN_SLICE_CACHE_BYTES) {
-        return false;
-    }
     chain.slice = get_slice(bytes_per_token(mem.written, chain.n_tokens) + bytes_per_token(mem.read, chain.n_tokens),
                             has_matmul(cgraph, chain) ? TOKEN_SLICE_MATMUL_GRANULARITY : TOKEN_SLICE_GRANULARITY);
-    return chain.slice < chain.n_tokens;
+    // results that fit into the cache as a whole gain nothing from slices
+    if (bytes_per_token(mem.reused, chain.n_tokens) * chain.n_tokens > TOKEN_SLICE_CACHE_BYTES && chain.slice < chain.n_tokens) {
+        return true;
+    }
+    chain.slice = chain.n_tokens;
+    return chain.n_tokens >= MIXER_KERNEL_MIN_TOKENS && has_mixer_kernel(cgraph, chain);
 }
 
 static bool overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -337,13 +355,6 @@ static bool find_norm_readers(const ggml_cgraph * cgraph, ggml_cuda_hc_norm_matc
         n_pending += (is_view(cgraph->nodes[i]) ? ggml_node_get_use_count(cgraph, i) : 0) - n_reads;
     }
     return n_pending == 0 && match.pre >= 0 && !match.matmuls.empty();
-}
-
-static int skip_views(const ggml_cgraph * cgraph, int i, int last) {
-    while (i <= last && is_view(cgraph->nodes[i])) {
-        ++i;
-    }
-    return i;
 }
 
 bool ggml_cuda_match_hc_norm(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, ggml_cuda_hc_norm_match & match) {

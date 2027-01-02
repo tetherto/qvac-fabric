@@ -142,6 +142,14 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 #endif // GGML_USE_HIP
 }
 
+static __device__ __forceinline__ void ggml_cuda_prefetch_l1(const void * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+#else
+    GGML_UNUSED(p);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 static __device__ __forceinline__ void ggml_cuda_prefetch_l2(const void * p) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
@@ -1172,6 +1180,7 @@ struct ggml_cuda_type_traits<GGML_TYPE_PQ2_0> {
     static constexpr int qk = QK_PQ2_0;
     static constexpr int qr = QR_PQ2_0;
     static constexpr int qi = QI_PQ2_0;
+    static constexpr int bs = sizeof(block_pq2_0);
 };
 
 // Decode PTQ1_0 in the CPU codec's base-3 order.
@@ -1203,6 +1212,7 @@ struct ggml_cuda_type_traits<GGML_TYPE_PTQ1_0> {
     static constexpr int qk = QK_PTQ1_0;
     static constexpr int qr = QR_PTQ1_0;
     static constexpr int qi = QI_PTQ1_0;
+    static constexpr int bs = sizeof(block_ptq1_0);
 };
 
 // Activation (src1) q8_1 layouts produced by quantize_row_q8_1_cuda and consumed by the MMVQ kernels.
@@ -1540,24 +1550,55 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
-// Results of the matmuls of a MoE whose only reader can read BF16. The matmul may store them in BF16 to save half of the
+// F32 results whose only reader can read BF16. The kernel that computes them may store them in BF16 to save half of the
 // memory traffic, and the reader asks how they are stored.
 struct ggml_cuda_bf16_results {
-    std::unordered_set<const ggml_tensor *> allowed;
-    std::unordered_set<const ggml_tensor *> written;
+    // the bytes of the result, in F32, that may be stored in BF16: other nodes may read the rest
+    struct part {
+        size_t begin;
+        size_t end;
+    };
+    std::unordered_map<const ggml_tensor *, part> allowed;
+    std::unordered_set<const ggml_tensor *>       written;
 
-    // called by the kernel that writes t: whether it has to write BF16
-    bool write(const ggml_tensor * t) {
-        if (allowed.count(t) == 0) {
+    // called by the kernel that writes this part of t: whether it has to write BF16
+    bool write(const ggml_tensor * t, const part & p) {
+        const auto it = allowed.find(t);
+        if (it == allowed.end() || it->second.begin != p.begin || it->second.end != p.end) {
             return false;
         }
         written.insert(t);
         return true;
     }
 
-    // called by the only reader of t: whether t is stored in BF16
+    bool write(const ggml_tensor * t) {
+        return write(t, { 0, ggml_nbytes(t) });
+    }
+
+    // called by the only reader of t, a result or a view of its part: whether it is stored in BF16
     bool read(const ggml_tensor * t) {
-        return written.erase(t) != 0;
+        return written.erase(t->view_src != nullptr ? t->view_src : t) != 0;
+    }
+};
+
+// Lists of cells for ggml_flash_attn_ext_rows that one kernel writes together with their masks. The kernel knows where each list
+// ends: it writes only the last step of the padding, and the attention does not search the mask for the end.
+struct ggml_cuda_cell_lists {
+    struct results {
+        ggml_tensor * list;
+        ggml_tensor * mask;
+    };
+    std::unordered_map<const ggml_tensor *, results> planned; // by the first of the two nodes
+    int32_t *           lengths = nullptr;                    // cells per list, in whole steps of the attention
+    const ggml_tensor * written = nullptr;                    // the mask that lengths belongs to
+
+    // called by the only reader of mask, the result or a view of it: the lengths of its lists, or nullptr
+    const int32_t * read(const ggml_tensor * mask) {
+        if (written == nullptr || (mask != written && mask->view_src != written)) {
+            return nullptr;
+        }
+        written = nullptr;
+        return lengths;
     }
 };
 
@@ -1580,6 +1621,9 @@ struct ggml_backend_cuda_context {
     uint64_t mlp_fusion_count = 0;
     ggml_cuda_bf16_results bf16_results;
     uint64_t bf16_count = 0; // F32 results that a kernel stored in BF16
+    ggml_cuda_cell_lists cell_lists;
+    uint64_t cell_lists_count = 0; // lists of cells written together with their mask
+    uint64_t topk_moe_count   = 0; // routings of the experts run in one kernel
     uint64_t moe_shared_count = 0; // weighted sums of experts that also add the shared expert
 
     uint64_t token_chain_count = 0; // chains of nodes run in slices of tokens

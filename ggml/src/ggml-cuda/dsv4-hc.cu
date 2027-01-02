@@ -352,7 +352,7 @@ static __device__ __forceinline__ float sum_of_squares(const float4 v) {
 // they share the read of x. The norm reduces in the order of rms_norm_f32.
 template <mmq_q8_1_ds_layout ds_layout, int block_size, int vpt>
 static __global__ void hc_post_norm_f32(
-        const float * x, const ggml_cuda_f32_values residual, const float * post, const float * gamma, const ggml_cuda_f32_values dst, float * scales, void * q8_1,
+        const ggml_cuda_f32_values x, const ggml_cuda_f32_values residual, const float * post, const float * gamma, const ggml_cuda_f32_values dst, float * scales, void * q8_1,
         const int n_embd, const int hc, const int64_t n_tokens, const int64_t post_stride, const float eps) {
     ggml_cuda_pdl_lc();
     extern __shared__ float s_sum[];
@@ -361,8 +361,8 @@ static __global__ void hc_post_norm_f32(
     const int64_t it     = stream / hc;
     const int64_t ih     = stream % hc;
 
-    const float4 * x4     = (const float4 *) (x     + it*n_embd);
     const float4 * gamma4 = (const float4 *) (gamma + ih*n_embd);
+    const ggml_cuda_f32_values x_token    = x        + it*n_embd;
     const ggml_cuda_f32_values stream_in  = residual + stream*n_embd;
     const ggml_cuda_f32_values stream_out = dst      + stream*n_embd;
     ggml_cuda_pdl_sync();
@@ -374,7 +374,7 @@ static __global__ void hc_post_norm_f32(
     for (int k = 0; k < vpt; ++k) {
         const int i = threadIdx.x + k*block_size;
         if (i < n_embd/4) {
-            const float4 xi = x4[i];
+            const float4 xi = x_token.load4(i);
             const float4 ri = stream_in.load4(i);
             v[k] = make_float4(xi.x*p + ri.x, xi.y*p + ri.y, xi.z*p + ri.z, xi.w*p + ri.w);
             stream_out.store4(i, v[k]);
@@ -435,13 +435,13 @@ bool ggml_cuda_hc_post_norm_supported(const ggml_tensor * post, const ggml_tenso
 }
 
 void ggml_cuda_op_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul,
-        const ggml_type weight_type, void * q8_1, float * scales, const bool residual_bf16, const bool post_bf16) {
+        const ggml_type weight_type, void * q8_1, float * scales, const bool x_bf16, const bool residual_bf16, const bool post_bf16) {
     GGML_ASSERT(ggml_cuda_hc_post_norm_supported(post, norm, mul));
     const ggml_tensor * weights = post->src[2];
 
     const auto launch = [&](auto ds_layout) {
         launch_hc_post_norm<decltype(ds_layout)::value>(post->ne[0], post->ne[1], post->ne[2], ctx.stream(),
-            (const float *) post->src[0]->data, ggml_cuda_f32_values{ post->src[1]->data, residual_bf16 }, (const float *) weights->data,
+            ggml_cuda_f32_values{ post->src[0]->data, x_bf16 }, ggml_cuda_f32_values{ post->src[1]->data, residual_bf16 }, (const float *) weights->data,
             (const float *) mul->src[1]->data, ggml_cuda_f32_values{ post->data, post_bf16 }, scales, q8_1,
             (int) post->ne[0], (int) post->ne[1], post->ne[2], (int64_t) (weights->nb[1] / sizeof(float)), ggml_get_op_params_f32(norm, 0));
     };

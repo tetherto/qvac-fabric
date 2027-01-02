@@ -208,14 +208,24 @@ static __global__ void top_k_rows_kernel(
     }
 }
 
+// the results of the grouped kernel: the list of cells of each group, its mask, or both
+template <typename T>
+struct top_k_rows_results {
+    int32_t * list;
+    T       * mask;
+    int32_t * lengths;  // if set, lists end after a whole number of steps of length_step cells, behind that only the last step is written
+    int64_t   length_step;
+    int64_t   sl1, sl2, sl3;
+    int64_t   sm1, sm2, sm3;
+};
+
 // one block per group of n_group rows: mark the rows in which each pick is live, then list the marked picks in pick order
 // the rows past ne1 that complete the last group have no picks and no extra cells
 template <typename T, int block_size>
 static __global__ void top_k_rows_grouped_kernel(
-        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst, uint32_t * rows_of_all,
+        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, const top_k_rows_results<T> dst, uint32_t * rows_of_all,
         const int64_t n_res, const int64_t ne1, const int64_t n_grp1, const int64_t ne2, const int32_t n_kv, const int n_group,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
-        const int64_t sd1, const int64_t sd2, const int64_t sd3,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
@@ -232,12 +242,11 @@ static __global__ void top_k_rows_grouped_kernel(
     // the list stores the cell once, the mask stores each row's visibility of it
     auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
         c = c >= 0 && c < n_kv ? c : -1;
-        if constexpr (std::is_same_v<T, int32_t>) {
-            dst[g*sd1 + i2*sd2 + i3*sd3 + e] = c;
-        } else {
-            for (int j = 0; j < n_group; ++j) {
-                dst[(g*n_group + j)*sd1 + i2*sd2 + i3*sd3 + e] = ggml_cuda_cast<T>(c >= 0 && ((rows >> j) & 1) ? 0.0f : -INFINITY);
-            }
+        if (dst.list) {
+            dst.list[g*dst.sl1 + i2*dst.sl2 + i3*dst.sl3 + e] = c;
+        }
+        for (int j = 0; dst.mask && j < n_group; ++j) {
+            dst.mask[(g*n_group + j)*dst.sm1 + i2*dst.sm2 + i3*dst.sm3 + e] = ggml_cuda_cast<T>(c >= 0 && ((rows >> j) & 1) ? 0.0f : -INFINITY);
         }
     };
 
@@ -316,13 +325,25 @@ static __global__ void top_k_rows_grouped_kernel(
         const int64_t i1 = g*n_group + j;
         emit(e_extra + k, i1 < ne1 ? extra[(k % n_extra)*se0 + i1*se1 + i2*se2 + i3*se3] : -1, 1u << j);
     }
-    for (int64_t e = e_extra + n_group*n_extra + threadIdx.x; e < n_res; e += block_size) {
-        emit(e, -1, 0);
+    auto pad = [&](const int64_t begin, const int64_t end) {
+        for (int64_t e = begin + threadIdx.x; e < end; e += block_size) {
+            emit(e, -1, 0);
+        }
+    };
+    const int64_t e_pad = e_extra + n_group*n_extra;
+    const int64_t e_end = dst.lengths ? min(GGML_PAD(max(e_pad, (int64_t) 1), dst.length_step), n_res) : n_res;
+    pad(e_pad, e_end);
+    if (dst.lengths) {
+        pad(max(e_end, n_res - dst.length_step), n_res);
+        if (threadIdx.x == 0) {
+            dst.lengths[ig] = e_end;
+        }
     }
 }
 
 template <typename T>
-static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * list, ggml_tensor * mask, int32_t * lengths = nullptr, const int length_step = 1) {
+    const ggml_tensor * dst    = list ? list : mask;
     const ggml_tensor * top_k  = dst->src[0];
     const ggml_tensor * score  = dst->src[1];
     const ggml_tensor * blocks = dst->src[2];
@@ -335,13 +356,20 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t n_grp1  = (top_k->ne[1] + n_group - 1)/n_group;
     const int64_t n_groups = n_grp1*top_k->ne[2]*top_k->ne[3];
 
-    GGML_ASSERT(dst->nb[0] == sizeof(T));
+    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
     GGML_ASSERT(n_groups <= INT_MAX);
 
     ggml_cuda_pool_alloc<uint32_t> rows_of(ctx.pool(), n_groups*n_pick);
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
+    const size_t sm = sizeof(T);
+
+    const top_k_rows_results<T> results = {
+        list ? (int32_t *) list->data : nullptr, mask ? (T *) mask->data : nullptr, lengths, length_step,
+        list ? (int64_t) (list->nb[1]/si) : 0, list ? (int64_t) (list->nb[2]/si) : 0, list ? (int64_t) (list->nb[3]/si) : 0,
+        mask ? (int64_t) (mask->nb[1]/sm) : 0, mask ? (int64_t) (mask->nb[2]/sm) : 0, mask ? (int64_t) (mask->nb[3]/sm) : 0,
+    };
 
     const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
     const dim3 grid_dims(n_groups, 1, 1);
@@ -352,10 +380,9 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             score  ? (const float   *) score->data  : nullptr,
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
-            (T *) dst->data, rows_of.get(),
+            results, rows_of.get(),
             n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
             top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
-            dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
             blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
@@ -370,7 +397,11 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const ggml_tensor * extra  = dst->src[3];
 
     if (ggml_get_op_params_i32(dst, 1) > 1) {
-        top_k_rows_grouped_cuda<T>(ctx, dst);
+        if constexpr (std::is_same_v<T, int32_t>) {
+            top_k_rows_grouped_cuda<half>(ctx, dst, nullptr);
+        } else {
+            top_k_rows_grouped_cuda<T>(ctx, nullptr, dst);
+        }
         return;
     }
 
@@ -420,4 +451,9 @@ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         default:
             GGML_ABORT("unsupported type");
     }
+}
+
+void ggml_cuda_op_top_k_rows_with_mask(ggml_backend_cuda_context & ctx, ggml_tensor * list, ggml_tensor * mask, int32_t * lengths, const int length_step) {
+    GGML_ASSERT(mask->type == GGML_TYPE_F16);
+    top_k_rows_grouped_cuda<half>(ctx, list, mask, lengths, length_step);
 }

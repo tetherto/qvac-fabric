@@ -1,7 +1,9 @@
 #include "nvrtc-fusion.cuh"
+#include "f32-values.cuh"
 #include "l2-clip.cuh"
 #include "mmq.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "topk-moe.cuh"
 #include "token-slices.cuh"
 
 #ifdef GGML_CUDA_NVRTC_FUSION
@@ -180,6 +182,12 @@ static bool nf_index_changing(const ggml_tensor * t) {
 // planning: which nodes are kept in registers, which are stored, and how stores group into kernels
 // ---------------------------------------------------------------------------------------------
 
+struct nf_bf16_slots {
+    int                 ptr;
+    int                 flag;
+    const ggml_tensor * x;
+};
+
 struct nf_kernel {
     std::vector<int>                 stores; // nodes written to memory by the kernel
     std::vector<int>                 cone;   // nodes computed in registers only
@@ -198,6 +206,8 @@ struct nf_kernel {
     std::string                      name;
     std::vector<int>                 sinks;    // quantized copies written by the kernel
     std::vector<int>                 no_f32;   // stores whose F32 copy nobody reads
+    std::vector<const ggml_tensor *> bf16;     // inputs that may be stored in BF16
+    std::vector<nf_bf16_slots>       bf16_slots;
     unsigned   grid[3]  = { 1, 1, 1 };
     unsigned   block[3] = { 1, 1, 1 };
     CUfunction fn       = nullptr;
@@ -306,6 +316,18 @@ struct nf_graph {
                     }
                 }
                 i += count - 1;
+            }
+        }
+        // same for the routing of the experts, which would sort the scores of all experts otherwise
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_topk_moe_match m;
+            if (ggml_cuda_match_topk_moe(g, i, m)) {
+                for (int k = 0; k < m.node_count; ++k) {
+                    if (kind[i + k] != NF_VIEW) {
+                        kind[i + k] = NF_NONE;
+                    }
+                }
+                i += m.node_count - 1;
             }
         }
         for (int i = 0; i < n; ++i) {
@@ -743,6 +765,12 @@ static __device__ __forceinline__ float bsum(float v, float * sm) {
 }
 )";
 
+// offs: the offset of the value in F32
+static const char * nf_preamble_bf16 = R"(static __device__ __forceinline__ float ld_f32_or_bf16(const char * p, long long offs, bool bf16) {
+    return __uint_as_float(bf16 ? (u32) *(const unsigned short *) (p + offs / 2) << 16 : *(const u32 *) (p + offs));
+}
+)";
+
 static const char * nf_type_sfx(ggml_type t) {
     switch (t) {
         case GGML_TYPE_F16:  return "f16";
@@ -943,8 +971,21 @@ struct nf_gen {
             K.ins_identity[ii] = 0;
         }
         const std::string v = var();
-        line("const float " + v + " = ld_" + nf_type_sfx(x->type) + "(" + ptr(x) + offset(x, ix) + ");");
+        if (std::find(K.bf16.begin(), K.bf16.end(), x) != K.bf16.end()) {
+            line("const float " + v + " = ld_f32_or_bf16(" + ptr(x) + ", 0" + offset(x, ix) + ", " + bf16_flag(x) + " != 0);");
+        } else {
+            line("const float " + v + " = ld_" + nf_type_sfx(x->type) + "(" + ptr(x) + offset(x, ix) + ");");
+        }
         return v;
+    }
+
+    std::string bf16_flag(const ggml_tensor * x) {
+        const size_t      n    = K.params.size();
+        const std::string flag = slot("bf16" + tkey(x), 0);
+        if (K.params.size() != n) {
+            K.bf16_slots.push_back({ slots["ptr" + tkey(x)], slots["bf16" + tkey(x)], x });
+        }
+        return flag;
     }
 
     idx4 bcast(const ggml_tensor * b, const ggml_tensor * t, const idx4 & ix) {
@@ -1427,6 +1468,9 @@ struct nf_gen {
             }() + "    }\n" + body;
         }
         std::string src = nf_preamble;
+        if (!K.bf16_slots.empty()) {
+            src += nf_preamble_bf16;
+        }
         src += "struct P { u64 v[" + std::to_string(std::max<size_t>(1, K.params.size())) + "]; };\n";
         src += "extern \"C\" __global__ void __launch_bounds__(" + std::to_string(nthreads) + ") nf_k(const P p) {\n";
         src += body;
@@ -2317,6 +2361,7 @@ struct nf_cached_kernel {
     std::vector<uint64_t>            params;
     std::vector<std::pair<int, int>> ptr_slots;  // slot, canonical tensor
     std::vector<std::array<int, 3>>  sink_slots; // slot, position in the kernel's sink list, field
+    std::vector<std::array<int, 3>>  bf16_slots; // pointer slot, flag slot, canonical tensor
     std::vector<int>                 ins;
     std::vector<uint8_t>             ins_identity;
     std::vector<int>                 store_slots;
@@ -2352,7 +2397,7 @@ static std::vector<const ggml_tensor *> nf_canonical(const nf_graph & P, const n
 static std::string nf_signature(const nf_graph & P, const nf_kernel & k, const std::vector<const ggml_tensor *> & canon,
                                 const std::vector<ggml_cuda_nvrtc_quant_sink> * sinks, int device) {
     struct desc {
-        int32_t role, op, type, kind, taint, no_f32, view_src;
+        int32_t role, op, type, kind, taint, no_f32, bf16, view_src;
         int32_t src[GGML_MAX_SRC];
         int64_t ne[4];
         size_t  nb[4];
@@ -2378,6 +2423,7 @@ static std::string nf_signature(const nf_graph & P, const nf_kernel & k, const s
         memcpy(d.ne, t->ne, sizeof(d.ne));
         memcpy(d.nb, t->nb, sizeof(d.nb));
         d.view_offs = t->view_offs;
+        d.bf16 = std::find(k.bf16.begin(), k.bf16.end(), t) != k.bf16.end();
         if (member) {
             d.op     = t->op;
             d.kind   = P.kind[i];
@@ -2464,8 +2510,38 @@ static void nf_assign_sinks(nf_graph & P, std::vector<ggml_cuda_nvrtc_quant_sink
     }
 }
 
+// whether a store that goes to memory overlaps t
+static bool nf_stores_overlap(const nf_graph & P, const nf_kernel & k, const ggml_tensor * t) {
+    return std::any_of(k.stores.begin(), k.stores.end(), [&](const int s) {
+        return !std::binary_search(k.no_f32.begin(), k.no_f32.end(), s) && nf_overlap(nf_range_of(P.node(s)), nf_range_of(t));
+    });
+}
+
+// attach the inputs that may be stored in BF16 to the kernel that reads them, after nf_assign_sinks.
+// a value in BF16 is not at the address that it has in F32, so the kernel may not store a result over the input
+static void nf_assign_bf16_inputs(nf_graph & P, const std::vector<ggml_cuda_nvrtc_bf16_input> & inputs) {
+    for (const ggml_cuda_nvrtc_bf16_input & in : inputs) {
+        const auto reads   = [&](const nf_kernel & k) { return k.alive && P.is_member(k, in.reader); };
+        const auto it      = std::find_if(P.ks.begin(), P.ks.end(), reads);
+        const bool one     = std::count_if(P.ks.begin(), P.ks.end(), reads) == 1;
+        const auto * root  = in.x->view_src != nullptr ? in.x->view_src : in.x;
+        if (one && in.x->type == GGML_TYPE_F32 && !nf_stores_overlap(P, *it, root)) {
+            it->bf16.push_back(in.x);
+        }
+    }
+}
+
+static void nf_accept_bf16_inputs(const nf_graph & P, std::vector<ggml_cuda_nvrtc_bf16_input> & inputs) {
+    for (ggml_cuda_nvrtc_bf16_input & in : inputs) {
+        in.accepted = std::any_of(P.ks.begin(), P.ks.end(), [&](const nf_kernel & k) {
+            return k.alive && std::any_of(k.bf16_slots.begin(), k.bf16_slots.end(), [&](const nf_bf16_slots & s) { return s.x == in.x; });
+        });
+    }
+}
+
 ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
-        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_quant_sink> * sinks) {
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_quant_sink> * sinks,
+        std::vector<ggml_cuda_nvrtc_bf16_input> * bf16_inputs) {
     if (!ggml_cuda_nvrtc_fusion_enabled() || cgraph->n_nodes == 0 || nf_small_batch(cgraph)) {
         return nullptr;
     }
@@ -2480,6 +2556,9 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
     static const bool fp8_off = getenv("GGML_CUDA_NVRTC_FP8") != nullptr && atoi(getenv("GGML_CUDA_NVRTC_FP8")) == 0;
     if (sinks != nullptr && !fp8_off && !nf_verify()) {
         nf_assign_sinks(P, *sinks);
+    }
+    if (bf16_inputs != nullptr && !nf_verify()) {
+        nf_assign_bf16_inputs(P, *bf16_inputs);
     }
 
     int n_gen_fail = 0, n_compile_fail = 0, n_mem_fail = 0;
@@ -2517,6 +2596,9 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
                         k.params[ss[0]] = u;
                     }
                 }
+                for (const auto & bs : c.bf16_slots) {
+                    k.bf16_slots.push_back({ bs[0], bs[1], canon[bs[2]] });
+                }
                 k.ins.clear();
                 for (int ci : c.ins) {
                     k.ins.push_back(canon[ci]);
@@ -2553,6 +2635,9 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
                 for (const auto & ss : gen.sink_slots) {
                     const int pos = (int) (std::find(k.sinks.begin(), k.sinks.end(), ss[1]) - k.sinks.begin());
                     c.sink_slots.push_back({ ss[0], pos, ss[2] });
+                }
+                for (const nf_bf16_slots & s : k.bf16_slots) {
+                    c.bf16_slots.push_back({ s.ptr, s.flag, index_of(s.x) });
                 }
                 for (const ggml_tensor * t : k.ins) {
                     const int ci = index_of(t);
@@ -2645,6 +2730,10 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
         }
     }
 
+    if (bf16_inputs != nullptr) {
+        nf_accept_bf16_inputs(P, *bf16_inputs);
+    }
+
     ggml_cuda_nvrtc_plan * plan = new ggml_cuda_nvrtc_plan;
     plan->n_nodes = P.n;
     plan->claimed.assign(P.n, 0);
@@ -2692,6 +2781,14 @@ ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
     return plan;
 }
 
+static void nf_set_storage(nf_kernel & k, ggml_backend_cuda_context & ctx) {
+    for (const nf_bf16_slots & s : k.bf16_slots) {
+        const bool bf16  = ctx.bf16_results.read(s.x);
+        k.params[s.ptr]  = (uint64_t) (uintptr_t) ggml_cuda_f32_values_of(s.x, bf16).data;
+        k.params[s.flag] = bf16;
+    }
+}
+
 void ggml_cuda_nvrtc_fusion_free(ggml_cuda_nvrtc_plan * plan) {
     delete plan;
 }
@@ -2706,6 +2803,7 @@ bool ggml_cuda_nvrtc_fusion_run(ggml_cuda_nvrtc_plan * plan, ggml_backend_cuda_c
     const int ik = plan->anchor_kernel[i];
     if (ik >= 0) {
         nf_kernel & k = plan->ks[ik];
+        nf_set_storage(k, ctx);
         void * args[] = { k.params.data() };
         const CUresult res = cuLaunchKernel(k.fn, k.grid[0], k.grid[1], k.grid[2], k.block[0], k.block[1], k.block[2], 0,
                                             (CUstream) ctx.stream(), args, nullptr);
