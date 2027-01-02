@@ -493,6 +493,14 @@ struct Stream::Impl {
 
     enum class Lifecycle { Active, Finalized, Failed };
     Lifecycle lifecycle = Lifecycle::Active;
+
+    // an exception part-way leaves caches, features and hypotheses out of step, so the stream must not be reused
+    struct FailOnThrow {
+        Lifecycle * lc;
+        ~FailOnThrow() { if (lc) *lc = Lifecycle::Failed; }
+        void dismiss() noexcept { lc = nullptr; }
+    };
+    FailOnThrow fail_on_throw() noexcept { return FailOnThrow{ &lifecycle }; }
     Result final_result;
     uint64_t start_cancel_gen = 0;
 
@@ -810,6 +818,7 @@ void Stream::accept_waveform(const float * pcm, size_t samples, int sample_rate)
         return;
     }
 
+    auto fail_guard = impl_->fail_on_throw();
     const auto t0 = Clock::now();
     const int n_new = impl_->fbank_stream.push(pcm, samples, impl_->pending_fbank);
     impl_->pending_frames += n_new;
@@ -817,6 +826,7 @@ void Stream::accept_waveform(const float * pcm, size_t samples, int sample_rate)
 
     impl_->process_available_chunks();
     impl_->accepted_samples += samples;
+    fail_guard.dismiss();
 }
 
 Result Stream::partial() const {
@@ -847,6 +857,7 @@ Result Stream::finalize(float tail_silence_s) {
         return impl_->final_result;
     }
 
+    auto fail_guard = impl_->fail_on_throw();
     const auto & cfg = impl_->engine->model->config();
     if (tail_silence_s > 0.0f) {
         const size_t n_sil = static_cast<size_t>(std::llround(
@@ -872,6 +883,7 @@ Result Stream::finalize(float tail_silence_s) {
     }
 
     impl_->final_result = impl_->snapshot(/*finalized=*/true);
+    fail_guard.dismiss();
     impl_->lifecycle = Impl::Lifecycle::Finalized;
     return impl_->final_result;
 }
