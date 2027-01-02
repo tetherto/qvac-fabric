@@ -5849,6 +5849,8 @@ static bool ggml_cuda_match_mlp_bf16(const ggml_cgraph * cgraph, int i, ggml_cud
 struct ggml_cuda_cutlass_activation_plan;
 static const ggml_cuda_cutlass_activation * ggml_cuda_activation_plan_prepare(
         ggml_cuda_cutlass_activation_plan & plan, ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+// whether the kernel for HC_POST + norm + quantize is planned for node i
+static bool ggml_cuda_activation_plan_has_hc_post_norm(const ggml_cuda_cutlass_activation_plan & plan, int i);
 static int ggml_cuda_try_fuse_mlp_bf16(ggml_backend_cuda_context *         cuda_ctx,
                                        ggml_cgraph *                       cgraph,
                                        int                                 i,
@@ -5937,10 +5939,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-            const int output_idx = i + match.node_count - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
-                ggml_cuda_op_moe_weighted_reduction(
-                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+            const auto memory_ok = [&](const int node_count) {
+                const int output_idx = i + node_count - 1;
+                return ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, &output_idx, 1);
+            };
+            ggml_cuda_moe_shared_expert shared;
+            if (ggml_cuda_match_moe_shared_expert(cgraph, i, match, shared) && memory_ok(match.node_count + shared.node_count)) {
+                ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, match, &shared);
+                cuda_ctx->moe_shared_count++;
+                return match.node_count + shared.node_count - 1;
+            }
+            if (memory_ok(match.node_count)) {
+                ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, match);
                 return match.node_count - 1;
             }
         }
@@ -6169,6 +6179,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                 break;
             }
             if (!ggml_are_same_layout(cgraph->nodes[i + n_fuse]->src[1], cgraph->nodes[i + n_fuse + 1]->src[1])) {
+                break;
+            }
+            // the kernel of the expert sum takes its MULs
+            ggml_cuda_moe_weighted_reduction_match sum;
+            if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + n_fuse + 1, sum)) {
                 break;
             }
         }
@@ -6800,7 +6815,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         return 1;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID }) &&
+        (activation_plan == nullptr || !ggml_cuda_activation_plan_has_hc_post_norm(*activation_plan, i + 3))) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
     }
@@ -6902,6 +6918,7 @@ struct ggml_cuda_cutlass_activation_plan {
         ggml_cuda_hc_norm_match             hc_norm_match; // post >= 0: the kernel of that HC_POST quantizes src1, which is not stored
         size_t                              hc_norm_offset      = 0;
         ggml_cuda_hc_norm                   hc_norm; // x is set once the kernel ran
+        bool                                post_bf16           = false; // the kernel stores the result of the HC_POST in BF16
         bool                                src1_written        = true; // Q8_1: false if a kernel wrote only the copy
         int                                 hc_up               = -1; // >= 0: the mixer kernel that starts at this node can write the Q8_1 copy
         bool                                hc_pre_private      = false; // hc_up >= 0: only the group reads the result of the mixer
@@ -6979,10 +6996,17 @@ struct ggml_cuda_cutlass_activation_plan {
         const ggml_tensor * mul    = cgraph->nodes[it->hc_norm_match.mul];
         char *              q8_1   = workspace + it->workspace_offset;
         float *             scales = (float *) (q8_1 + it->hc_norm_offset);
-        ggml_cuda_op_hc_post_norm(ctx, post, cgraph->nodes[it->hc_norm_match.norm], mul, it->nodes.front()->src[0]->type, q8_1, scales);
-        it->hc_norm  = { post, mul->src[1], scales };
+        ggml_cuda_op_hc_post_norm(ctx, post, cgraph->nodes[it->hc_norm_match.norm], mul, it->nodes.front()->src[0]->type, q8_1, scales,
+                                  is_bf16_stream(post->src[1]), it->post_bf16);
+        it->hc_norm  = { post, mul->src[1], scales, it->post_bf16 };
         it->prepared = true;
+        ctx.bf16_count += it->post_bf16;
         return true;
+    }
+
+    // whether t is the result of an HC_POST that its kernel stored in BF16
+    bool is_bf16_stream(const ggml_tensor * t) const {
+        return std::any_of(groups.begin(), groups.end(), [&](const group & g) { return g.hc_norm.x == t && g.hc_norm.x_bf16; });
     }
 
     // runs the up matmul of a mixer together with its HC_PRE, and quantizes the result if a group reads it
@@ -7239,6 +7263,10 @@ static const ggml_cuda_cutlass_activation * ggml_cuda_activation_plan_prepare(
     return plan.prepare(ctx, node);
 }
 
+static bool ggml_cuda_activation_plan_has_hc_post_norm(const ggml_cuda_cutlass_activation_plan & plan, const int i) {
+    return std::any_of(plan.groups.begin(), plan.groups.end(), [&](const auto & g) { return g.hc_norm_match.post == i; });
+}
+
 static bool ggml_cuda_mmq_src1_sharing_enabled() {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_MMQ_SRC1_SHARING") != nullptr;
     return !disabled;
@@ -7382,6 +7410,27 @@ static void ggml_cuda_plan_add_hc_copies(ggml_cuda_cutlass_activation_plan & pla
             ggml_cuda_plan_add_hc_up_pre(plan, cgraph, up, pre);
         }
         i = chain.last;
+    }
+}
+
+// whether results that only the fused kernels of this backend read may be stored in BF16, which changes their rounding
+static bool ggml_cuda_bf16_intermediates_enabled(const ggml_backend_cuda_context & ctx) {
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BF16_INTERMEDIATES");
+    return !disabled && !ggml_cuda_fusion_disabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_DGX_SPARK;
+}
+
+// Lets the kernels of the mixers store the streams in BF16. The norm in the same kernel and the residual of the next
+// mixer have to be the only readers.
+static void ggml_cuda_plan_add_bf16_streams(ggml_cuda_cutlass_activation_plan & plan, const ggml_cgraph * cgraph) {
+    const auto is_residual = [&](const ggml_tensor * t) {
+        return std::any_of(plan.groups.begin(), plan.groups.end(), [&](const auto & g) {
+            return g.hc_norm_match.post >= 0 && cgraph->nodes[g.hc_norm_match.post]->src[1] == t;
+        });
+    };
+    for (auto & g : plan.groups) {
+        const int i = g.hc_norm_match.post;
+        g.post_bf16 = i >= 0 && ggml_node_get_use_count(cgraph, i) == 2 && (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            is_residual(cgraph->nodes[i]);
     }
 }
 
@@ -7553,6 +7602,9 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
             it->first = it->hc_up;
         }
         ++it;
+    }
+    if (ggml_cuda_bf16_intermediates_enabled(*cuda_ctx)) {
+        ggml_cuda_plan_add_bf16_streams(plan, cgraph);
     }
 
     std::sort(plan.groups.begin(), plan.groups.end(),
@@ -7918,6 +7970,58 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+// below this the traffic of the results does not limit the speed
+static constexpr int64_t BF16_RESULTS_MIN_TOKENS = 512;
+
+// whether node i_reader is the only reader of t, one of the nodes before it
+static bool ggml_cuda_is_only_reader(const ggml_cgraph * cgraph, const int i_reader, const ggml_tensor * t) {
+    for (int i = i_reader - 1; i >= 0; --i) {
+        if (cgraph->nodes[i] == t) {
+            return (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && t->view_src == nullptr && ggml_node_get_use_count(cgraph, i) == 1;
+        }
+    }
+    return false;
+}
+
+// the fused weighted sum that starts at node i reads the outputs of the experts, whichever matmul or scale writes them
+static const ggml_tensor * ggml_cuda_bf16_input_of_weighted_sum(const ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_moe_weighted_reduction_match match;
+    if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+        return nullptr;
+    }
+    const int i_dst = i + match.node_count - 1;
+    return ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &i_dst, 1) ? match.experts : nullptr;
+}
+
+// the matmul of the experts at node i quantizes its input to 4 bits
+static const ggml_tensor * ggml_cuda_bf16_input_of_experts(const ggml_cgraph * cgraph, const int i, const int cc) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (!ggml_cuda_mmq_id_can_read_bf16(node, cc) || ggml_cuda_should_use_mmq_few(node->src[0], node->src[1], node->src[2], cc) ||
+        !ggml_cuda_should_use_mmq(node->src[0]->type, cc, node->ne[2], node->src[0]->ne[2])) {
+        return nullptr;
+    }
+    return node->src[1];
+}
+
+// DGX Spark: the matmuls of the experts write their results at the speed of the memory, and the readers read at that speed
+static void ggml_cuda_allow_bf16_results(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    ctx.bf16_results.allowed.clear();
+    ctx.bf16_results.written.clear();
+    if (!ggml_cuda_bf16_intermediates_enabled(ctx)) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * t = ggml_cuda_bf16_input_of_weighted_sum(cgraph, i);
+        if (t == nullptr) {
+            t = ggml_cuda_bf16_input_of_experts(cgraph, i, cc);
+        }
+        if (t != nullptr && t->ne[2]*t->ne[3] >= BF16_RESULTS_MIN_TOKENS && ggml_cuda_is_only_reader(cgraph, i, t)) {
+            ctx.bf16_results.allowed.insert(t);
+        }
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -7990,6 +8094,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif
 
+    if ((!use_cuda_graph || cuda_graph_update_required) && !concurrent_events_active) {
+        ggml_cuda_allow_bf16_results(*cuda_ctx, cgraph);
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -8005,6 +8113,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef GGML_CUDA_NVRTC_FUSION
     ggml_cuda_nvrtc_fusion_free(nvrtc_plan);
 #endif
+    GGML_ASSERT(!evaluated || cuda_ctx->bf16_results.written.empty());
     if (!evaluated) {
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) {
@@ -8067,6 +8176,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    if (!disable_fusion) {
+        ggml_cuda_move_moe_sums_to_shared_expert(cgraph);
+    }
 
 #ifdef GGML_CUDA_NVRTC_FUSION
     if (params != nullptr && ggml_cuda_nvrtc_active()) {
@@ -8164,11 +8277,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
             ggml_cuda_moe_weighted_reduction_match match;
             if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
-                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
-                if (match.expert_scale != nullptr) {
-                    params->add_alloc_dep(
-                        params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+                ggml_cuda_moe_shared_expert shared;
+                const bool    has_shared = ggml_cuda_match_moe_shared_expert(cgraph, i, match, shared);
+                ggml_tensor * dst        = has_shared ? shared.dst : match.dst;
+                for (const ggml_tensor * t : { match.experts, match.weights, match.expert_scale, shared.out, shared.gate }) {
+                    if (t != nullptr) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), dst);
+                    }
                 }
                 i += match.node_count - 1;
             }
@@ -9690,6 +9805,16 @@ static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
     return ctx->mlp_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_moe_shared_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->moe_shared_count;
+}
+
+static uint64_t ggml_backend_cuda_bf16_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->bf16_count;
+}
+
 #ifdef GGML_CUDA_NVRTC_FUSION
 static uint64_t ggml_backend_cuda_q8_1_sink_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
@@ -9750,12 +9875,20 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_device_supports_async_upload;
     }
     // only on the device that uses these paths, so that tests expect them only there
-    if (strcmp(name, "ggml_backend_cuda_token_chain_count") == 0 || strcmp(name, "ggml_backend_cuda_mm_gdn_conv_count") == 0) {
-        const auto & info = ggml_cuda_info();
-        if (info.device_count == 0 || info.devices[0].cc != GGML_CUDA_CC_DGX_SPARK) {
-            return nullptr;
+    const auto & info = ggml_cuda_info();
+    if (info.device_count > 0 && info.devices[0].cc == GGML_CUDA_CC_DGX_SPARK) {
+        if (strcmp(name, "ggml_backend_cuda_token_chain_count") == 0) {
+            return (void *)ggml_backend_cuda_token_chain_count;
         }
-        return strcmp(name, "ggml_backend_cuda_token_chain_count") == 0 ? (void *)ggml_backend_cuda_token_chain_count : (void *)ggml_backend_cuda_mm_gdn_conv_count;
+        if (strcmp(name, "ggml_backend_cuda_mm_gdn_conv_count") == 0) {
+            return (void *)ggml_backend_cuda_mm_gdn_conv_count;
+        }
+        if (strcmp(name, "ggml_backend_cuda_bf16_count") == 0) {
+            return (void *)ggml_backend_cuda_bf16_count;
+        }
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_shared_count") == 0) {
+        return (void *)ggml_backend_cuda_moe_shared_count;
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;

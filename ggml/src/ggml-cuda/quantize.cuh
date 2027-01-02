@@ -58,6 +58,7 @@ void quantize_mmq_few_id_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max, cudaStream_t stream);
 
+// x_bf16: x points to BF16 values, NVFP4 only
 void quantize_mmq_fp4_cuda(const float *   x,
                              const int32_t * ids,
                              void *          vy,
@@ -72,7 +73,8 @@ void quantize_mmq_fp4_cuda(const float *   x,
                              int64_t         ne1,
                              int64_t         ne2,
                              int64_t         ne3,
-                             cudaStream_t    stream);
+                             cudaStream_t    stream,
+                             bool            x_bf16 = false);
 
 // quantize each token once and scatter the block to its compact rows (via the inverse map)
 void quantize_scatter_mmq_fp4_cuda(const float *   x,

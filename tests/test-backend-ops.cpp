@@ -9482,6 +9482,167 @@ struct test_q8_1_sink : public test_case {
     }
 };
 
+// The down matmul of a MoE and the weighted sum over the experts of a token, which is the only reader of the expert outputs:
+// DGX Spark stores them in BF16. gate_up: the fused gate and up matmuls compute the input of the down matmul, which is
+// stored in BF16 too for NVFP4 weights.
+struct test_moe_bf16_experts : public test_case {
+    const ggml_type type;
+    const int64_t   n_t;
+    const bool      reader; // another node reads the expert outputs too
+    const bool      scaled; // each expert has a scale that is applied to its outputs
+    const bool      gate_up;
+
+    const int64_t n_embd = 512, n_ff = 256, n_expert = 16, n_used = 8;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_moe_bf16_experts(ggml_type type, int64_t n_t, bool reader = false, bool scaled = false, bool gate_up = false) :
+        type(type), n_t(n_t), reader(reader), scaled(scaled), gate_up(gate_up) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_BF16_EXPERTS";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(type, n_t, reader, scaled, gate_up); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { // NVFP4: the GPU rounds the inputs of each matmul to 4 bits
+        return (type == GGML_TYPE_NVFP4 ? 2e-2 : 5e-4) * (gate_up ? 2 : 1);
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bf16_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool is_bf16() const { return n_t >= 512 && (!reader || (gate_up && type == GGML_TYPE_NVFP4)); }
+
+    bool expect_fusion()    override { return has_counter &&  is_bf16(); }
+    bool expect_no_fusion() override { return has_counter && !is_bf16(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * down    = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_expert);
+        ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_t);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_t);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gate_up ? n_embd : n_ff, gate_up ? 1 : n_used, n_t);
+        if (gate_up) {
+            ggml_tensor * up   = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert), x, ids);
+            ggml_tensor * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert), x, ids);
+            x = ggml_swiglu_split(ctx, gate, up);
+        }
+
+        ggml_tensor * experts = ggml_mul_mat_id(ctx, down, x, ids);
+        if (scaled) {
+            ggml_tensor * scale = ggml_reshape_3d(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert), 1, n_expert, 1);
+            experts = ggml_mul(ctx, experts, ggml_get_rows(ctx, ggml_repeat_4d(ctx, scale, 1, n_expert, n_t, 1), ids));
+        }
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        const auto expert = [&](int64_t i) { return ggml_view_2d(ctx, weighted, n_embd, n_t, weighted->nb[2], i * weighted->nb[1]); };
+        ggml_tensor * sum = expert(0);
+        for (int64_t i = 1; i < n_used; ++i) {
+            sum = ggml_add(ctx, sum, expert(i));
+        }
+        keep(sum);
+        return reader ? keep(ggml_sum_rows(ctx, experts)) : sum;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ids") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<int32_t> order(n_expert);
+            std::iota(order.begin(), order.end(), 0);
+            for (int64_t i = 0; i < n_t; ++i) {
+                std::shuffle(order.begin(), order.end(), rng);
+                ggml_backend_tensor_set(t, order.data(), i * t->nb[1], n_used * sizeof(int32_t));
+            }
+        }
+    }
+};
+
+// The weighted sum over the experts of a token and the ADD of the shared expert behind it, with or without a gate per token.
+struct test_moe_shared_expert : public test_case {
+    const int64_t n_t;
+    const int     n_used;
+    const bool    gated;
+    const bool    sum_read; // another node reads the sum without the shared expert: no fusion
+    const bool    between;  // a matmul between the sum and the ADD computes the shared expert: graph_optimize moves the sum
+
+    const int64_t n_embd = 384;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_moe_shared_expert(int64_t n_t, int n_used, bool gated, bool sum_read = false, bool between = false)
+        : n_t(n_t), n_used(n_used), gated(gated), sum_read(sum_read), between(between) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_SHARED_EXPERT";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(n_t, n_used, gated, sum_read, between); }
+    double max_nmse_err() override { return between ? 5e-4 : 1e-7; } // the matmul has the limit of test_mul_mat
+    bool run_whole_graph() override { return true; }
+    bool needs_graph_optimizer(ggml_backend_t) override { return between; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_moe_shared_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool expect_fusion()    override { return has_counter && !sum_read; }
+    bool expect_no_fusion() override { return has_counter &&  sum_read; }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, n_t);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_t);
+        ggml_tensor * shared  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t);
+        ggml_tensor * gate    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_t);
+
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        const auto expert = [&](int64_t i) { return ggml_view_2d(ctx, weighted, n_embd, n_t, weighted->nb[2], i * weighted->nb[1]); };
+        ggml_tensor * sum = expert(0);
+        for (int64_t i = 1; i < n_used; ++i) {
+            sum = ggml_add(ctx, sum, expert(i));
+        }
+        if (sum_read) {
+            keep(sum);
+        }
+        if (between) {
+            shared = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), shared);
+        }
+        return keep(ggml_add(ctx, sum, gated ? ggml_mul(ctx, shared, ggml_sigmoid(ctx, gate)) : shared));
+    }
+};
+
 // elementwise groups of a Qwen3.5/3.6 layer, for generated fused kernels (GGML_CUDA_NVRTC_FUSION)
 struct test_qwen35_elementwise : public test_case {
     const int     pattern;
@@ -9750,6 +9911,94 @@ struct test_hc_token_slices : public test_case {
             keep(ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, 256), pre));
         }
         keep(ggml_mul_mat(ctx, inject, xn));
+        return verify.back();
+    }
+};
+
+// Mixers that add to the streams one after the other. A stream that only the mixer behind it and the next HC_POST read is
+// stored in BF16 on DGX Spark, the last one is an output of the graph.
+struct test_hc_bf16_streams : public test_case {
+    const int64_t   n_t;
+    const int       n_mixers;
+    const ggml_type type_up;     // Q8_0: the mixers run in one kernel, F16: in slices of tokens, F32: as a whole
+    const bool      gate_chain;  // SCALE -> SIGMOID -> SCALE computes the weights of the HC_POST
+    const bool      stream_read; // another node reads each stream too
+
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t n_lo   = 256;
+
+    std::vector<ggml_tensor *> verify;
+    mutable bool has_counter = false;
+
+    test_hc_bf16_streams(int64_t n_t, int n_mixers, ggml_type type_up = GGML_TYPE_Q8_0, bool gate_chain = false, bool stream_read = false)
+        : n_t(n_t), n_mixers(n_mixers), type_up(type_up), gate_chain(gate_chain), stream_read(stream_read) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_BF16_STREAMS";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(n_t, n_mixers, type_up, gate_chain, stream_read); }
+    bool run_whole_graph() override { return true; }
+    // each mixer adds the error of test_hc_token_slices. Backends that do not multiply in the integers of the CPU differ more,
+    // and there the error itself adds up, so its square grows with the square of the mixers
+    double max_nmse_err(ggml_backend_t backend) override {
+        return backend_is_of(backend, "CUDA") ? 3e-3 * n_mixers : 6e-3 * n_mixers * n_mixers;
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bf16_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool is_bf16() const { return n_t >= 1000 && n_mixers > 1 && !stream_read; }
+
+    bool expect_fusion()    override { return has_counter &&  is_bf16(); }
+    bool expect_no_fusion() override { return has_counter && !is_bf16(); }
+
+    ggml_tensor * keep(ggml_tensor * t) {
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+        ggml_set_output(t);
+        verify.push_back(t);
+        return t;
+    }
+
+    // adds the block to the streams, and mixes them into the input of the next block
+    void build_mixer(ggml_context * ctx, ggml_tensor *& block, ggml_tensor *& streams, bool last) {
+        ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_t);
+        ggml_tensor * gamma   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * down    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * hc, n_lo);
+        ggml_tensor * up      = ggml_new_tensor_2d(ctx, type_up, n_lo, n_embd * hc);
+        if (gate_chain) {
+            weights = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, weights, 0.5f)), 2.0f);
+        }
+        streams = ggml_dsv4_hc_post(ctx, block, streams, weights, nullptr);
+        if (last) {
+            keep(streams);
+        }
+        ggml_tensor * xn   = ggml_reshape_2d(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, streams, 1e-6f), gamma), n_embd * hc, n_t);
+        ggml_tensor * lo   = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, down, xn), 1.0f / hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, up, lo);
+        ggml_tensor * pre  = keep(ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f / hc));
+        block = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), pre);
+        if (stream_read) {
+            keep(ggml_sum_rows(ctx, streams));
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * block   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t);
+        ggml_tensor * streams = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_t);
+        for (int i = 0; i < n_mixers; ++i) {
+            build_mixer(ctx, block, streams, i == n_mixers - 1);
+        }
         return verify.back();
     }
 };
@@ -33395,6 +33644,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 16, 8, false, 8256, 32832, 64));
 #endif
 
+    for (int n_tokens : { 512, 1001, 4096 }) { // CUDA sorts the expert ids of many tokens in chunks of 256
+        for (int n_used : { 1, 3, 8 }) {       // 3: does not divide a chunk
+            for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4 }) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 40, n_used, n_used == 3, 64, n_tokens, 256));
+            }
+        }
+    }
+
 #if 0
     // > 4GB A matrix. Too slow to be enabled by default.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16,  900000,  3, 2592, {1, 1}, {1, 1}));
@@ -36857,6 +37114,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_token_slices(1000, type));
     }
     test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_F32));
+    for (int64_t n_t : { 100, 1000, 2048 }) {
+        test_cases.emplace_back(new test_hc_bf16_streams(n_t, 1));
+        test_cases.emplace_back(new test_hc_bf16_streams(n_t, 3));
+    }
+    for (ggml_type type_up : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, type_up));
+    }
+    test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_hc_bf16_streams(1000, 3, GGML_TYPE_Q8_0, false, true));
     for (int n_proj : { 1, 2 }) {
         test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, false, GGML_TYPE_Q8_0, n_proj, false));
         test_cases.emplace_back(new test_hc_token_slices(1000, GGML_TYPE_Q8_0, true,  GGML_TYPE_Q8_0, n_proj, true));
@@ -36867,6 +37133,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0, 32, 1000, true, false));
     test_cases.emplace_back(new test_q8_1_sink(GGML_TYPE_Q8_0,  5,  300, true, false));
+    for (int64_t n_t : { 1, 7, 300 }) {
+        for (bool gated : { false, true }) {
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 8, gated));
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 3, gated));
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 8, gated, true));
+            test_cases.emplace_back(new test_moe_shared_expert(n_t, 8, gated, false, true));
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_NVFP4 }) {
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 64));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 2048));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600, true));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600, false, true));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 600, true, false, true));
+        test_cases.emplace_back(new test_moe_bf16_experts(type, 2048, false, false, true));
+    }
     for (int64_t n_t : { 100, 256, 1000, 1001, 4096 }) { // 1000: 8 full tiles of 125 tokens, 1001: a tile with one token
         test_cases.emplace_back(new test_mm_gdn_conv(n_t));
     }
@@ -38466,6 +38749,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1024, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 8192, 1, 2)); // PP of Qwen4-35B-A3B
     // QSA attention of Qwen4-35B-A3B (16 q heads over 2 KV heads of 256): each verify token attends to its own list of
     // selected cells (pools of 4 consecutive cells), 8 and 32 verify rows
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512,  1, 8,  GGML_TYPE_F16, 4));

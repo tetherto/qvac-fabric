@@ -298,12 +298,14 @@ struct nf_graph {
         for (int i = 0; i < n; ++i) {
             ggml_cuda_moe_weighted_reduction_match m;
             if (ggml_cuda_match_moe_weighted_reduction(g, i, m)) {
-                for (int k = 0; k < m.node_count; ++k) {
+                ggml_cuda_moe_shared_expert shared;
+                const int count = m.node_count + (ggml_cuda_match_moe_shared_expert(g, i, m, shared) ? shared.node_count : 0);
+                for (int k = 0; k < count; ++k) {
                     if (kind[i + k] != NF_VIEW) {
                         kind[i + k] = NF_NONE;
                     }
                 }
-                i += m.node_count - 1;
+                i += count - 1;
             }
         }
         for (int i = 0; i < n; ++i) {
