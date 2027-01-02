@@ -31,7 +31,8 @@
 static const NSInteger MTLGPUFamilyMetal3_GGML = 5001;
 static const NSInteger MTLGPUFamilyMetal4_GGML = 5002;
 
-// MTLLanguageVersion4_0 is not present in older SDKs
+// Older SDKs lack these language version constants.
+static const NSUInteger MTLLanguageVersion3_2_GGML = (3 << 16) | 2;
 static const NSUInteger MTLLanguageVersion4_0_GGML = 4 << 16;
 
 #if !GGML_METAL_EMBED_LIBRARY
@@ -215,13 +216,18 @@ static void ggml_metal_library_build_index(ggml_metal_library_t lib) {
 // note: defined below, after struct ggml_metal_device
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev);
 
-// the tensor API headers are exposed to the shader compiler only at Metal language version 4.0
 static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, bool has_tensor) {
-    if (!has_tensor) {
+    if (has_tensor) {
+        options.languageVersion = (MTLLanguageVersion) MTLLanguageVersion4_0_GGML;
         return;
     }
 
-    options.languageVersion = (MTLLanguageVersion) MTLLanguageVersion4_0_GGML;
+    // Shader lambdas require MSL 3.2 even when the host executable defaults to an older version.
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+        if (options.languageVersion < MTLLanguageVersion3_2_GGML) {
+            options.languageVersion = (MTLLanguageVersion) MTLLanguageVersion3_2_GGML;
+        }
+    }
 }
 
 // Parse a `#include "name"` line. Returns the quoted name in *include_name on
