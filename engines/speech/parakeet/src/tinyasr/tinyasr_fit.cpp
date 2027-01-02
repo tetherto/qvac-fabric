@@ -153,31 +153,11 @@ FitResult fit_params(const Options & options, const TranscribeRequest & request,
         const uint64_t n_allowed = (uint64_t) model.allowed_token_ids(lang_id).size();
         const uint64_t packed_joiner_bytes = sat_mul(
             n_allowed, sat_mul(sat_add((uint64_t) cfg.joiner_dim, 1ull), sizeof(float)));
-        // Greedy (RNN-T and TDT) and TDT beam search can emit up to max_symbols_per_step
-        // non-blank tokens per encoder frame; RNN-T beam search emits at most 1 per frame.
-        const bool multi_emit_per_frame = (request.beam_size == 1) || cfg.is_tdt();
-        const uint64_t syms_per_frame = multi_emit_per_frame
-            ? (uint64_t) request.max_symbols_per_step
-            : 1ull;
-        const uint64_t max_tokens = sat_mul(out_frames, syms_per_frame);
-        // Peak decoder memory: active + candidate hypotheses (tokens, frames, log_probs,
-        // dec_proj, LSTM states), joiner logits, plus extracted Result::tokens & text
-        // built while decoder histories remain live.
-        const uint64_t per_hyp_hist = sat_mul(
-            max_tokens, (uint64_t) (sizeof(int32_t) + sizeof(int) + sizeof(float)));
-        const uint64_t per_hyp_state = sat_add(
-            per_hyp_hist,
-            sat_add(sat_mul((uint64_t) cfg.joiner_dim, sizeof(float)),
-                    sat_mul((uint64_t) cfg.dec_lstm_hidden * 2ull, sizeof(float))));
-        const uint64_t joiner_scratch = sat_mul(detail::joiner_batch_size(request.beam_size),
-                                                sat_mul(sat_add(n_allowed, (uint64_t) cfg.joiner_dim), sizeof(float)));
-        const uint64_t hyp_mult = (request.beam_size == 1) ? 1ull : 3ull;
-        const uint64_t result_spans_bytes = sat_mul(
-            max_tokens, sat_add((uint64_t) sizeof(TokenSpan), 16ull));
-        const uint64_t beam_bytes = sat_add(
-            sat_add(sat_mul(sat_mul((uint64_t) request.beam_size, hyp_mult), per_hyp_state),
-                    result_spans_bytes),
-            joiner_scratch);
+        // Peak decoder memory: every hypothesis copy the search keeps alive at once
+        // (including TDT same-frame expansions and map keys), joiner logits, plus
+        // extracted Result::tokens & text built while decoder histories remain live.
+        const uint64_t beam_bytes = detail::decoder_host_bytes(
+            cfg, n_allowed, request.beam_size, request.max_symbols_per_step, out_frames);
         const uint64_t stream_bytes = request.streaming_chunks ? detail::stream_state_host_bytes(model) : 0ull;
 
         uint64_t host = result.host_bytes;

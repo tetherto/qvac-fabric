@@ -16,7 +16,28 @@ double lin2mel(double f) {
     return 1127.0 * std::log(1.0 + f / 700.0);
 }
 
-// In-place radix-2 Cooley-Tukey FFT for N = 512 (power of two) in double precision
+// exp(-i * pi * k / half) at [half + k] for every stage of the FFT, by the recurrence w *= exp(-i * pi / half).
+struct Twiddles {
+    double re[FBANK_N_FFT];
+    double im[FBANK_N_FFT];
+
+    Twiddles() {
+        re[0] = im[0] = 0.0;
+        for (int half = 1; half < FBANK_N_FFT; half <<= 1) {
+            const double ang = -PI / (double) half;
+            const double step_re = std::cos(ang);
+            const double step_im = std::sin(ang);
+            re[half] = 1.0;
+            im[half] = 0.0;
+            for (int k = half + 1; k < 2 * half; ++k) {
+                re[k] = re[k - 1] * step_re - im[k - 1] * step_im;
+                im[k] = re[k - 1] * step_im + im[k - 1] * step_re;
+            }
+        }
+    }
+};
+
+// In-place radix-2 Cooley-Tukey FFT for a power of two N <= FBANK_N_FFT in double precision
 // to match PyTorch/PocketFFT rfft accuracy on low-energy log-mel bins.
 void fft_radix2(double * re, double * im, int n) {
     int j = 0;
@@ -31,26 +52,22 @@ void fft_radix2(double * re, double * im, int n) {
             std::swap(im[i], im[j]);
         }
     }
-    for (int len = 2; len <= n; len <<= 1) {
-        const double ang = -2.0 * PI / (double) len;
-        const double wlen_re = std::cos(ang);
-        const double wlen_im = std::sin(ang);
-        const int half = len >> 1;
-        for (int i = 0; i < n; i += len) {
-            double w_re = 1.0;
-            double w_im = 0.0;
+    static const Twiddles tw;
+    for (int half = 1; half < n; half <<= 1) {
+        const double * w_re = tw.re + half;
+        const double * w_im = tw.im + half;
+        for (int i = 0; i < n; i += 2 * half) {
+            double * __restrict a_re = re + i;
+            double * __restrict a_im = im + i;
+            double * __restrict b_re = re + i + half;
+            double * __restrict b_im = im + i + half;
             for (int k = 0; k < half; ++k) {
-                const double u_re = re[i + k];
-                const double u_im = im[i + k];
-                const double v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
-                const double v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
-                re[i + k]        = u_re + v_re;
-                im[i + k]        = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                const double next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
+                const double v_re = b_re[k] * w_re[k] - b_im[k] * w_im[k];
+                const double v_im = b_re[k] * w_im[k] + b_im[k] * w_re[k];
+                b_re[k] = a_re[k] - v_re;
+                b_im[k] = a_im[k] - v_im;
+                a_re[k] += v_re;
+                a_im[k] += v_im;
             }
         }
     }

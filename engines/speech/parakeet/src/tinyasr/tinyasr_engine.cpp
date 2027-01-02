@@ -493,6 +493,14 @@ struct Stream::Impl {
 
     enum class Lifecycle { Active, Finalized, Failed };
     Lifecycle lifecycle = Lifecycle::Active;
+
+    // an exception part-way leaves caches, features and hypotheses out of step, so the stream must not be reused
+    struct FailOnThrow {
+        Lifecycle * lc;
+        ~FailOnThrow() { if (lc) *lc = Lifecycle::Failed; }
+        void dismiss() noexcept { lc = nullptr; }
+    };
+    FailOnThrow fail_on_throw() noexcept { return FailOnThrow{ &lifecycle }; }
     Result final_result;
     uint64_t start_cancel_gen = 0;
 
@@ -527,7 +535,7 @@ struct Stream::Impl {
           lang_id(engine->model->resolve_language(req.language)),
           request(req),
           fbank_stream(*engine->fbank),
-          decoder(*engine->model, lang_id, req.beam_size, req.max_symbols_per_step, req.hotwords, req.hotword_score) {
+          decoder(*engine->model, lang_id, req.beam_size, req.max_symbols_per_step, req.hotwords, req.hotword_score, /*chunked=*/true) {
         enc_state.init(*engine->model);
         attach_coreml_if_ready();
     }
@@ -810,6 +818,7 @@ void Stream::accept_waveform(const float * pcm, size_t samples, int sample_rate)
         return;
     }
 
+    auto fail_guard = impl_->fail_on_throw();
     const auto t0 = Clock::now();
     const int n_new = impl_->fbank_stream.push(pcm, samples, impl_->pending_fbank);
     impl_->pending_frames += n_new;
@@ -817,6 +826,7 @@ void Stream::accept_waveform(const float * pcm, size_t samples, int sample_rate)
 
     impl_->process_available_chunks();
     impl_->accepted_samples += samples;
+    fail_guard.dismiss();
 }
 
 Result Stream::partial() const {
@@ -847,6 +857,7 @@ Result Stream::finalize(float tail_silence_s) {
         return impl_->final_result;
     }
 
+    auto fail_guard = impl_->fail_on_throw();
     const auto & cfg = impl_->engine->model->config();
     if (tail_silence_s > 0.0f) {
         const size_t n_sil = static_cast<size_t>(std::llround(
@@ -872,6 +883,7 @@ Result Stream::finalize(float tail_silence_s) {
     }
 
     impl_->final_result = impl_->snapshot(/*finalized=*/true);
+    fail_guard.dismiss();
     impl_->lifecycle = Impl::Lifecycle::Finalized;
     return impl_->final_result;
 }
@@ -917,7 +929,7 @@ void Stream::reset(const TranscribeRequest & request) {
     impl_->chunk_started = false;
     impl_->attach_coreml_if_ready();
     impl_->decoder.reset(impl_->lang_id, request.beam_size, request.max_symbols_per_step,
-                         request.hotwords, request.hotword_score);
+                         request.hotwords, request.hotword_score, /*chunked=*/true);
     impl_->clear_pending();
     impl_->fbank_ms = 0.0;
     impl_->encode_ms = 0.0;
@@ -1005,7 +1017,7 @@ Result Engine::Impl::offline(const float * pcm, size_t samples, const Transcribe
 
     const auto t_dec = Clock::now();
     detail::TransducerDecoder dec(*model, lang_id, request.beam_size, request.max_symbols_per_step,
-                                  request.hotwords, request.hotword_score);
+                                  request.hotwords, request.hotword_score, request.streaming_chunks);
     const bool dec_ok = dec.decode_frames(enc_out.data(), out_frames, &cancel_gen, start_gen);
     dec.extract_result(res, /*finalized=*/true);
     res.decode_ms = elapsed_ms(t_dec);

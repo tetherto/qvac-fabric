@@ -373,6 +373,7 @@ int ModelConfig::total_layers() const noexcept {
 static bool repack_linear(const ggml_tensor * t) {
     if ((t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0) || !ggml_is_matrix(t)) return false;
     const std::string_view name = ggml_get_name(t);
+    if (name == "enc_emb.out.weight") return true;
     if (name.substr(0, 5) != "enc.s") return false;
     for (std::string_view suffix : { ".in.weight", ".out.weight", ".sa.qkp.weight", ".sa.vg.weight" }) {
         if (name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix) return true;
@@ -1092,6 +1093,20 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
         if (cfg_.num_durations > 0) {
             dj_.join_dur_w = load_dj("join.dur.weight", join_dur_w_t);
             dj_.join_dur_b = load_dj("join.dur.bias",   join_dur_b_t);
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(weights_ctx_); t; t = ggml_get_next_tensor(weights_ctx_, t)) {
+            dj_.use_q8 = dj_.use_q8 || ggml_is_quantized(t->type);
+        }
+        if (dj_.use_q8 && !metadata_only_) {
+            const size_t D = (size_t) cfg_.decoder_dim;
+            const size_t J = (size_t) cfg_.joiner_dim;
+            const size_t H = (size_t) dj_.lstm_hidden;
+            if (H > 0) {
+                dj_.lstm_w_hh_q.take(dj_.lstm_w_hh, 4 * H, (int) H);
+                dj_.lstm_proj_q.take(dj_.lstm_proj_w, D, (int) H);
+            }
+            dj_.join_dec_q.take(dj_.join_dec_w, J, (int) D);
         }
 
         LoadedFileStat stat_after;

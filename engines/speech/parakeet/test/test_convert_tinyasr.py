@@ -410,6 +410,29 @@ def main() -> None:
             err = float(np.max(np.abs(got - orig)))
             assert err < max_err, f"packed TZF quant error too high on {gguf_name}: {err} >= {max_err}"
 
+        # 2b. --outtype native: block-aligned int groups -> Q4_0 / Q8_0, the rest exact F32; all bit-exact vs f32
+        native_specs = dict(quant_specs)
+        # cols=64, group=64, INT4 + F16 scales -> Q4_0
+        native_specs["encoder.encoders.1.encoder.layers.0.feed_forward1.in_proj.weight"] = (4, 64, 1)
+        # cols=64, group=32, INT8 + F16 scales -> Q8_0
+        native_specs["joiner.encoder_proj.weight"] = (8, 32, 1)
+        z_native_tzf = root / "zip-native.tzf.gz"
+        _write_tzf_gz(
+            z_native_tzf, b"TZF6", z_cfg["runtime_config"], z_cfg["text_config"], z_sd, z_tok, quant_specs=native_specs
+        )
+        r_nf32 = _run_conv(z_native_tzf, root / "zip-native.f32.gguf", "f32")
+        r_nat = _run_conv(z_native_tzf, root / "zip-native.native.gguf", "native")
+        nf32_map = {t.name: np.asarray(t.data, dtype=np.float32).reshape(-1) for t in r_nf32.tensors}
+        nat_types = {}
+        for t in r_nat.tensors:
+            nat_types[t.name] = t.tensor_type
+            deq = gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32).reshape(-1)
+            assert np.array_equal(deq, nf32_map[t.name]), f"native not lossless on {t.name}"
+        assert nat_types["enc.s1.l0.ff1.in.weight"] == gguf.GGMLQuantizationType.Q4_0
+        assert nat_types["join.enc.weight"] == gguf.GGMLQuantizationType.Q8_0
+        # group 24 with cols 32 has no block layout -> exact F32
+        assert nat_types["enc.s0.l0.ff2.in.weight"] == gguf.GGMLQuantizationType.F32
+
         # 3. Zapformer: compare HF training-layout safetensors vs runtime-layout .tzf.gz
         zap_cfg, zap_train_sd, zap_tok = _make_zapformer_state(rng)
         hf_dir = root / "zap-hf"

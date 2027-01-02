@@ -237,6 +237,10 @@ endif()
 # `.so` files that are dlopen()'d by `ggml_backend_load_all_from_path`
 # at runtime).
 add_library(parakeet-backend-defs INTERFACE)
+if (APPLE)
+    # cblas_sgemm in the TinyASR CPU ops
+    target_link_libraries(parakeet-backend-defs INTERFACE "-framework Accelerate")
+endif()
 
 set(PARAKEET_MOSS_SOURCES
     src/moss/gguf_metadata.cpp
@@ -258,6 +262,7 @@ set(PARAKEET_MOSS_SOURCES
 set(PARAKEET_TINYASR_SOURCES
     src/tinyasr/tinyasr_fbank.cpp
     src/tinyasr/tinyasr_model.cpp
+    src/tinyasr/tinyasr_cpu_ops.cpp
     src/tinyasr/tinyasr_zipformer.cpp
     src/tinyasr/tinyasr_zapformer.cpp
     src/tinyasr/tinyasr_coreml_mil.cpp
@@ -1936,6 +1941,46 @@ if (PARAKEET_BUILD_TESTS)
             ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
     endif()
     parakeet_register_test(test-tinyasr-fit LABEL "unit")
+
+    add_executable(test-tinyasr-ref-parity test/tinyasr/test_tinyasr_ref_parity.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(test-tinyasr-ref-parity PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-tinyasr-ref-parity PRIVATE src include ggml/include)
+    target_compile_options(test-tinyasr-ref-parity PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(test-tinyasr-ref-parity)
+    parakeet_apply_ccache(test-tinyasr-ref-parity)
+    parakeet_register_test(test-tinyasr-ref-parity LABEL "unit")
+
+    add_executable(test-tinyasr-stream-failure test/tinyasr/test_tinyasr_stream_failure.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(test-tinyasr-stream-failure PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-tinyasr-stream-failure PRIVATE src include ggml/include)
+    target_compile_options(test-tinyasr-stream-failure PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(test-tinyasr-stream-failure)
+    parakeet_apply_ccache(test-tinyasr-stream-failure)
+    parakeet_register_test(test-tinyasr-stream-failure LABEL "unit")
+
+    add_executable(test-tinyasr-fit-peak test/tinyasr/test_tinyasr_fit_peak.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(test-tinyasr-fit-peak PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-tinyasr-fit-peak PRIVATE src include ggml/include)
+    target_compile_options(test-tinyasr-fit-peak PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(test-tinyasr-fit-peak)
+    parakeet_apply_ccache(test-tinyasr-fit-peak)
+    parakeet_register_test(test-tinyasr-fit-peak LABEL "unit")
+
+    add_executable(test-tinyasr-timestamps test/tinyasr/test_tinyasr_timestamps.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(test-tinyasr-timestamps PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-tinyasr-timestamps PRIVATE src include ggml/include)
+    target_compile_options(test-tinyasr-timestamps PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(test-tinyasr-timestamps)
+    parakeet_apply_ccache(test-tinyasr-timestamps)
+    parakeet_register_test(test-tinyasr-timestamps LABEL "unit")
+
+    add_executable(bench-tinyasr-stream test/tinyasr/bench_tinyasr_stream.cpp ${PARAKEET_TINYASR_TEST_SOURCES})
+    target_link_libraries(bench-tinyasr-stream PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(bench-tinyasr-stream PRIVATE src include ggml/include)
+    target_compile_options(bench-tinyasr-stream PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    parakeet_apply_backend_defs(bench-tinyasr-stream)
+    parakeet_apply_ccache(bench-tinyasr-stream)
+    parakeet_register_test(bench-tinyasr-stream LABEL "unit")
 
     if (_qvp_moss_arms)
         add_executable(test-tinyasr-gpu test/tinyasr/test_tinyasr_gpu.cpp ${PARAKEET_TINYASR_TEST_SOURCES})

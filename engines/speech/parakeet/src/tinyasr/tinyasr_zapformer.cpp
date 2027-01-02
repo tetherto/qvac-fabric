@@ -1,5 +1,6 @@
 #include "tinyasr/tinyasr_encoder.h"
 #include "tinyasr/tinyasr_ops.h"
+#include "tinyasr/tinyasr_cpu_ops.h"
 
 #include "backend_util.h"
 #include "fit_util.h"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -98,6 +100,29 @@ struct ZapScheduler {
     }
 };
 
+bool use_cpu_ops(const TinyAsrModel & model) {
+    return TINYASR_CPU_OPS && ::parakeet::backend_is_cpu(model.backend());
+}
+
+// compute_angular_freq_basis() from a shared table: a row depends only on its time offset, so shorter inputs are slices.
+std::vector<float> cached_angular_freq_basis(int num_freqs, int T, int left_context) {
+    static std::mutex mutex;
+    static std::vector<float> table; // offsets -(table_T - 1) .. table_T - 1
+    static int table_T = 0;
+    static int table_freqs = 0;
+    const int total = T + left_context;
+    if (total > 4096) return compute_angular_freq_basis(num_freqs, T, left_context);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (num_freqs != table_freqs || total > table_T) {
+        const int new_T = GGML_PAD(total, 256);
+        table = compute_angular_freq_basis(num_freqs, new_T, 0);
+        table_T = new_T;
+        table_freqs = num_freqs;
+    }
+    const auto first = table.begin() + (ptrdiff_t) (table_T - total) * 2 * num_freqs;
+    return std::vector<float>(first, first + (ptrdiff_t) (total + T - 1) * 2 * num_freqs);
+}
+
 // Zapformer downsample_by: [C, T] -> [C * ds, T / ds]
 // Because ggml layout is [C, T] (channel fastest, then time), reshaping directly
 // to [C * ds, T / ds] concatenates consecutive ds frames along channel dim —
@@ -117,13 +142,14 @@ ggml_tensor * zap_upsample_by(ggml_context * ctx, ggml_tensor * x, int ds) {
     return ggml_reshape_2d(ctx, x, C_full / ds, T_ds * ds);
 }
 
-// Zapformer FeedforwardModule: out_proj(SiLU(in_proj(x)))
+// x + FeedforwardModule(x): x + out_proj(SiLU(in_proj(x)))
 ggml_tensor * zap_ffn(ggml_context * ctx, ggml_tensor * x,
                       ggml_tensor * in_w, ggml_tensor * in_b,
-                      ggml_tensor * out_w, ggml_tensor * out_b) {
+                      ggml_tensor * out_w, ggml_tensor * out_b, bool cpu) {
+    if (cpu) return cpu_linear(ctx, cpu_linear(ctx, x, in_w, in_b, Act::Silu), out_w, out_b, Act::None, x);
     ggml_tensor * h = linear(ctx, x, in_w, in_b);
     h = ggml_silu(ctx, h);
-    return linear(ctx, h, out_w, out_b);
+    return ggml_add(ctx, x, linear(ctx, h, out_w, out_b));
 }
 
 // Zapformer causal WeightedMean (offline & streaming).
@@ -164,7 +190,15 @@ ggml_tensor * zap_causal_weighted_mean(ggml_context * ctx, ggml_tensor * x, ggml
     return ggml_mul(ctx, mean_ct, weights);
 }
 
-// Zapformer CausalSequenceNorm (offline & streaming).
+ggml_tensor * zap_weighted_mean_cpu(ggml_context * ctx, ggml_tensor * x, ggml_tensor * weights,
+                                   ggml_tensor * cached_sum_in, int64_t cached_frames, ggml_tensor ** cached_sum_out) {
+    ggml_tensor * wm = cpu_weighted_mean(ctx, x, weights, cached_sum_in, cached_frames);
+    const size_t sum_offs = (size_t) x->ne[1] * wm->nb[1];
+    if (cached_sum_in && cached_sum_out) *cached_sum_out = ggml_cont(ctx, ggml_view_2d(ctx, wm, 1, x->ne[0], sizeof(float), sum_offs));
+    return ggml_view_2d(ctx, wm, x->ne[0], x->ne[1], wm->nb[1], 0);
+}
+
+// Zapformer CausalSequenceNorm and the layer output clamp (offline & streaming).
 // x: [C, T]
 // Offline: stats = cumsum(mean(x^2)) + ballast; len = ballast_frames + 1..T
 // Streaming: stats = cumsum(mean(x^2)) + cached_stats; len = cached_len + 1..T
@@ -172,10 +206,9 @@ ggml_tensor * zap_causal_seq_norm(ggml_context * ctx, ggml_tensor * x,
                                   float scale, float offset,
                                   float init_stats, float init_len,
                                   ggml_tensor ** next_stats_out,
-                                  std::vector<GraphHostInput> * host_inputs) {
+                                  std::vector<GraphHostInput> * host_inputs, bool cpu) {
     const int T = (int) x->ne[1];
-    ggml_tensor * sq = ggml_sqr(ctx, x);
-    ggml_tensor * m = ggml_mean(ctx, sq);               // [1, T]
+    ggml_tensor * m = cpu ? cpu_mean_sq(ctx, x) : ggml_mean(ctx, ggml_sqr(ctx, x)); // [1, T]
     ggml_tensor * m1d = ggml_reshape_1d(ctx, m, T);     // [T]
     ggml_tensor * cs = ggml_cumsum(ctx, m1d);           // [T]
     ggml_tensor * stats = ggml_scale_bias(ctx, cs, 1.0f, init_stats); // [T]
@@ -196,10 +229,47 @@ ggml_tensor * zap_causal_seq_norm(ggml_context * ctx, ggml_tensor * x,
 
     ggml_tensor * ratio = ggml_div(ctx, len_t, stats);
     ggml_tensor * scales = ggml_scale_bias(ctx, ggml_sqrt(ctx, ratio), scale, offset); // [T]
-    return ggml_mul(ctx, x, ggml_reshape_2d(ctx, scales, 1, T));
+    if (cpu) return cpu_scale_clamp(ctx, x, scales);
+    return ggml_clamp(ctx, ggml_mul(ctx, x, ggml_reshape_2d(ctx, scales, 1, T)), -5.0f, 5.0f);
 }
 
-// Zapformer MultiheadRelPosGatedSelfAttention (offline & streaming)
+// The attention, conv and ConvNeXt functions with _cpu in the name compute the same as the ggml versions, with the fused ops of
+// tinyasr_cpu_ops.h. Caches keep their layout.
+ggml_tensor * zap_self_attn_cpu(ggml_context * ctx, ggml_tensor * x_qkp, ggml_tensor * x_vg,
+                                const ZapformerLayerWeights & ly,
+                                int num_heads, int q_dim, int v_dim, int p_dim, int num_freqs,
+                                ggml_tensor * freq_basis, ggml_tensor * attn_mask,
+                                ggml_tensor * cached_key_in, ggml_tensor * cached_val_in,
+                                ggml_tensor * cached_wm_in, int64_t cached_wm_frames,
+                                ggml_tensor ** cached_key_out, ggml_tensor ** cached_val_out, ggml_tensor ** cached_wm_out) {
+    const int T = (int) x_qkp->ne[1];
+    const int Q_tot = num_heads * q_dim;
+    const int P_tot = num_heads * p_dim;
+    const int V_tot = num_heads * v_dim;
+    auto part = [&](ggml_tensor * t, int n, int first) { return ggml_view_2d(ctx, t, n, T, t->nb[1], (size_t) first * sizeof(float)); };
+    // Puts the cache in front of x and returns the new cache.
+    auto add_cache = [&](ggml_tensor *& x, ggml_tensor * cache, ggml_tensor ** cache_out) {
+        if (!cache) return;
+        x = ggml_concat(ctx, cache, x, 1);
+        if (cache_out) *cache_out = ggml_cont(ctx, ggml_view_2d(ctx, x, x->ne[0], cache->ne[1], x->nb[1], (size_t) T * x->nb[1]));
+    };
+
+    ggml_tensor * qkp = cpu_linear(ctx, cpu_rms_norm(ctx, x_qkp, nullptr, ly.sa_norm_scale, ly.sa_norm_eps), ly.sa_qkp_w, ly.sa_qkp_b);
+    ggml_tensor * k = ggml_scale(ctx, ggml_cont(ctx, part(qkp, Q_tot, Q_tot)), 1.0f / std::sqrt((float) q_dim));
+    add_cache(k, cached_key_in, cached_key_out);
+    ggml_tensor * rpos_w = ggml_reshape_2d(ctx, ly.sa_rpos_w, 2 * num_freqs, P_tot);
+    ggml_tensor * pos = cpu_linear(ctx, freq_basis, rpos_w, nullptr); // [PD*H, seq_len2]
+    ggml_tensor * aw = cpu_attn_weights(ctx, part(qkp, Q_tot, 0), k, part(qkp, P_tot, 2 * Q_tot), pos, attn_mask, num_heads);
+
+    ggml_tensor * vg = cpu_linear(ctx, x_vg, ly.sa_vg_w, ly.sa_vg_b);
+    ggml_tensor * v = cpu_gate(ctx, part(vg, V_tot, 0), part(vg, V_tot, V_tot));
+    ggml_tensor * wm = zap_weighted_mean_cpu(ctx, v, ly.sa_wm, cached_wm_in, cached_wm_frames, cached_wm_out);
+    add_cache(v, cached_val_in, cached_val_out);
+    ggml_tensor * av = cpu_attn_apply(ctx, aw, v, num_heads, wm, part(vg, V_tot, 2 * V_tot));
+    return cpu_linear(ctx, av, ly.sa_out_w, ly.sa_out_b, Act::None, x_vg);
+}
+
+// x_vg + MultiheadRelPosGatedSelfAttention(x_qkp, x_vg) (offline & streaming)
 ggml_tensor * zap_self_attn(ggml_context * ctx, ggml_tensor * x_qkp, ggml_tensor * x_vg,
                             const ZapformerLayerWeights & ly,
                             int num_heads, int q_dim, int v_dim, int p_dim, int num_freqs,
@@ -212,7 +282,11 @@ ggml_tensor * zap_self_attn(ggml_context * ctx, ggml_tensor * x_qkp, ggml_tensor
                             ggml_tensor ** cached_key_out,
                             ggml_tensor ** cached_val_out,
                             ggml_tensor ** cached_wm_out,
-                            std::vector<GraphHostInput> * host_inputs) {
+                            std::vector<GraphHostInput> * host_inputs, bool cpu) {
+    if (cpu) {
+        return zap_self_attn_cpu(ctx, x_qkp, x_vg, ly, num_heads, q_dim, v_dim, p_dim, num_freqs, freq_basis, attn_mask, cached_key_in,
+                                 cached_val_in, cached_wm_in, cached_wm_frames, cached_key_out, cached_val_out, cached_wm_out);
+    }
     const int T = (int) x_qkp->ne[1];
     const int Q_tot = num_heads * q_dim;
     const int P_tot = num_heads * p_dim;
@@ -286,10 +360,32 @@ ggml_tensor * zap_self_attn(ggml_context * ctx, ggml_tensor * x_qkp, ggml_tensor
 
     av = ggml_add(ctx, av, wm);
     av = ggml_mul(ctx, av, ggml_sigmoid(ctx, g_out));
-    return linear(ctx, av, ly.sa_out_w, ly.sa_out_b);
+    return ggml_add(ctx, x_vg, linear(ctx, av, ly.sa_out_w, ly.sa_out_b));
 }
 
-// Zapformer causal ConvolutionModule (offline & streaming)
+ggml_tensor * zap_conv_module_cpu(ggml_context * ctx, ggml_tensor * x, const ZapformerLayerWeights & ly, int dim, int kernel,
+                                  ggml_tensor * cached_conv_in, ggml_tensor * cached_wm_in, int64_t cached_wm_frames,
+                                  ggml_tensor ** cached_conv_out, ggml_tensor ** cached_wm_out, ggml_tensor * valid_mask_ct) {
+    const int64_t T = x->ne[1];
+    const int left_pad = kernel - 1;
+
+    ggml_tensor * proj = cpu_linear(ctx, ggml_scale(ctx, x, 3.0f), ly.conv_in_w, ly.conv_in_b); // [2*dim, T]
+    ggml_tensor * xc = ggml_view_2d(ctx, proj, dim, T, proj->nb[1], 0);
+    ggml_tensor * y  = ggml_view_2d(ctx, proj, dim, T, proj->nb[1], (size_t) dim * sizeof(float));
+    if (valid_mask_ct) xc = ggml_mul(ctx, xc, valid_mask_ct);
+    ggml_tensor * wm = zap_weighted_mean_cpu(ctx, xc, ly.conv_wm, cached_wm_in, cached_wm_frames, cached_wm_out);
+
+    if (cached_conv_in) {
+        xc = ggml_concat(ctx, cpu_transpose(ctx, cached_conv_in), xc, 1); // [dim, left_pad + T]
+        if (cached_conv_out) {
+            *cached_conv_out = cpu_transpose(ctx, ggml_view_2d(ctx, xc, dim, left_pad, xc->nb[1], (size_t) T * xc->nb[1]));
+        }
+    }
+    ggml_tensor * dw = cpu_dwconv(ctx, xc, ly.conv_dw_w, nullptr, /*pw=*/cached_conv_in ? 0 : left_pad, /*ph=*/0, T, 1);
+    return cpu_linear(ctx, cpu_gate(ctx, dw, y, wm), ly.conv_out_w, ly.conv_out_b, Act::None, x);
+}
+
+// x + causal ConvolutionModule(x) (offline & streaming)
 ggml_tensor * zap_conv_module(ggml_context * ctx, ggml_tensor * x,
                               const ZapformerLayerWeights & ly,
                               int dim, int kernel,
@@ -299,7 +395,11 @@ ggml_tensor * zap_conv_module(ggml_context * ctx, ggml_tensor * x,
                               ggml_tensor ** cached_conv_out,
                               ggml_tensor ** cached_wm_out,
                               ggml_tensor * valid_mask_ct,    // [1, T] (1 valid, 0 padded) or null
-                              std::vector<GraphHostInput> * host_inputs) {
+                              std::vector<GraphHostInput> * host_inputs, bool cpu) {
+    if (cpu) {
+        return zap_conv_module_cpu(ctx, x, ly, dim, kernel, cached_conv_in, cached_wm_in, cached_wm_frames,
+                                   cached_conv_out, cached_wm_out, valid_mask_ct);
+    }
     const int T = (int) x->ne[1];
     const int left_pad = kernel - 1;
 
@@ -335,17 +435,39 @@ ggml_tensor * zap_conv_module(ggml_context * ctx, ggml_tensor * x,
 
     ggml_tensor * out = ggml_mul(ctx, ggml_add(ctx, dw, wm), y);
     out = ggml_silu(ctx, out);
-    return linear(ctx, out, ly.conv_out_w, ly.conv_out_b);
+    return ggml_add(ctx, x, linear(ctx, out, ly.conv_out_w, ly.conv_out_b));
 }
 
-// Zapformer Conv2dSubsampling (causal ConvNeXt, Swash activation, 0.15x output scale)
-ggml_tensor * zap_subsampling(ggml_context * ctx, const TinyAsrModel & model,
-                              ggml_tensor * fbank_in, int lang_id,
-                              ggml_tensor * cn_cache_in,   // [19, 6, 128, 1] or null (offline)
-                              ggml_tensor ** cn_cache_out, // updated [19, 6, 128, 1] or null
-                              std::vector<GraphHostInput> * host_inputs) {
-    const auto & sub = model.subsampling();
+// Conv2D frontend + ConvNeXt block with channels-last activations: fbank [80, n_frames] -> [19 * 128, T_50]
+ggml_tensor * zap_convnext_cpu(ggml_context * ctx, const SubsamplingWeights & sub, ggml_tensor * fbank_in,
+                              ggml_tensor * cn_cache_in, ggml_tensor ** cn_cache_out, bool full_context) {
+    ggml_tensor * x = ggml_reshape_3d(ctx, fbank_in, 1, fbank_in->ne[0], fbank_in->ne[1]);
+    x = cpu_conv2d(ctx, x, sub.conv0_w, sub.conv0_b, Act::Swash, /*sw=*/1, /*sh=*/1, /*pw=*/1);
+    x = cpu_conv2d(ctx, x, sub.conv1_w, sub.conv1_b, Act::Swash, /*sw=*/2, /*sh=*/2, /*pw=*/0);
+    x = cpu_conv2d(ctx, x, sub.conv2_w, sub.conv2_b, Act::Swash, /*sw=*/2, /*sh=*/1, /*pw=*/0);
+    const int64_t C = x->ne[0], W = x->ne[1], T_50 = x->ne[2];
+    const int left_pad = 6;
 
+    ggml_tensor * x_cat = x;
+    int ph = full_context ? left_pad / 2 : left_pad;
+    if (cn_cache_in) {
+        x_cat = ggml_concat(ctx, ggml_cont(ctx, ggml_permute(ctx, cn_cache_in, 1, 2, 0, 3)), x, 2); // [C, W, 6 + T_50]
+        ph = 0;
+        if (cn_cache_out) {
+            ggml_tensor * tail = ggml_view_3d(ctx, x_cat, C, W, left_pad, x_cat->nb[1], x_cat->nb[2], (size_t) T_50 * x_cat->nb[2]);
+            *cn_cache_out = ggml_cont(ctx, ggml_permute(ctx, tail, 2, 0, 1, 3)); // [W, 6, C]
+        }
+    }
+
+    ggml_tensor * h = cpu_dwconv(ctx, x_cat, sub.cn_dw_w, sub.cn_dw_b, /*pw=*/3, ph, W, T_50);
+    h = ggml_reshape_2d(ctx, h, C, W * T_50);
+    h = cpu_linear(ctx, h, sub.cn_pw1_w, sub.cn_pw1_b, Act::Swash);
+    h = cpu_linear(ctx, h, sub.cn_pw2_w, sub.cn_pw2_b, Act::None, ggml_reshape_2d(ctx, x, C, W * T_50));
+    return ggml_reshape_2d(ctx, cpu_transpose(ctx, ggml_reshape_3d(ctx, h, C, W, T_50)), W * C, T_50);
+}
+
+ggml_tensor * zap_convnext(ggml_context * ctx, const SubsamplingWeights & sub, ggml_tensor * fbank_in,
+                          ggml_tensor * cn_cache_in, ggml_tensor ** cn_cache_out, bool full_context) {
     ggml_tensor * x = conv2d_f32(ctx, sub.conv0_w, sub.conv0_b, fbank_in, /*sw=*/1, /*sh=*/1, /*pw=*/1, /*ph=*/0);
     x = swash(ctx, x);
     x = conv2d_f32(ctx, sub.conv1_w, sub.conv1_b, x, /*sw=*/2, /*sh=*/2, /*pw=*/0, /*ph=*/0);
@@ -367,7 +489,12 @@ ggml_tensor * zap_subsampling(ggml_context * ctx, const TinyAsrModel & model,
                                                         x_cat->nb[1], x_cat->nb[2], x_cat->nb[3],
                                                         (size_t) T_50 * x_cat->nb[1]));
         }
+    } else if (full_context) {
+        // Full context: the released runtime (TinyASR zapformer.rs, ZapEmbed::forward) pads the
+        // ConvNeXt symmetrically, 3 zero rows before and after in time (same row count).
+        x_cat = zero_pad_dim1(ctx, x, left_pad / 2, left_pad / 2); // [19, 3 + T_50 + 3, 128, 1]
     } else {
+        // Chunked offline (simulated streaming) keeps the causal pad so it matches the stream.
         x_cat = zero_pad_dim1(ctx, x, left_pad, 0); // [19, 6 + T_50, 128, 1]
     }
 
@@ -384,7 +511,18 @@ ggml_tensor * zap_subsampling(ggml_context * ctx, const TinyAsrModel & model,
     ggml_tensor * bypass_c = ggml_cont(ctx, ggml_permute(ctx, bypass, 1, 2, 0, 3));
     h = ggml_add(ctx, bypass_c, h);
     ggml_tensor * h_wct = ggml_cont(ctx, ggml_permute(ctx, h, 1, 0, 2, 3)); // [W, C, T_50, 1]
-    ggml_tensor * flat = ggml_reshape_2d(ctx, h_wct, (int64_t) W * C, T_50);
+    return ggml_reshape_2d(ctx, h_wct, (int64_t) W * C, T_50);
+}
+
+// Zapformer Conv2dSubsampling (causal ConvNeXt, Swash activation, 0.15x output scale)
+ggml_tensor * zap_subsampling(ggml_context * ctx, const TinyAsrModel & model,
+                              ggml_tensor * fbank_in, int lang_id,
+                              ggml_tensor * cn_cache_in,   // [19, 6, 128, 1] or null (offline)
+                              ggml_tensor ** cn_cache_out, // updated [19, 6, 128, 1] or null
+                              std::vector<GraphHostInput> * host_inputs,
+                              bool full_context = false) {
+    const auto & sub = model.subsampling();
+    ggml_tensor * flat = (use_cpu_ops(model) ? zap_convnext_cpu : zap_convnext)(ctx, sub, fbank_in, cn_cache_in, cn_cache_out, full_context);
 
     ggml_tensor * out = ggml_scale(ctx, linear(ctx, flat, sub.out_w, sub.out_b), 0.15f);
 
@@ -439,6 +577,7 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
     if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) return {};
 
     const auto & cfg = model.config();
+    const bool cpu = use_cpu_ops(model);
     const int orig_T_50 = (n_frames - 7) / 2;
     if (orig_T_50 <= 0) return {};
 
@@ -460,7 +599,8 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
         ggml_set_input(fb_in);
         host_inputs.push_back({ fb_in, std::vector<float>(fbank, fbank + (size_t) n_frames * (size_t) cfg.n_mels) });
 
-        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, lang_id, nullptr, nullptr, &host_inputs);
+        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, lang_id, nullptr, nullptr, &host_inputs,
+                                           /*full_context=*/chunk_size <= 0);
         if (pad_50 > 0) {
             x = repeat_last_pad_dim1(ctx, x, pad_50);
         }
@@ -481,17 +621,21 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
             x = zap_downsample_by(ctx, x, ds); // [d0*ds, T_s]
             const int T_s = (int) x->ne[1];
             const int chunk_s = (chunk_size > 0) ? (chunk_size / ds) : -1;
-            const int valid_s = (orig_T_50 + ds - 1) / ds;
+            // Full context (zapformer.rs ZapEncoder::encode with chunk_size 0): the repeated
+            // last-frame padding stays visible to attention and the conv module; only the
+            // chunked (simulated streaming) path masks it.
+            const int valid_s = (chunk_size > 0) ? (orig_T_50 + ds - 1) / ds : T_s;
 
             ggml_tensor * x_orig_fulldim = x;
-            ggml_tensor * src = ggml_mul_mat(ctx, st.proj_w, x); // [d, T_s]
+            ggml_tensor * src = cpu ? cpu_linear(ctx, x, st.proj_w, nullptr) : ggml_mul_mat(ctx, st.proj_w, x); // [d, T_s]
             ggml_tensor * src_with_bypass = ggml_scale(ctx, src, st.residual_scales[0]);
             src = ggml_scale(ctx, src, st.input_scale);
 
             // Shared AngularFreqBasis for this stack: [2*num_freqs, 2*T_s - 1]
             ggml_tensor * basis = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * cfg.num_freqs, 2 * T_s - 1);
             ggml_set_input(basis);
-            host_inputs.push_back({ basis, compute_angular_freq_basis(cfg.num_freqs, T_s, /*left=*/0) });
+            host_inputs.push_back({ basis, cpu ? cached_angular_freq_basis(cfg.num_freqs, T_s, /*left=*/0)
+                                              : compute_angular_freq_basis(cfg.num_freqs, T_s, /*left=*/0) });
 
             ggml_tensor * attn_mask = nullptr;
             if (chunk_s > 0 || valid_s < T_s) {
@@ -514,35 +658,35 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
                 ggml_tensor * src_orig = src;
                 ggml_tensor * src_pre_ff1 = src;
 
-                src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
+                src = zap_ffn(ctx, src, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b, cpu);
 
-                src = ggml_add(ctx, src, zap_self_attn(ctx, src_pre_ff1, src, ly, H, qd, vd, pd, cfg.num_freqs,
-                                                       basis, attn_mask,
-                                                       nullptr, nullptr, nullptr, 0,
-                                                       nullptr, nullptr, nullptr, &host_inputs));
+                src = zap_self_attn(ctx, src_pre_ff1, src, ly, H, qd, vd, pd, cfg.num_freqs,
+                                    basis, attn_mask,
+                                    nullptr, nullptr, nullptr, 0,
+                                    nullptr, nullptr, nullptr, &host_inputs, cpu);
 
                 if (ly.has_conv) {
-                    src = ggml_add(ctx, src, zap_conv_module(ctx, src, ly, d, kernel,
-                                                             nullptr, nullptr, 0,
-                                                             nullptr, nullptr, valid_mask_ct, &host_inputs));
-                    src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
+                    src = zap_conv_module(ctx, src, ly, d, kernel,
+                                          nullptr, nullptr, 0,
+                                          nullptr, nullptr, valid_mask_ct, &host_inputs, cpu);
+                    src = zap_ffn(ctx, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b, cpu);
                 }
 
                 // src = src_orig + 0.25 * (src - src_orig)
-                src = ggml_add(ctx, src_orig, ggml_scale(ctx, ggml_sub(ctx, src, src_orig), 0.25f));
+                src = cpu ? cpu_mix(ctx, src_orig, src) : ggml_add(ctx, src_orig, ggml_scale(ctx, ggml_sub(ctx, src, src_orig), 0.25f));
 
                 const float bf = 100.0f * std::fabs(ly.norm_ballast_frames);
                 const float ballast = bf * ly.norm_ballast_rms * ly.norm_ballast_rms;
-                src = zap_causal_seq_norm(ctx, src, ly.norm_scale, ly.norm_offset, ballast, bf, nullptr, &host_inputs);
-                src = ggml_clamp(ctx, src, -5.0f, 5.0f);
+                src = zap_causal_seq_norm(ctx, src, ly.norm_scale, ly.norm_offset, ballast, bf, nullptr, &host_inputs, cpu);
 
                 src_with_bypass = ggml_add(ctx, src_with_bypass, ggml_scale(ctx, src, st.residual_scales[(size_t) (l + 1)]));
             }
 
             // x = x_orig_fulldim + proj^T(src_with_bypass)
             // proj_w is [full_dim, d] -> transpose is [d, full_dim] -> mul_mat([d, full_dim], [d, T_s]) -> [full_dim, T_s]
-            ggml_tensor * proj_t = ggml_cont(ctx, ggml_transpose(ctx, st.proj_w));
-            x = ggml_add(ctx, x_orig_fulldim, ggml_mul_mat(ctx, proj_t, src_with_bypass));
+            ggml_tensor * proj_t = cpu ? cpu_transpose(ctx, st.proj_w) : ggml_cont(ctx, ggml_transpose(ctx, st.proj_w));
+            x = cpu ? cpu_linear(ctx, src_with_bypass, proj_t, nullptr, Act::None, x_orig_fulldim)
+                    : ggml_add(ctx, x_orig_fulldim, ggml_mul_mat(ctx, proj_t, src_with_bypass));
             x = zap_upsample_by(ctx, x, ds);
         }
 
@@ -577,6 +721,7 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
 
 EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames, int chunk_size) {
     const auto & cfg = model.config();
+    const bool cpu = use_cpu_ops(model);
     const int orig_T_50 = (n_frames - 7) / 2;
     if (orig_T_50 <= 0) return {};
 
@@ -595,7 +740,8 @@ EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames
         ggml_tensor * fb_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, cfg.n_mels, n_frames, 1, 1);
         ggml_set_input(fb_in);
 
-        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, 0, nullptr, nullptr, nullptr);
+        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, 0, nullptr, nullptr, nullptr,
+                                           /*full_context=*/chunk_size <= 0);
         if (pad_50 > 0) {
             x = repeat_last_pad_dim1(ctx, x, pad_50);
         }
@@ -614,10 +760,13 @@ EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames
             x = zap_downsample_by(ctx, x, ds);
             const int T_s = (int) x->ne[1];
             const int chunk_s = (chunk_size > 0) ? (chunk_size / ds) : -1;
-            const int valid_s = (orig_T_50 + ds - 1) / ds;
+            // Full context (zapformer.rs ZapEncoder::encode with chunk_size 0): the repeated
+            // last-frame padding stays visible to attention and the conv module; only the
+            // chunked (simulated streaming) path masks it.
+            const int valid_s = (chunk_size > 0) ? (orig_T_50 + ds - 1) / ds : T_s;
 
             ggml_tensor * x_orig_fulldim = x;
-            ggml_tensor * src = ggml_mul_mat(ctx, st.proj_w, x);
+            ggml_tensor * src = cpu ? cpu_linear(ctx, x, st.proj_w, nullptr) : ggml_mul_mat(ctx, st.proj_w, x);
             ggml_tensor * src_with_bypass = ggml_scale(ctx, src, st.residual_scales[0]);
             src = ggml_scale(ctx, src, st.input_scale);
 
@@ -638,26 +787,26 @@ EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames
                 const auto & ly = st.layers[(size_t) l];
                 ggml_tensor * src_orig = src;
                 ggml_tensor * src_pre_ff1 = src;
-                src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
-                src = ggml_add(ctx, src, zap_self_attn(ctx, src_pre_ff1, src, ly, H, qd, vd, pd, cfg.num_freqs,
-                                                       basis, attn_mask,
-                                                       nullptr, nullptr, nullptr, 0,
-                                                       nullptr, nullptr, nullptr, nullptr));
+                src = zap_ffn(ctx, src, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b, cpu);
+                src = zap_self_attn(ctx, src_pre_ff1, src, ly, H, qd, vd, pd, cfg.num_freqs,
+                                    basis, attn_mask,
+                                    nullptr, nullptr, nullptr, 0,
+                                    nullptr, nullptr, nullptr, nullptr, cpu);
                 if (ly.has_conv) {
-                    src = ggml_add(ctx, src, zap_conv_module(ctx, src, ly, d, kernel,
-                                                             nullptr, nullptr, 0,
-                                                             nullptr, nullptr, valid_mask_ct, nullptr));
-                    src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
+                    src = zap_conv_module(ctx, src, ly, d, kernel,
+                                          nullptr, nullptr, 0,
+                                          nullptr, nullptr, valid_mask_ct, nullptr, cpu);
+                    src = zap_ffn(ctx, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b, cpu);
                 }
-                src = ggml_add(ctx, src_orig, ggml_scale(ctx, ggml_sub(ctx, src, src_orig), 0.25f));
+                src = cpu ? cpu_mix(ctx, src_orig, src) : ggml_add(ctx, src_orig, ggml_scale(ctx, ggml_sub(ctx, src, src_orig), 0.25f));
                 const float bf = 100.0f * std::fabs(ly.norm_ballast_frames);
                 const float ballast = bf * ly.norm_ballast_rms * ly.norm_ballast_rms;
-                src = zap_causal_seq_norm(ctx, src, ly.norm_scale, ly.norm_offset, ballast, bf, nullptr, nullptr);
-                src = ggml_clamp(ctx, src, -5.0f, 5.0f);
+                src = zap_causal_seq_norm(ctx, src, ly.norm_scale, ly.norm_offset, ballast, bf, nullptr, nullptr, cpu);
                 src_with_bypass = ggml_add(ctx, src_with_bypass, ggml_scale(ctx, src, st.residual_scales[(size_t) (l + 1)]));
             }
-            ggml_tensor * proj_t = ggml_cont(ctx, ggml_transpose(ctx, st.proj_w));
-            x = ggml_add(ctx, x_orig_fulldim, ggml_mul_mat(ctx, proj_t, src_with_bypass));
+            ggml_tensor * proj_t = cpu ? cpu_transpose(ctx, st.proj_w) : ggml_cont(ctx, ggml_transpose(ctx, st.proj_w));
+            x = cpu ? cpu_linear(ctx, src_with_bypass, proj_t, nullptr, Act::None, x_orig_fulldim)
+                    : ggml_add(ctx, x_orig_fulldim, ggml_mul_mat(ctx, proj_t, src_with_bypass));
             x = zap_upsample_by(ctx, x, ds);
         }
 
@@ -701,6 +850,7 @@ ggml_tensor * build_zapformer_streaming_graph(ggml_context * ctx,
                                               std::vector<GraphHostInput> * host_inputs,
                                               std::vector<GraphHostOutput> * host_outputs) {
     const auto & cfg = model.config();
+    const bool cpu = use_cpu_ops(model);
     const int orig_T_50 = (chunk_fbank_frames - 7) / 2;
     const int ds_lcm = cfg.lcm_downsampling_factor();
     const int pad_50 = (ds_lcm > 1) ? ((-orig_T_50 % ds_lcm + ds_lcm) % ds_lcm) : 0;
@@ -747,14 +897,15 @@ ggml_tensor * build_zapformer_streaming_graph(ggml_context * ctx,
         const int k_len = left_s + T_s;
 
         ggml_tensor * x_orig_fulldim = x;
-        ggml_tensor * src = ggml_mul_mat(ctx, st.proj_w, x);
+        ggml_tensor * src = cpu ? cpu_linear(ctx, x, st.proj_w, nullptr) : ggml_mul_mat(ctx, st.proj_w, x);
         ggml_tensor * src_with_bypass = ggml_scale(ctx, src, st.residual_scales[0]);
         src = ggml_scale(ctx, src, st.input_scale);
 
         ggml_tensor * basis = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * cfg.num_freqs, 2 * T_s + left_s - 1);
         ggml_set_input(basis);
         if (host_inputs) {
-            host_inputs->push_back({ basis, compute_angular_freq_basis(cfg.num_freqs, T_s, left_s) });
+            host_inputs->push_back({ basis, cpu ? cached_angular_freq_basis(cfg.num_freqs, T_s, left_s)
+                                               : compute_angular_freq_basis(cfg.num_freqs, T_s, left_s) });
         }
 
         const int valid_left = state ? std::min(state->processed_50hz_frames / ds, left_s) : left_s;
@@ -814,12 +965,12 @@ ggml_tensor * build_zapformer_streaming_graph(ggml_context * ctx,
             ggml_tensor * src_orig = src;
             ggml_tensor * src_pre_ff1 = src;
 
-            src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b));
+            src = zap_ffn(ctx, src, ly.ff1_in_w, ly.ff1_in_b, ly.ff1_out_w, ly.ff1_out_b, cpu);
 
-            src = ggml_add(ctx, src, zap_self_attn(ctx, src_pre_ff1, src, ly, H, qd, vd, pd, cfg.num_freqs,
-                                                   basis, attn_mask,
-                                                   ck_in, cv_in, cawm_in, lc_in ? lc_in->attn_wm_frames : 0,
-                                                   &ck_out, &cv_out, &cawm_out, host_inputs));
+            src = zap_self_attn(ctx, src_pre_ff1, src, ly, H, qd, vd, pd, cfg.num_freqs,
+                                basis, attn_mask,
+                                ck_in, cv_in, cawm_in, lc_in ? lc_in->attn_wm_frames : 0,
+                                &ck_out, &cv_out, &cawm_out, host_inputs, cpu);
 
             auto reg_out = [&](ggml_tensor * t, std::vector<float> * dst) {
                 ggml_set_output(t);
@@ -844,34 +995,34 @@ ggml_tensor * build_zapformer_streaming_graph(ggml_context * ctx,
 
                 ggml_tensor * cc_out = nullptr;
                 ggml_tensor * ccwm_out = nullptr;
-                src = ggml_add(ctx, src, zap_conv_module(ctx, src, ly, d, kernel,
-                                                         cc_in, ccwm_in, lc_in ? lc_in->conv_wm_frames : 0,
-                                                         &cc_out, &ccwm_out, valid_mask_ct, host_inputs));
+                src = zap_conv_module(ctx, src, ly, d, kernel,
+                                      cc_in, ccwm_in, lc_in ? lc_in->conv_wm_frames : 0,
+                                      &cc_out, &ccwm_out, valid_mask_ct, host_inputs, cpu);
                 reg_out(cc_out,   lc_out ? &lc_out->conv : nullptr);
                 reg_out(ccwm_out, lc_out ? &lc_out->conv_wm_sum : nullptr);
                 if (lc_out && lc_in) lc_out->conv_wm_frames = lc_in->conv_wm_frames + T_s;
 
-                src = ggml_add(ctx, src, zap_ffn(ctx, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b));
+                src = zap_ffn(ctx, src, ly.ff2_in_w, ly.ff2_in_b, ly.ff2_out_w, ly.ff2_out_b, cpu);
             } else if (lc_out && lc_in) {
                 lc_out->conv_wm_frames = lc_in->conv_wm_frames;
             }
 
-            src = ggml_add(ctx, src_orig, ggml_scale(ctx, ggml_sub(ctx, src, src_orig), 0.25f));
+            src = cpu ? cpu_mix(ctx, src_orig, src) : ggml_add(ctx, src_orig, ggml_scale(ctx, ggml_sub(ctx, src, src_orig), 0.25f));
 
             ggml_tensor * ns_out = nullptr;
             const float cur_ns = lc_in ? lc_in->norm_stats : (100.0f * std::fabs(ly.norm_ballast_frames) * ly.norm_ballast_rms * ly.norm_ballast_rms);
             const float cur_nl = lc_in ? lc_in->norm_len : (100.0f * std::fabs(ly.norm_ballast_frames));
             src = zap_causal_seq_norm(ctx, src, ly.norm_scale, ly.norm_offset,
-                                      cur_ns, cur_nl, &ns_out, host_inputs);
+                                      cur_ns, cur_nl, &ns_out, host_inputs, cpu);
             reg_out(ns_out, next_norm_stats ? &(*next_norm_stats)[(size_t) li] : nullptr);
             if (lc_out && lc_in) lc_out->norm_len = lc_in->norm_len + (float) T_s;
 
-            src = ggml_clamp(ctx, src, -5.0f, 5.0f);
             src_with_bypass = ggml_add(ctx, src_with_bypass, ggml_scale(ctx, src, st.residual_scales[(size_t) (l + 1)]));
         }
 
-        ggml_tensor * proj_t = ggml_cont(ctx, ggml_transpose(ctx, st.proj_w));
-        x = ggml_add(ctx, x_orig_fulldim, ggml_mul_mat(ctx, proj_t, src_with_bypass));
+        ggml_tensor * proj_t = cpu ? cpu_transpose(ctx, st.proj_w) : ggml_cont(ctx, ggml_transpose(ctx, st.proj_w));
+        x = cpu ? cpu_linear(ctx, src_with_bypass, proj_t, nullptr, Act::None, x_orig_fulldim)
+                : ggml_add(ctx, x_orig_fulldim, ggml_mul_mat(ctx, proj_t, src_with_bypass));
         x = zap_upsample_by(ctx, x, ds);
     }
 

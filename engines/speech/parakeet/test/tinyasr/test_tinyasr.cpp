@@ -764,6 +764,45 @@ void test_tdt_beam_exact_and_multilingual_hotwords(const std::string & valid_zap
                 "TDT beam must score blank with d>=1 and expand non-blank d=0 on same frame");
     }
 
+    // TDT beam test C: a hypothesis waiting for a later frame must not be pruned by better ones on the current frame.
+    {
+        const std::string p = tmp_dir + "/tdt-waiting-beam.gguf";
+        write_custom_zap(p, [](gguf_context *) {}, [](tinyasr_fixtures::SynthTensor & st) {
+            if (st.name.rfind("dec.", 0) == 0 || st.name == "lang_dec.weight" || st.name.rfind("join.", 0) == 0) {
+                std::fill(st.data.begin(), st.data.end(), 0.0f);
+            }
+            if (st.name == "join.enc.weight") {
+                for (int i = 0; i < 3; ++i) st.data[(size_t) (i * 32 + i)] = 1.0f; // frame i drives h[i]
+            } else if (st.name == "join.out.weight") {
+                st.data[16 * 16 + 0] = 12.05f; // frame 0: tokens 16 and 17 nearly tied
+                st.data[17 * 16 + 0] = 12.0f;
+                st.data[0 * 16 + 1] = 12.0f;   // frame 1: blank
+                st.data[18 * 16 + 2] = 1.0f;   // frame 2: costly for everyone, token 18 ahead
+            } else if (st.name == "join.dur.weight") {
+                st.data[1 * 16 + 0] = 12.0f;
+                st.data[1 * 16 + 1] = 10.2f;   // frame 1: d=1 just ahead of d=2, which skips frame 2
+                st.data[2 * 16 + 1] = 10.0f;
+                st.data[1 * 16 + 2] = 0.5f;
+            }
+        });
+        TinyAsrModel model(p, false, 1, "cpu");
+        std::vector<float> enc(3 * 32, 0.0f);
+        for (int t = 0; t < 3; ++t) enc[(size_t) (t * 32 + t)] = 5.0f;
+        TransducerDecoder dec(model, 0, /*beam=*/2, /*max_sym=*/1);
+        require(dec.decode_frames(enc.data(), 3), "waiting beam decode");
+        Result r;
+        dec.extract_result(r, true);
+        require(r.tokens.size() == 1 && r.tokens[0].id == 16,
+                "TDT beam must keep hypotheses that wait for a later frame");
+
+        // With chunked encoder output all hypotheses compete after each frame.
+        TransducerDecoder chunked(model, 0, /*beam=*/2, /*max_sym=*/1, {}, 1.5f, /*chunked=*/true);
+        require(chunked.decode_frames(enc.data(), 3), "chunked beam decode");
+        chunked.extract_result(r, true);
+        require(r.tokens.size() == 2 && r.tokens[0].id == 16 && r.tokens[1].id == 18,
+                "chunked TDT beam must not favor hypotheses that skip a frame");
+    }
+
     // 3. Multilingual duplicate-piece hotwords + incomplete prefix rollback on finalize() vs partial().
     {
         const std::string p = tmp_dir + "/tdt-multilang-hw.gguf";
