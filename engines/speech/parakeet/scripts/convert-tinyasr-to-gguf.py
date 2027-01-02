@@ -12,7 +12,11 @@ Accepts either:
 
 Usage:
   convert-tinyasr-to-gguf.py <checkpoint_dir_or_tzf>
-      [--outtype f32|f16|q8_0|q4_0] [--outfile out.gguf]
+      [--outtype f32|f16|q8_0|q4_0|native] [--outfile out.gguf]
+
+native (.tzf only) copies the pack's integer weights without loss: int4 and
+int8 groups with f16 scales map to Q4_0 / Q8_0 blocks (group scale repeated
+per 32-block); other matrices are written as exact F32.
 """
 from __future__ import annotations
 
@@ -35,6 +39,7 @@ OUTTYPES = {
     "f16": gguf.GGMLQuantizationType.F16,
     "q8_0": gguf.GGMLQuantizationType.Q8_0,
     "q4_0": gguf.GGMLQuantizationType.Q4_0,
+    "native": gguf.GGMLQuantizationType.Q4_0,
 }
 
 FILE_TYPES = {
@@ -42,6 +47,7 @@ FILE_TYPES = {
     "f16": gguf.LlamaFileType.MOSTLY_F16,
     "q8_0": gguf.LlamaFileType.MOSTLY_Q8_0,
     "q4_0": gguf.LlamaFileType.MOSTLY_Q4_0,
+    "native": gguf.LlamaFileType.MOSTLY_Q4_0,
 }
 
 SAFETENSORS_DTYPES = {
@@ -109,6 +115,7 @@ def load_tzf(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarray], list[st
         text_cfg[k] = r.string()
 
     state: dict[str, np.ndarray] = {}
+    quant: dict[str, tuple[int, int, np.ndarray, np.ndarray]] = {}
     for _ in range(r.number("I")):
         key = r.string()
         kind = r.number("B")
@@ -134,8 +141,15 @@ def load_tzf(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarray], list[st
             r.align4()
             sbytes = r.take(rows * (padded // group) * (2 if scale_type else 4))
             scales = np.frombuffer(sbytes, dtype="<f2" if scale_type else "<f4").astype(np.float32)
-            weights = _unpack_tzf_codes(qbytes, bits)[: rows * padded].reshape(-1, group) * scales[:, None]
+            codes = _unpack_tzf_codes(qbytes, bits)[: rows * padded]
+            weights = codes.reshape(-1, group) * scales[:, None]
             arr = weights.reshape(rows, padded)[:, :cols].copy().reshape(shape)
+            # raw codes + f16 scales for --outtype native (f32 scales only when exact in f16)
+            s16 = np.frombuffer(sbytes, dtype="<f2") if scale_type else scales.astype(np.float16)
+            used = np.any(codes.reshape(-1, group) != 0, axis=1)
+            if scale_type or np.array_equal(s16[used].astype(np.float32), scales[used]):
+                s16 = np.where(used, s16, np.float16(0))
+                quant[key] = (bits, group, codes.astype(np.int8).reshape(rows, padded), s16.reshape(rows, -1))
         else:
             raise ValueError(f"unknown TZF tensor storage kind {kind} for {key!r}")
         if not np.isfinite(arr).all():
@@ -152,6 +166,7 @@ def load_tzf(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarray], list[st
         "architecture": arch,
         "runtime_config": runtime_cfg,
         "text_config": text_cfg,
+        "quant": quant,
     }
     # TZF exports already fold Zapformer OrthogonalLinear stack projection scales.
     return config, state, tokens, True
@@ -241,11 +256,30 @@ def _quantizable(arr: np.ndarray, qtype: gguf.GGMLQuantizationType) -> bool:
     return arr.ndim == 2 and arr.shape[-1] % block_size == 0
 
 
+def _native_blocks(q: tuple[int, int, np.ndarray, np.ndarray], shape: tuple[int, ...]) -> tuple[np.ndarray, gguf.GGMLQuantizationType] | None:
+    # lossless Q4_0 / Q8_0 rows from TZF codes: each group scale repeated per 32-block, pad blocks dropped
+    bits, group, codes, s16 = q
+    rows, cols = shape
+    if codes.shape[0] != rows or group % 32 or cols % 32 or cols > codes.shape[1]:
+        return None
+    nb = cols // 32
+    d = np.repeat(s16, group // 32, axis=1)[:, :nb].reshape(-1, 1).view(np.uint8)
+    c = codes[:, :cols].reshape(-1, 32)
+    if bits == 4:
+        # Q4_0: qs[j] = (c[j] + 8) | (c[j + 16] + 8) << 4
+        u = (c + 8).astype(np.uint8)
+        blocks = np.concatenate([d, u[:, :16] | (u[:, 16:] << 4)], axis=1)
+        return blocks.reshape(rows, -1), gguf.GGMLQuantizationType.Q4_0
+    blocks = np.concatenate([d, c.view(np.uint8)], axis=1)
+    return blocks.reshape(rows, -1), gguf.GGMLQuantizationType.Q8_0
+
+
 class _Emitter:
-    def __init__(self, writer: gguf.GGUFWriter, outtype: str):
+    def __init__(self, writer: gguf.GGUFWriter, outtype: str, quant: dict | None = None):
         self.writer = writer
         self.outtype = outtype
         self.qtype = OUTTYPES[outtype]
+        self.quant = quant or {}
         self.names: set[str] = set()
         self.bytes_total = 0
 
@@ -261,10 +295,19 @@ class _Emitter:
     def exact(self, name: str, arr: np.ndarray) -> None:
         self._add(name, _as_1d_f32(arr))
 
-    def linear(self, name: str, arr: np.ndarray, high_precision: bool = False) -> None:
+    def linear(self, name: str, arr: np.ndarray, high_precision: bool = False, src: str | None = None) -> None:
         data = np.ascontiguousarray(arr, dtype=np.float32)
         if data.ndim != 2:
             raise ValueError(f"expected 2D matrix for {name!r}, got shape {data.shape}")
+        if self.outtype == "native":
+            # pack codes as-is; anything without a lossless block layout stays exact F32
+            q = self.quant.get(src) if src else None
+            nat = _native_blocks(q, data.shape) if q else None
+            if nat is None:
+                self._add(name, data)
+            else:
+                self._add(name, nat[0], raw_dtype=nat[1])
+            return
         qtype = self.qtype
         # Match TinyASR's sensitivity split: keep embeddings / subsampling out / joiner out
         # at >= Q8_0 even when --outtype q4_0 is selected.
@@ -314,12 +357,12 @@ def _emit_subsampling(emitter: _Emitter, state: dict[str, np.ndarray], arch: str
     if pw2.ndim == 4:
         assert pw2.shape[2:] == (1, 1), pw2.shape
         pw2 = pw2.reshape(pw2.shape[0], pw2.shape[1])
-    emitter.linear("enc_emb.cn.pw1.weight", pw1, high_precision=True)
+    emitter.linear("enc_emb.cn.pw1.weight", pw1, high_precision=True, src="encoder_embed.convnext.pointwise_conv1.weight")
     emitter.exact("enc_emb.cn.pw1.bias", state["encoder_embed.convnext.pointwise_conv1.bias"])
-    emitter.linear("enc_emb.cn.pw2.weight", pw2, high_precision=True)
+    emitter.linear("enc_emb.cn.pw2.weight", pw2, high_precision=True, src="encoder_embed.convnext.pointwise_conv2.weight")
     emitter.exact("enc_emb.cn.pw2.bias", state["encoder_embed.convnext.pointwise_conv2.bias"])
 
-    emitter.linear("enc_emb.out.weight", state["encoder_embed.out.weight"], high_precision=True)
+    emitter.linear("enc_emb.out.weight", state["encoder_embed.out.weight"], high_precision=True, src="encoder_embed.out.weight")
     emitter.exact("enc_emb.out.bias", state["encoder_embed.out.bias"])
 
     if arch == "zipformer":
@@ -347,37 +390,37 @@ def _emit_zipformer_encoder(
             sp = f"{layer_prefix}.{l}"
             dp = f"enc.s{s}.l{l}"
 
-            emitter.linear(f"{dp}.aw.in.weight", state[f"{sp}.self_attn_weights.in_proj.weight"])
+            emitter.linear(f"{dp}.aw.in.weight", state[f"{sp}.self_attn_weights.in_proj.weight"], src=f"{sp}.self_attn_weights.in_proj.weight")
             emitter.exact(f"{dp}.aw.in.bias", state[f"{sp}.self_attn_weights.in_proj.bias"])
             emitter.exact(f"{dp}.aw.pos.weight", state[f"{sp}.self_attn_weights.linear_pos.weight"])
 
             for sa_idx in (1, 2):
-                emitter.linear(f"{dp}.sa{sa_idx}.in.weight", state[f"{sp}.self_attn{sa_idx}.in_proj.weight"])
+                emitter.linear(f"{dp}.sa{sa_idx}.in.weight", state[f"{sp}.self_attn{sa_idx}.in_proj.weight"], src=f"{sp}.self_attn{sa_idx}.in_proj.weight")
                 emitter.exact(f"{dp}.sa{sa_idx}.in.bias", state[f"{sp}.self_attn{sa_idx}.in_proj.bias"])
-                emitter.linear(f"{dp}.sa{sa_idx}.out.weight", state[f"{sp}.self_attn{sa_idx}.out_proj.weight"])
+                emitter.linear(f"{dp}.sa{sa_idx}.out.weight", state[f"{sp}.self_attn{sa_idx}.out_proj.weight"], src=f"{sp}.self_attn{sa_idx}.out_proj.weight")
                 emitter.exact(f"{dp}.sa{sa_idx}.out.bias", state[f"{sp}.self_attn{sa_idx}.out_proj.bias"])
 
-            emitter.linear(f"{dp}.na.in.weight", state[f"{sp}.nonlin_attention.in_proj.weight"])
+            emitter.linear(f"{dp}.na.in.weight", state[f"{sp}.nonlin_attention.in_proj.weight"], src=f"{sp}.nonlin_attention.in_proj.weight")
             emitter.exact(f"{dp}.na.in.bias", state[f"{sp}.nonlin_attention.in_proj.bias"])
-            emitter.linear(f"{dp}.na.out.weight", state[f"{sp}.nonlin_attention.out_proj.weight"])
+            emitter.linear(f"{dp}.na.out.weight", state[f"{sp}.nonlin_attention.out_proj.weight"], src=f"{sp}.nonlin_attention.out_proj.weight")
             emitter.exact(f"{dp}.na.out.bias", state[f"{sp}.nonlin_attention.out_proj.bias"])
 
             for ff_idx in (1, 2, 3):
-                emitter.linear(f"{dp}.ff{ff_idx}.in.weight", state[f"{sp}.feed_forward{ff_idx}.in_proj.weight"])
+                emitter.linear(f"{dp}.ff{ff_idx}.in.weight", state[f"{sp}.feed_forward{ff_idx}.in_proj.weight"], src=f"{sp}.feed_forward{ff_idx}.in_proj.weight")
                 emitter.exact(f"{dp}.ff{ff_idx}.in.bias", state[f"{sp}.feed_forward{ff_idx}.in_proj.bias"])
-                emitter.linear(f"{dp}.ff{ff_idx}.out.weight", state[f"{sp}.feed_forward{ff_idx}.out_proj.weight"])
+                emitter.linear(f"{dp}.ff{ff_idx}.out.weight", state[f"{sp}.feed_forward{ff_idx}.out_proj.weight"], src=f"{sp}.feed_forward{ff_idx}.out_proj.weight")
                 emitter.exact(f"{dp}.ff{ff_idx}.out.bias", state[f"{sp}.feed_forward{ff_idx}.out_proj.bias"])
 
             for c_idx in (1, 2):
                 cp = f"{sp}.conv_module{c_idx}"
-                emitter.linear(f"{dp}.c{c_idx}.in.weight", state[f"{cp}.in_proj.weight"])
+                emitter.linear(f"{dp}.c{c_idx}.in.weight", state[f"{cp}.in_proj.weight"], src=f"{cp}.in_proj.weight")
                 emitter.exact(f"{dp}.c{c_idx}.in.bias", state[f"{cp}.in_proj.bias"])
                 emitter.exact(f"{dp}.c{c_idx}.dw_c.weight", state[f"{cp}.depthwise_conv.causal_conv.weight"])
                 emitter.exact(f"{dp}.c{c_idx}.dw_c.bias", state[f"{cp}.depthwise_conv.causal_conv.bias"])
                 emitter.exact(f"{dp}.c{c_idx}.dw_k.weight", state[f"{cp}.depthwise_conv.chunkwise_conv.weight"])
                 emitter.exact(f"{dp}.c{c_idx}.dw_k.bias", state[f"{cp}.depthwise_conv.chunkwise_conv.bias"])
                 emitter.exact(f"{dp}.c{c_idx}.dw_s", state[f"{cp}.depthwise_conv.chunkwise_conv_scale"])
-                emitter.linear(f"{dp}.c{c_idx}.out.weight", state[f"{cp}.out_proj.weight"])
+                emitter.linear(f"{dp}.c{c_idx}.out.weight", state[f"{cp}.out_proj.weight"], src=f"{cp}.out_proj.weight")
                 emitter.exact(f"{dp}.c{c_idx}.out.bias", state[f"{cp}.out_proj.bias"])
 
             emitter.exact(f"{dp}.norm.bias", state[f"{sp}.norm.bias"])
@@ -410,33 +453,33 @@ def _emit_zapformer_encoder(
             sp = f"{sb}.layers.{l}"
             dp = f"enc.s{s}.l{l}"
 
-            emitter.linear(f"{dp}.ff1.in.weight", state[f"{sp}.feed_forward1.in_proj.weight"])
+            emitter.linear(f"{dp}.ff1.in.weight", state[f"{sp}.feed_forward1.in_proj.weight"], src=f"{sp}.feed_forward1.in_proj.weight")
             emitter.exact(f"{dp}.ff1.in.bias", state[f"{sp}.feed_forward1.in_proj.bias"])
-            emitter.linear(f"{dp}.ff1.out.weight", state[f"{sp}.feed_forward1.out_proj.weight"])
+            emitter.linear(f"{dp}.ff1.out.weight", state[f"{sp}.feed_forward1.out_proj.weight"], src=f"{sp}.feed_forward1.out_proj.weight")
             emitter.exact(f"{dp}.ff1.out.bias", state[f"{sp}.feed_forward1.out_proj.bias"])
 
             emitter.exact(f"{dp}.sa.norm.scale", state[f"{sp}.self_attn.in_norm.scale"])
             emitter.exact(f"{dp}.sa.norm.eps", state[f"{sp}.self_attn.in_norm.eps"])
-            emitter.linear(f"{dp}.sa.qkp.weight", state[f"{sp}.self_attn.qkp_in_proj.weight"])
+            emitter.linear(f"{dp}.sa.qkp.weight", state[f"{sp}.self_attn.qkp_in_proj.weight"], src=f"{sp}.self_attn.qkp_in_proj.weight")
             emitter.exact(f"{dp}.sa.qkp.bias", state[f"{sp}.self_attn.qkp_in_proj.bias"])
             emitter.exact(f"{dp}.sa.rpos.weight", state[f"{sp}.self_attn.rel_pos.weight"])
-            emitter.linear(f"{dp}.sa.vg.weight", state[f"{sp}.self_attn.vg_in_proj.weight"])
+            emitter.linear(f"{dp}.sa.vg.weight", state[f"{sp}.self_attn.vg_in_proj.weight"], src=f"{sp}.self_attn.vg_in_proj.weight")
             emitter.exact(f"{dp}.sa.vg.bias", state[f"{sp}.self_attn.vg_in_proj.bias"])
             emitter.exact(f"{dp}.sa.wm", state[f"{sp}.self_attn.weighted_mean.weights"])
-            emitter.linear(f"{dp}.sa.out.weight", state[f"{sp}.self_attn.out_proj.weight"])
+            emitter.linear(f"{dp}.sa.out.weight", state[f"{sp}.self_attn.out_proj.weight"], src=f"{sp}.self_attn.out_proj.weight")
             emitter.exact(f"{dp}.sa.out.bias", state[f"{sp}.self_attn.out_proj.bias"])
 
             if cnn_kernels[s] > 0:
-                emitter.linear(f"{dp}.conv.in.weight", state[f"{sp}.conv_module.in_proj.weight"])
+                emitter.linear(f"{dp}.conv.in.weight", state[f"{sp}.conv_module.in_proj.weight"], src=f"{sp}.conv_module.in_proj.weight")
                 emitter.exact(f"{dp}.conv.in.bias", state[f"{sp}.conv_module.in_proj.bias"])
                 emitter.exact(f"{dp}.conv.dw.weight", state[f"{sp}.conv_module.depthwise_conv.weight"])
                 emitter.exact(f"{dp}.conv.wm", state[f"{sp}.conv_module.weighted_mean.weights"])
-                emitter.linear(f"{dp}.conv.out.weight", state[f"{sp}.conv_module.out_proj.weight"])
+                emitter.linear(f"{dp}.conv.out.weight", state[f"{sp}.conv_module.out_proj.weight"], src=f"{sp}.conv_module.out_proj.weight")
                 emitter.exact(f"{dp}.conv.out.bias", state[f"{sp}.conv_module.out_proj.bias"])
 
-                emitter.linear(f"{dp}.ff2.in.weight", state[f"{sp}.feed_forward2.in_proj.weight"])
+                emitter.linear(f"{dp}.ff2.in.weight", state[f"{sp}.feed_forward2.in_proj.weight"], src=f"{sp}.feed_forward2.in_proj.weight")
                 emitter.exact(f"{dp}.ff2.in.bias", state[f"{sp}.feed_forward2.in_proj.bias"])
-                emitter.linear(f"{dp}.ff2.out.weight", state[f"{sp}.feed_forward2.out_proj.weight"])
+                emitter.linear(f"{dp}.ff2.out.weight", state[f"{sp}.feed_forward2.out_proj.weight"], src=f"{sp}.feed_forward2.out_proj.weight")
                 emitter.exact(f"{dp}.ff2.out.bias", state[f"{sp}.feed_forward2.out_proj.bias"])
 
             emitter.exact(f"{dp}.norm.scale", state[f"{sp}.norm.scale"])
@@ -458,6 +501,8 @@ def _emit_decoder_and_joiner(emitter: _Emitter, state: dict[str, np.ndarray], vo
         emb = np.concatenate([emb, pad], axis=0)
     if emitter.outtype == "f32":
         emitter.exact("dec.emb.weight", emb)
+    elif emitter.outtype == "native":
+        emitter.linear("dec.emb.weight", emb, src="decoder.embedding.weight")
     else:
         emitter._add("dec.emb.weight", np.ascontiguousarray(emb, dtype=np.float16))
 
@@ -469,9 +514,9 @@ def _emit_decoder_and_joiner(emitter: _Emitter, state: dict[str, np.ndarray], vo
         dec_conv2_k = int(state["decoder.conv2_dw.weight"].shape[-1])
         emitter.exact("dec.c2.dw.weight", state["decoder.conv2_dw.weight"])
         emitter.exact("dec.c2.dw.bias", state["decoder.conv2_dw.bias"])
-        emitter.linear("dec.c2.in.weight", state["decoder.conv2_in.weight"], high_precision=True)
+        emitter.linear("dec.c2.in.weight", state["decoder.conv2_in.weight"], high_precision=True, src="decoder.conv2_in.weight")
         emitter.exact("dec.c2.in.bias", state["decoder.conv2_in.bias"])
-        emitter.linear("dec.c2.out.weight", state["decoder.conv2_out.weight"], high_precision=True)
+        emitter.linear("dec.c2.out.weight", state["decoder.conv2_out.weight"], high_precision=True, src="decoder.conv2_out.weight")
         emitter.exact("dec.c2.gate", state["decoder.conv2_gate.g"])
 
     dec_lstm_hidden = 0
@@ -489,9 +534,9 @@ def _emit_decoder_and_joiner(emitter: _Emitter, state: dict[str, np.ndarray], vo
     if "lang_dec.weight" in state:
         emitter.exact("lang_dec.weight", state["lang_dec.weight"])
 
-    emitter.linear("join.enc.weight", state["joiner.encoder_proj.weight"], high_precision=True)
+    emitter.linear("join.enc.weight", state["joiner.encoder_proj.weight"], high_precision=True, src="joiner.encoder_proj.weight")
     emitter.exact("join.enc.bias", state["joiner.encoder_proj.bias"])
-    emitter.linear("join.dec.weight", state["joiner.decoder_proj.weight"], high_precision=True)
+    emitter.linear("join.dec.weight", state["joiner.decoder_proj.weight"], high_precision=True, src="joiner.decoder_proj.weight")
     emitter.exact("join.dec.bias", state["joiner.decoder_proj.bias"])
 
     jout_w = state["joiner.output_linear.weight"]
@@ -500,7 +545,7 @@ def _emit_decoder_and_joiner(emitter: _Emitter, state: dict[str, np.ndarray], vo
         dead = vocab_size - jout_w.shape[0]
         jout_w = np.concatenate([jout_w, np.zeros((dead, jout_w.shape[1]), dtype=np.float32)], axis=0)
         jout_b = np.concatenate([jout_b, np.full((dead,), -1.0e4, dtype=np.float32)], axis=0)
-    emitter.linear("join.out.weight", jout_w, high_precision=True)
+    emitter.linear("join.out.weight", jout_w, high_precision=True, src="joiner.output_linear.weight")
     emitter.exact("join.out.bias", jout_b)
 
     num_durations = 0
@@ -608,7 +653,9 @@ def convert(source: Path, outfile: Path, outtype: str) -> None:
     writer.add_array(f"{ARCH}.pos_head_dim", pos_head_dims)
     writer.add_array(f"{ARCH}.cnn_module_kernel", cnn_kernels)
 
-    emitter = _Emitter(writer, outtype)
+    if outtype == "native" and "quant" not in config:
+        raise ValueError("--outtype native needs a .tzf / .tzf.gz source")
+    emitter = _Emitter(writer, outtype, config.get("quant"))
     _emit_subsampling(emitter, state, arch)
     if arch == "zipformer":
         _emit_zipformer_encoder(emitter, state, n_stacks, num_layers, ds_factors)
