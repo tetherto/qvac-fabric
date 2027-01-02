@@ -5,8 +5,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <numeric>
 #include <unordered_map>
 
 #if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
@@ -98,34 +96,48 @@ void matvec_bias_f32(const float * __restrict W, const float * __restrict bias,
     }
 }
 
-// Apply the same joiner weights to four beam entries, preserving GEMV reduction order.
-void joiner_batch(const float * W, const float * bias, const float * x, float * y,
-                  size_t rows, int cols, size_t count) {
 #if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
-    if (count == 4 && cols % 4 == 0) {
-        size_t r = 0;
-        for (; r + 3 < rows; r += 4) {
-            float32x4_t acc[4][4] = {};
-            for (int k = 0; k < cols; k += 4) {
-                float32x4_t v[4];
-                for (int i = 0; i < 4; ++i) v[i] = vld1q_f32(x + (size_t) i * cols + k);
-                for (int j = 0; j < 4; ++j) {
-                    const auto w = vld1q_f32(W + (r + j) * cols + k);
-                    for (int i = 0; i < 4; ++i) acc[i][j] = vfmaq_f32(acc[i][j], w, v[i]);
-                }
-            }
-            for (int i = 0; i < 4; ++i) {
-                for (int j = 0; j < 4; ++j) y[i * rows + r + j] = bias[r + j] + vaddvq_f32(acc[i][j]);
+// N beam entries share each weight load; per-row reduction order matches matvec_bias_f32.
+template <int N>
+void joiner_block(const float * W, const float * bias, const float * x, float * y,
+                  size_t rows, int cols, size_t ldy) {
+    size_t r = 0;
+    for (; r + 3 < rows; r += 4) {
+        float32x4_t acc[N][4] = {};
+        for (int k = 0; k < cols; k += 4) {
+            float32x4_t v[N];
+            for (int i = 0; i < N; ++i) v[i] = vld1q_f32(x + (size_t) i * cols + k);
+            for (int j = 0; j < 4; ++j) {
+                const auto w = vld1q_f32(W + (r + j) * cols + k);
+                for (int i = 0; i < N; ++i) acc[i][j] = vfmaq_f32(acc[i][j], w, v[i]);
             }
         }
-        for (; r < rows; ++r) {
-            for (int i = 0; i < 4; ++i) y[i * rows + r] = bias[r] + dot_f32(W + r * cols, x + (size_t) i * cols, cols);
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < 4; ++j) y[i * ldy + r + j] = bias[r + j] + vaddvq_f32(acc[i][j]);
         }
-        return;
+    }
+    for (; r < rows; ++r) {
+        for (int i = 0; i < N; ++i) y[i * ldy + r] = bias[r] + dot_f32(W + r * cols, x + (size_t) i * cols, cols);
+    }
+}
+#endif
+
+// Apply the same joiner weights to up to four beam entries, preserving GEMV reduction order.
+// `ldy` is the row stride of y, so callers can split rows across threads.
+void joiner_batch(const float * W, const float * bias, const float * x, float * y,
+                  size_t rows, int cols, size_t count, size_t ldy) {
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    if (cols % 4 == 0) {
+        switch (count) {
+            case 4: joiner_block<4>(W, bias, x, y, rows, cols, ldy); return;
+            case 3: joiner_block<3>(W, bias, x, y, rows, cols, ldy); return;
+            case 2: joiner_block<2>(W, bias, x, y, rows, cols, ldy); return;
+            default: break;
+        }
     }
 #endif
     for (size_t i = 0; i < count; ++i) {
-        matvec_bias_f32(W, bias, x + i * cols, y + i * rows, rows, cols);
+        matvec_bias_f32(W, bias, x + i * cols, y + i * ldy, rows, cols);
     }
 }
 
@@ -141,6 +153,14 @@ inline float log_add_exp(float a, float b) {
     if (a < b) std::swap(a, b);
     if (b == -std::numeric_limits<float>::infinity()) return a;
     return a + std::log1p(std::exp(b - a));
+}
+
+float log_sum_exp(const float * v, size_t n) {
+    float m = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) m = std::max(m, v[i]);
+    float sum = 0.0f;
+    for (size_t i = 0; i < n; ++i) sum += std::exp(v[i] - m);
+    return m + std::log(sum);
 }
 
 // Decode one UTF-8 codepoint starting at `pos` and advance `pos`.
@@ -283,6 +303,108 @@ bool split_quote_pair(const std::string & quotes, std::string & open_q, std::str
 }
 
 } // namespace
+
+DecoderPool::DecoderPool(int n_workers) {
+    for (int i = 0; i < n_workers; ++i) threads_.emplace_back([this] { work(); });
+}
+
+DecoderPool::~DecoderPool() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_work_.notify_all();
+    for (std::thread & t : threads_) t.join();
+}
+
+void DecoderPool::drain() {
+    for (int i = next_.fetch_add(1); i < n_tasks_; i = next_.fetch_add(1)) (*fn_)(i);
+}
+
+void DecoderPool::work() {
+    uint64_t seen = 0;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_work_.wait(lk, [&] { return stop_ || gen_ != seen; });
+            if (stop_) return;
+            seen = gen_;
+        }
+        drain();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (--busy_ == 0) cv_done_.notify_one();
+    }
+}
+
+void DecoderPool::run(int n, const std::function<void(int)> & fn) {
+    if (threads_.empty() || n <= 1) {
+        for (int i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        fn_ = &fn;
+        n_tasks_ = n;
+        next_.store(0);
+        busy_ = (int) threads_.size();
+        ++gen_;
+    }
+    cv_work_.notify_all();
+    drain();
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&] { return busy_ == 0; });
+}
+
+constexpr size_t kMaxCache = 512; // predictor states kept by ensure_predictor()
+
+uint64_t decoder_host_bytes(const ModelConfig & cfg, uint64_t n_allowed, int beam_size,
+                            int max_symbols_per_step, uint64_t out_frames) {
+    auto add = [](uint64_t a, uint64_t b) {
+        return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+    };
+    auto mul = [](uint64_t a, uint64_t b) {
+        return (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) ? std::numeric_limits<uint64_t>::max() : a * b;
+    };
+    const uint64_t B = (uint64_t) std::max(1, beam_size);
+    const uint64_t S = (uint64_t) std::max(1, max_symbols_per_step);
+    const bool tdt = cfg.is_tdt();
+    // Greedy (RNN-T and TDT) and TDT beam emit up to S tokens per frame; RNN-T beam emits <= 1.
+    const uint64_t max_tokens = mul(std::max<uint64_t>(1ull, out_frames), (B == 1 || tdt) ? S : 1ull);
+    // tokens + frames + token_log_probs. advance_hypothesis() push_back()s onto a copy whose
+    // capacity equals its size, so the vectors can hold up to 2x their length.
+    const uint64_t hist = mul(mul(max_tokens, (uint64_t) (sizeof(int32_t) + sizeof(int) + sizeof(float))), 2ull);
+    const uint64_t fixed = mul(add(add((uint64_t) cfg.joiner_dim, (uint64_t) cfg.context_size),
+                                   mul((uint64_t) cfg.dec_lstm_hidden, 2ull)), sizeof(float));
+    const uint64_t lanes = (uint64_t) joiner_batch_size((int) B);
+    uint64_t hyps = 1, shells = 1, cache = 0, score_rows = lanes, lists = 0;
+    if (B > 1) {
+        // decode_beam(): RNN-T keeps B hypotheses per frame. A TDT round makes up to B * B, of which at least B stay on the frame to fill the next round.
+        uint64_t per_frame = B, window = 1;
+        if (tdt) {
+            per_frame = add(mul(S - 1, B * B - B), B * B);
+            // Hypotheses wait unpruned until their frame, at most the longest duration away.
+            for (int d : cfg.tdt_durations) window = std::max(window, (uint64_t) std::max(0, d));
+            window = std::min(window, std::max<uint64_t>(1ull, out_frames));
+        }
+        // hyps_ (kept until the frame is complete) + its copy in next + new ones, the B parents and the child being built
+        hyps = add(mul(2ull, mul(window, per_frame)), add(mul(2ull, B), 2ull));
+        shells = 8; // spare capacity of hyps_, cur, next and stay
+        cache = mul(std::min<uint64_t>(kMaxCache, mul(max_tokens, B)),
+                    add(add(mul(max_tokens, sizeof(int32_t)), fixed), 256ull));
+        // RNN-T keeps the rows of all B hypotheses, resize() can hold old + doubled storage.
+        if (!tdt) score_rows = mul((B + lanes - 1) / lanes * lanes, 3ull);
+        // lses, top, cands, pending, dur_lps and the temporaries of update_predictor()
+        lists = add(mul(B, 192ull),
+                    mul(add(add((uint64_t) cfg.num_durations, mul((uint64_t) cfg.dec_lstm_hidden, 4ull)),
+                            mul((uint64_t) cfg.decoder_dim, 2ull * (uint64_t) cfg.context_size + 4ull)),
+                        sizeof(float)));
+    }
+    const uint64_t per_hyp = add(add(hist, fixed), mul(shells, sizeof(Hypothesis)));
+    const uint64_t scratch = add(lists, mul(add(mul(score_rows, n_allowed), mul(lanes, (uint64_t) cfg.joiner_dim)),
+                                            sizeof(float)));
+    const uint64_t result_spans = mul(max_tokens, add((uint64_t) sizeof(TokenSpan), 16ull));
+    return add(add(add(mul(hyps, per_hyp), cache), scratch), result_spans);
+}
 
 void HotwordTrie::build(const ModelConfig & cfg, const std::vector<int32_t> & allowed_ids,
                         const std::vector<std::string> & hotwords, float score_bonus) {
@@ -476,6 +598,13 @@ void TransducerDecoder::reset(int lang_id, int beam_size, int max_symbols_per_st
     }
     hotwords_.build(model_.config(), allowed_ids_, hotwords, hotword_score);
     global_frame_ = 0;
+    pred_cache_.clear();
+    const int n_workers = std::min(model_.n_threads(), 4) - 1;
+    if (n_workers <= 0) {
+        pool_.reset();
+    } else if (!pool_ || pool_->size() != n_workers + 1) {
+        pool_ = std::make_unique<DecoderPool>(n_workers);
+    }
 
     hyps_.clear();
     hyps_.resize(1);
@@ -493,9 +622,8 @@ void TransducerDecoder::init_hypothesis(Hypothesis & hyp) const {
     hyp.hw_state = 0;
     hyp.hw_pending = 0.0f;
 
-    // Context starts as [-1, ..., -1, blank_id] matching Icefall stateless decoder.
-    hyp.ctx.assign((size_t) cfg.context_size, -1);
-    hyp.ctx.back() = cfg.blank_id;
+    // The released runtime starts with blank in every context slot (model.rs start state).
+    hyp.ctx.assign((size_t) cfg.context_size, cfg.blank_id);
 
     // Optional v7 LSTM initializes by stepping through blank_id (SOS).
     if (dj.lstm_hidden > 0) {
@@ -584,18 +712,22 @@ void TransducerDecoder::compute_decoder_proj(Hypothesis & hyp) const {
             }
             const int half = D / 2;
             std::vector<float> vg((size_t) D);
-            for (int r = 0; r < D; ++r) {
-                vg[(size_t) r] = dj.c2_in_b[(size_t) r] +
-                                 dot_f32(dj.c2_in_w.data() + (size_t) r * (size_t) D, c2.data(), D);
-            }
+            for_rows(D, D, [&](int r0, int r1) {
+                for (int r = r0; r < r1; ++r) {
+                    vg[(size_t) r] = dj.c2_in_b[(size_t) r] +
+                                     dot_f32(dj.c2_in_w.data() + (size_t) r * (size_t) D, c2.data(), D);
+                }
+            });
             std::vector<float> gated((size_t) half);
             for (int i = 0; i < half; ++i) {
                 gated[(size_t) i] = vg[(size_t) i] * silu_f32(vg[(size_t) (half + i)]);
             }
-            for (int r = 0; r < D; ++r) {
-                const float proj = dot_f32(dj.c2_out_w.data() + (size_t) r * (size_t) half, gated.data(), half);
-                dec_out[(size_t) r] = h1_last[r] + dj.c2_gate * proj;
-            }
+            for_rows(D, half, [&](int r0, int r1) {
+                for (int r = r0; r < r1; ++r) {
+                    const float proj = dot_f32(dj.c2_out_w.data() + (size_t) r * (size_t) half, gated.data(), half);
+                    dec_out[(size_t) r] = h1_last[r] + dj.c2_gate * proj;
+                }
+            });
         } else {
             std::memcpy(dec_out.data(), h1.data(), (size_t) D * sizeof(float));
         }
@@ -604,10 +736,12 @@ void TransducerDecoder::compute_decoder_proj(Hypothesis & hyp) const {
     // Optional v7 LSTM residual
     if (dj.lstm_hidden > 0) {
         const int H = dj.lstm_hidden;
-        for (int r = 0; r < D; ++r) {
-            dec_out[(size_t) r] += dj.lstm_gate *
-                                   dot_f32(dj.lstm_proj_w.data() + (size_t) r * (size_t) H, hyp.lstm_h.data(), H);
-        }
+        for_rows(D, H, [&](int r0, int r1) {
+            for (int r = r0; r < r1; ++r) {
+                dec_out[(size_t) r] += dj.lstm_gate *
+                                       dot_f32(dj.lstm_proj_w.data() + (size_t) r * (size_t) H, hyp.lstm_h.data(), H);
+            }
+        });
     }
 
     // Optional per-language decoder embedding
@@ -621,10 +755,12 @@ void TransducerDecoder::compute_decoder_proj(Hypothesis & hyp) const {
     // Joiner decoder projection: dec_proj = join_dec_w @ dec_out + join_dec_b
     const int J = cfg.joiner_dim;
     hyp.dec_proj.resize((size_t) J);
-    for (int j = 0; j < J; ++j) {
-        hyp.dec_proj[(size_t) j] = dj.join_dec_b[(size_t) j] +
-                                   dot_f32(dj.join_dec_w.data() + (size_t) j * (size_t) D, dec_out.data(), D);
-    }
+    for_rows(J, D, [&](int j0, int j1) {
+        for (int j = j0; j < j1; ++j) {
+            hyp.dec_proj[(size_t) j] = dj.join_dec_b[(size_t) j] +
+                                       dot_f32(dj.join_dec_w.data() + (size_t) j * (size_t) D, dec_out.data(), D);
+        }
+    });
 }
 
 void TransducerDecoder::advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame,
@@ -654,11 +790,13 @@ void TransducerDecoder::update_predictor(Hypothesis & hyp) const {
         const int D = cfg.decoder_dim;
         const float * emb_row = dj.emb.data() + (size_t) token_id * (size_t) D;
         std::vector<float> gates((size_t) (4 * H));
-        for (int r = 0; r < 4 * H; ++r) {
-            gates[(size_t) r] = dj.lstm_b_ih[(size_t) r] + dj.lstm_b_hh[(size_t) r] +
-                                dot_f32(dj.lstm_w_ih.data() + (size_t) r * (size_t) D, emb_row, D) +
-                                dot_f32(dj.lstm_w_hh.data() + (size_t) r * (size_t) H, hyp.lstm_h.data(), H);
-        }
+        for_rows(4 * H, D + H, [&](int r0, int r1) {
+            for (int r = r0; r < r1; ++r) {
+                gates[(size_t) r] = dj.lstm_b_ih[(size_t) r] + dj.lstm_b_hh[(size_t) r] +
+                                    dot_f32(dj.lstm_w_ih.data() + (size_t) r * (size_t) D, emb_row, D) +
+                                    dot_f32(dj.lstm_w_hh.data() + (size_t) r * (size_t) H, hyp.lstm_h.data(), H);
+            }
+        });
         for (int i = 0; i < H; ++i) {
             const float ig = sigmoid_f32(gates[(size_t) i]);
             const float fg = sigmoid_f32(gates[(size_t) (H + i)]);
@@ -673,17 +811,70 @@ void TransducerDecoder::update_predictor(Hypothesis & hyp) const {
     compute_decoder_proj(hyp);
 }
 
+void TransducerDecoder::ensure_predictor(std::vector<Hypothesis *> & hyps) {
+    for (Hypothesis * hyp : hyps) {
+        if (!hyp->dec_proj.empty()) continue;
+        auto it = pred_cache_.find(hyp->tokens);
+        if (it != pred_cache_.end()) {
+            hyp->ctx = it->second.ctx;
+            hyp->lstm_h = it->second.lstm_h;
+            hyp->lstm_c = it->second.lstm_c;
+            hyp->dec_proj = it->second.dec_proj;
+            continue;
+        }
+        update_predictor(*hyp);
+        if (pred_cache_.size() >= kMaxCache) pred_cache_.clear();
+        pred_cache_.emplace(hyp->tokens, PredictorState{ hyp->ctx, hyp->lstm_h, hyp->lstm_c, hyp->dec_proj });
+    }
+}
+
+void TransducerDecoder::for_rows(int rows, int cols, const std::function<void(int, int)> & fn) const {
+    const int n_chunks = pool_ ? pool_->size() : 1;
+    if (n_chunks <= 1 || (int64_t) rows * cols < (1 << 16)) {
+        fn(0, rows);
+        return;
+    }
+    const int step = (rows + n_chunks - 1) / n_chunks;
+    pool_->run(n_chunks, [&](int c) {
+        const int r0 = std::min(rows, c * step);
+        const int r1 = std::min(rows, r0 + step);
+        if (r1 > r0) fn(r0, r1);
+    });
+}
+
+void TransducerDecoder::joiner_rows(const float * hidden, float * scores, size_t count) {
+    const int J = model_.config().joiner_dim;
+    const size_t n_allowed = allowed_ids_.size();
+    const int n_chunks = pool_ ? pool_->size() : 1;
+    if (n_chunks <= 1) {
+        joiner_batch(allowed_w_.data(), allowed_b_.data(), hidden, scores, n_allowed, J, count, n_allowed);
+        return;
+    }
+    // Chunks start on 4-row blocks so every row takes the same kernel path as one call.
+    const size_t step = ((n_allowed / (size_t) n_chunks) + 3) & ~(size_t) 3;
+    pool_->run(n_chunks, [&](int c) {
+        const size_t r0 = std::min(n_allowed, (size_t) c * step);
+        const size_t r1 = (c + 1 == n_chunks) ? n_allowed : std::min(n_allowed, r0 + step);
+        if (r1 <= r0) return;
+        joiner_batch(allowed_w_.data() + r0 * (size_t) J, allowed_b_.data() + r0, hidden, scores + r0,
+                     r1 - r0, J, count, n_allowed);
+    });
+}
+
 void TransducerDecoder::project_encoder(const float * enc_out, int n_frames, std::vector<float> & enc_proj) const {
     const auto & cfg = model_.config();
     const auto & dj = model_.dj();
     const int E = cfg.encoder_out_dim;
     const int J = cfg.joiner_dim;
     enc_proj.resize((size_t) n_frames * (size_t) J);
-    for (int t = 0; t < n_frames; ++t) {
-        const float * x = enc_out + (size_t) t * (size_t) E;
-        float * y = enc_proj.data() + (size_t) t * (size_t) J;
-        matvec_bias_f32(dj.join_enc_w.data(), dj.join_enc_b.data(), x, y, (size_t) J, E);
-    }
+    // Frames are independent, so split them as rows.
+    for_rows(n_frames, J * E, [&](int t0, int t1) {
+        for (int t = t0; t < t1; ++t) {
+            const float * x = enc_out + (size_t) t * (size_t) E;
+            float * y = enc_proj.data() + (size_t) t * (size_t) J;
+            matvec_bias_f32(dj.join_enc_w.data(), dj.join_enc_b.data(), x, y, (size_t) J, E);
+        }
+    });
 }
 
 bool TransducerDecoder::decode_frames(const float * enc_out, int n_frames,
@@ -736,7 +927,7 @@ bool TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
             }
 
             // Compute logits over packed allowed vocabulary rows, then argmax with exact hotword delta.
-            matvec_bias_f32(allowed_w_.data(), allowed_b_.data(), h.data(), logits.data(), n_allowed, J);
+            joiner_rows(h.data(), logits.data(), 1);
             int32_t best_id = cfg.blank_id;
             size_t best_idx = 0;
             float best_score = -std::numeric_limits<float>::infinity();
@@ -821,277 +1012,171 @@ bool TransducerDecoder::decode_greedy(const std::vector<float> & enc_proj, int n
     return true;
 }
 
+// Same search as the released runtime (model.rs beam search): hypotheses wait in `hyps_` until their frame
+// (skip_frames == 0), and only the hypotheses on one frame compete with each other.
 bool TransducerDecoder::decode_beam(const std::vector<float> & enc_proj, int n_frames,
                                     const std::atomic<uint64_t> * cancel_gen, uint64_t start_gen) {
     const auto & cfg = model_.config();
     const auto & dj = model_.dj();
     const int J = cfg.joiner_dim;
     const bool tdt = cfg.is_tdt();
-    const int B = beam_size_;
+    const int n_dur = tdt ? cfg.num_durations : 0;
+    const size_t B = (size_t) beam_size_;
     const size_t n_allowed = allowed_ids_.size();
     const bool use_hw = !hotwords_.empty();
 
-    struct BeamKey {
-        std::vector<int32_t> tokens;
-        int skip_frames = 0;
-        bool operator<(const BeamKey & o) const noexcept {
-            if (skip_frames != o.skip_frames) return skip_frames < o.skip_frames;
-            return tokens < o.tokens;
+    struct Cand {
+        float score;
+        size_t hyp;
+        size_t idx; // in allowed_ids_
+        int step;   // frames to advance, 0 = stay
+    };
+
+    const size_t batch = joiner_batch_size(beam_size_);
+    std::vector<float> hidden(batch * (size_t) J);
+    std::vector<float> scores(batch * n_allowed);
+    std::vector<float> lses(B);
+    std::vector<float> dur_lps((size_t) n_dur);
+    std::vector<std::pair<float, size_t>> top;
+    std::vector<Cand> cands;
+    std::vector<Hypothesis *> pending;
+
+    // Sorted insert, equal scores keep the earlier entry first.
+    auto insert_cand = [&](const Cand & c) {
+        if (cands.size() >= B && !(c.score > cands.back().score)) return;
+        size_t pos = cands.size();
+        while (pos > 0 && c.score > cands[pos - 1].score) --pos;
+        cands.insert(cands.begin() + (ptrdiff_t) pos, c);
+        if (cands.size() > B) cands.pop_back();
+    };
+
+    // Equal token histories on the same frame add their probabilities, the first one is kept.
+    auto push_merge = [](std::vector<Hypothesis> & list, Hypothesis && hyp) {
+        for (Hypothesis & o : list) {
+            if (o.skip_frames == hyp.skip_frames && o.tokens == hyp.tokens) {
+                o.log_prob = log_add_exp(o.log_prob, hyp.log_prob);
+                return;
+            }
         }
+        list.push_back(std::move(hyp));
     };
-
-    struct TransitionCand {
-        size_t hyp_idx = 0;
-        int32_t tid = 0;
-        float tok_lp = 0.0f;
-        float dur_lp = 0.0f;
-        float hw_delta = 0.0f;
-        float total_score = 0.0f;
-        int step = 1; // 0 = stay at frame t (TDT non-blank), >= 1 = advance `step` frames
-    };
-
-    const size_t batch = joiner_batch_size(B);
-    std::vector<float> hidden(batch * J);
-    std::vector<float> scores_batch(batch * n_allowed);
-    std::vector<float> dur_logits((size_t) std::max(0, cfg.num_durations));
-    std::vector<float> dur_lps((size_t) std::max(0, cfg.num_durations));
-    std::vector<size_t> top_idx(n_allowed);
 
     for (int t = 0; t < n_frames; ++t) {
-        if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
-            return false;
-        }
         const float * ep = enc_proj.data() + (size_t) t * (size_t) J;
-        std::map<BeamKey, Hypothesis> next_map;
-
-        auto insert_next = [&](Hypothesis && cand) {
-            BeamKey key{ cand.tokens, cand.skip_frames };
-            auto it = next_map.find(key);
-            if (it == next_map.end()) {
-                next_map.emplace(std::move(key), std::move(cand));
-            } else {
-                const float merged = log_add_exp(it->second.log_prob, cand.log_prob);
-                if (cand.log_prob > it->second.log_prob) {
-                    it->second = std::move(cand);
-                }
-                it->second.log_prob = merged;
-            }
-        };
-
-        std::vector<Hypothesis> cur_t;
-        cur_t.reserve(hyps_.size());
+        std::vector<Hypothesis> cur;
+        std::vector<Hypothesis> next; // skip_frames counts from frame t + 1
+        // Copy, so a cancel or an exception inside the frame leaves the hypotheses of the last full frame in `hyps_`.
         for (const Hypothesis & hyp : hyps_) {
-            if (hyp.skip_frames > 0) {
-                Hypothesis carried = hyp;
-                carried.skip_frames -= 1;
-                insert_next(std::move(carried));
+            if (hyp.skip_frames == 0) {
+                cur.push_back(hyp);
             } else {
-                cur_t.push_back(hyp);
+                next.push_back(hyp);
+                next.back().skip_frames -= 1;
             }
         }
 
-        const int max_steps = tdt ? max_symbols_per_step_ : 1;
-        for (int sym_step = 0; sym_step < max_steps && !cur_t.empty(); ++sym_step) {
+        // The released runtime uses 6 rounds (TDT_MAX_SYM + 1), the same as max_symbols_per_step = 6.
+        const int rounds = tdt ? max_symbols_per_step_ : 1;
+        for (int round = 0; round < rounds && !cur.empty(); ++round) {
             if (cancel_gen && cancel_gen->load(std::memory_order_relaxed) != start_gen) {
                 return false;
             }
-            const bool is_last_step = (sym_step + 1 == max_steps);
-            std::vector<TransitionCand> advance_cands;
-            std::vector<TransitionCand> same_frame_cands;
-            advance_cands.reserve(cur_t.size() * (size_t) B * (tdt ? (size_t) cfg.num_durations : 1u));
+            const size_t keep = std::min(B, cur.size());
+            for (size_t i = 0; tdt && i < keep; ++i) {
+                size_t best = i;
+                for (size_t j = i + 1; j < cur.size(); ++j) {
+                    if (cur[j].log_prob > cur[best].log_prob) best = j;
+                }
+                std::swap(cur[i], cur[best]);
+            }
+            cur.resize(keep);
 
-            for (size_t hi = 0; hi < cur_t.size(); ++hi) {
-                const Hypothesis & hyp = cur_t[hi];
+            pending.clear();
+            for (Hypothesis & hyp : cur) pending.push_back(&hyp);
+            ensure_predictor(pending);
+
+            std::vector<Hypothesis> stay;
+            auto apply_cands = [&]() {
+                for (const Cand & c : cands) {
+                    const int32_t tid = allowed_ids_[c.idx];
+                    Hypothesis hyp = cur[c.hyp];
+                    if (tid != cfg.blank_id) {
+                        const size_t row = tdt ? c.hyp % batch : c.hyp;
+                        const float tok_lp = scores[row * n_allowed + c.idx] - lses[c.hyp];
+                        float hw_delta = 0.0f;
+                        if (use_hw) hyp.hw_state = hotwords_.step(hyp.hw_state, tid, hyp.hw_pending, hw_delta);
+                        advance_hypothesis(hyp, tid, global_frame_ + t, tok_lp, /*defer_prediction=*/true);
+                    }
+                    hyp.log_prob = c.score;
+                    hyp.skip_frames = std::max(0, c.step - 1);
+                    push_merge(c.step == 0 ? stay : next, std::move(hyp));
+                }
+            };
+
+            if (!tdt) {
+                // all lanes stay in `scores` until the candidates of every hypothesis are ranked
+                scores.resize(((keep + batch - 1) / batch) * batch * n_allowed);
+            }
+            cands.clear();
+            for (size_t hi = 0; hi < keep; ++hi) {
                 const size_t lane = hi % batch;
+                const size_t row0 = tdt ? 0 : hi - lane;
                 if (lane == 0) {
-                    const size_t count = std::min(batch, cur_t.size() - hi);
+                    const size_t count = std::min(batch, keep - hi);
                     for (size_t i = 0; i < count; ++i) {
-                        const auto & proj = cur_t[hi + i].dec_proj;
-                        for (int j = 0; j < J; ++j) hidden[i * J + j] = std::tanh(ep[j] + proj[(size_t) j]);
+                        const auto & proj = cur[hi + i].dec_proj;
+                        for (int j = 0; j < J; ++j) hidden[i * (size_t) J + (size_t) j] = std::tanh(ep[j] + proj[(size_t) j]);
                     }
-                    joiner_batch(allowed_w_.data(), allowed_b_.data(), hidden.data(), scores_batch.data(),
-                                 n_allowed, J, count);
+                    joiner_rows(hidden.data(), scores.data() + row0 * n_allowed, count);
                 }
-                const float * h = hidden.data() + lane * J;
-                const float * logits = scores_batch.data() + lane * n_allowed;
-                float max_l = -std::numeric_limits<float>::infinity();
-                for (size_t i = 0; i < n_allowed; ++i) {
-                    if (logits[i] > max_l) max_l = logits[i];
-                }
-                double sum_exp = 0.0;
-                for (size_t i = 0; i < n_allowed; ++i) {
-                    sum_exp += std::exp((double) (logits[i] - max_l));
-                }
-                const float lse = max_l + (float) std::log(sum_exp);
+                const Hypothesis & hyp = cur[hi];
+                const float * logits = scores.data() + (row0 + lane) * n_allowed;
+                lses[hi] = log_sum_exp(logits, n_allowed);
 
-                if (tdt) {
-                    float max_d = -std::numeric_limits<float>::infinity();
-                    for (int d = 0; d < cfg.num_durations; ++d) {
-                        const float dv = dj.join_dur_b[(size_t) d] +
-                                         dot_f32(dj.join_dur_w.data() + (size_t) d * (size_t) J, h, J);
-                        dur_logits[(size_t) d] = dv;
-                        if (dv > max_d) max_d = dv;
-                    }
-                    double d_sum = 0.0;
-                    for (int d = 0; d < cfg.num_durations; ++d) {
-                        d_sum += std::exp((double) (dur_logits[(size_t) d] - max_d));
-                    }
-                    const float d_lse = max_d + (float) std::log(d_sum);
-                    for (int d = 0; d < cfg.num_durations; ++d) {
-                        dur_lps[(size_t) d] = dur_logits[(size_t) d] - d_lse;
-                    }
-                }
-
-                // Pick top-B candidate tokens by exact hotword-adjusted score.
-                std::iota(top_idx.begin(), top_idx.end(), 0);
-                const size_t k = std::min<size_t>((size_t) B, n_allowed);
-                auto rank_tok = [&](size_t idx) -> float {
-                    const int32_t tid = allowed_ids_[idx];
-                    const float delta = (use_hw && tid != cfg.blank_id)
-                                            ? hotwords_.preview_delta(hyp.hw_state, tid, hyp.hw_pending)
-                                            : 0.0f;
-                    return logits[idx] + delta;
+                auto hw_bonus = [&](size_t i) -> float {
+                    const int32_t tid = allowed_ids_[i];
+                    return use_hw && tid != cfg.blank_id ? hotwords_.preview_delta(hyp.hw_state, tid, hyp.hw_pending) : 0.0f;
                 };
-                std::partial_sort(top_idx.begin(), top_idx.begin() + (ptrdiff_t) k, top_idx.end(),
-                                  [&](size_t a, size_t b) { return rank_tok(a) > rank_tok(b); });
 
-                // Ensure blank_id is always evaluated so the beam always has an advancing transition.
-                bool has_blank = false;
-                size_t blank_pos = n_allowed;
-                for (size_t ci = 0; ci < k; ++ci) {
-                    if (allowed_ids_[top_idx[ci]] == cfg.blank_id) { has_blank = true; break; }
-                }
-                if (!has_blank) {
-                    for (size_t i = k; i < n_allowed; ++i) {
-                        if (allowed_ids_[top_idx[i]] == cfg.blank_id) { blank_pos = i; break; }
-                    }
+                top.clear();
+                for (size_t i = 0; i < n_allowed; ++i) {
+                    const float v = logits[i] - lses[hi] + hw_bonus(i);
+                    if (top.size() >= B && !(v > top.back().first)) continue;
+                    size_t pos = top.size();
+                    while (pos > 0 && v > top[pos - 1].first) --pos;
+                    top.insert(top.begin() + (ptrdiff_t) pos, { v, i });
+                    if (top.size() > B) top.pop_back();
                 }
 
-                auto emit_tok = [&](size_t idx) {
-                    const int32_t tid = allowed_ids_[idx];
-                    const float tok_lp = logits[idx] - lse;
-                    const float hw_delta = (use_hw && tid != cfg.blank_id)
-                                               ? hotwords_.preview_delta(hyp.hw_state, tid, hyp.hw_pending)
-                                               : 0.0f;
-                    if (!tdt) {
-                        advance_cands.push_back({ hi, tid, tok_lp, 0.0f, hw_delta,
-                                                  hyp.log_prob + tok_lp + hw_delta, 1 });
-                        return;
-                    }
-                    for (int d = 0; d < cfg.num_durations; ++d) {
+                if (!tdt) {
+                    for (const auto & tk : top) insert_cand({ hyp.log_prob + tk.first, hi, tk.second, 1 });
+                    continue;
+                }
+
+                const float * h = hidden.data() + lane * (size_t) J;
+                for (int d = 0; d < n_dur; ++d) {
+                    dur_lps[(size_t) d] = dj.join_dur_b[(size_t) d] + dot_f32(dj.join_dur_w.data() + (size_t) d * (size_t) J, h, J);
+                }
+                const float dur_lse = log_sum_exp(dur_lps.data(), (size_t) n_dur);
+
+                // Each hypothesis keeps its own best B (token, duration) pairs.
+                cands.clear();
+                for (const auto & tk : top) {
+                    const bool blank = allowed_ids_[tk.second] == cfg.blank_id;
+                    for (int d = 0; d < n_dur; ++d) {
                         const int step = cfg.tdt_durations[(size_t) d];
-                        if (tid == cfg.blank_id && step < 1) continue; // TDT blank must advance >= 1 frame
-                        const float dlp = dur_lps[(size_t) d];
-                        const float total = hyp.log_prob + tok_lp + dlp + hw_delta;
-                        if (step == 0 && !is_last_step) {
-                            same_frame_cands.push_back({ hi, tid, tok_lp, dlp, hw_delta, total, 0 });
-                        } else {
-                            // Guardrail: at max_symbols_per_step, a d==0 non-blank advances 1 frame.
-                            advance_cands.push_back({ hi, tid, tok_lp, dlp, hw_delta, total, std::max(1, step) });
-                        }
-                    }
-                };
-
-                for (size_t ci = 0; ci < k; ++ci) emit_tok(top_idx[ci]);
-                if (!has_blank && blank_pos < n_allowed) emit_tok(top_idx[blank_pos]);
-            }
-
-            // Rank complete transition scores before pruning & running decoder projections.
-            auto cmp_cand = [](const TransitionCand & a, const TransitionCand & b) {
-                return a.total_score > b.total_score;
-            };
-            const size_t adv_limit = std::min<size_t>(advance_cands.size(), (size_t) B * 2u);
-            if (advance_cands.size() > adv_limit) {
-                std::partial_sort(advance_cands.begin(), advance_cands.begin() + (ptrdiff_t) adv_limit,
-                                  advance_cands.end(), cmp_cand);
-                advance_cands.resize(adv_limit);
-            }
-
-            // Track best advancing score so we don't chase wildly uncompetitive d==0 branches.
-            float worst_kept_adv = -std::numeric_limits<float>::infinity();
-            std::map<std::pair<size_t, int32_t>, Hypothesis> advanced_cache;
-            auto make_advanced = [&](size_t hi, int32_t tid, float tok_lp) -> const Hypothesis & {
-                auto key = std::make_pair(hi, tid);
-                auto it = advanced_cache.find(key);
-                if (it != advanced_cache.end()) return it->second;
-                Hypothesis cand = cur_t[hi];
-                float hw_delta = 0.0f;
-                if (use_hw) {
-                    cand.hw_state = hotwords_.step(cand.hw_state, tid, cand.hw_pending, hw_delta);
-                }
-                advance_hypothesis(cand, tid, global_frame_ + t, tok_lp, /*defer_prediction=*/!tdt);
-                return advanced_cache.emplace(key, std::move(cand)).first->second;
-            };
-
-            for (const TransitionCand & tc : advance_cands) {
-                Hypothesis cand;
-                if (tc.tid == cfg.blank_id) {
-                    cand = cur_t[tc.hyp_idx];
-                    cand.log_prob = tc.total_score;
-                    cand.skip_frames = std::max(0, tc.step - 1);
-                } else {
-                    cand = make_advanced(tc.hyp_idx, tc.tid, tc.tok_lp);
-                    cand.log_prob = tc.total_score;
-                    cand.skip_frames = std::max(0, tc.step - 1);
-                }
-                insert_next(std::move(cand));
-            }
-
-            if (!same_frame_cands.empty()) {
-                // Only expand d==0 transitions that can still compete with the top-B advancing hypotheses.
-                if ((int) next_map.size() >= B) {
-                    std::vector<float> scores;
-                    scores.reserve(next_map.size());
-                    for (const auto & kv : next_map) scores.push_back(kv.second.log_prob);
-                    std::nth_element(scores.begin(), scores.begin() + (B - 1), scores.end(), std::greater<float>());
-                    worst_kept_adv = scores[(size_t) (B - 1)];
-                }
-                std::sort(same_frame_cands.begin(), same_frame_cands.end(), cmp_cand);
-                std::map<std::vector<int32_t>, Hypothesis> next_same;
-                for (const TransitionCand & tc : same_frame_cands) {
-                    if (tc.total_score < worst_kept_adv && (int) next_map.size() >= B) break;
-                    if ((int) next_same.size() >= B) break;
-                    Hypothesis cand = make_advanced(tc.hyp_idx, tc.tid, tc.tok_lp);
-                    cand.log_prob = tc.total_score;
-                    cand.skip_frames = 0;
-                    auto it = next_same.find(cand.tokens);
-                    if (it == next_same.end()) {
-                        next_same.emplace(cand.tokens, std::move(cand));
-                    } else {
-                        const float merged = log_add_exp(it->second.log_prob, cand.log_prob);
-                        if (cand.log_prob > it->second.log_prob) {
-                            it->second = std::move(cand);
-                        }
-                        it->second.log_prob = merged;
+                        if (blank && step < 1) continue; // a blank must advance
+                        insert_cand({ hyp.log_prob + tk.first + (dur_lps[(size_t) d] - dur_lse), hi, tk.second, step });
                     }
                 }
-                cur_t.clear();
-                cur_t.reserve(next_same.size());
-                for (auto & kv : next_same) cur_t.push_back(std::move(kv.second));
-                std::sort(cur_t.begin(), cur_t.end(),
-                          [](const Hypothesis & a, const Hypothesis & b) { return a.log_prob > b.log_prob; });
-            } else {
-                cur_t.clear();
+                apply_cands();
             }
+            if (!tdt) apply_cands();
+            cur = std::move(stay);
         }
-
-        hyps_.clear();
-        hyps_.reserve(next_map.size());
-        for (auto & kv : next_map) {
-            hyps_.push_back(std::move(kv.second));
-        }
-        std::sort(hyps_.begin(), hyps_.end(),
-                  [](const Hypothesis & a, const Hypothesis & b) { return a.log_prob > b.log_prob; });
-        if ((int) hyps_.size() > B) {
-            hyps_.resize((size_t) B);
-        }
-        // RNN-T scores depend only on the parent predictor. Update surviving
-        // non-blank paths after merging and pruning. TDT can reuse a path within this frame.
-        if (!tdt) {
-            for (Hypothesis & hyp : hyps_) {
-                if (hyp.dec_proj.empty()) update_predictor(hyp);
-            }
-        }
+        // Still on this frame after the last round: move on by one frame.
+        for (Hypothesis & hyp : cur) push_merge(next, std::move(hyp));
+        hyps_ = std::move(next);
     }
     return true;
 }
@@ -1106,15 +1191,20 @@ void TransducerDecoder::extract_result(Result & out, bool finalized) const {
         out.text.clear();
         return;
     }
-    const Hypothesis * best_ptr = &hyps_[0];
-    if (finalized && !hotwords_.empty() && hyps_.size() > 1) {
-        float best_eff = best_ptr->log_prob - best_ptr->hw_pending;
-        for (size_t i = 1; i < hyps_.size(); ++i) {
-            const float eff = hyps_[i].log_prob - hyps_[i].hw_pending;
-            if (eff > best_eff) {
-                best_eff = eff;
-                best_ptr = &hyps_[i];
-            }
+    // Equal token histories that wait for different frames count as one result. On equal scores the later one wins.
+    const Hypothesis * best_ptr = nullptr;
+    float best_score = 0.0f;
+    for (size_t i = 0; i < hyps_.size(); ++i) {
+        const auto same = [&](const Hypothesis & o) { return o.tokens == hyps_[i].tokens; };
+        if (std::any_of(hyps_.begin(), hyps_.begin() + (ptrdiff_t) i, same)) continue;
+        float score = hyps_[i].log_prob;
+        for (size_t j = i + 1; j < hyps_.size(); ++j) {
+            if (same(hyps_[j])) score = log_add_exp(score, hyps_[j].log_prob);
+        }
+        if (finalized && !hotwords_.empty()) score -= hyps_[i].hw_pending;
+        if (!best_ptr || !(score < best_score)) {
+            best_ptr = &hyps_[i];
+            best_score = score;
         }
     }
     const Hypothesis & best = *best_ptr;
