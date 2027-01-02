@@ -237,6 +237,10 @@ endif()
 # `.so` files that are dlopen()'d by `ggml_backend_load_all_from_path`
 # at runtime).
 add_library(parakeet-backend-defs INTERFACE)
+if (APPLE)
+    # cblas_sgemm in the TinyASR CPU ops
+    target_link_libraries(parakeet-backend-defs INTERFACE "-framework Accelerate")
+endif()
 
 set(PARAKEET_MOSS_SOURCES
     src/moss/gguf_metadata.cpp
@@ -258,6 +262,7 @@ set(PARAKEET_MOSS_SOURCES
 set(PARAKEET_TINYASR_SOURCES
     src/tinyasr/tinyasr_fbank.cpp
     src/tinyasr/tinyasr_model.cpp
+    src/tinyasr/tinyasr_cpu_ops.cpp
     src/tinyasr/tinyasr_zipformer.cpp
     src/tinyasr/tinyasr_zapformer.cpp
     src/tinyasr/tinyasr_coreml_mil.cpp

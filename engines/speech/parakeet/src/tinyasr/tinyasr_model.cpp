@@ -373,6 +373,7 @@ int ModelConfig::total_layers() const noexcept {
 static bool repack_linear(const ggml_tensor * t) {
     if ((t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0) || !ggml_is_matrix(t)) return false;
     const std::string_view name = ggml_get_name(t);
+    if (name == "enc_emb.out.weight") return true;
     if (name.substr(0, 5) != "enc.s") return false;
     for (std::string_view suffix : { ".in.weight", ".out.weight", ".sa.qkp.weight", ".sa.vg.weight" }) {
         if (name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix) return true;
