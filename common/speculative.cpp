@@ -2145,11 +2145,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     bool full_vocab = false;
     std::vector<bool> needs_full_vocab;
 
+    // blocks of up to this many times the trained size (--spec-draft-n-max with --spec-draft-n-auto-confidence)
+    static constexpr int32_t LONG_BLOCK_FACTOR = 2;
+    std::vector<common_spec_draft_limit> draft_limits;
+
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
     bool                      split_draft_warned = false; // the split-draft warning is logged once per context
     bool                      radv_gfx1151 = false;       // the fixed packed step costs are fitted on this device only
+    bool                      replays_graphs = false;     // the target's backend captures a graph and launches it again as a whole
 
     // the narrower tier of the default draft vocabulary (QWEN_DRAFT_VOCAB_NARROW): on while every sequence of the
     // step's draft can take it, by its tokens at its last draft() call. The target verifies every proposal, so a tier
@@ -2200,6 +2205,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         radv_gfx1151 = params.radv_gfx1151.value_or(false);
+        replays_graphs = params.draft.ctx_tgt != nullptr && common_model_has_device_of(llama_get_model(params.draft.ctx_tgt), "CUDA");
         // DSpine also reports its lattice width here and reuses the DFlash2 lattice path
         is_dflash2 = !llama_model_is_dspine(llama_get_model(this->params.ctx_dft));
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
@@ -2212,6 +2218,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             LOG_WRN("%s: --spec-draft-n-short applies to greedy drafts only, a sampled draft is never shortened by it\n", __func__);
         }
 
+        const int32_t n_long = enable_long_blocks();
+
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
             /* .n_draft_max      = */ block_size - 1,
@@ -2219,11 +2227,33 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
-        check_block_fits(this->params.n_max + 1);
+        draft_limits.assign(n_seq, { this->params.n_max, n_long });
+        check_block_fits(std::max(this->params.n_max, n_long) + 1);
+    }
+
+    // the drafts of the longest block if n_max asks for more than the trained block yields and confidence sizes the drafts,
+    // else 0. n_max then stays the limit of all other drafts
+    int32_t enable_long_blocks() {
+        const int32_t n_long = std::min(params.n_max, LONG_BLOCK_FACTOR*block_size - 1);
+        if (!is_dflash2 || !causal_attn || !params.n_auto || !params.n_auto_confidence || n_long < block_size ||
+                !llama_set_draft_block(params.ctx_dft, n_long + 1)) {
+            return 0;
+        }
+        LOG_INF("%s: - up to %d drafts for a request that drafts alone, in the %d steps after one that accepted %d\n",
+                __func__, n_long, common_spec_draft_limit::N_LONG_STEPS, block_size - 1);
+        params.n_max = block_size - 1;
+        return n_long;
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other) {
+            draft_limits[seq_id].observe(n_accepted);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            draft_limits[seq_id].reset();
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
             if (seq_id < (llama_seq_id) deferred_beg.size()) {
@@ -2386,9 +2416,34 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         return is_dflash2 && !(params.probabilistic && dp.result_q) ? dp.rate_policy : nullptr;
     }
 
+    std::vector<size_t> choose_widths(const std::vector<common_spec_draft_rate *> & policies, bool jointly) const {
+        if (jointly) {
+            return common_spec_draft_rate::choose_packed(policies);
+        }
+        std::vector<size_t> widths;
+        for (const auto * policy : policies) {
+            widths.push_back(policy->choose(params.widths));
+        }
+        if (replays_graphs && params.widths.empty()) {
+            common_spec_draft_rate::round_packed(policies, widths);
+        }
+        return widths;
+    }
+
     // the longest proposal a request that the rate policy sizes may make
     int32_t rate_width(const common_speculative_draft_params & dp, int32_t n_draft_max) const {
         return dp.n_max >= 0 ? std::min(dp.n_max, n_draft_max) : n_draft_max;
+    }
+
+    // n_draft_max, or the longer draft of a chain that the rate policy sizes
+    int32_t seq_draft_max(const common_speculative_draft_params_vec & dparams, llama_seq_id seq_id, int32_t n_draft_max) const {
+        const auto & dp = dparams[seq_id];
+        if (!greedy_rate_policy(dp) || dp.result_parents) {
+            return n_draft_max;
+        }
+        const auto    n_drafting = std::count_if(dparams.begin(), dparams.end(), [](const auto & d) { return d.drafting; });
+        const int32_t n_long     = draft_limits[seq_id].n_max(/*alone =*/ n_drafting == 1);
+        return n_long > params.n_max ? n_long : n_draft_max;
     }
 
     // A prefix can miss much of a language's vocabulary. After three misses
@@ -2466,14 +2521,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         int32_t n_draft = params.n_max;
         if (causal_attn) {
             int32_t n_need = 0;
-            for (const auto & dp : dparams) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const auto & dp = dparams[seq_id];
                 if (!dp.drafting) {
                     continue;
                 }
                 // a tree grows from the lattice of its block: the caller sizes it with n_max too (the depth it keeps)
-                n_need = std::max(n_need, dp.n_max <= 0 ? params.n_max : std::min(params.n_max, dp.n_max));
+                const int32_t n_max_seq = seq_draft_max(dparams, seq_id, params.n_max);
+                n_need = std::max(n_need, dp.n_max <= 0 ? n_max_seq : std::min(n_max_seq, dp.n_max));
             }
-            n_draft = std::max(1, std::min(n_draft, n_need));
+            n_draft = std::max(1, n_need);
         }
 
         // the sequences whose block a deferred draft holds (draft_deferred) read it, the others decode below. a causal
@@ -2545,36 +2602,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             spec_tree_n > 0 ? spec_tree_n : n_block_tokens - 1, result, *dp.result_parents, dp.result_est);
                 } else {
                     // a request that the rate policy sizes reads only the rows of its own limit from the step's block
-                    const int32_t n_rows = greedy_rate_policy(dp) ? std::min(n_block_tokens, rate_width(dp, n_draft_max) + 1) : n_block_tokens;
+                    const int32_t n_rows = greedy_rate_policy(dp) ? std::min(n_block_tokens, rate_width(dp, seq_draft_max(dparams, seq_id, n_draft_max)) + 1) : n_block_tokens;
                     // Some models decode a full block even when the verifier can only take its prefix.
                     const int32_t n_min  = params.n_min <= params.n_max ? std::min(params.n_min, n_rows - 1) : params.n_min;
                     lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_rows, selector_top_k, n_min,
                             params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr,
                             greedy_rate_policy(dp));
                     if (auto * rate = greedy_rate_policy(dp)) {
-                        if (!common_spec_draft_rate::prices_jointly(radv_gfx1151, n_seq, params.widths)) {
-                            const size_t k = rate->choose(params.widths);
-                            result.resize(k);
-                            rate->probs.resize(k);
-                        } else {
-                            policies.push_back(rate);
-                            proposals.push_back(&result);
-                        }
+                        policies.push_back(rate);
+                        proposals.push_back(&result);
                     }
                 }
             }
 
-            if (policies.size() == 1) {
-                const size_t k = policies.front()->choose(params.widths);
-                proposals.front()->resize(k);
-                policies.front()->probs.resize(k);
-            } else if (!policies.empty()) {
-                ++packed_chunks;
-                const auto widths = common_spec_draft_rate::choose_packed(policies);
-                for (size_t i = 0; i < widths.size(); ++i) {
-                    proposals[i]->resize(widths[i]);
-                    policies[i]->probs.resize(widths[i]);
-                }
+            const bool jointly = policies.size() > 1 && common_spec_draft_rate::prices_jointly(radv_gfx1151, n_seq, params.widths);
+            packed_chunks += jointly;
+            const std::vector<size_t> widths = choose_widths(policies, jointly);
+            for (size_t i = 0; i < widths.size(); ++i) {
+                proposals[i]->resize(widths[i]);
+                policies[i]->probs.resize(widths[i]);
             }
 
             std::fill(i_block_beg.begin(), i_block_beg.end(), -1);

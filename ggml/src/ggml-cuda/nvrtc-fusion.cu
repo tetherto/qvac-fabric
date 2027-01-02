@@ -218,26 +218,87 @@ struct nf_kernel {
 // one use of a node: (consumer, src slot)
 using nf_use = std::pair<int, int>;
 
-struct nf_uses {
-    const nf_use * first;
-    const nf_use * last;
+template <typename T>
+struct nf_span {
+    const T * first;
+    const T * last;
 
-    const nf_use * begin() const { return first; }
-    const nf_use * end()   const { return last; }
-    int            size()  const { return (int) (last - first); }
+    const T * begin() const { return first; }
+    const T * end()   const { return last; }
+    int       size()  const { return (int) (last - first); }
+};
+
+// the position of each node in the graph: one open-addressing table, no allocation per node
+struct nf_node_index {
+    struct entry {
+        const ggml_tensor * tensor = nullptr;
+        int                 node   = -1;
+    };
+    std::vector<entry> entries; // a power of two
+
+    void reset(size_t n_nodes) {
+        size_t size = 16;
+        while (size < 2 * n_nodes) {
+            size *= 2;
+        }
+        entries.assign(size, {});
+    }
+
+    size_t slot_of(const ggml_tensor * t) const {
+        size_t slot = ggml_hash(t) & (entries.size() - 1);
+        while (entries[slot].tensor != nullptr && entries[slot].tensor != t) {
+            slot = (slot + 1) & (entries.size() - 1);
+        }
+        return slot;
+    }
+
+    void insert(const ggml_tensor * t, int node) { entries[slot_of(t)] = { t, node }; }
+    int  find(const ggml_tensor * t) const { return entries[slot_of(t)].node; }
+};
+
+// a set of nodes that is emptied in constant time
+struct nf_node_set {
+    std::vector<int> mark;
+    int              current = 0;
+
+    void clear(size_t n_nodes) {
+        if (mark.size() != n_nodes) {
+            mark.assign(n_nodes, 0);
+            current = 0;
+        }
+        ++current;
+    }
+
+    bool insert(int node) {
+        const bool inserted = mark[node] != current;
+        mark[node] = current;
+        return inserted;
+    }
+};
+
+// a source of a node that reads the memory of another node, see nf_graph::base_of
+struct nf_read {
+    int slot;
+    int base;
 };
 
 struct nf_graph {
     const ggml_cgraph *                                g = nullptr;
     int                                                n = 0;
-    std::unordered_map<const ggml_tensor *, int>       idx;
+    nf_node_index                                      idx;
     std::vector<nf_kind>                               kind;
     std::vector<nf_use>                                uses;       // the uses of all nodes, node by node
     std::vector<int>                                   uses_begin; // [n + 1] where the uses of a node start
+    std::vector<nf_read>                               reads;       // the reads of all nodes, node by node
+    std::vector<int>                                   reads_begin; // [n + 1] where the reads of a node start
     std::vector<uint8_t>                               mat;
     std::vector<uint8_t>                               taint; // depends on a row reduction in registers
     std::vector<int>                                   owner; // kernel storing the node
     std::vector<nf_kernel>                             ks;
+
+    // the kernel that add_cone collects
+    nf_node_set cone_nodes;
+    nf_node_set ext_nodes;
 
     // per-node execution after planning
     std::vector<uint8_t> member;
@@ -247,11 +308,7 @@ struct nf_graph {
     ggml_tensor * node(int i) const { return g->nodes[i]; }
 
     int find(const ggml_tensor * t) const {
-        if (t == nullptr) {
-            return -1;
-        }
-        auto it = idx.find(t);
-        return it == idx.end() ? -1 : it->second;
+        return t == nullptr ? -1 : idx.find(t);
     }
 
     bool fusible(int i) const { return i >= 0 && (kind[i] == NF_PW || kind[i] == NF_ROW || kind[i] == NF_CONV); }
@@ -270,7 +327,9 @@ struct nf_graph {
         return t->op == GGML_OP_CPY ? 1 : GGML_MAX_SRC; // src[1] of a cpy is its destination
     }
 
-    nf_uses cons(int i) const { return { uses.data() + uses_begin[i], uses.data() + uses_begin[i + 1] }; }
+    nf_span<nf_use> cons(int i) const { return { uses.data() + uses_begin[i], uses.data() + uses_begin[i + 1] }; }
+
+    nf_span<nf_read> reads_of(int i) const { return { reads.data() + reads_begin[i], reads.data() + reads_begin[i + 1] }; }
 
     // consumers of node i, looking through views; -1 means a use the plan cannot see or inline
     void eff_cons(int i, std::vector<std::pair<int, bool>> & out, bool via_view) const {
@@ -291,11 +350,10 @@ struct nf_graph {
 
     void build_consumers() {
         n = g->n_nodes;
-        idx.clear();
-        idx.reserve(2 * n);
+        idx.reset(n);
         kind.assign(n, NF_NONE);
         for (int i = 0; i < n; ++i) {
-            idx[node(i)] = i;
+            idx.insert(node(i), i);
             kind[i] = nf_classify(node(i));
         }
         // leave row L2 clip chains to their own kernel (ggml_cuda_try_fuse), one launch for the whole chain
@@ -347,6 +405,7 @@ struct nf_graph {
             }
         }
         collect_uses();
+        collect_reads();
     }
 
     // counting sort of all uses by the node they read
@@ -371,6 +430,21 @@ struct nf_graph {
         }
     }
 
+    void collect_reads() {
+        reads.clear();
+        reads.reserve(3 * n);
+        reads_begin.assign(n + 1, 0);
+        for (int i = 0; i < n; ++i) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const int base = base_of(node(i)->src[s]);
+                if (base >= 0) {
+                    reads.push_back({ s, base });
+                }
+            }
+            reads_begin[i + 1] = (int) reads.size();
+        }
+    }
+
     void compute_taint() {
         taint.assign(n, 0);
         for (int i = 0; i < n; ++i) {
@@ -381,17 +455,16 @@ struct nf_graph {
                 taint[i] = 1;
                 continue;
             }
-            const ggml_tensor * t = node(i);
-            for (int s = 0; s < n_src(t); ++s) {
-                const int b = base_of(t->src[s]);
-                if (b >= 0 && virt(b) && taint[b]) {
+            for (const nf_read & r : reads_of(i)) {
+                if (r.slot < n_src(node(i)) && virt(r.base) && taint[r.base]) {
                     taint[i] = 1;
                 }
             }
         }
     }
 
-    bool must_store(int i) const {
+    // ec: scratch for the consumers
+    bool must_store(int i, std::vector<std::pair<int, bool>> & ec) const {
         const ggml_tensor * t = node(i);
         if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) || t->op == GGML_OP_CPY) {
             return true;
@@ -399,7 +472,7 @@ struct nf_graph {
         if (ggml_node_get_use_count(g, i) > cons(i).size()) {
             return true; // used by another split
         }
-        std::vector<std::pair<int, bool>> ec;
+        ec.clear();
         eff_cons(i, ec, false);
         if (ec.empty()) {
             return true;
@@ -424,11 +497,12 @@ struct nf_graph {
 
     void plan_materialize() {
         mat.assign(n, 0);
+        std::vector<std::pair<int, bool>> ec;
         for (int iter = 0; iter < 16; ++iter) {
             compute_taint();
             bool changed = false;
             for (int i = 0; i < n; ++i) {
-                if (virt(i) && must_store(i)) {
+                if (virt(i) && must_store(i, ec)) {
                     mat[i] = 1;
                     changed = true;
                 }
@@ -440,7 +514,12 @@ struct nf_graph {
         compute_taint();
     }
 
-    void add_cone(nf_kernel & k, std::unordered_set<int> & seen, std::unordered_set<const ggml_tensor *> & ext_seen, int i) {
+    // whether x is no input of k yet
+    bool is_new_ext(const nf_kernel & k, const ggml_tensor * x, int node_of_x) {
+        return node_of_x >= 0 ? ext_nodes.insert(node_of_x) : std::find(k.ext.begin(), k.ext.end(), x) == k.ext.end();
+    }
+
+    void add_cone(nf_kernel & k, int i) {
         const ggml_tensor * t = node(i);
         for (int s = 0; s < n_src(t); ++s) {
             const ggml_tensor * src = t->src[s];
@@ -458,11 +537,11 @@ struct nf_graph {
                 b = j;
             }
             if (b >= 0) {
-                if (seen.insert(b).second) {
+                if (cone_nodes.insert(b)) {
                     k.cone.push_back(b);
-                    add_cone(k, seen, ext_seen, b);
+                    add_cone(k, b);
                 }
-            } else if (ext_seen.insert(src).second) {
+            } else if (is_new_ext(k, src, j)) {
                 k.ext.push_back(src);
             }
         }
@@ -478,24 +557,16 @@ struct nf_graph {
 
     void rebuild_kernel(nf_kernel & k) {
         std::sort(k.stores.begin(), k.stores.end());
-        std::unordered_set<int> seen;
-        std::unordered_set<const ggml_tensor *> ext_seen;
-        std::unordered_set<int> stores(k.stores.begin(), k.stores.end());
+        cone_nodes.clear(n);
+        ext_nodes.clear(n);
         k.cone.clear();
         k.ext.clear();
         for (int s : k.stores) {
-            add_cone(k, seen, ext_seen, s);
+            add_cone(k, s);
         }
         // stores of the same kernel are computed in registers, not read back
-        std::vector<const ggml_tensor *> ext;
-        for (const ggml_tensor * x : k.ext) {
-            const int j = find(x);
-            if (j >= 0 && stores.count(j)) {
-                continue;
-            }
-            ext.push_back(x);
-        }
-        k.ext = ext;
+        const auto is_store = [&](const ggml_tensor * x) { return std::binary_search(k.stores.begin(), k.stores.end(), find(x)); };
+        k.ext.erase(std::remove_if(k.ext.begin(), k.ext.end(), is_store), k.ext.end());
         std::sort(k.cone.begin(), k.cone.end());
         k.first  = INT_MAX;
         k.anchor = -1;
@@ -673,11 +744,9 @@ struct nf_graph {
             if (!exec[j]) {
                 continue;
             }
-            const ggml_tensor * t = node(j);
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                const int b = base_of(t->src[s]);
-                if (b >= 0 && member[b] && !is_store[b]) {
-                    exec[b] = 1;
+            for (const nf_read & r : reads_of(j)) {
+                if (member[r.base] && !is_store[r.base]) {
+                    exec[r.base] = 1;
                 }
             }
         }
@@ -689,10 +758,9 @@ struct nf_graph {
             if (!exec[j]) {
                 continue;
             }
-            const ggml_tensor * t = node(j);
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                const int b = base_of(t->src[s]);
-                if (b >= 0 && is_store[b] && ks[owner[b]].alive && ks[owner[b]].anchor > j) {
+            for (const nf_read & r : reads_of(j)) {
+                const int b = r.base;
+                if (is_store[b] && ks[owner[b]].alive && ks[owner[b]].anchor > j) {
                     ks[owner[b]].alive = false;
                     killed = true;
                 }

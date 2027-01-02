@@ -3965,13 +3965,14 @@ struct test_argmax_special : public test_case {
     // equal maxima: i_hi is read by a lower thread than i_lo for every power-of-two stride up to 1024
     const int64_t i_lo;
     const int64_t i_hi;
+    const bool ties_only; // the tie rule also holds on CUDA, whose arg-max of a row without a number above -FLT_MAX is -1
 
     std::string vars() override {
-        return VARS_TO_STR3(ne, i_lo, i_hi);
+        return VARS_TO_STR4(ne, i_lo, i_hi, ties_only);
     }
 
-    test_argmax_special(std::array<int64_t, 4> ne, int64_t i_lo, int64_t i_hi)
-        : ne(ne), i_lo(i_lo), i_hi(i_hi) {}
+    test_argmax_special(std::array<int64_t, 4> ne, int64_t i_lo, int64_t i_hi, bool ties_only)
+        : ne(ne), i_lo(i_lo), i_hi(i_hi), ties_only(ties_only) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -3985,7 +3986,7 @@ struct test_argmax_special : public test_case {
 
     bool skip_backend(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "Vulkan") != 0 && strcmp(name, "MTL") != 0;
+        return strcmp(name, "Vulkan") != 0 && strcmp(name, "MTL") != 0 && !(ties_only && strcmp(name, "CUDA") == 0);
     }
 
     // the CPU keeps the last of equal maxima; a NaN restarts its running maximum, so i_hi after the NaN wins
@@ -4019,7 +4020,7 @@ struct test_argmax_special : public test_case {
 
     void set_rows(ggml_tensor * a, std::default_random_engine & rng) const {
         for (int64_t r = 0; r < ggml_nrows(a); r++) {
-            const std::vector<float> data = make_row(row_kind(r % ROW_KIND_COUNT), rng);
+            const std::vector<float> data = make_row(ties_only ? ROW_TIE : row_kind(r % ROW_KIND_COUNT), rng);
             ggml_backend_tensor_set(a, data.data(), r * a->nb[1], a->ne[0] * sizeof(float));
         }
     }
@@ -20396,11 +20397,16 @@ struct test_head_screen : test_vk_glue_fusion {
     enum logits_use { unread, unread_output, output, second_reader };
     const int64_t n;
     const logits_use use;
+    const ggml_type type;
     std::vector<ggml_tensor *> outputs;
+    ggml_tensor * head = nullptr;
+    ggml_tensor * x    = nullptr;
 
     test_head_screen(int64_t n, logits_use use = unread) :
-        test_vk_glue_fusion("GGML_VK_HEAD_SCREEN", "ggml_backend_vk_head_screen_count", n <= 16 && (use == unread || use == unread_output)),
-        n(n), use(use) {}
+        test_head_screen("GGML_VK_HEAD_SCREEN", "ggml_backend_vk_head_screen_count", 16, GGML_TYPE_Q6_K, n, use) {}
+
+    test_head_screen(const char * key, const char * proc, int64_t n_max, ggml_type type, int64_t n, logits_use use) :
+        test_vk_glue_fusion(key, proc, n <= n_max && (use == unread || use == unread_output)), n(n), use(use), type(type) {}
 
     std::string op_desc(ggml_tensor *) override { return "HEAD_SCREEN"; }
     std::string vars() override { return VAR_TO_STR(n) + ",use=" + std::to_string(int(use)); }
@@ -20410,9 +20416,9 @@ struct test_head_screen : test_vk_glue_fusion {
     ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * weights) override {
-        ggml_tensor * head = ggml_new_tensor_2d(weights, GGML_TYPE_Q6_K, k, rows);
+        head = ggml_new_tensor_2d(weights, type, k, rows);
         ggml_set_name(head, "head");
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
         ggml_tensor * logits = ggml_mul_mat(ctx, head, x);
         if (use == unread_output || use == output) {
@@ -20466,6 +20472,133 @@ struct test_head_screen : test_vk_glue_fusion {
 
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_head_screen_supported");
+        supported = has && has(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
+static bool is_cuda_backend(ggml_backend_t backend) {
+    return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "CUDA") == 0;
+}
+
+struct test_head_screen_cuda : test_head_screen {
+    const bool rewrite; // also write the head after graphs were captured and replayed
+
+    test_head_screen_cuda(ggml_type type, int64_t n, logits_use use = unread, bool rewrite = false) :
+        test_head_screen("GGML_CUDA_HEAD_SCREEN", "ggml_backend_cuda_head_screen_count", 64, type, n, use), rewrite(rewrite) {}
+
+    std::string vars() override { return VAR_TO_STR(type) + "," + test_head_screen::vars() + "," + VAR_TO_STR(rewrite); }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        // not after the base check, whose replay leaves a captured graph without the fusion
+        return rewrite ? check_rewritten_head(backend) : test_head_screen::check_outputs(backend);
+    }
+
+    std::vector<int32_t> compute_best(ggml_backend_t backend, int n_runs) {
+        for (int i = 0; i < n_runs; ++i) {
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        }
+        std::vector<int32_t> best(n);
+        ggml_backend_tensor_get(outputs[0], best.data(), 0, ggml_nbytes(outputs[0]));
+        return best;
+    }
+
+    void negate_inputs() {
+        std::vector<float> data = tensor_to_float(x);
+        std::transform(data.begin(), data.end(), data.begin(), [](float v) { return -v; });
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+    }
+
+    void scale_head_row(int64_t row, float factor) {
+        std::vector<uint8_t> stored(head->nb[1]);
+        std::vector<float> values(k);
+        ggml_backend_tensor_get(head, stored.data(), row * head->nb[1], stored.size());
+        ggml_get_type_traits(type)->to_float(stored.data(), values.data(), k);
+        std::transform(values.begin(), values.end(), values.begin(), [factor](float v) { return factor * v; });
+        ggml_quantize_chunk(type, values.data(), stored.data(), 0, 1, k, nullptr);
+        ggml_backend_tensor_set(head, stored.data(), row * head->nb[1], stored.size());
+    }
+
+    // turns the worst row of each input into its best one, which a copy of the old head would still rule out
+    std::string check_rewritten_head(ggml_backend_t backend) {
+        negate_inputs();
+        const std::vector<int32_t> worst = compute_best(backend, /*n_runs =*/ 1);
+        negate_inputs();
+        compute_best(backend, /*n_runs =*/ 3);
+        for (int32_t row : worst) {
+            scale_head_row(row, -2.0f);
+        }
+        for (int n_runs : { 1, 3 }) {
+            if (compute_best(backend, n_runs) != worst) { return "the arg-max is not that of the rewritten head"; }
+        }
+        return {};
+    }
+
+    bool skip_backend(ggml_backend_t backend) override { return !is_cuda_backend(backend); }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_cuda_head_screen_supported");
+        supported = has && has(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
+// A shortlist from estimated scores over a range of the head's rows, rescored: it must name the best row of the full product.
+struct test_draft_shortlist_cuda : test_vk_glue_fusion {
+    static constexpr int64_t k = 2048, stored_rows = 40000, first_row = 1000, rows = 33000, n_short = 32;
+    const ggml_type type;
+    const int64_t n;
+    ggml_tensor * best_id = nullptr;
+
+    test_draft_shortlist_cuda(ggml_type type, int64_t n) :
+        test_vk_glue_fusion("GGML_CUDA_HEAD_SCREEN", "ggml_backend_cuda_head_screen_count", n <= 64), type(type), n(n) {}
+
+    std::string op_desc(ggml_tensor *) override { return "DRAFT_SHORTLIST_CUDA"; }
+    std::string vars() override { return VARS_TO_STR2(type, n); }
+    bool use_weight_context() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override { return !is_cuda_backend(backend); }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { best_id }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * weights) override {
+        ggml_tensor * stored = ggml_new_tensor_2d(weights, type, k, stored_rows);
+        ggml_tensor * head   = ggml_view_2d(ctx, stored, k, rows, stored->nb[1], first_row*stored->nb[1]);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * scores = ggml_mul_mat(ctx, head, x);
+        ggml_mul_mat_set_hint(scores, GGML_HINT_DRAFT_SHORTLIST);
+        ggml_tensor * shortlist  = ggml_top_k(ctx, scores, n_short);
+        ggml_tensor * short_rows = ggml_get_rows(ctx, head, ggml_reshape_1d(ctx, shortlist, n_short*n));
+        ggml_tensor * exact      = ggml_mul_mat(ctx, ggml_reshape_3d(ctx, short_rows, k, n_short, n), ggml_reshape_3d(ctx, x, k, 1, n));
+        ggml_tensor * best       = ggml_argmax(ctx, ggml_reshape_2d(ctx, exact, n_short, n));
+        best_id = ggml_get_rows(ctx, ggml_reshape_3d(ctx, shortlist, 1, n_short, n), ggml_reshape_2d(ctx, best, 1, n));
+        ggml_set_name(best_id, "best_id");
+        return best_id;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x510e527f);
+        std::normal_distribution<float> dist;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr || t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t->type == type) {
+                std::vector<uint8_t> data(ggml_nbytes(t));
+                init_quantized_rows(type, k, stored_rows, ggml_row_size(type, k), data, 0x9b05688c);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else {
+                std::vector<float> data(ggml_nelements(t));
+                std::generate(data.begin(), data.end(), [&]() { return dist(gen); });
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_cuda_head_screen_supported");
         supported = has && has(backend);
         counter.sample(backend);
         return counter.before;
@@ -31789,6 +31922,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (auto use : { test_head_screen::unread_output, test_head_screen::output, test_head_screen::second_reader }) {
         test_cases.emplace_back(new test_head_screen(1, use));
+        test_cases.emplace_back(new test_head_screen_cuda(GGML_TYPE_Q8_0, 1, use));
+    }
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+        for (int64_t n : { 1, 2, 3, 4, 7, 8, 9, 40, 64, 65 }) {
+            test_cases.emplace_back(new test_head_screen_cuda(type, n));
+        }
+        for (int64_t n : { 1, 8, 12, 64, 72 }) {
+            test_cases.emplace_back(new test_draft_shortlist_cuda(type, n));
+        }
+        test_cases.emplace_back(new test_head_screen_cuda(type, 5, test_head_screen::unread, /*rewrite =*/ true));
     }
     test_cases.emplace_back(new test_ffn_router(1, 256, false, false));
     test_cases.emplace_back(new test_ffn_router(1, 256, false, true));
@@ -32743,11 +32886,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
-    test_cases.emplace_back(new test_argmax_special({100,  4, 1, 1}, 31, 64));
-    test_cases.emplace_back(new test_argmax_special({1024, 4, 1, 1}, 63, 512));
-    test_cases.emplace_back(new test_argmax_special({2049, 4, 1, 1}, 1023, 2048));
-    for (int64_t rows : {1, 4, 16}) {
-        test_cases.emplace_back(new test_argmax_special({248320, rows, 1, 1}, 1023, 247808));
+    for (bool ties_only : {false, true}) {
+        test_cases.emplace_back(new test_argmax_special({100,  4, 1, 1}, 31, 64, ties_only));
+        test_cases.emplace_back(new test_argmax_special({1024, 4, 1, 1}, 63, 512, ties_only));
+        test_cases.emplace_back(new test_argmax_special({2049, 4, 1, 1}, 1023, 2048, ties_only));
+        for (int64_t rows : {1, 4, 16}) {
+            test_cases.emplace_back(new test_argmax_special({248320, rows, 1, 1}, 1023, 247808, ties_only));
+        }
     }
 
     test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {1073, 1, 1, 1}, {1, 1088, 1, 1}));
@@ -32761,6 +32906,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I32, {10, 5, 4, ne3}, {2, 1, 1, 1}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I16, {10, 5, 4, ne3}, {1, 1, 1, 2}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_BF16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
+    }
+    for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_I16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_repeat(type, {24, 1, 1, 1}, {1, 2048, 1, 1}));
+        test_cases.emplace_back(new test_repeat(type, {300, 1, 1, 1}, {1, 7, 1, 1}));
+        test_cases.emplace_back(new test_repeat(type, {130, 3, 2, 2}, {2, 3, 2, 2}));
     }
 
     for (bool view : {false, true}) {

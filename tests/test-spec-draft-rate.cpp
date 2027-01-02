@@ -191,6 +191,41 @@ static void test_packed_widens_uncertain_drafts() {
     assert(rows >= 24);
 }
 
+static std::vector<std::size_t> round_widths(std::vector<common_spec_draft_rate> & policies, std::vector<std::size_t> widths) {
+    std::vector<common_spec_draft_rate *> refs;
+    for (auto & policy : policies) {
+        refs.push_back(&policy);
+    }
+    common_spec_draft_rate::round_packed(refs, widths);
+    return widths;
+}
+
+// a packed step takes its rows, the anchors included, in multiples of four
+static void test_round_packed() {
+    using widths = std::vector<std::size_t>;
+    std::vector<common_spec_draft_rate> policies(4, common_spec_draft_rate(false));
+    for (auto & policy : policies) {
+        policy.probs.assign(7, 0.85f);
+    }
+    policies[1].probs.assign(7, 0.995f);
+    policies[2].probs.assign(7, 0.3f);
+    assert(round_widths(policies, { 3, 3, 3, 3 }) == widths({ 3, 3, 3, 3 }));
+    // one row over: without the least likely draft
+    assert(round_widths(policies, { 3, 4, 3, 3 }) == widths({ 3, 4, 2, 3 }));
+    // two or three rows over: with the most likely further drafts
+    assert(round_widths(policies, { 3, 4, 3, 4 }) == widths({ 3, 6, 3, 4 }));
+    assert(round_widths(policies, { 3, 5, 3, 4 }) == widths({ 3, 6, 3, 4 }));
+    assert(round_widths(policies, { 7, 7, 6, 7 }) == widths({ 7, 7, 7, 7 }));
+    assert(round_widths(policies, { 0, 0, 0, 0 }) == widths({ 0, 0, 0, 0 }));
+    // no further drafts: without the three least likely ones
+    policies[3].probs.resize(6);
+    assert(round_widths(policies, { 7, 7, 7, 6 }) == widths({ 7, 7, 4, 6 }));
+    // the probabilities stay, the caller cuts them to the widths
+    assert(policies[2].probs.size() == 7);
+    policies.pop_back();
+    assert(round_widths(policies, { 3, 3, 4 }) == widths({ 3, 3, 4 }));
+}
+
 // a tree keeps the nodes that pay for their rows, and more of them once the learned rate is lower
 static void test_choose_nodes() {
     common_spec_draft_rate policy(false);
@@ -212,13 +247,43 @@ static void test_packed_rows() {
     assert(common_spec_draft_rate::packed_rows(2, std::vector<double>(6, 1.0)) == 6);
 }
 
+static void observe_steps(common_spec_draft_limit & limit, int32_t n_steps, int32_t n_accepted) {
+    for (int32_t i = 0; i < n_steps; ++i) {
+        limit.observe(n_accepted);
+    }
+}
+
+// drafts past the trained block only for a request that drafts alone, some steps long after a whole accepted block
+static void test_draft_limit() {
+    const int32_t n_steps = common_spec_draft_limit::N_LONG_STEPS;
+    common_spec_draft_limit limit{ /*n_trained =*/ 7, /*n_long =*/ 11 };
+    observe_steps(limit, n_steps, 6);
+    assert(limit.n_max(true) == 7);
+    limit.observe(7);
+    assert(limit.n_max(true) == 11 && limit.n_max(false) == 7);
+    observe_steps(limit, n_steps - 1, 6);
+    assert(limit.n_max(true) == 11);
+    limit.observe(6);
+    assert(limit.n_max(true) == 7);
+    limit.observe(11);
+    assert(limit.n_max(true) == 11);
+    limit.reset();
+    assert(limit.n_max(true) == 7);
+
+    common_spec_draft_limit trained_only{ /*n_trained =*/ 5, /*n_long =*/ 0 };
+    trained_only.observe(5);
+    assert(trained_only.n_max(true) == 5);
+}
+
 int main() {
+    test_draft_limit();
     test_packed();
     test_choose_nodes();
     test_packed_rows();
     test_packed_step_cost();
     test_packed_skips_weak_drafts();
     test_packed_widens_uncertain_drafts();
+    test_round_packed();
     test_split_draft_warning_once();
     test_joint_pricing_only_on_radv_gfx1151();
     test_other_devices_keep_the_learned_rate();

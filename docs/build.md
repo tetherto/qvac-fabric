@@ -368,6 +368,13 @@ The environment variable `GGML_CUDA_P2P` can be set to enable peer-to-peer acces
 Requires driver support (usually restricted to workstation/datacenter GPUs).
 May cause crashes or corrupted outputs for some motherboards and BIOS settings (e.g. IOMMU).
 
+### Screened Output Head
+
+Greedy batches of up to 64 output rows find the best token without computing every logit: a 2-bit copy of the output head rules out nearly all rows and the usual mat-vec scores the others.
+The token is the same. It applies to Q8_0 and Q6_K heads with 2048 columns and at least 32768 rows, and the copy takes about 0.5 KB of device memory a row (129 MB for a vocabulary of 248320 tokens).
+One request that needs the logits turns it off for its whole batch: sampling, a grammar, `n_probs`, penalties or a logit bias, which `ignore_eos` sets too.
+The environment variable `GGML_CUDA_HEAD_SCREEN=0` turns it off and saves the memory.
+
 ### Performance Tuning
 
 The following compilation options are also available to tweak performance:

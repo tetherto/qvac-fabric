@@ -2176,9 +2176,16 @@ static T backend_proc(ggml_backend_t backend, const char * name) {
     return reg ? (T) ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
+// the arg-max of an output head without its logits: a function of Vulkan or CUDA
+template <typename T>
+static T head_screen_proc(ggml_backend_t backend, const std::string & name) {
+    const T vk = backend_proc<T>(backend, ("ggml_backend_vk_head_screen_" + name).c_str());
+    return vk ? vk : backend_proc<T>(backend, ("ggml_backend_cuda_head_screen_" + name).c_str());
+}
+
 bool llama_context::screens_argmax() const {
     return std::any_of(backends.begin(), backends.end(), [](const ggml_backend_ptr & backend) {
-        const auto supported = backend_proc<bool (*)(ggml_backend_t)>(backend.get(), "ggml_backend_vk_head_screen_supported");
+        const auto supported = head_screen_proc<bool (*)(ggml_backend_t)>(backend.get(), "supported");
         return supported != nullptr && supported(backend.get());
     });
 }
@@ -2187,7 +2194,7 @@ bool llama_context::screens_argmax() const {
 size_t llama_context::head_screen_size(ggml_backend_t backend) const {
     const bool draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH;
     const bool asks  = cparams.output_argmax || (model.no_alloc() && !draft);
-    const auto size  = backend_proc<size_t (*)(ggml_backend_t, const ggml_tensor *)>(backend, "ggml_backend_vk_head_screen_size");
+    const auto size  = head_screen_proc<size_t (*)(ggml_backend_t, const ggml_tensor *)>(backend, "size");
     return size ? size(backend, asks ? model.output : nullptr) : 0;
 }
 
@@ -2216,6 +2223,19 @@ bool llama_context::set_draft_vocab(const int32_t * ranges, int32_t n_ranges) {
         }
     }
 
+    return true;
+}
+
+bool llama_context::set_draft_block(int32_t n_tokens) {
+    const bool is_causal_dflash2 = model.arch == LLM_ARCH_DFLASH && model.dflash_selector_hidden && model.hparams.causal_attn &&
+            !llama_model_is_dspine(&model);
+    if (!is_causal_dflash2 || n_tokens < (int32_t) model.hparams.dflash_block_size) {
+        return false;
+    }
+    if (cparams.draft_block != (uint32_t) n_tokens) {
+        cparams.draft_block = n_tokens;
+        sched_need_reserve  = true;
+    }
     return true;
 }
 
@@ -4497,10 +4517,10 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::n_tokens_reserve() const {
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-    // a block drafter decodes at most one noise block of dflash_block_size tokens per sequence;
-    // context injections are reserved separately
+    // a block drafter decodes at most one noise block per sequence, of dflash_block_size tokens or the longer ones of
+    // set_draft_block; context injections are reserved separately
     if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other && model.hparams.dflash_block_size > 0) {
-        return llama_block_reserve_tokens(n_tokens, cparams.n_seq_max, model.hparams.dflash_block_size);
+        return llama_block_reserve_tokens(n_tokens, cparams.n_seq_max, std::max(model.hparams.dflash_block_size, cparams.draft_block));
     }
     return n_tokens;
 }
@@ -7147,6 +7167,10 @@ bool llama_spec_accept_set(llama_context * ctx, const llama_spec_accept_seq * se
 
 void llama_spec_accept_clear(llama_context * ctx) {
     ctx->spec_accept_clear();
+}
+
+bool llama_set_draft_block(llama_context * ctx, int32_t n_tokens) {
+    return ctx->set_draft_block(n_tokens);
 }
 
 bool llama_set_draft_vocab(llama_context * ctx, const int32_t * ranges, int32_t n_ranges) {

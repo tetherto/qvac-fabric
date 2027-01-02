@@ -983,12 +983,19 @@ static int32_t block_noise_rows(const width_step & step) {
 
 using width_trace = std::array<std::array<width_proposal, 2>, std::size(WIDTH_STEPS)>;
 
-static width_trace run_width_steps(llama_model * target_model, llama_model * draft_model, common_params_speculative params,
-        bool causal, bool unified) {
-    const bool mixed = params.types.front() == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
-    const llama_tokens prompt{ 6, 8, 7, 15, 16, 17, 18, 19, 22, 8 };
+static const llama_tokens WIDTH_PROMPT{ 6, 8, 7, 15, 16, 17, 18, 19, 22, 8 };
+static constexpr llama_token WIDTH_ANCHORS[] = { 7, 10 }; // [8,7] copies 15..18, [8,10] misses
+
+struct width_contexts {
+    llama_context_ptr      target;
+    llama_context_ptr      draft;
+    common_speculative_ptr spec;
+};
+
+// two sequences that have both decoded WIDTH_PROMPT
+static width_contexts make_width_contexts(llama_model * target_model, llama_model * draft_model, common_params_speculative params, bool unified) {
+    const llama_tokens & prompt = WIDTH_PROMPT;
     const llama_pos anchor = (llama_pos) prompt.size();
-    const llama_token anchors[] = { 7, 10 }; // [8,7] copies 15..18, [8,10] misses
     auto cp = llama_context_default_params();
     cp.n_ctx = 2 * N_EMBD;
     cp.n_seq_max = 2;
@@ -1015,10 +1022,21 @@ static width_trace run_width_steps(llama_model * target_model, llama_model * dra
     }
     GGML_ASSERT(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
     GGML_ASSERT(common_speculative_process(spec.get(), batch));
-    auto * mem = llama_get_memory(draft.get());
     for (llama_seq_id seq = 0; seq < 2; ++seq) {
         common_speculative_begin(spec.get(), seq, prompt);
     }
+    return { std::move(target), std::move(draft), std::move(spec) };
+}
+
+static width_trace run_width_steps(llama_model * target_model, llama_model * draft_model, common_params_speculative params,
+        bool causal, bool unified) {
+    const bool mixed = params.types.front() == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+    const llama_tokens & prompt = WIDTH_PROMPT;
+    const llama_pos anchor = (llama_pos) prompt.size();
+    const auto & anchors = WIDTH_ANCHORS;
+    const width_contexts ctxs = make_width_contexts(target_model, draft_model, params, unified);
+    const auto & spec = ctxs.spec;
+    auto * mem = llama_get_memory(ctxs.draft.get());
 
     width_trace trace;
     common_spec_draft_rate policies[] = { common_spec_draft_rate(false), common_spec_draft_rate(false) };
@@ -1128,6 +1146,75 @@ static bool check_rate_widths(case_type kind) {
         run_width_steps(target.get(), draft.get(), p, causal, true);
     }
     return true;
+}
+
+// drafts the sequences [first, last) from the prompt end and returns the tokens of the step's block
+static int32_t draft_block_tokens(const width_contexts & ctxs, llama_seq_id first, llama_seq_id last, llama_tokens (& results)[2]) {
+    auto * mem = llama_get_memory(ctxs.draft.get());
+    const llama_pos anchor = (llama_pos) WIDTH_PROMPT.size();
+    common_spec_draft_rate policies[] = { common_spec_draft_rate(false), common_spec_draft_rate(false) };
+    for (llama_seq_id seq = first; seq < last; ++seq) {
+        GGML_ASSERT(llama_memory_seq_rm(mem, seq, anchor, -1));
+        results[seq].clear();
+        auto & dp = common_speculative_get_draft_params(ctxs.spec.get(), seq);
+        dp = {};
+        dp.n_max       = 100;
+        dp.drafting    = true;
+        dp.pos0        = anchor;
+        dp.id_last     = WIDTH_ANCHORS[seq];
+        dp.prompt      = &WIDTH_PROMPT;
+        dp.result      = &results[seq];
+        dp.rate_policy = &policies[seq];
+    }
+    common_speculative_draft(ctxs.spec.get());
+    return llama_memory_seq_pos_max(mem, first) - anchor + 1;
+}
+
+static void accept_steps(const width_contexts & ctxs, int32_t n_steps, uint16_t n_accepted) {
+    for (int32_t i = 0; i < n_steps; ++i) {
+        common_speculative_accept(ctxs.spec.get(), 0, n_accepted);
+    }
+}
+
+// A causal drafter with confidence widths decodes longer blocks for a request that drafts alone, for some steps after one
+// that accepted a whole trained block. The drafts of the trained block stay the same.
+static bool check_long_blocks(case_type kind) {
+    if (!write_model(kind, true)) {
+        return false;
+    }
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    auto target = make_injection_target(mp);
+    llama_model_ptr draft(llama_model_load_from_file(PATH, mp));
+    if (!target || !draft) {
+        return false;
+    }
+    common_params_speculative p;
+    p.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    p.draft.n_max = 2 * N_BLOCK - 1;
+    p.draft.n_min = 0;
+    p.draft.p_min = 0.0f;
+    p.draft.n_auto = p.draft.n_auto_confidence = true;
+    const width_contexts ctxs = make_width_contexts(target.get(), draft.get(), p, true);
+    const int32_t n_long = kind == case_type::causal_width ? 2 * N_BLOCK : N_BLOCK;
+
+    llama_tokens trained[2];
+    llama_tokens results[2];
+    bool ok = draft_block_tokens(ctxs, 0, 1, trained) == N_BLOCK && !trained[0].empty();
+    common_speculative_accept(ctxs.spec.get(), 0, N_BLOCK - 1);
+    ok = ok && draft_block_tokens(ctxs, 0, 1, results) == n_long && results[0].size() >= trained[0].size() &&
+        std::equal(trained[0].begin(), trained[0].end(), results[0].begin());
+    // another request in the step, then the last of the steps with longer blocks and the one behind it, then a new request
+    ok = ok && draft_block_tokens(ctxs, 0, 2, results) == N_BLOCK;
+    accept_steps(ctxs, common_spec_draft_limit::N_LONG_STEPS - 1, N_BLOCK - 2);
+    ok = ok && draft_block_tokens(ctxs, 0, 1, results) == n_long;
+    accept_steps(ctxs, 1, N_BLOCK - 2);
+    ok = ok && draft_block_tokens(ctxs, 0, 1, results) == N_BLOCK;
+    common_speculative_accept(ctxs.spec.get(), 0, N_BLOCK - 1);
+    common_speculative_begin(ctxs.spec.get(), 0, WIDTH_PROMPT);
+    return ok && draft_block_tokens(ctxs, 0, 1, results) == N_BLOCK;
 }
 
 static constexpr int N_REPLAN_STEPS = 6;
@@ -1866,6 +1953,10 @@ int main(int argc, char ** argv) {
     }
     if (!check_rate_widths(case_type::causal_width) || !check_rate_widths(case_type::noncausal_width)) {
         fprintf(stderr, "FAIL: DFlash2 rate-policy widths\n");
+        ++failures;
+    }
+    if (!check_long_blocks(case_type::causal_width) || !check_long_blocks(case_type::noncausal_width)) {
+        fprintf(stderr, "FAIL: DFlash2 blocks past the trained size\n");
         ++failures;
     }
     if (!check_auto_vocab()) {

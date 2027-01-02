@@ -6,7 +6,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <vector>
+
+// The longest draft of one request. A causal drafter can decode blocks past the trained size, with less reliable drafts
+// at the end. They pay for some steps after one that accepted a whole trained block.
+struct common_spec_draft_limit {
+    static constexpr int32_t N_LONG_STEPS = 8;
+
+    int32_t n_trained    = 0; // drafts of a trained block
+    int32_t n_long       = 0; // drafts of the longest block, 0: trained blocks only
+    int32_t n_long_steps = 0; // steps left with the longest block
+
+    void observe(int32_t n_accepted) {
+        n_long_steps = n_accepted >= n_trained ? N_LONG_STEPS : std::max(0, n_long_steps - 1);
+    }
+
+    void reset() {
+        n_long_steps = 0;
+    }
+
+    // alone: no other request drafts in this step, all blocks of a step have the size of the longest one
+    int32_t n_max(bool alone) const {
+        return alone && n_long_steps > 0 ? std::max(n_long, n_trained) : n_trained;
+    }
+};
 
 // Greedy DFlash2 width policy. Costs are fixed; only acceptance and the long-run rate learn.
 struct common_spec_draft_rate {
@@ -52,6 +76,39 @@ struct common_spec_draft_rate {
         return best;
     }
 
+    // the probability of each draft that the whole prefix up to it is accepted
+    std::vector<double> survivals() const {
+        std::vector<double> result;
+        result.reserve(probs.size());
+        double survival = 1.0;
+        for (float p : probs) {
+            const std::size_t b = bin(p);
+            survival *= hits[b] / seen[b];
+            result.push_back(survival);
+        }
+        return result;
+    }
+
+    // Steps of this many sequences or more take their rows in multiples of it.
+    static constexpr std::size_t PACKED_ROWS_STEP = 4;
+
+    // A backend that replays graphs runs a step faster if an earlier one had as many rows. Brings a packed step to the
+    // nearest multiple of PACKED_ROWS_STEP: with the most likely further drafts, or without the least likely ones.
+    static void round_packed(const std::vector<common_spec_draft_rate *> & policies, std::vector<std::size_t> & widths) {
+        if (policies.size() < PACKED_ROWS_STEP) {
+            return;
+        }
+        std::vector<std::vector<double>> survival;
+        for (const auto * policy : policies) {
+            survival.push_back(policy->survivals());
+        }
+        const std::size_t n_rows = std::accumulate(widths.begin(), widths.end(), widths.size());
+        const std::size_t n_over = n_rows % PACKED_ROWS_STEP;
+        if (2 * n_over < PACKED_ROWS_STEP || !add_drafts(survival, PACKED_ROWS_STEP - n_over, widths)) {
+            drop_drafts(survival, n_over, widths);
+        }
+    }
+
     // A packed verification step pays one fixed cost and a marginal cost
     // per row. The probability of keeping token j is the probability that
     // the entire prefix through j matches. These probabilities decrease
@@ -67,11 +124,7 @@ struct common_spec_draft_rate {
         std::vector<candidate> candidates;
         std::vector<std::size_t> widths(n, 0);
         for (std::size_t seq = 0; seq < n; ++seq) {
-            const auto & policy = *policies[seq];
-            double survival = 1.0;
-            for (float p : policy.probs) {
-                const std::size_t b = bin(p);
-                survival *= policy.hits[b] / policy.seen[b];
+            for (double survival : policies[seq]->survivals()) {
                 candidates.push_back({survival, seq});
             }
         }
@@ -146,6 +199,41 @@ struct common_spec_draft_rate {
     }
 
 private:
+    // n more drafts, the most likely first; false without a change if there are not as many
+    static bool add_drafts(const std::vector<std::vector<double>> & survival, std::size_t n, std::vector<std::size_t> & widths) {
+        std::vector<std::size_t> longer = widths;
+        for (; n > 0; --n) {
+            std::size_t best = survival.size();
+            for (std::size_t i = 0; i < survival.size(); ++i) {
+                if (longer[i] < survival[i].size() && (best == survival.size() || survival[i][longer[i]] > survival[best][longer[best]])) {
+                    best = i;
+                }
+            }
+            if (best == survival.size()) {
+                return false;
+            }
+            ++longer[best];
+        }
+        widths = longer;
+        return true;
+    }
+
+    // n drafts less, the least likely first
+    static void drop_drafts(const std::vector<std::vector<double>> & survival, std::size_t n, std::vector<std::size_t> & widths) {
+        for (; n > 0; --n) {
+            std::size_t worst = survival.size();
+            for (std::size_t i = 0; i < survival.size(); ++i) {
+                if (widths[i] > 0 && (worst == survival.size() || survival[i][widths[i] - 1] < survival[worst][widths[worst] - 1])) {
+                    worst = i;
+                }
+            }
+            if (worst == survival.size()) {
+                return;
+            }
+            --widths[worst];
+        }
+    }
+
     static constexpr std::size_t n_bins = 14;
 
     static std::size_t bin(float p) {

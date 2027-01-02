@@ -213,6 +213,7 @@ struct llama_context {
     bool screens_argmax() const;
     size_t head_screen_size(ggml_backend_t backend) const;
     bool set_draft_vocab(const int32_t * ranges, int32_t n_ranges);
+    bool set_draft_block(int32_t n_tokens);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
