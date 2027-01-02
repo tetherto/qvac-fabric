@@ -343,7 +343,8 @@ ggml_tensor * zap_subsampling(ggml_context * ctx, const TinyAsrModel & model,
                               ggml_tensor * fbank_in, int lang_id,
                               ggml_tensor * cn_cache_in,   // [19, 6, 128, 1] or null (offline)
                               ggml_tensor ** cn_cache_out, // updated [19, 6, 128, 1] or null
-                              std::vector<GraphHostInput> * host_inputs) {
+                              std::vector<GraphHostInput> * host_inputs,
+                              bool full_context = false) {
     const auto & sub = model.subsampling();
 
     ggml_tensor * x = conv2d_f32(ctx, sub.conv0_w, sub.conv0_b, fbank_in, /*sw=*/1, /*sh=*/1, /*pw=*/1, /*ph=*/0);
@@ -367,7 +368,11 @@ ggml_tensor * zap_subsampling(ggml_context * ctx, const TinyAsrModel & model,
                                                         x_cat->nb[1], x_cat->nb[2], x_cat->nb[3],
                                                         (size_t) T_50 * x_cat->nb[1]));
         }
+    } else if (full_context) {
+        // match zapformer.rs ZapEmbed::forward: symmetric (3, 3) time pad in full context
+        x_cat = zero_pad_dim1(ctx, x, left_pad / 2, left_pad / 2); // [19, 3 + T_50 + 3, 128, 1]
     } else {
+        // chunked offline stays causal to match the stream
         x_cat = zero_pad_dim1(ctx, x, left_pad, 0); // [19, 6 + T_50, 128, 1]
     }
 
@@ -460,7 +465,8 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
         ggml_set_input(fb_in);
         host_inputs.push_back({ fb_in, std::vector<float>(fbank, fbank + (size_t) n_frames * (size_t) cfg.n_mels) });
 
-        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, lang_id, nullptr, nullptr, &host_inputs);
+        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, lang_id, nullptr, nullptr, &host_inputs,
+                                           /*full_context=*/chunk_size <= 0);
         if (pad_50 > 0) {
             x = repeat_last_pad_dim1(ctx, x, pad_50);
         }
@@ -481,7 +487,8 @@ std::vector<float> zapformer_encode_offline(const TinyAsrModel & model,
             x = zap_downsample_by(ctx, x, ds); // [d0*ds, T_s]
             const int T_s = (int) x->ne[1];
             const int chunk_s = (chunk_size > 0) ? (chunk_size / ds) : -1;
-            const int valid_s = (orig_T_50 + ds - 1) / ds;
+            // match zapformer.rs: full context keeps the repeated pad frames visible, only chunked mode masks them
+            const int valid_s = (chunk_size > 0) ? (orig_T_50 + ds - 1) / ds : T_s;
 
             ggml_tensor * x_orig_fulldim = x;
             ggml_tensor * src = ggml_mul_mat(ctx, st.proj_w, x); // [d, T_s]
@@ -595,7 +602,8 @@ EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames
         ggml_tensor * fb_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, cfg.n_mels, n_frames, 1, 1);
         ggml_set_input(fb_in);
 
-        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, 0, nullptr, nullptr, nullptr);
+        ggml_tensor * x = zap_subsampling(ctx, model, fb_in, 0, nullptr, nullptr, nullptr,
+                                           /*full_context=*/chunk_size <= 0);
         if (pad_50 > 0) {
             x = repeat_last_pad_dim1(ctx, x, pad_50);
         }
@@ -614,7 +622,8 @@ EncoderMemory zapformer_measure_encoder(const TinyAsrModel & model, int n_frames
             x = zap_downsample_by(ctx, x, ds);
             const int T_s = (int) x->ne[1];
             const int chunk_s = (chunk_size > 0) ? (chunk_size / ds) : -1;
-            const int valid_s = (orig_T_50 + ds - 1) / ds;
+            // match zapformer.rs: full context keeps the repeated pad frames visible, only chunked mode masks them
+            const int valid_s = (chunk_size > 0) ? (orig_T_50 + ds - 1) / ds : T_s;
 
             ggml_tensor * x_orig_fulldim = x;
             ggml_tensor * src = ggml_mul_mat(ctx, st.proj_w, x);
