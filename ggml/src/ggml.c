@@ -9910,6 +9910,18 @@ static bool ggml_is_constant(const struct ggml_tensor * tensor) {
     return tensor->buffer != NULL && ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && (tensor->flags & GGML_TENSOR_FLAG_PARAM) == 0;
 }
 
+static bool ggml_node_list_has_ops(const struct ggml_cgraph * cgraph,
+                                   const int *                node_idxs,
+                                   int                        count,
+                                   const enum ggml_op *       ops) {
+    for (int i = 0; i < count; ++i) {
+        if (node_idxs[i] >= cgraph->n_nodes || cgraph->nodes[node_idxs[i]]->op != ops[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                 const int *                node_idxs,
                                 int                        count,
@@ -9918,16 +9930,13 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                 int                        num_outputs) {
     GGML_ASSERT(outputs && num_outputs > 0);
 
+    // the ops first: most candidates fail here, before the uses have to be counted
+    if (!ggml_node_list_has_ops(cgraph, node_idxs, count, ops)) {
+        return false;
+    }
+
     for (int i = 0; i < count; ++i) {
-        if (node_idxs[i] >= cgraph->n_nodes) {
-            return false;
-        }
-
         const struct ggml_tensor * node = cgraph->nodes[node_idxs[i]];
-
-        if (node->op != ops[i]) {
-            return false;
-        }
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             return false;

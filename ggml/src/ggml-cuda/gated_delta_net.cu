@@ -416,6 +416,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
         1.0f / sqrtf((float) S_v),
         g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
         nullptr,
+        nullptr,
     };
 }
 
@@ -572,7 +573,7 @@ void ggml_cuda_op_gated_delta_net_ragged(ggml_backend_cuda_context & ctx, ggml_t
             sq1, sq2, 0, sv1, sv2, 0, sb1, sb2, 0, 0,
             scale,
             S_v == 128 && src_q->ne[0] == 128,
-            off_d,
+            off_d, off_d + 1,
         };
         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
             return;

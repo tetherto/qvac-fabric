@@ -14269,6 +14269,26 @@ struct test_bf16_mul_mat_upload : public test_repacked_mul_mat {
     }
 };
 
+// repacked weight with its scale as a separate MUL, as in NVFP4 checkpoints: a fusion of the two must know the repacked layout
+struct test_repacked_mul_mat_scale : public test_repacked_mul_mat {
+    using test_repacked_mul_mat::test_repacked_mul_mat;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_REPACKED_SCALE";
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(scale, "scale");
+        return ggml_mul(ctx, test_repacked_mul_mat::build_graph(ctx, ctx_weights), scale);
+    }
+};
+
 struct test_cutlass_mul_mat : public test_repacked_mul_mat {
     const bool unaligned_input;
     ggml_tensor * pair_output = nullptr;
@@ -22186,6 +22206,37 @@ struct test_conv_1d_dw : public test_case {
         ggml_tensor * out = ggml_conv_1d_dw(ctx, kernel, input, stride, padding, dilation);
         ggml_set_name(out, "out");
         return out;
+    }
+};
+
+// GGML_OP_IM2COL + GGML_OP_RESHAPE + GGML_OP_MUL_MAT with the sequences on ne[3] (fused operation)
+struct test_conv_1d_dw_seqs : public test_case {
+    const int64_t length;
+    const int64_t channels;
+    const int64_t n_seqs;
+    const int64_t taps;
+    const int     stride;
+    const int     padding;
+    const int     dilation;
+
+    std::string op_desc(ggml_tensor *) override { return "CONV_1D_DW_SEQS"; }
+
+    std::string vars() override { return VARS_TO_STR7(length, channels, n_seqs, taps, stride, padding, dilation); }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-6; } // some backends multiply in F16
+
+    test_conv_1d_dw_seqs(int64_t length, int64_t channels, int64_t n_seqs, int64_t taps, int stride, int padding, int dilation)
+        : length(length), channels(channels), n_seqs(n_seqs), taps(taps), stride(stride), padding(padding), dilation(dilation) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, length, 1, channels*n_seqs);
+        ggml_tensor * filter = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, taps, 1, channels);
+        ggml_tensor * shape  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, taps, 1);
+        ggml_tensor * im2col = ggml_im2col(ctx, shape, input, stride, 0, padding, 0, dilation, 0, false, GGML_TYPE_F32);
+        ggml_tensor * cols   = ggml_reshape_4d(ctx, im2col, taps, im2col->ne[1], channels, n_seqs);
+        return ggml_mul_mat(ctx, filter, cols);
     }
 };
 
@@ -32526,6 +32577,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_1d_dw({64, 16, 1, 1}, {7, 1, 16, 1}, kernel_type, 1, 3, 1));
         test_cases.emplace_back(new test_conv_1d_dw({97, 33, 1, 1}, {5, 1, 33, 1}, kernel_type, 2, 2, 2));
     }
+    for (int64_t n_seqs : { 1, 3 }) {
+        test_cases.emplace_back(new test_conv_1d_dw_seqs(1030, 2048, n_seqs, 4, 1, 0, 3));
+        test_cases.emplace_back(new test_conv_1d_dw_seqs(97, 33, n_seqs, 5, 2, 4, 2));
+        test_cases.emplace_back(new test_conv_1d_dw_seqs(1, 16, n_seqs, 1, 1, 0, 1));
+    }
 
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, true));
@@ -34675,6 +34731,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 6170, 13, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_repacked_mul_mat(GGML_TYPE_NVFP4, 6170, 13, 2048));
     test_cases.emplace_back(new test_repacked_mul_mat(GGML_TYPE_NVFP4, 6170, 21, 4608));
+    for (int64_t n : {1, 8, 16, 20, 24, 62, 130}) { // mat-vec, few-row MMQ, CUTLASS
+        test_cases.emplace_back(new test_repacked_mul_mat_scale(GGML_TYPE_NVFP4, 1000, n, 4608));
+    }
     // K not a multiple of 256 in 16 byte aligned rows: the few-row MMQ must decline these views
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, 8, 2080, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304));
@@ -36620,6 +36679,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2304, 1, 8, GGML_TYPE_F16, 4));
+    // decode-size steps of short sequences: one query a list, with a long gap between the picked cells and the tail
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t n_lists : {1, 3, 40}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 2304, 1, n_lists, type_KV, 4,
+                                                                    0.0f, false, GGML_TYPE_COUNT, 2051, false, 1700));
+        }
+    }
     // lists that cover the whole cache, so that the mask has as many columns as K has rows
     for (int64_t hs : {128, 256}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 4, 1024, 1024, 256, 1));
@@ -37752,6 +37818,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // MMA-eligible GDN shapes: whole heads, value slices, tails, and the HIP prefill threshold.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   32, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   33, 1, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   63, 3, 4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   65, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   65, 3, 4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   64, 1, 4));
@@ -37895,8 +37964,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 11, 1, 3, false, 8, false, true, GDN_STATE_SEPARATE, true));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 11, 2, 8, true));
     // ragged batches (the seqs of different lengths in one sequence axis): verify blocks of uneven drafts, a prompt with
-    // verify blocks, one-token seqs, and the Qwen4-35B-A3B shapes with the base written into the cache
-    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 5, 1, 12 }, { 1, 1 }, { 3, 9, 2, 7 }, { 40, 8, 1, 8 } }) {
+    // verify blocks, one-token seqs, long prompts, and the Qwen4-35B-A3B shapes with the base written into the cache
+    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 5, 1, 12 }, { 1, 1 }, { 3, 9, 2, 7 }, { 40, 8, 1, 8 },
+            { 5, 5, 5, 5, 34, 5, 5, 5 }, { 600, 90, 257 } }) {
         const int64_t n = (int64_t) lens.size();
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 0, n, 3, false, 9, false, false, GDN_STATE_SEPARATE, false, lens));
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 64,  0, n, 2, true,  4, false, false, GDN_STATE_SEPARATE, false, lens));
@@ -38271,6 +38341,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
     }
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 104, 128, 8192, 1, false)); // conv windows of Qwen4-Exp, 8 sequences of different lengths
+    test_cases.emplace_back(new test_ssm_conv_tree(8192, 4, 3, std::vector<int32_t>(32, -1), true));
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
@@ -39018,6 +39090,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 256, 1)); // PP-256
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 512, 1)); // PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1024, 1)); // PP-1024
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 32, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 64, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 2));
@@ -39026,6 +39099,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // QSA attention of Qwen4-35B-A3B (16 q heads over 2 KV heads of 256): each verify token attends to its own list of
     // selected cells (pools of 4 consecutive cells), 8 and 32 verify rows
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512,  1, 8,  GGML_TYPE_F16, 4));
+    // lists with a long gap, as in the decode steps of 1, 8 and 40 short sequences
+    for (int64_t n_lists : {1, 8, 40}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 2304, 1, n_lists, GGML_TYPE_F16, 4,
+                                                                0.0f, false, GGML_TYPE_COUNT, 2051, false, 1700));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 1536, 1, 32, GGML_TYPE_F16, 4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2048, 1, 8,  GGML_TYPE_F16, 4));
     // a list per sequence (the verify tokens of a sequence share it): 1 and 4 sequences of 8 tokens
@@ -39049,6 +39127,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             GDN_STATE_SEPARATE, false, lens));
     }
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 4, 8, false, { 256, 8, 8, 8 }));
+    test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 8, 8, false, { 5, 5, 5, 5, 34, 5, 5, 5 }));
     // Small model configs (fewer heads = less GPU occupancy for autoregressive)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1));   // 4h PP-64
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256

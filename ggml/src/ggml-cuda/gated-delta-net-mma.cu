@@ -150,22 +150,22 @@ struct acc_factor {
     }
 };
 
-// c[i] += a * (16 columns of rows row + 8 * i of B from column k on), B_BF16: B has no residual
-template <int TILES, bool TB, bool B_BF16, int R, int C>
+// c[i] += a * (16 columns of rows row + 8 * i of B from column k on), RESIDUALS: with what the rounding of the factors to BF16 lost
+template <int TILES, bool TB, bool RESIDUALS, int R, int C>
 __device__ __forceinline__ void multiply(acc * c, const acc_factor & a, const matrix<R, C> & b, int row, int k) {
     b_tile bh[TILES], bl[TILES];
 #pragma unroll
     for (int i = 0; i < TILES; ++i) {
         bh[i] = load<b_tile, TB>(b, row + 8 * i, k, false);
-        if constexpr (!B_BF16) {
+        if constexpr (RESIDUALS) {
             bl[i] = load<b_tile, TB>(b, row + 8 * i, k, true);
         }
     }
+    if constexpr (RESIDUALS) {
 #pragma unroll
-    for (int i = 0; i < TILES; ++i) {
-        mma(c[i], a.lo, bh[i]);
-    }
-    if constexpr (!B_BF16) {
+        for (int i = 0; i < TILES; ++i) {
+            mma(c[i], a.lo, bh[i]);
+        }
 #pragma unroll
         for (int i = 0; i < TILES; ++i) {
             mma(c[i], a.hi, bl[i]);
@@ -199,7 +199,8 @@ template <int C> __device__ __forceinline__ void invert(shared_head<C> & s) {
 }
 
 // The part of a head that one warp computes: 16 value columns from v0 on. Their state stays in registers, and so do the
-// products of the values. The warps share only q, k and the products between tokens. BF16: q, k and v are stored in BF16.
+// products of the values. The warps share only q, k and the products between tokens.
+// BF16: q, k and v are stored in BF16, and the other factors of the products are rounded to it. The state itself stays F32.
 template <int C, bool BF16> struct head_part {
     static constexpr int WARPS = 8;
     static constexpr int TILES = C / 8; // of 16 value columns x 8 tokens
@@ -233,13 +234,13 @@ template <int C, bool BF16> struct head_part {
 
     __device__ __forceinline__ head_part(const ggml_cuda_gdn_mma_args & a, shared_head<C> & s, int h, int seq) : a(a), s(s) {
         // ragged: the seq's tokens start at token t_beg of a single sequence dimension
-        const int64_t t_beg = a.seq_off ? a.seq_off[seq] : 0;
-        n_tok = a.seq_off ? a.seq_off[seq + 1] - t_beg : a.n_tokens;
+        const int64_t t_beg = a.seq_begin ? a.seq_begin[seq] : 0;
+        n_tok = a.seq_begin ? a.seq_end[seq] - t_beg : a.n_tokens;
         soff  = ((int64_t) seq * a.H + h) * D * D + v0 * D;
-        qoff  = (a.seq_off ? t_beg * a.sq2 : (seq / a.rq3) * a.sq3) + (h % a.H_k) * a.sq1;
-        voff  = (a.seq_off ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
-        goff  = (a.seq_off ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
-        out   = a.dst + ((a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0);
+        qoff  = (a.seq_begin ? t_beg * a.sq2 : (seq / a.rq3) * a.sq3) + (h % a.H_k) * a.sq1;
+        voff  = (a.seq_begin ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
+        goff  = (a.seq_begin ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
+        out   = a.dst + ((a.seq_begin ? t_beg * a.H * D : seq * a.sd3) + h * D + v0);
     }
 
     __device__ __forceinline__ void load_state() {
@@ -253,6 +254,9 @@ template <int C, bool BF16> struct head_part {
     }
 
     __device__ __forceinline__ void store_state() const {
+        if (a.state_out == nullptr) {
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < D / 8; ++j) {
 #pragma unroll
@@ -376,8 +380,8 @@ template <int C, bool BF16> struct head_part {
 #pragma unroll
         for (int j = 0; j < D / 16; ++j) {
             const acc_factor f(state + 2 * j);
-            multiply<TILES, false, BF16>(qs, f, s.q[buffer], 0, 16 * j);
-            multiply<TILES, false, BF16>(ks, f, s.k[buffer], 0, 16 * j);
+            multiply<TILES, false, !BF16>(qs, f, s.q[buffer], 0, 16 * j);
+            multiply<TILES, false, !BF16>(ks, f, s.k[buffer], 0, 16 * j);
         }
     }
 
@@ -399,7 +403,7 @@ template <int C, bool BF16> struct head_part {
     __device__ __forceinline__ void solve(acc * solved, const acc * values) const {
 #pragma unroll
         for (int j = 0; j < C / 16; ++j) {
-            multiply<TILES, false, false>(solved, acc_factor(values + 2 * j), s.inverse, 0, 16 * j);
+            multiply<TILES, false, !BF16>(solved, acc_factor(values + 2 * j), s.inverse, 0, 16 * j);
         }
     }
 
@@ -407,7 +411,7 @@ template <int C, bool BF16> struct head_part {
     __device__ __forceinline__ void write_output(acc * qs, const acc * solved, int64_t t0, int valid) const {
 #pragma unroll
         for (int j = 0; j < C / 16; ++j) {
-            multiply<TILES, false, false>(qs, acc_factor(solved + 2 * j), s.p, 0, 16 * j);
+            multiply<TILES, false, !BF16>(qs, acc_factor(solved + 2 * j), s.p, 0, 16 * j);
         }
 #pragma unroll
         for (int j = 0; j < TILES; ++j) {
@@ -443,7 +447,7 @@ template <int C, bool BF16> struct head_part {
             const acc_factor f(solved + 2 * j);
 #pragma unroll
             for (int d = 0; d < D; d += 32) {
-                multiply<4, true, BF16>(state + d / 8, f, s.k[buffer], d, 16 * j);
+                multiply<4, true, !BF16>(state + d / 8, f, s.k[buffer], d, 16 * j);
             }
         }
     }
@@ -520,13 +524,13 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     const float *                                  a_k   = (const float *) a.k.data;
     const float *                                  a_v   = (const float *) a.v.data;
     // ragged: the seq's tokens start at token t_beg of a single sequence dimension
-    const int64_t                                  t_beg = a.seq_off ? a.seq_off[seq] : 0;
-    const int64_t                                  n_tok = a.seq_off ? a.seq_off[seq + 1] - t_beg : a.n_tokens;
-    const int64_t                                  qoff  = a.seq_off ? t_beg * a.sq2 + (h % a.H_k) * a.sq1
-                                                                     : (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
-    const int64_t                                  voff  = (a.seq_off ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
-    const int64_t                                  goff  = (a.seq_off ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
-    float *                                        out   = (float *) a.dst.data + (a.seq_off ? t_beg * a.H * D : seq * a.sd3) + h * D + v0;
+    const int64_t                                  t_beg = a.seq_begin ? a.seq_begin[seq] : 0;
+    const int64_t                                  n_tok = a.seq_begin ? a.seq_end[seq] - t_beg : a.n_tokens;
+    const int64_t                                  qoff  = a.seq_begin ? t_beg * a.sq2 + (h % a.H_k) * a.sq1
+                                                                       : (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t                                  voff  = (a.seq_begin ? t_beg * a.sv2 : seq * a.sv3) + h * a.sv1 + v0;
+    const int64_t                                  goff  = (a.seq_begin ? t_beg * a.sb2 : seq * a.sb3) + h * a.sb1;
+    float *                                        out   = (float *) a.dst.data + (a.seq_begin ? t_beg * a.H * D : seq * a.sd3) + h * D + v0;
     constexpr int                                  STATE_TILES = (D / 16) * (V / N);
     constexpr int                                  PER_WARP    = STATE_TILES / WARPS;
     static_assert(STATE_TILES % WARPS == 0, "state must divide across warps");
@@ -746,7 +750,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         const int ti = warp + j * WARPS, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
 #pragma unroll
         for (int i = 0; i < acc::ne; ++i) {
-            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+            if (a.state_out != nullptr) {
+                a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+            }
         }
     }
 #else
@@ -793,13 +799,18 @@ static bool is_aligned(const ggml_cuda_gdn_mma_args & a) {
     return ((uintptr_t) a.q.data | (uintptr_t) a.k.data) % nbytes == 0 && (a.sq1 | a.sq2 | a.sq3) % 4 == 0;
 }
 
+// measured on DGX Spark and an RTX 5090: 32 tokens take 0.6 of the time of the sequential kernel
+static int64_t min_tokens(int cc) {
+    return cc >= GGML_CUDA_CC_BLACKWELL && GGML_CUDA_CC_IS_NVIDIA(cc) ? 32 : 64;
+}
+
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    const auto & info = ggml_cuda_info().devices[device];
+    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < min_tokens(info.cc) ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
-    const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (!GGML_CUDA_CC_IS_RDNA3_5(info.cc) || a.n_tokens < 2048) {
         return gdn_path::ar;
@@ -839,9 +850,6 @@ bool ggml_cuda_gdn_mma_supports_bf16(int device, const ggml_cuda_gdn_mma_args & 
 }
 
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream) {
-    if (!a.state_out) {
-        return false;
-    }
     const auto path = select_gdn_mma_path(device, a);
     GGML_ASSERT(!(a.q.bf16 || a.dst.bf16) || path == gdn_path::whole_head);
     if (path == gdn_path::ar) {

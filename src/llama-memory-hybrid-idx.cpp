@@ -3,6 +3,7 @@
 
 #include "llama-impl.h"
 #include "llama-batch.h"
+#include "llama-context.h"
 #include "llama-io.h"
 #include "llama-model.h"
 
@@ -112,7 +113,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified), k_pad);
     }()),
     n_kpool_priv(filter_idx == nullptr ? 0 : kpool_n_priv(model.hparams, kv_size, n_seq_max, unified)),
-    n_kpool_spare(filter_idx == nullptr ? 0 : kv_size*kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified)) {}
+    n_kpool_spare(filter_idx == nullptr ? 0 : kv_size*kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified)),
+    n_kpool_pad_step(llama_kpool_pad_step(model)) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -496,17 +498,13 @@ uint32_t kpool_pad_base(uint32_t n_pool) {
 
 // The pool count of the decode-size graphs. Each change of it rebuilt every cached graph (2.5-4.5 ms each for
 // Qwen4-35B-A3B's tree verify on an M5 Ultra), and the count of a ubatch is the sum over its sequences, which moves
-// every few steps with many of them. So it pads to steps of at least LLAMA_KPOOL_PAD_STEP pools (default 256), growing
+// every few steps with many of them. So it pads to steps of at least step_min pools (llama_kpool_pad_step), growing
 // like the pad of n_kv to the first power of two that reaches 1/16 of the pools (under 1/8 of them padded), and to
 // at least the picks of a token plus one (LLAMA_KPOOL_PAD_MIN, 0 for none), so that the picks and the length of the
 // cell lists stay the same at any cache size below that. The indexer scores the padded pools as -inf, the lists hold
 // -1 for the dead picks and the attention skips their blocks: on an M5 Ultra no change of the verify's GPU time at 1
 // and 8 sequences. Never past the base pad of n_pool_max, the reserve's count (get_kpool_n_graph_max).
-uint32_t kpool_pad(uint32_t n_pool, uint32_t n_pool_max, uint32_t n_top) {
-    static const uint32_t step_min = [] {
-        const char * e = getenv("LLAMA_KPOOL_PAD_STEP");
-        return e ? std::max(64u, (uint32_t) GGML_PAD(std::max(0, atoi(e)), 64)) : 256u;
-    }();
+uint32_t kpool_pad(uint32_t n_pool, uint32_t n_pool_max, uint32_t n_top, uint32_t step_min) {
     static const int32_t pmin_env = [] {
         const char * e = getenv("LLAMA_KPOOL_PAD_MIN");
         return e ? std::max(0, atoi(e)) : -1;
@@ -1194,7 +1192,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // the decode-size ubatches, whose graphs the context caches, pad the pool count further (kpool_pad); a prompt's
     // dense selection grows with the picks, and a prompt-size graph is built anew at each ubatch anyway
     const bool small = ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64;
-    st.n_pool_g = small ? kpool_pad(st.n_pool_ub, n_graph_max, mem->get_kpool_top()) : kpool_pad_base(st.n_pool_ub);
+    st.n_pool_g = small ? kpool_pad(st.n_pool_ub, n_graph_max, mem->get_kpool_top(), mem->get_kpool_pad_step()) : kpool_pad_base(st.n_pool_ub);
 
     // only sequences of one ubatch that group their shared cells into different pools get here: the graph outgrows the
     // reserve

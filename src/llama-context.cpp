@@ -67,9 +67,13 @@ static bool llama_dev_is_metal_or_strix_halo(ggml_backend_dev_t dev) {
     return llama_dev_is_of(dev, "MTL") || llama_dev_is_strix_halo(dev);
 }
 
+static bool llama_dev_is_cuda(ggml_backend_dev_t dev) {
+    return llama_dev_is_of(dev, "CUDA");
+}
+
 // CUDA replays a captured graph only while its shape repeats, so a rebuilt graph also launches every kernel one by one
 static bool llama_dev_is_cuda_or_strix_halo(ggml_backend_dev_t dev) {
-    return llama_dev_is_of(dev, "CUDA") || llama_dev_is_strix_halo(dev);
+    return llama_dev_is_cuda(dev) || llama_dev_is_strix_halo(dev);
 }
 
 // the devices that the graph cache was measured on
@@ -109,6 +113,17 @@ uint32_t llama_graph_cache_tokens(const llama_model & model) {
 uint32_t llama_wide_kv_pad_tokens(const llama_model & model) {
     const bool wide = getenv("LLAMA_GRAPH_CACHE_TOKENS") != nullptr || llama_has_layer_on(model, llama_dev_is_cuda_or_strix_halo);
     return wide ? llama_graph_cache_tokens(model) : 0;
+}
+
+uint32_t llama_kpool_pad_step(const llama_model & model) {
+    static constexpr uint32_t step_default = 256;
+    static constexpr uint32_t step_cuda    = 1024;
+    static constexpr uint32_t step_min     = 64;
+    const char * LLAMA_KPOOL_PAD_STEP = getenv("LLAMA_KPOOL_PAD_STEP");
+    if (LLAMA_KPOOL_PAD_STEP) {
+        return std::max(step_min, (uint32_t) GGML_PAD(std::max(0, atoi(LLAMA_KPOOL_PAD_STEP)), step_min));
+    }
+    return llama_has_layer_on(model, llama_dev_is_cuda) ? step_cuda : step_default;
 }
 
 //
@@ -595,6 +610,8 @@ llama_context::llama_context(
 
         graph_cache_tokens = llama_graph_cache_tokens(model);
 
+        graph_cache_n = llama_has_layer_on(model, llama_dev_is_cuda) ? graph_cache_n_cuda : graph_cache_n_default;
+
         const char * LLAMA_GRAPH_CACHE_N = getenv("LLAMA_GRAPH_CACHE_N");
         if (LLAMA_GRAPH_CACHE_N) {
             graph_cache_n = (uint32_t) std::max(1, atoi(LLAMA_GRAPH_CACHE_N));
@@ -1062,9 +1079,9 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         // lists that view the whole cache keep a graph's shape as the cache grows: each 256 cells of growth otherwise
         // rebuilt every cached graph (Qwen4-35B-A3B tree verify on an M5 Ultra: 2.5-4.5 ms each). The reserve already
-        // sizes the attention for a view of the whole cache, and the result is bit-identical. Measured on Metal only,
-        // where the vec kernel loops over the list. LLAMA_KV_VIEW_ALL=0/1 overrides
-        cparams.kv_view_all = cparams.fused_kv_rows && has_mtl;
+        // sizes the attention for a view of the whole cache, and the result is bit-identical. Measured on Metal, where the
+        // vec kernel loops over the list, and on CUDA. LLAMA_KV_VIEW_ALL=0/1 overrides
+        cparams.kv_view_all = cparams.fused_kv_rows && (has_mtl || llama_has_layer_on(model, llama_dev_is_cuda));
         if (const char * e = getenv("LLAMA_KV_VIEW_ALL")) {
             cparams.kv_view_all = cparams.fused_kv_rows && atoi(e) != 0;
         }
@@ -1232,6 +1249,7 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_stream_pack(sched.get(), !moe_cache);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_weights(sched.get(), cparams.prefetch_weights);
+    sched_set_async_inputs(sched.get());
 
     // with the graph cache, the cached schedulers run the small ubatches and this one the prompt ubatches: a prompt shorter
     // than the reserved ubatch is planned anew, not run at the reserve graph's offsets (1k-token Qwen4-35B-A3B prompt on an
@@ -1647,6 +1665,7 @@ bool llama_context::memory_update(bool optimize) {
         // the update (a K-shift) computes on the main scheduler: after the embd stream's pending graphs, and before its
         // next ones
         embd_stream_order(false);
+        wait_inputs(false);
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -3101,6 +3120,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
+        wait_inputs(stream != nullptr);
+
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
@@ -3789,9 +3810,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (inject_src) {
         // the rows are read by the backend that computes the inject: the embd stream's when this context has one
         inject_backend = inject_src->ev_layer_inp_written ? embd_row_backend(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend && spec_accept.shape.n_seq > 0) {
+        const bool deferred_accept = spec_accept.shape.n_seq > 0;
+        if (inject_backend && (deferred_accept || llama_dev_is_of(inject_src->layer_inp_dev_dev, "CUDA"))) {
             // the inject of a deferred acceptance follows a short target batch that may still run: order it on the device
             // (on the shared queue of a Metal device, the command buffers already run in commit order)
+            // CUDA has no limit on the time that a stream waits: the host prepares the next batch behind a long target batch
             ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
         } else if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
@@ -4587,6 +4610,7 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
         ggml_backend_sched_set_copy_callback(stream->sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(stream->sched.get(), sched_graph_realloc, this);
         ggml_backend_sched_set_prefetch_weights(stream->sched.get(), cparams.prefetch_weights);
+        sched_set_async_inputs(stream->sched.get());
 
         stream->res.reset(new llm_graph_result(max_nodes));
 
@@ -4614,6 +4638,28 @@ ggml_backend_sched_t llama_context::get_sched_ubatch() const {
         return embd_stream->sched.get();
     }
     return sched_cache_ub ? sched_cache_ub : sched.get();
+}
+
+void llama_context::sched_set_async_inputs(ggml_backend_sched_t sched_new) const {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_ASYNC_INPUTS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool has_cuda = std::any_of(backends.begin(), backends.end(), [](const ggml_backend_ptr & backend) {
+        return llama_dev_is_of(ggml_backend_get_device(backend.get()), "CUDA");
+    });
+    ggml_backend_sched_set_async_inputs(sched_new, enabled && has_cuda && !cparams.training);
+}
+
+void llama_context::wait_inputs(bool on_stream) {
+    if (on_stream) {
+        ggml_backend_sched_wait_inputs(embd_stream->sched.get());
+        return;
+    }
+    ggml_backend_sched_wait_inputs(sched.get());
+    for (auto & entry : graph_cache) { // they share the buffers of the main scheduler
+        ggml_backend_sched_wait_inputs(entry.sched.get());
+    }
 }
 
 void llama_context::embd_stream_order(bool on_stream) {
@@ -4748,6 +4794,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
     ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(e.sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_weights(e.sched.get(), cparams.prefetch_weights);
+    sched_set_async_inputs(e.sched.get());
     // the reallocation check of the context, read when the main scheduler was created
     ggml_backend_sched_copy_debug(e.sched.get(), sched.get());
 

@@ -33,8 +33,9 @@ struct ggml_cuda_gdn_mma_args {
     float   scale;
     bool    eligible;
 
-    // ragged: the tokens of seq s are [seq_off[s], seq_off[s + 1]) and sq3/sv3/sb3/sd3 are unused (else null)
-    const int32_t * seq_off;
+    // ragged: the tokens of seq s are [seq_begin[s], seq_end[s]) and sq3/sv3/sb3/sd3 are unused (else null)
+    const int32_t * seq_begin;
+    const int32_t * seq_end;
 };
 
 // whether ggml_cuda_gdn_mma_launch runs a block of this shape
@@ -43,5 +44,5 @@ bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & args
 // whether the kernel for a block of this shape can also read q, k and v and write dst in BF16
 bool ggml_cuda_gdn_mma_supports_bf16(int device, const ggml_cuda_gdn_mma_args & args);
 
-// state_out may be state
+// state_out may be state, or nullptr if nothing reads the state after the last token
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);

@@ -70,6 +70,10 @@ uint32_t llama_graph_cache_tokens(const llama_model & model);
 // those of the graph cache on CUDA and Strix Halo, where the wider window was measured, or with LLAMA_GRAPH_CACHE_TOKENS set
 uint32_t llama_wide_kv_pad_tokens(const llama_model & model);
 
+// the graphs of decode-size ubatches pad their indexer pools to at least this step (see kpool_pad): each change of the
+// count rebuilds every cached graph. LLAMA_KPOOL_PAD_STEP overrides
+uint32_t llama_kpool_pad_step(const llama_model & model);
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -434,6 +438,12 @@ private:
     void embd_stream_order(bool on_stream);
     void embd_stream_mark(bool on_stream);
 
+    // queue the copies of the inputs behind the running graph, where that is measured to help (CUDA)
+    void sched_set_async_inputs(ggml_backend_sched_t sched_new) const;
+
+    // wait for the queued copies that read the host memory of the inputs before it is written again
+    void wait_inputs(bool on_stream);
+
     // the backend that computes an embd-row batch on dev: the stream's when the context has one
     ggml_backend_t embd_row_backend(ggml_backend_dev_t dev);
 
@@ -703,6 +713,9 @@ private:
 
     // 16 shapes: the decode shapes at 8 requests (5 tree sizes, ragged or not, fewer slots near a round's end)
     static constexpr uint32_t graph_cache_n_default = 16;
+    // CUDA also replays the captured kernels of a shape: about one shape per row count of a packed verify of 8 requests,
+    // whose drafts have a length each
+    static constexpr uint32_t graph_cache_n_cuda    = 64;
 
     struct graph_cache_entry {
         graph_cache_key        key;

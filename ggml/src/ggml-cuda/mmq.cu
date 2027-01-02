@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "repack-cutlass-blockscaled.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -220,6 +221,7 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+    GGML_ASSERT(!ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(src0->buffer)));
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL that applies the weight scale to the MUL_MAT.
@@ -302,7 +304,9 @@ void ggml_cuda_mul_mat_q(
     {
         int64_t ncols_opt = ne11;
         if (ids) {
-            ncols_opt = ggml_cuda_mmq_expert_ncols(ne12, ids->ne[0], ne02, prec_src1);
+            // The columns of a tile belong to one expert: a narrow tile that covers ncols_opt in several steps has no advantage.
+            const int J_max = ggml_cuda_mmq_get_J_best(src0->type, INT_MAX, fallback, cc, smpbo, prec_src1);
+            ncols_opt = std::min<int64_t>(ggml_cuda_mmq_expert_ncols(ne12, ids->ne[0], ne02, prec_src1), J_max);
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);

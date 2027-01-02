@@ -786,6 +786,10 @@ static __global__ void flash_attn_list_lengths_to_KV_max(const int * lengths, in
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+// one query per kv_rows list: the listed rows without the gaps, their mask, and the lengths padded to length_step
+void ggml_cuda_flash_attn_ext_pack_kv_rows(
+        const ggml_tensor * kv_rows, const ggml_tensor * mask, int32_t * rows, half * packed_mask, int32_t * lengths, int32_t length_step, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1080,6 +1084,8 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
+    ggml_cuda_pool_alloc<int>    packed_rows(pool);
+    ggml_cuda_pool_alloc<half>   packed_mask(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
@@ -1087,6 +1093,11 @@ void launch_fattn(
     size_t nb11 = K->nb[1];
     size_t nb12 = K->nb[2];
     size_t nb13 = K->nb[3];
+
+    const int  * rows_data = kv_rows ? (const int *) kv_rows->data : nullptr;
+    const char * mask_data = mask ? (const char *) mask->data : nullptr;
+    size_t nb31 = mask ? mask->nb[1] : 0;
+    size_t nb33 = mask ? mask->nb[3] : 0;
 
     const char * V_data = (const char *) V->data;
     size_t nb21 = V->nb[1];
@@ -1181,6 +1192,8 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     const int * list_lengths = kv_rows ? ctx.cell_lists.read(mask) : nullptr;
+    // the kernels read a list up to its last visible entry, so gaps in front of it cost as much as cells
+    const bool pack_rows = kv_rows && list_lengths == nullptr && scan_mask && Q->ne[1] == 1;
     if (list_lengths != nullptr && ntiles_x > 1) {
         const int ne_KV_max = ntiles_x*Q->ne[3];
         KV_max.alloc(ne_KV_max);
@@ -1189,6 +1202,14 @@ void launch_fattn(
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_lengths, block_dim_lengths, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_list_lengths_to_KV_max, launch_params, list_lengths, KV_max.ptr, (int) Q->ne[3], ntiles_x);
         CUDA_CHECK(cudaGetLastError());
+    } else if (pack_rows) {
+        KV_max.alloc(kv_rows->ne[1]);
+        rows_data = packed_rows.alloc(ggml_nelements(kv_rows));
+        mask_data = (const char *) packed_mask.alloc(ggml_nelements(kv_rows));
+        nb31 = kv_rows->ne[0]*sizeof(half);
+        nb33 = nb31;
+        const int length_step = stream_k ? nbatch_fa : FATTN_KQ_STRIDE;
+        ggml_cuda_flash_attn_ext_pack_kv_rows(kv_rows, mask, packed_rows.ptr, packed_mask.ptr, KV_max.ptr, length_step, main_stream);
     } else if (list_lengths == nullptr && scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -1332,17 +1353,17 @@ void launch_fattn(
         (const char *) Q->data,
         K_data,
         V_data,
-        mask ? ((const char *) mask->data) : nullptr,
+        mask_data,
         sinks ? ((const char *) sinks->data) : nullptr,
         list_lengths != nullptr && ntiles_x == 1 ? list_lengths : KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
+        rows_data,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        nb31, mask ? mask->nb[2] : 0, nb33
     );
     CUDA_CHECK(cudaGetLastError());
 

@@ -106,6 +106,8 @@ public:
     // pools a token picks (glm5-next and qwen4exp)
     uint32_t get_kpool_top() const { return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0; }
 
+    uint32_t get_kpool_pad_step() const { return n_kpool_pad_step; }
+
     // pool kpool consecutive cells instead of kpool consecutive positions
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
@@ -158,6 +160,8 @@ private:
 
     // spare idx K rows (whole streams); padded pools scatter here too
     const uint32_t n_kpool_spare;
+
+    const uint32_t n_kpool_pad_step; // see llama_kpool_pad_step
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;

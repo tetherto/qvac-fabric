@@ -1,6 +1,7 @@
 #include "common.cuh"
 
 #define CUDA_GET_ROWS_BLOCK_SIZE 256
+#define CUDA_GET_ROWS_SHORT_MAX 64 // values of a row
 #define CUDA_GET_ROWS_BACK_BLOCK_SIZE 256
 
 void get_rows_cuda(

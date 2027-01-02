@@ -1,5 +1,6 @@
 #include "mmq-gdn-conv.cuh"
 #include "f32-values.cuh"
+#include "gdn-rec-idx.cuh"
 #include "quantize.cuh"
 
 #include <algorithm>
@@ -18,12 +19,12 @@ struct mm_gdn_conv_args {
     const float *   conv_w;
     float *         hist;
     const int32_t * rec_idx;
+    gdn_rec_idx_layout layout;
     ggml_cuda_f32_values dst;
     int64_t         stride_dst;
     int64_t         stride_hist;
     int             n_channels;
     int             n_tokens;
-    int             K;
     int             n_norm;
     float           eps;
     int             blocks_per_row;
@@ -52,7 +53,7 @@ static __device__ __forceinline__ void gdn_conv_tile(const mm_gdn_conv_args & a,
         wc[i] = a.conv_w[(GDN_TAPS + 1)*channel + i];
     }
     float *   hist_out   = a.hist + a.rec_idx[2]*a.stride_hist;
-    const int first_kept = a.n_tokens - min(a.n_tokens, a.K) - GDN_TAPS;
+    const int first_kept = a.n_tokens - min(a.n_tokens, a.layout.K) - GDN_TAPS;
     __syncthreads();
 
     for (int n = n_begin; n < n_end; ++n) {
@@ -124,11 +125,11 @@ static __global__ void mul_mat_q_gdn_conv(const mm_gdn_conv_args a) {
     });
     const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
     if (jt == 0 && tid < GDN_HEAD) {
-        const int     pending = max(0, min(a.rec_idx[0], a.K));
-        const float * hist_in = a.hist + a.rec_idx[1]*a.stride_hist + (int64_t) pending*a.n_channels;
+        const int     pending = max(0, min(a.rec_idx[0], a.layout.K));
+        const float * hist_in = a.hist + a.rec_idx[1]*a.stride_hist;
 #pragma unroll
         for (int i = 0; i < GDN_TAPS; ++i) {
-            s[i][tid] = hist_in[(int64_t) i*a.n_channels + head*GDN_HEAD + tid];
+            s[i][tid] = hist_in[(int64_t) gdn_window_column(a.rec_idx, a.layout, pending, GDN_TAPS, i)*a.n_channels + head*GDN_HEAD + tid];
         }
     }
     __syncthreads();
@@ -237,7 +238,7 @@ static bool is_supported_conv(const ggml_tensor * conv, const ggml_tensor * mm) 
     const int           K = ggml_get_op_params_i32(conv, 0);
     return x->view_offs == 0 && x->nb[0] == sizeof(float) && x->nb[1] == mm->nb[1] && x->ne[1] == mm->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 &&
         x->ne[0] % GDN_HEAD == 0 && ggml_get_op_params_i32(conv, 2) == GDN_HEAD && conv->src[1]->ne[0] == GDN_TAPS + 1 &&
-        conv->src[3]->ne[0] == 3 && mm->ne[1] >= K + GDN_TAPS && !ggml_gdn_deferred_can_append(conv);
+        !gdn_rec_idx_layout_of(conv).ragged && mm->ne[1] >= K + GDN_TAPS && !ggml_gdn_deferred_can_append(conv);
 }
 
 int ggml_cuda_match_mm_gdn_conv(const ggml_cgraph * cgraph, const int i_mm, const int device) {
@@ -294,12 +295,12 @@ static void launch_mm_gdn_conv(ggml_backend_cuda_context & ctx, const ggml_tenso
     args.conv_w         = (const float *) conv->src[1]->data;
     args.hist           = (float *) conv->src[2]->data;
     args.rec_idx        = (const int32_t *) conv->src[3]->data;
+    args.layout         = gdn_rec_idx_layout_of(conv);
     args.dst            = { conv->data, ctx.bf16_results.write(conv) };
     args.stride_dst     = conv->nb[1] / sizeof(float);
     args.stride_hist    = conv->src[2]->nb[1] / sizeof(float);
     args.n_channels     = conv->ne[0];
     args.n_tokens       = conv->ne[1];
-    args.K              = ggml_get_op_params_i32(conv, 0);
     args.n_norm         = ggml_get_op_params_i32(conv, 1);
     args.eps            = ggml_get_op_params_f32(conv, 3);
     args.blocks_per_row = w->ne[0] / ggml_blck_size(w->type);

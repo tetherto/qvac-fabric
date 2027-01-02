@@ -3318,6 +3318,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(
     return use_mul_mat_vec_q;
 }
 
+static bool ggml_cuda_is_repacked(const ggml_tensor * weight) {
+    return weight->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(weight->buffer));
+}
+
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
@@ -3351,11 +3355,8 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
         return false;
     }
     // the fused MMVQ kernel reads canonical blocks: repacked weights take the unfused path
-    const auto is_repacked = [](const ggml_tensor * w) {
-        return w->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(w->buffer));
-    };
-    if (is_repacked(up->src[0]) || is_repacked(gate->src[0]) ||
-            is_repacked(shared_up->src[0]) || is_repacked(shared_gate->src[0])) {
+    if (ggml_cuda_is_repacked(up->src[0]) || ggml_cuda_is_repacked(gate->src[0]) ||
+            ggml_cuda_is_repacked(shared_up->src[0]) || ggml_cuda_is_repacked(shared_gate->src[0])) {
         return false;
     }
     const ggml_tensor * input = up->src[1];
@@ -3465,10 +3466,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
             ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
     };
     // Repacked weights are only read through the canonical fallback, never by the fused MMQ loader.
-    const auto is_repacked = [](const ggml_tensor * x) {
-        return x->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(x->buffer));
-    };
-    if (is_repacked(up->src[0]) || is_repacked(gate->src[0])) {
+    if (ggml_cuda_is_repacked(up->src[0]) || ggml_cuda_is_repacked(gate->src[0])) {
         return false;
     }
     const int device = ggml_cuda_get_device();
@@ -4939,11 +4937,10 @@ static int ggml_cuda_try_gdn_deferred_cache_fusion(const ggml_cgraph * cgraph, i
     const ggml_tensor * src_v    = gdn->src[2];
     const int64_t       S_v      = src_v->ne[0];
     const int64_t       H        = src_v->ne[1];
-    const int64_t       n_tokens = src_v->ne[2];
-    const int64_t       n_seqs   = src_v->ne[3];
+    const int64_t       n_seqs   = gdn->src[5]->ne[3]; // a ragged block has one sequence axis
     const int64_t       D        = S_v * S_v * H;
 
-    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, ggml_nelements(src_v));
 
     const ggml_tensor * cpy  = nullptr;
     int                 skip = 0;
@@ -5926,6 +5923,27 @@ static int ggml_cuda_try_cell_lists(ggml_backend_cuda_context & ctx, const ggml_
 
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
 
+// IM2COL + RESHAPE + MUL_MAT with one filter row per channel: a depthwise 1D convolution
+static bool ggml_cuda_match_conv_1d_dw(const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 2 })) {
+        return false;
+    }
+    const ggml_tensor * im2col  = cgraph->nodes[i];
+    const ggml_tensor * columns = cgraph->nodes[i + 1];
+    const ggml_tensor * mm      = cgraph->nodes[i + 2];
+    const ggml_tensor * input   = im2col->src[1];
+    const ggml_tensor * filter  = mm->src[0];
+
+    const bool is_2d = ggml_get_op_params_i32(im2col, 6) != 0;
+
+    return !is_2d && columns->src[0] == im2col && mm->src[1] == columns &&
+        im2col->type == GGML_TYPE_F32 && input->type == GGML_TYPE_F32 && filter->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(input) && ggml_is_contiguous(filter) &&
+        input->ne[1] == 1 && filter->ne[1] == 1 && filter->ne[3] == 1 &&
+        columns->ne[0] == im2col->ne[0] && columns->ne[1] == im2col->ne[1] && columns->ne[2] == filter->ne[2] &&
+        ggml_nelements(mm) <= INT_MAX - CUDA_CONV2D_DW_BLOCK_SIZE && ggml_nelements(input) <= INT_MAX;
+}
+
 // Whether one elementwise kernel can compute the chain of n ADDs or MULs from node i on. The memory of an input may be reused for
 // the result of a later node, then the kernel would write over values that other threads still have to read.
 static bool ggml_cuda_can_run_chain(const ggml_cgraph * cgraph, const int i, const int n) {
@@ -6091,6 +6109,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         if (pattern_ok && ggml_cuda_op_fwht_signed(*cuda_ctx, x, signs, mm)) {
             return 2;
         }
+    }
+
+    if (const int mm_idx = i + 2;
+            ggml_cuda_match_conv_1d_dw(cgraph, i) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &mm_idx, 1)) {
+        ggml_cuda_op_im2col_conv_1d_dw(*cuda_ctx, node, cgraph->nodes[mm_idx]);
+        return 2;
     }
 
     //RoPE + view + set-rows
@@ -6665,7 +6689,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                 const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                                ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                                src0->view_src;
-                if (!use_mmvq && !bad_padding_clear &&
+                if (!use_mmvq && !bad_padding_clear && !ggml_cuda_is_repacked(src0) &&
                         ggml_cuda_should_use_mmq(src0->type, cc, ncols, /*n_experts =*/ is_id ? src0->ne[2] : 0)) {
                     fusion_data.prec_src1 = ggml_prec_get_src(mm_node, 1);
                     ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);
@@ -7178,9 +7202,9 @@ struct ggml_cuda_cutlass_activation_plan {
     }
 
 #ifdef USE_CUDA_GRAPH
-    void allocate_graph(ggml_cuda_graph * graph, bool update_required) {
+    void allocate_graph(ggml_cuda_graph * graph) {
         if (workspace_size != 0) {
-            workspace = (char *) graph->reserve_workspace(workspace_size, update_required);
+            workspace = (char *) graph->reserve_workspace(workspace_size);
         }
     }
 #endif
@@ -8299,11 +8323,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
-    ggml_cuda_cutlass_activation_plan activation_plan =
-        ggml_cuda_build_cutlass_activation_plan(cuda_ctx, cgraph, concurrent_events_active);
+    // a replay launches the captured kernels with their captured workspace, it needs no plan
+    ggml_cuda_cutlass_activation_plan activation_plan;
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        activation_plan = ggml_cuda_build_cutlass_activation_plan(cuda_ctx, cgraph, concurrent_events_active);
+    }
 #ifdef USE_CUDA_GRAPH
     if (use_cuda_graph) {
-        activation_plan.allocate_graph(graph, cuda_graph_update_required);
+        activation_plan.allocate_graph(graph);
     } else {
         activation_plan.allocate_direct(*cuda_ctx);
     }
@@ -8509,6 +8536,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     i += 10;
                     continue;
                 }
+            }
+
+            if (ggml_cuda_match_conv_1d_dw(cgraph, i)) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[i + 2]);
+                i += 2;
+                continue;
             }
 
             ggml_cuda_moe_weighted_reduction_match match;
@@ -9572,8 +9605,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0; no tree windows (ggml_ssm_conv_tree) yet
-            return op->src[0]->ne[1] % 128 == 0 && op->src[2] == nullptr;
+            // assumes d_inner % threads == 0
+            const int64_t d_conv = op->src[1]->ne[0];
+            const bool    tree   = op->src[2] != nullptr; // ggml_ssm_conv_tree
+            return op->src[0]->ne[1] % 128 == 0 && (!tree || (d_conv >= 2 && d_conv <= 5));
         }
         case GGML_OP_SSM_CONV_BACK_SX:
         case GGML_OP_SSM_CONV_BACK_C:
@@ -9667,11 +9702,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 // the MUSA compiler crashes on the kernel, see gated_delta_net_deferred.cu
                 return false;
 #else
-                const int64_t S_v = op->src[2]->ne[0];
-                // no tree layout of rec_idx (tree verify) yet
+                const int64_t            S_v    = op->src[2]->ne[0];
+                const gdn_rec_idx_layout layout = gdn_rec_idx_layout_of(op);
                 return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[0]->nb[0] == sizeof(float) &&
                     op->src[1]->nb[0] == sizeof(float) && op->src[5]->nb[0] == sizeof(float) &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && op->src[7]->ne[0] == 3 &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX) &&
                     !ggml_gdn_deferred_can_append(op);
 #endif // GGML_USE_MUSA
             }
@@ -9679,10 +9714,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 #ifdef GGML_USE_MUSA
                 return false;
 #else
-                const int64_t head_dim = ggml_get_op_params_i32(op, 2);
+                const int64_t            head_dim = ggml_get_op_params_i32(op, 2);
+                const gdn_rec_idx_layout layout   = gdn_rec_idx_layout_of(op);
                 return op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                     head_dim % WARP_SIZE == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0 &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && op->src[3]->ne[0] == 3 &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX) &&
                     !ggml_gdn_deferred_can_append(op);
 #endif // GGML_USE_MUSA
             }

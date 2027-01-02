@@ -24,6 +24,7 @@
 #include <cstring>
 #include <list>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -150,7 +151,8 @@ static nf_kind nf_classify(const ggml_tensor * t) {
             return a->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, a) && t->ne[0] <= 32768
                 ? NF_ROW : NF_NONE;
         case GGML_OP_SSM_CONV:
-            return b && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
+            // not the windows of ggml_ssm_conv_tree
+            return b && t->src[2] == nullptr && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
                 b->ne[0] <= 8 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[3] == 1 ? NF_CONV : NF_NONE;
         default:
             return NF_NONE;
@@ -213,12 +215,25 @@ struct nf_kernel {
     CUfunction fn       = nullptr;
 };
 
+// one use of a node: (consumer, src slot)
+using nf_use = std::pair<int, int>;
+
+struct nf_uses {
+    const nf_use * first;
+    const nf_use * last;
+
+    const nf_use * begin() const { return first; }
+    const nf_use * end()   const { return last; }
+    int            size()  const { return (int) (last - first); }
+};
+
 struct nf_graph {
     const ggml_cgraph *                                g = nullptr;
     int                                                n = 0;
     std::unordered_map<const ggml_tensor *, int>       idx;
     std::vector<nf_kind>                               kind;
-    std::vector<std::vector<std::pair<int, int>>>      cons; // (consumer, src slot)
+    std::vector<nf_use>                                uses;       // the uses of all nodes, node by node
+    std::vector<int>                                   uses_begin; // [n + 1] where the uses of a node start
     std::vector<uint8_t>                               mat;
     std::vector<uint8_t>                               taint; // depends on a row reduction in registers
     std::vector<int>                                   owner; // kernel storing the node
@@ -255,12 +270,14 @@ struct nf_graph {
         return t->op == GGML_OP_CPY ? 1 : GGML_MAX_SRC; // src[1] of a cpy is its destination
     }
 
+    nf_uses cons(int i) const { return { uses.data() + uses_begin[i], uses.data() + uses_begin[i + 1] }; }
+
     // consumers of node i, looking through views; -1 means a use the plan cannot see or inline
     void eff_cons(int i, std::vector<std::pair<int, bool>> & out, bool via_view) const {
-        for (const auto & [c, slot] : cons[i]) {
+        for (const auto & [c, slot] : cons(i)) {
             const ggml_tensor * ct = node(c);
             if (kind[c] == NF_VIEW) {
-                if ((ct->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(g, c) > (int) cons[c].size()) {
+                if ((ct->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(g, c) > cons(c).size()) {
                     out.push_back({ -1, true });
                 }
                 eff_cons(c, out, true);
@@ -277,7 +294,6 @@ struct nf_graph {
         idx.clear();
         idx.reserve(2 * n);
         kind.assign(n, NF_NONE);
-        cons.assign(n, {});
         for (int i = 0; i < n; ++i) {
             idx[node(i)] = i;
             kind[i] = nf_classify(node(i));
@@ -330,14 +346,28 @@ struct nf_graph {
                 i += m.node_count - 1;
             }
         }
+        collect_uses();
+    }
+
+    // counting sort of all uses by the node they read
+    void collect_uses() {
+        std::vector<std::pair<int, nf_use>> found; // (node, use)
+        found.reserve(3 * n);
+        uses_begin.assign(n + 1, 0);
         for (int i = 0; i < n; ++i) {
-            const ggml_tensor * t = node(i);
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                const int j = find(t->src[s]);
+                const int j = find(node(i)->src[s]);
                 if (j >= 0) {
-                    cons[j].push_back({ i, s });
+                    found.push_back({ j, { i, s } });
+                    uses_begin[j + 1]++;
                 }
             }
+        }
+        std::partial_sum(uses_begin.begin(), uses_begin.end(), uses_begin.begin());
+        std::vector<int> next(uses_begin.begin(), uses_begin.end() - 1);
+        uses.resize(found.size());
+        for (const auto & [j, use] : found) {
+            uses[next[j]++] = use;
         }
     }
 
@@ -366,7 +396,7 @@ struct nf_graph {
         if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) || t->op == GGML_OP_CPY) {
             return true;
         }
-        if (ggml_node_get_use_count(g, i) > (int) cons[i].size()) {
+        if (ggml_node_get_use_count(g, i) > cons(i).size()) {
             return true; // used by another split
         }
         std::vector<std::pair<int, bool>> ec;
@@ -2498,7 +2528,7 @@ static void nf_assign_sinks(nf_graph & P, std::vector<ggml_cuda_nvrtc_quant_sink
             }
             std::vector<std::pair<int, bool>> ec;
             P.eff_cons(s, ec, false);
-            bool covered = !(P.node(s)->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(P.g, s) == (int) P.cons[s].size();
+            bool covered = !(P.node(s)->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(P.g, s) == P.cons(s).size();
             for (const auto & [c, via] : ec) {
                 covered = covered && c >= 0 && readers.count(P.node(c)) && (!via || P.base_of(P.node(c)->src[1]) == s);
             }

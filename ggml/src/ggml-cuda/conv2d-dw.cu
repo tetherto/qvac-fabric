@@ -173,3 +173,23 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         GGML_ABORT("Unsupported memory layout for conv_2d_dw");
     }
 }
+
+void ggml_cuda_op_im2col_conv_1d_dw(ggml_backend_cuda_context & ctx, const ggml_tensor * im2col, ggml_tensor * mul_mat) {
+    const ggml_tensor * input  = im2col->src[1];
+    const ggml_tensor * kernel = mul_mat->src[0];
+
+    const int stride   = ggml_get_op_params_i32(im2col, 0);
+    const int padding  = ggml_get_op_params_i32(im2col, 2);
+    const int dilation = ggml_get_op_params_i32(im2col, 4);
+
+    const int out_w    = mul_mat->ne[1];
+    const int channels = mul_mat->ne[2];
+    const int batches  = mul_mat->ne[3];
+
+    const int total  = batches * channels * out_w;
+    const int blocks = (total + CUDA_CONV2D_DW_BLOCK_SIZE - 1) / CUDA_CONV2D_DW_BLOCK_SIZE;
+
+    conv2d_dw_kernel<float, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const float *) input->data, (const float *) kernel->data, (float *) mul_mat->data, input->ne[0], 1, out_w, 1,
+        kernel->ne[0], 1, stride, 1, padding, 0, dilation, 1, channels, batches);
+}

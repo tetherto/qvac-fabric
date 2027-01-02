@@ -1904,6 +1904,17 @@ bool common_model_is_radv_gfx1151(const llama_model * model) {
     return n_devices > 0 && llama_model_all_layers_on_devices(model) && common_model_devices_are_radv_gfx1151(model, n_devices);
 }
 
+bool common_model_has_device_of(const llama_model * model, const char * backend_name) {
+    const int32_t n_devices = model != nullptr ? llama_model_n_devices(model) : 0;
+    for (int32_t i = 0; i < n_devices; ++i) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(llama_model_get_device(model, i));
+        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), backend_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 char * common_get_model_or_exit(int argc, char * argv[]) {
     if (argc > 1) {
         return argv[1];

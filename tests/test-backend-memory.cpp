@@ -628,6 +628,127 @@ void check_expert_slice_update(ggml_backend_t backend, ggml_type type, const std
     ggml_free(weights_ctx);
 }
 
+constexpr int ASYNC_WIDTH    = 1024;
+constexpr int ASYNC_PRODUCTS = 24; // keep the device busy for longer than the host needs for the next step
+constexpr int ASYNC_STEPS    = 8;
+
+// acc = 2*acc + input + W^n with the identity as W: the device reads the input of a step after a chain of products
+struct AsyncInputsGraph {
+    ggml_context_ptr ctx_device{ ggml_init({ ggml_tensor_overhead() * 2, nullptr, true }) };
+    ggml_context_ptr ctx_graph{ ggml_init({ ggml_tensor_overhead() * (ASYNC_PRODUCTS + 8) + ggml_graph_overhead(), nullptr, true }) };
+    ggml_backend_buffer_ptr buffer;
+    ggml_tensor * weights;
+    ggml_tensor * acc;
+    ggml_tensor * input;
+    ggml_tensor * host_output = nullptr; // a step of the CPU after the device
+    ggml_cgraph * graph;
+
+    explicit AsyncInputsGraph(bool with_host_split) {
+        weights = ggml_new_tensor_2d(ctx_device.get(), GGML_TYPE_F32, ASYNC_WIDTH, ASYNC_WIDTH);
+        acc     = ggml_new_tensor_2d(ctx_device.get(), GGML_TYPE_F32, ASYNC_WIDTH, ASYNC_WIDTH);
+        input   = ggml_new_tensor_2d(ctx_graph.get(), GGML_TYPE_F32, ASYNC_WIDTH, ASYNC_WIDTH);
+        ggml_set_input(input);
+
+        ggml_tensor * sum    = ggml_add(ctx_graph.get(), build_products(), input);
+        ggml_tensor * update = ggml_add(ctx_graph.get(), ggml_scale(ctx_graph.get(), acc, 2.0f), sum);
+
+        graph = ggml_new_graph(ctx_graph.get());
+        ggml_build_forward_expand(graph, ggml_cpy(ctx_graph.get(), update, acc));
+        if (with_host_split) {
+            host_output = ggml_scale(ctx_graph.get(), sum, 2.0f);
+            ggml_set_output(host_output);
+            ggml_build_forward_expand(graph, host_output);
+        }
+    }
+
+    ggml_tensor * build_products() {
+        ggml_tensor * product = weights;
+        for (int i = 0; i < ASYNC_PRODUCTS; ++i) {
+            product = ggml_mul_mat(ctx_graph.get(), weights, product);
+        }
+        return product;
+    }
+
+    void init_device_tensors(ggml_backend_t device) {
+        buffer.reset(ggml_backend_alloc_ctx_tensors(ctx_device.get(), device));
+        check(buffer != nullptr, "async inputs device allocation failed");
+        std::vector<float> identity(ggml_nelements(weights), 0.0f);
+        for (int i = 0; i < ASYNC_WIDTH; ++i) {
+            identity[i * ASYNC_WIDTH + i] = 1.0f;
+        }
+        ggml_backend_buffer_clear(buffer.get(), 0);
+        ggml_backend_tensor_set(weights, identity.data(), 0, ggml_nbytes(weights));
+    }
+};
+
+// the first device that copies asynchronously from its host buffer type
+ggml_backend_ptr init_async_inputs_device() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && props.caps.async && props.caps.events &&
+                ggml_backend_dev_host_buffer_type(dev) != nullptr) {
+            return ggml_backend_ptr(ggml_backend_dev_init(dev, nullptr));
+        }
+    }
+    return nullptr;
+}
+
+void run_async_inputs_steps(ggml_backend_sched_t sched, AsyncInputsGraph & fixture) {
+    for (int step = 0; step < ASYNC_STEPS; ++step) {
+        ggml_backend_sched_wait_inputs(sched);
+        std::fill_n((float *) fixture.input->data, ggml_nelements(fixture.input), float(step + 1));
+        check(ggml_backend_sched_graph_compute_async(sched, fixture.graph) == GGML_STATUS_SUCCESS, "async inputs compute failed");
+    }
+    ggml_backend_sched_synchronize(sched);
+}
+
+void check_async_inputs_result(const AsyncInputsGraph & fixture) {
+    float off_diagonal = 0.0f;
+    float diagonal     = 0.0f;
+    for (int step = 0; step < ASYNC_STEPS; ++step) {
+        off_diagonal = 2.0f * off_diagonal + float(step + 1);
+        diagonal     = 2.0f * diagonal     + float(step + 2);
+    }
+    std::vector<float> actual(ggml_nelements(fixture.acc));
+    ggml_backend_tensor_get(fixture.acc, actual.data(), 0, ggml_nbytes(fixture.acc));
+    for (size_t i = 0; i < actual.size(); ++i) {
+        check(actual[i] == (i % (ASYNC_WIDTH + 1) == 0 ? diagonal : off_diagonal), "a graph read the input of another step");
+    }
+}
+
+// inputs that the host writes while the device still computes the graphs before
+int check_async_inputs() {
+    ggml_backend_ptr device = init_async_inputs_device();
+    if (!device) {
+        std::puts("No device copies asynchronously from its host buffer type");
+        return 77;
+    }
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    check(cpu != nullptr, "CPU backend unavailable");
+    ggml_backend_t backends[] = { device.get(), cpu.get() };
+    ggml_backend_buffer_type_t bufts[] = {
+        ggml_backend_get_default_buffer_type(device.get()), ggml_backend_dev_host_buffer_type(ggml_backend_get_device(device.get())),
+    };
+    for (const bool with_host_split : { false, true }) {
+        for (const bool async_inputs : { false, true }) {
+            AsyncInputsGraph fixture(with_host_split);
+            fixture.init_device_tensors(device.get());
+            ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, GGML_DEFAULT_GRAPH_SIZE, false, true));
+            ggml_backend_sched_set_async_inputs(sched.get(), async_inputs);
+            if (with_host_split) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), fixture.host_output, cpu.get());
+            }
+            check(ggml_backend_sched_alloc_graph(sched.get(), fixture.graph), "async inputs graph allocation failed");
+            run_async_inputs_steps(sched.get(), fixture);
+            check_async_inputs_result(fixture);
+        }
+    }
+    std::puts("scheduler async inputs: PASS");
+    return 0;
+}
+
 void check_stream_overlap(const char * device) {
     ggml_backend_ptr backend(ggml_backend_init_by_name(device, nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
@@ -909,6 +1030,9 @@ int main(int argc, char ** argv) try {
     }
     if (argc == 2 && std::strcmp(argv[1], "--copy-prefix-device") == 0) {
         return check_copy_prefix_device();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--async-inputs") == 0) {
+        return check_async_inputs();
     }
     if (argc == 3 && std::strcmp(argv[1], "--repack") == 0) {
         check_repack(argv[2]);
