@@ -1094,6 +1094,20 @@ TinyAsrModel::TinyAsrModel(const std::string & model_path, bool use_gpu, int n_t
             dj_.join_dur_b = load_dj("join.dur.bias",   join_dur_b_t);
         }
 
+        for (ggml_tensor * t = ggml_get_first_tensor(weights_ctx_); t; t = ggml_get_next_tensor(weights_ctx_, t)) {
+            dj_.use_q8 = dj_.use_q8 || ggml_is_quantized(t->type);
+        }
+        if (dj_.use_q8 && !metadata_only_) {
+            const size_t D = (size_t) cfg_.decoder_dim;
+            const size_t J = (size_t) cfg_.joiner_dim;
+            const size_t H = (size_t) dj_.lstm_hidden;
+            if (H > 0) {
+                dj_.lstm_w_hh_q.take(dj_.lstm_w_hh, 4 * H, (int) H);
+                dj_.lstm_proj_q.take(dj_.lstm_proj_w, D, (int) H);
+            }
+            dj_.join_dec_q.take(dj_.join_dec_w, J, (int) D);
+        }
+
         LoadedFileStat stat_after;
         const bool ok_after = capture_file_stat(model_path, stat_after);
         if (ok_before && ok_after && same_file_stat(stat_before, stat_after)) {

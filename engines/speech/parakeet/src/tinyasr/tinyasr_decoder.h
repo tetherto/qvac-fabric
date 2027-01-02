@@ -94,17 +94,16 @@ public:
 
 private:
     void work();
-    void drain();
+    void drain(uint32_t gen);
 
     std::vector<std::thread> threads_;
     std::mutex mu_;
     std::condition_variable cv_work_;
-    std::condition_variable cv_done_;
     const std::function<void(int)> * fn_ = nullptr;
-    int n_tasks_ = 0;
-    std::atomic<int> next_{0};
-    int busy_ = 0;
-    uint64_t gen_ = 0;
+    // call number << 32 | tasks << 16 | next task, so a late worker never takes a task of another call
+    std::atomic<uint64_t> state_{0};
+    std::atomic<int> left_{0};
+    int sleeping_ = 0;
     bool stop_ = false;
 };
 
@@ -134,15 +133,20 @@ public:
 
 private:
     void init_hypothesis(Hypothesis & hyp) const;
-    void compute_decoder_proj(Hypothesis & hyp) const;
+    void compute_decoder_proj(Hypothesis * const * hyps, size_t n) const;
     void advance_hypothesis(Hypothesis & hyp, int32_t token_id, int frame, float tok_log_prob,
                             bool defer_prediction = false) const;
-    void update_predictor(Hypothesis & hyp) const;
+    // Feed the last token of each hypothesis to the predictor.
+    void update_predictor(Hypothesis * const * hyps, size_t n) const;
+    void lstm_step(Hypothesis * const * hyps, const int32_t * tokens, size_t n) const;
+    const std::vector<float> & lstm_input(int32_t token_id) const;
     // Fill deferred predictor outputs of `hyps`, reusing cached token histories.
     void ensure_predictor(std::vector<Hypothesis *> & hyps);
-    void joiner_rows(const float * hidden, float * scores, size_t count);
-    // Run fn(r0, r1) over row ranges of [0, rows), split across the pool for large matvecs.
-    void for_rows(int rows, int cols, const std::function<void(int, int)> & fn) const;
+    // matmul_f32() with the rows split across the pool.
+    void matmul(const float * W, const float * bias, const float * x, float * y, size_t rows, int cols, size_t n) const;
+    // The same on the 8-bit copy when there is one. `wide` keeps x at 16 bits, for the output layer.
+    void matmul(const Q8Matrix & q, bool wide, const float * W, const float * bias, const float * x, float * y, size_t rows, int cols, size_t n) const;
+    void split_rows(size_t rows, size_t work, const std::function<void(size_t, size_t)> & fn) const;
     void project_encoder(const float * enc_out, int n_frames, std::vector<float> & enc_proj) const;
     bool decode_greedy(const std::vector<float> & enc_proj, int n_frames,
                        const std::atomic<uint64_t> * cancel_gen, uint64_t start_gen);
@@ -156,9 +160,11 @@ private:
     std::vector<int32_t> allowed_ids_;
     std::vector<float> allowed_w_; // packed [allowed_ids_.size(), joiner_dim]
     std::vector<float> allowed_b_; // packed [allowed_ids_.size()]
+    Q8Matrix allowed_q_;           // 8-bit copy of allowed_w_ for quantized packs
     HotwordTrie hotwords_;
     std::vector<Hypothesis> hyps_;
     std::unordered_map<std::vector<int32_t>, PredictorState, TokenSeqHash> pred_cache_;
+    mutable std::unordered_map<int32_t, std::vector<float>> lstm_inputs_; // W_ih * embedding + biases per token
     std::unique_ptr<DecoderPool> pool_;
     int global_frame_ = 0;
 };

@@ -204,6 +204,20 @@ struct ZapformerStackWeights {
     std::vector<ZapformerLayerWeights> layers;
 };
 
+// 8-bit copy of a [rows, cols] decoder matrix: 32-column blocks with one scale per row and block, 4 rows interleaved.
+// Empty when the CPU has no dot product instructions or the shape does not fit, callers then use the F32 matrix.
+struct Q8Matrix {
+    size_t rows = 0;
+    int cols = 0;
+    std::vector<int8_t> q;
+    std::vector<float> d;
+
+    bool empty() const noexcept { return q.empty(); }
+    void build(const float * w, size_t n_rows, int n_cols);
+    // build() and free the F32 matrix when the copy replaces it.
+    void take(std::vector<float> & w, size_t n_rows, int n_cols);
+};
+
 // Host-side F32 decoder + joiner weights for ultra-low-latency token-by-token search
 struct HostDecoderJoinerWeights {
     // Decoder
@@ -246,6 +260,13 @@ struct HostDecoderJoinerWeights {
     std::vector<float> join_out_b; // [vocab_size]
     std::vector<float> join_dur_w; // [num_durations, joiner_dim]
     std::vector<float> join_dur_b; // [num_durations]
+
+    // Quantized packs run the matrices used for every hypothesis in 8 bits, like the released runtime. F32/F16 packs stay exact.
+    bool use_q8 = false;
+    // A matrix with an 8-bit copy has no F32 data.
+    Q8Matrix lstm_w_hh_q;
+    Q8Matrix lstm_proj_q;
+    Q8Matrix join_dec_q;
 };
 
 class TinyAsrModel {
