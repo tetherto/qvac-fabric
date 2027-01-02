@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "cp-async.cuh"
 #include "f32-values.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
@@ -1036,13 +1037,223 @@ static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_expert_tile(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
 }
 
+// Q8_0 tiles that are copied asynchronously: shared memory holds the rows of x as they are stored and the tile of y, for two steps.
+// The load and store instructions of the threads compete with those of the dot product, the asynchronous copies do not.
+static constexpr int MMQ_ASYNC_K      = 128; // values per step
+static constexpr int MMQ_ASYNC_BLOCKS = MMQ_ASYNC_K / QK8_0;
+static constexpr int MMQ_ASYNC_NSTEPS = 2;   // in shared memory, one of them is multiplied
+static constexpr int MMQ_ASYNC_PREFETCH = 3; // steps between a prefetch and its use
+static constexpr int MMQ_ASYNC_PIECE  = 16;  // bytes, also the alignment of a copy
+// The blocks of a step have 136 bytes and start at a multiple of 8, so the aligned bytes around them have another 8.
+static constexpr int MMQ_ASYNC_NBYTES_ROW = MMQ_ASYNC_BLOCKS*sizeof(block_q8_0) + 8;
+static_assert(MMQ_ASYNC_NBYTES_ROW % MMQ_ASYNC_PIECE == 0, "wrong size of a copied row");
+
+static constexpr __host__ __device__ bool ggml_cuda_mmq_async_supported(const ggml_type type) {
+    return type == GGML_TYPE_Q8_0;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_async_nbytes_shared(const int I, const int J) {
+    return MMQ_ASYNC_NSTEPS*(I*MMQ_ASYNC_NBYTES_ROW + J*sizeof(block_q8_1_mmq));
+}
+
+static constexpr int GGML_CUDA_CACHE_LINE = 128; // bytes
+
+// Each thread prefetches cache lines that start in the next nbytes_row bytes of its row, so that each line is asked for once.
+// If two instructions ask for parts of a line, the DRAM of DGX Spark delivers it twice.
+template <int nrows_max, int nbytes_row, int nthreads, typename F>
+static __device__ __forceinline__ void ggml_cuda_prefetch_lines(const int nrows, F && row_ptr) {
+    constexpr int nlines_row = (nbytes_row + GGML_CUDA_CACHE_LINE - 1) / GGML_CUDA_CACHE_LINE;
+    const int     tid        = threadIdx.y*WARP_SIZE + threadIdx.x;
+#pragma unroll
+    for (int i0 = 0; i0 < nrows_max*nlines_row; i0 += nthreads) {
+        const int i   = i0 + tid;
+        const int row = i % nrows_max;
+        if (i < nrows_max*nlines_row && row < nrows) {
+            const size_t begin = (size_t) row_ptr(row);
+            const size_t line  = GGML_PAD(begin, (size_t) GGML_CUDA_CACHE_LINE) + i/nrows_max*GGML_CUDA_CACHE_LINE;
+            if (line < begin + nbytes_row) {
+                ggml_cuda_prefetch_l2((const void *) line);
+            }
+        }
+    }
+}
+
+#ifdef CP_ASYNC_AVAILABLE
+static __device__ __forceinline__ bool ggml_cuda_mmq_async_aligned(const char * __restrict__ rows, const int stride_row_x) {
+    return (size_t) rows % MMQ_ASYNC_PIECE == 0 && stride_row_x*sizeof(block_q8_0) % MMQ_ASYNC_PIECE == 0;
+}
+
+// Each thread starts the copies of its pieces of a tile with npieces <= npieces_max pieces, src(i) is the address of piece i.
+template <int npieces_max, int nthreads, typename F>
+static __device__ __forceinline__ void ggml_cuda_mmq_async_copy(char * dst, const int npieces, F && src) {
+    const unsigned int dst_shared = ggml_cuda_cvta_generic_to_shared(dst);
+    const int          tid        = threadIdx.y*WARP_SIZE + threadIdx.x;
+#pragma unroll
+    for (int i0 = 0; i0 < npieces_max; i0 += nthreads) {
+        const int i = i0 + tid;
+        if (i < npieces) {
+            cp_async_cg_16<0>(dst_shared + i*MMQ_ASYNC_PIECE, src(i));
+        }
+    }
+}
+
+// Four values of a stored block. The values start 2 bytes behind a multiple of 4 in the blocks with an even index.
+static __device__ __forceinline__ int ggml_cuda_mmq_async_load_word(const char * __restrict__ row, const int iblock, const int iword) {
+    const char * word = row + iblock*sizeof(block_q8_0) + offsetof(block_q8_0, qs) + iword*sizeof(int);
+    if (iblock % 2 == 1) {
+        return *(const int *) word;
+    }
+    return __funnelshift_r(*(const uint32_t *) (word - 2), *(const uint32_t *) (word + 2), 16);
+}
+
+static __device__ __forceinline__ float ggml_cuda_mmq_async_load_scale(const char * __restrict__ row, const int iblock) {
+    return *(const half *) (row + iblock*sizeof(block_q8_0) + offsetof(block_q8_0, d));
+}
+
+// As ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma for the values of block iblock of a step, x points to its first block in the first row.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+static __device__ __forceinline__ void ggml_cuda_mmq_async_vec_dot(
+        const char * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int iblock) {
+    typedef ggml_cuda_mma::tile<16, 8, int> tile_A;
+    typedef ggml_cuda_mma::tile< 8, 8, int> tile_B;
+    typedef ggml_cuda_mma::tile<16, 8, int> tile_C;
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1);
+    constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
+
+    const char  * x_warp = x + (threadIdx.y / ntx)*rows_per_warp*MMQ_ASYNC_NBYTES_ROW;
+    const int   * y_warp = y + (threadIdx.y % ntx)*tile_C::J*MMQ_TILE_Y_K;
+    const int   * y_qs   = y_warp + 4;
+    const float * y_df   = (const float *) y_warp;
+
+    tile_A A[ntx];
+    float  dA[ntx][tile_C::ne/2];
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+        const char * x_tile = x_warp + n*tile_A::I*MMQ_ASYNC_NBYTES_ROW;
+        // the fragments of an input of the MMA: get_i and get_j of a 16x8 tile are those of its result
+#pragma unroll
+        for (int l = 0; l < tile_A::ne; ++l) {
+            const int row = l%2*8 + threadIdx.x/4;
+            A[n].x[l] = ggml_cuda_mmq_async_load_word(x_tile + row*MMQ_ASYNC_NBYTES_ROW, iblock, l/2*4 + threadIdx.x%4);
+        }
+#pragma unroll
+        for (int l = 0; l < tile_C::ne/2; ++l) {
+            dA[n][l] = ggml_cuda_mmq_async_load_scale(x_tile + tile_C::get_i(2*l)*MMQ_ASYNC_NBYTES_ROW, iblock);
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+        tile_B B;
+        float  dB[tile_C::ne/2];
+        load_generic(B, y_qs + j0*MMQ_TILE_Y_K + iblock*QI8_0, MMQ_TILE_Y_K);
+#pragma unroll
+        for (int l = 0; l < tile_C::ne/2; ++l) {
+            dB[l] = y_df[(j0 + tile_C::get_j(l))*MMQ_TILE_Y_K + iblock];
+        }
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            tile_C C;
+            mma(C, A[n], B);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2]*dB[l%2];
+            }
+        }
+    }
+}
+
+// mul_mat_q_accumulate for aligned Q8_0 rows: the copies of a step run during the dot products of the steps before it.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+static __device__ __forceinline__ void mul_mat_q_accumulate_async(
+        float * __restrict__ sum, const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x,
+        const int * __restrict__ y, const int stride_row_x, const int ncols_y, const int tile_x_i_max,
+        const int kb0_start, const int kb0_stop, const bool prefetch_x) {
+    constexpr int I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+    constexpr int nthreads   = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
+    constexpr int nbytes_x   = I*MMQ_ASYNC_NBYTES_ROW;
+    constexpr int nbytes_y   = J*sizeof(block_q8_1_mmq);
+    constexpr int pieces_row = MMQ_ASYNC_NBYTES_ROW/MMQ_ASYNC_PIECE;
+
+    extern __shared__ int data_mul_mat_q[];
+    char * tiles = (char *) (data_mul_mat_q + J);
+
+    const auto tile_y      = [&](const int kb0) { return tiles + kb0/MMQ_ASYNC_BLOCKS % MMQ_ASYNC_NSTEPS * (nbytes_y + nbytes_x); };
+    const auto tile_x      = [&](const int kb0) { return tile_y(kb0) + nbytes_y; };
+    const auto nbytes_lead = [&](const int kb0) { return kb0*sizeof(block_q8_0) % MMQ_ASYNC_PIECE; }; // in front of the blocks of a step
+
+    // A tile at the end of x has fewer rows, and nobody reads the results of the others.
+    const int  nrows = fallback ? min(I, tile_x_i_max + 1) : I;
+    const auto x_row = [&](const int kb0, const int i) {
+        return (const char *) ggml_cuda_mmq_x_row<block_q8_0, has_fusion>(x, x_gate, offset_x + kb0, i, stride_row_x);
+    };
+
+    const auto start_copies = [&](const int kb0) {
+        if (kb0 < kb0_stop) {
+            const char * y_step = (const char *) y + (size_t) ncols_y*(kb0/MMQ_ASYNC_BLOCKS)*sizeof(block_q8_1_mmq);
+            ggml_cuda_mmq_async_copy<nbytes_y/MMQ_ASYNC_PIECE, nthreads>(tile_y(kb0), nbytes_y/MMQ_ASYNC_PIECE, [&](const int i) {
+                return y_step + i*MMQ_ASYNC_PIECE;
+            });
+            ggml_cuda_mmq_async_copy<nbytes_x/MMQ_ASYNC_PIECE, nthreads>(tile_x(kb0), nrows*pieces_row, [&](const int i) {
+                return x_row(kb0, i/pieces_row) - nbytes_lead(kb0) + i%pieces_row*MMQ_ASYNC_PIECE;
+            });
+        }
+        cp_async_commit_group();
+    };
+    const auto prefetch = [&](const int kb0) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+        if (prefetch_x && kb0 < kb0_stop) {
+            ggml_cuda_prefetch_lines<I, MMQ_ASYNC_BLOCKS*sizeof(block_q8_0), nthreads>(nrows, [&](const int i) { return x_row(kb0, i); });
+        }
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+    };
+
+    if (kb0_stop - kb0_start > MMQ_ASYNC_PREFETCH*MMQ_ASYNC_BLOCKS) { // the steps of shorter rows are all copied at once
+#pragma unroll
+        for (int step = 0; step < MMQ_ASYNC_PREFETCH; ++step) {
+            prefetch(kb0_start + step*MMQ_ASYNC_BLOCKS);
+        }
+    }
+#pragma unroll
+    for (int step = 0; step < MMQ_ASYNC_NSTEPS; ++step) {
+        start_copies(kb0_start + step*MMQ_ASYNC_BLOCKS);
+    }
+    cp_async_wait_group<1>();
+    __syncthreads();
+    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += MMQ_ASYNC_BLOCKS) {
+#pragma unroll
+        for (int iblock = 0; iblock < MMQ_ASYNC_BLOCKS; ++iblock) {
+            ggml_cuda_mmq_async_vec_dot<type, J, fallback, prec_src1>(tile_x(kb0) + nbytes_lead(kb0), (const int *) tile_y(kb0), sum, iblock);
+        }
+        cp_async_wait_group<0>();
+        __syncthreads(); // the copies of the other threads, and their last reads of this step
+        prefetch(kb0 + MMQ_ASYNC_PREFETCH*MMQ_ASYNC_BLOCKS);
+        start_copies(kb0 + MMQ_ASYNC_NSTEPS*MMQ_ASYNC_BLOCKS);
+    }
+}
+#endif // CP_ASYNC_AVAILABLE
+
 // Adds the product of a tile of x and a tile of y over the blocks [kb0_start, kb0_stop) of K to sum, the accumulators of the
 // outputs that this thread owns. has_fusion: x and x_gate are the up and gate weights.
+// prefetch_x: set for one tile of y, the others read the same x at the same time.
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static __device__ __forceinline__ void mul_mat_q_accumulate(
         float * __restrict__ sum, const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x,
         const int * __restrict__ y, const int stride_row_x, const int ncols_y, const int tile_x_i_max,
-        const int kb0_start, const int kb0_stop) {
+        const int kb0_start, const int kb0_stop, const bool prefetch_x) {
+#ifdef CP_ASYNC_AVAILABLE
+    if constexpr (ggml_cuda_mmq_async_supported(type)) {
+        const size_t nbytes_offset = (size_t) offset_x*sizeof(block_q8_0);
+        if (ggml_cuda_mmq_async_aligned(x + nbytes_offset, stride_row_x) &&
+                (!has_fusion || ggml_cuda_mmq_async_aligned(x_gate + nbytes_offset, stride_row_x))) {
+            mul_mat_q_accumulate_async<type, J, fallback, prec_src1, has_fusion>(
+                sum, x, x_gate, offset_x, y, stride_row_x, ncols_y, tile_x_i_max, kb0_start, kb0_stop, prefetch_x);
+            return;
+        }
+    }
+#endif // CP_ASYNC_AVAILABLE
+
+    GGML_UNUSED(prefetch_x);
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
@@ -1147,7 +1358,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const bool prefetch_x) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -1158,7 +1369,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
     mul_mat_q_accumulate<type, J, fallback, prec_src1, has_fusion>(
-        sum, x, x_gate, offset_x, y, stride_row_x, ncols_y, tile_x_i_max, kb0_start, kb0_stop);
+        sum, x, x_gate, offset_x, y, stride_row_x, ncols_y, tile_x_i_max, kb0_start, kb0_stop, prefetch_x);
 
     if (fixup) {
         write_back(sum, ids_dst, { tmp_fixup + blockIdx.x*(J*I), false }, y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
@@ -1286,15 +1497,14 @@ static __global__ void mul_mat_q(
             offset_y_scale = 0;
             offset_dst     = 0;
 
-            if (col_low == col_high) {
-                return;
-            }
-
             const int next    = blockIdx.x + gridDim.x*(blockIdx.y + gridDim.y*blockIdx.z) + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
             const int next_jt = next / (gridDim.x*gridDim.y) * gridDim.x + next % gridDim.x;
             if (next_jt < int(ntj.z)) {
                 ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, has_fusion>(
                     x, x_gate, y, tile_spec, next_jt, next / gridDim.x % gridDim.y, nrows_x, stride_row_x, stride_channel_x, ncols_y);
+            }
+            if (col_low == col_high) { // behind the prefetch: the next tile can have columns
+                return;
             }
 
             // __syncthreads(); // There is no previous tile that could cause a race condition.
@@ -1329,7 +1539,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, ids_dst || jt == 0);
         return;
     }
 
@@ -1367,7 +1577,14 @@ static __global__ void mul_mat_q(
             offset_y_scale = 0;
             offset_dst     = 0;
 
-            if (col_low == col_high) {
+            const uint32_t next = blockIdx.x + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
+            if (gridDim.x == nsamples_y.z*nchannels_y.z*ntj.z*nti && next < gridDim.x) { // one block per tile
+                int next_jt, next_zt, next_wt, next_it;
+                mmq_get_tile_coords(next, ntj, nchannels_y, nsamples_y, ntiles_per_col, band, next_jt, next_zt, next_wt, next_it);
+                ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, false>(
+                    x, x_gate, y, tile_spec, next_jt, next_it, nrows_x, stride_row_x, stride_channel_x, ncols_y);
+            }
+            if (col_low == col_high) { // behind the prefetch: the next tile can have columns
                 kbc += blocks_per_ne00.z;
                 kbc -= fastmodulo(kbc, blocks_per_ne00);
 
@@ -1375,14 +1592,6 @@ static __global__ void mul_mat_q(
                 kb0_stop  = min(blocks_per_ne00.z, uint32_t(kbc_stop - kbc));
 
                 continue;
-            }
-
-            const uint32_t next = blockIdx.x + ggml_cuda_mmq_next_block<type, J, fallback, prec_src1>();
-            if (gridDim.x == nsamples_y.z*nchannels_y.z*ntj.z*nti && next < gridDim.x) { // one block per tile
-                int next_jt, next_zt, next_wt, next_it;
-                mmq_get_tile_coords(next, ntj, nchannels_y, nsamples_y, ntiles_per_col, band, next_jt, next_zt, next_wt, next_it);
-                ggml_cuda_mmq_prefetch_expert_tile<type, J, fallback, prec_src1, false>(
-                    x, x_gate, y, tile_spec, next_jt, next_it, nrows_x, stride_row_x, stride_channel_x, ncols_y);
             }
 
             __syncthreads();
@@ -1415,7 +1624,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, ids_dst || jt == 0);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -1483,7 +1692,7 @@ static __global__ void mul_mat_q(
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
         (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, ids_dst || jt == 0);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
@@ -1637,7 +1846,9 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_tiles = nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_async = cp_async_available(cc) && ggml_cuda_mmq_async_supported(config.type) ? ggml_cuda_mmq_async_nbytes_shared(config.I, config.J) : 0;
+    return nbs_ids + std::max(nbs_tiles, nbs_async);
 }
 
 // Whether the dense stream-k split walks column tiles outermost (all NVIDIA GPUs unless GGML_CUDA_DISABLE_MMQ_COL_OUTER is set).

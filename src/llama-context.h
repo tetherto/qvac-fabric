@@ -705,10 +705,11 @@ private:
         bool     ragged     = false;
         bool     token      = false;
         bool     embd       = false;
+        uint64_t layout     = 0; // llama_memory_context_i::get_graph_layout
 
         bool operator==(const graph_cache_key & o) const {
             return n_tokens == o.n_tokens && n_outputs == o.n_outputs && n_seqs_unq == o.n_seqs_unq &&
-                   ragged == o.ragged && token == o.token && embd == o.embd;
+                   ragged == o.ragged && token == o.token && embd == o.embd && layout == o.layout;
         }
     };
 
@@ -743,7 +744,7 @@ private:
     ggml_backend_sched_t sched_cache_ub = nullptr;
 
     // the entry for the shape of ubatch, nullptr if it does not use the cache
-    graph_cache_entry * graph_cache_get(const llama_ubatch & ubatch);
+    graph_cache_entry * graph_cache_get(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
 
     // drop the entries (before the main scheduler or its buffers change), or forget their graphs
     void graph_cache_clear();

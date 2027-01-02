@@ -95,6 +95,10 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // a number for the layout of the memory that the graph of the current ubatch is built for: with another layout,
+    // a ubatch of the same shape needs another graph
+    virtual uint64_t get_graph_layout() const { return 0; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

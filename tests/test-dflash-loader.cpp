@@ -558,6 +558,22 @@ static bool reserves_without_shortlist(llama_context * ctx) {
     return graph && ggml_graph_get_tensor(graph, "dflash2_lattice") && !graph_has_shortlist_hint(graph);
 }
 
+static bool graph_returns_logits(llama_context * ctx, uint32_t n_outputs) {
+    const auto mctx = llama_get_memory(ctx)->init_full();
+    auto * graph = ctx->graph_reserve(N_BLOCK, 1, n_outputs, mctx.get(), true);
+    const ggml_tensor * logits = ggml_graph_get_tensor(graph, "result_output");
+    return logits && (logits->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+}
+
+static bool returns_requested_logits_only(llama_context * ctx) {
+    return graph_returns_logits(ctx, N_BLOCK) && !graph_returns_logits(ctx, 0);
+}
+
+// only the selector reads the head of a batch without outputs
+static bool check_logits_without_outputs() {
+    return run_on_dflash2_context(case_type::valid_selector, returns_requested_logits_only);
+}
+
 static void set_env_var(const char * name, const char * value) {
 #ifdef _WIN32
     _putenv_s(name, value ? value : "");
@@ -1898,6 +1914,10 @@ int main(int argc, char ** argv) {
     if (!check_draft_vocab_tiers_graph_cache()) {
         fprintf(stderr, "FAIL: DFlash2 draft vocabulary tiers with the graph cache: a wider graph planned its entry again, "
                 "or a graph kept the other vocabulary\n");
+        ++failures;
+    }
+    if (!check_logits_without_outputs()) {
+        fprintf(stderr, "FAIL: DFlash2 logits: a batch without outputs computed them for nobody, or a batch with outputs left them out\n");
         ++failures;
     }
     if (!check_shortlist_falls_back()) {

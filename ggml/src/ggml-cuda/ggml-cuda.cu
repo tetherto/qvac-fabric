@@ -3589,7 +3589,7 @@ static void ggml_cuda_mul_mat_canonical(
         return;
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) &&
-            !ggml_cuda_mul_mat_requests_full_f32(src0, src1, dst)) {
+            !ggml_cuda_mul_mat_requests_full_f32(src0, src1, dst) && !ggml_cuda_cublas_beats_mmf(src0, src1, ctx.device)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -5951,6 +5951,17 @@ static int ggml_cuda_try_head_screen(ggml_backend_cuda_context & ctx, const ggml
 
 static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
 
+// CONCAT + TOP_K: selects from the rows of both inputs where they are
+static int ggml_cuda_try_top_k_concat(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ctx.stream_context().concurrent_events.empty() || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_CONCAT, GGML_OP_TOP_K }, { i + 1 }) ||
+            !ggml_cuda_top_k_concat_supported(cgraph->nodes[i], cgraph->nodes[i + 1])) {
+        return 0;
+    }
+    ggml_cuda_op_top_k_concat(ctx, cgraph->nodes[i], cgraph->nodes[i + 1]);
+    ctx.top_k_concat_count++;
+    return 1;
+}
+
 // IM2COL + RESHAPE + MUL_MAT with one filter row per channel: a depthwise 1D convolution
 static bool ggml_cuda_match_conv_1d_dw(const ggml_cgraph * cgraph, const int i) {
     if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 2 })) {
@@ -5984,6 +5995,18 @@ static bool ggml_cuda_can_run_chain(const ggml_cgraph * cgraph, const int i, con
     return can_read(cgraph->nodes[i]->src[0]) && std::all_of(cgraph->nodes + i, cgraph->nodes + i + n, reads_ok);
 }
 
+// runs the nodes [first, mixer.mul] in one kernel if their memory allows it
+static bool ggml_cuda_try_hc_post_norm_f32(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const ggml_cuda_hc_post_norm_match & mixer) {
+    const int outputs[] = { mixer.post, mixer.mul };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, first, mixer.mul - first + 1, outputs, 2)) {
+        return false;
+    }
+    ggml_cuda_op_hc_post_norm_f32(ctx, cgraph->nodes[mixer.post], cgraph->nodes[mixer.norm], cgraph->nodes[mixer.mul],
+        mixer.sigmoid >= 0 ? cgraph->nodes[mixer.sigmoid] : nullptr, mixer.scale >= 0 ? cgraph->nodes[mixer.scale] : nullptr);
+    ctx.hc_post_norm_count++;
+    return true;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                               ggml_cgraph *                       cgraph,
                               int                                 i,
@@ -5998,12 +6021,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         return sliced_nodes;
     }
 
+    ggml_cuda_hc_post_norm_match mixer;
+    if (ggml_cuda_match_hc_post_norm(cgraph, i, mixer) && ggml_cuda_try_hc_post_norm_f32(*cuda_ctx, cgraph, i, mixer)) {
+        return mixer.mul - i;
+    }
+
     ggml_tensor * node = cgraph->nodes[i];
     if (node->op == GGML_OP_TOP_K_ROWS) {
         return ggml_cuda_try_cell_lists(*cuda_ctx, cgraph, i);
     }
     if (const int skipped = ggml_cuda_try_head_screen(*cuda_ctx, cgraph, i)) {
         return skipped;
+    }
+    if (node->op == GGML_OP_CONCAT) {
+        return ggml_cuda_try_top_k_concat(*cuda_ctx, cgraph, i);
     }
 #ifdef GGML_CUDA_H3_FLASH_ATTN
     if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_SCALE) {
@@ -7388,7 +7419,9 @@ static int ggml_cuda_try_token_slices(ggml_backend_cuda_context *         cuda_c
     }
     const ggml_cuda_hc_norm * hc_norm = activation_plan.hc_norm(chain.first, chain.last);
     const auto compute = [](ggml_backend_cuda_context & ctx, ggml_tensor * node) { return ggml_cuda_compute_forward(ctx, node); };
+    ggml_cuda_hc_post_norm_match mixer;
     if (!activation_plan.run_hc_post_norm(*cuda_ctx, cgraph, i) && !ggml_cuda_try_hc_up_pre(*cuda_ctx, cgraph, chain, hc_norm, activation_plan) &&
+        !(ggml_cuda_match_hc_post_norm(cgraph, chain, mixer) && ggml_cuda_try_hc_post_norm_f32(*cuda_ctx, cgraph, i, mixer)) &&
         !ggml_cuda_run_token_chain(*cuda_ctx, cgraph, chain, hc_norm, compute)) {
         return -1;
     }
@@ -8307,7 +8340,7 @@ static bool ggml_cuda_can_estimate_head(const ggml_tensor * node) {
 // Makes the copy of the head here, so that a captured graph does not make it again in each replay
 static void ggml_cuda_plan_head_screen(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const bool concurrent_events_active) {
     ctx.head_screen.planned.clear();
-    const bool enabled = !concurrent_events_active && !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available() && ggml_cuda_head_screen_enabled();
+    const bool enabled = !concurrent_events_active && !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available(ctx.device) && ggml_cuda_head_screen_enabled();
     for (int i = 0; enabled && i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
@@ -8580,6 +8613,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     params->add_alloc_dep(params->user_data, cgraph->nodes[match.post], cgraph->nodes[match.pre]);
                 }
                 i = chain.last;
+            }
+        }
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_hc_post_norm_match match;
+            if (ggml_cuda_match_hc_post_norm(cgraph, i, match)) {
+                add_alloc_deps(i, match.mul);
+                i = match.mul;
             }
         }
         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
@@ -9807,8 +9847,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const gdn_rec_idx_layout layout = gdn_rec_idx_layout_of(op);
                 return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[0]->nb[0] == sizeof(float) &&
                     op->src[1]->nb[0] == sizeof(float) && op->src[5]->nb[0] == sizeof(float) &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX) &&
-                    !ggml_gdn_deferred_can_append(op);
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX);
 #endif // GGML_USE_MUSA
             }
         case GGML_OP_GDN_CONV_DEFERRED: {
@@ -9819,8 +9858,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const gdn_rec_idx_layout layout   = gdn_rec_idx_layout_of(op);
                 return op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                     head_dim % WARP_SIZE == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0 &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX) &&
-                    !ggml_gdn_deferred_can_append(op);
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]) && (!layout.tree || layout.K <= GDN_TREE_K_MAX);
 #endif // GGML_USE_MUSA
             }
         case GGML_OP_SSM_CONV_RAGGED: {
@@ -10118,6 +10156,11 @@ static uint64_t ggml_backend_cuda_token_chain_count(ggml_backend_t backend) {
     return ctx->token_chain_count;
 }
 
+static uint64_t ggml_backend_cuda_hc_post_norm_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->hc_post_norm_count;
+}
+
 static uint64_t ggml_backend_cuda_mm_gdn_conv_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->mm_gdn_conv_count;
@@ -10148,6 +10191,11 @@ static uint64_t ggml_backend_cuda_cell_lists_count(ggml_backend_t backend) {
     return ctx->cell_lists_count;
 }
 
+static uint64_t ggml_backend_cuda_top_k_concat_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->top_k_concat_count;
+}
+
 static uint64_t ggml_backend_cuda_head_screen_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->head_screen_count;
@@ -10155,8 +10203,8 @@ static uint64_t ggml_backend_cuda_head_screen_count(ggml_backend_t backend) {
 
 // whether the backend can compute the arg-max of an output head without its logits
 static bool ggml_backend_cuda_head_screen_supported(ggml_backend_t backend) {
-    GGML_UNUSED(backend);
-    return !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available();
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return !ggml_cuda_fusion_disabled() && ggml_cuda_head_screen_available(ctx->device);
 }
 
 // the bytes of the copy that the context holds or that it would make of this head
@@ -10252,8 +10300,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_moe_shared_count") == 0) {
         return (void *)ggml_backend_cuda_moe_shared_count;
     }
+    if (strcmp(name, "ggml_backend_cuda_hc_post_norm_count") == 0) {
+        return (void *)ggml_backend_cuda_hc_post_norm_count;
+    }
     if (strcmp(name, "ggml_backend_cuda_topk_moe_count") == 0) {
         return (void *)ggml_backend_cuda_topk_moe_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_top_k_concat_count") == 0) {
+        return (void *)ggml_backend_cuda_top_k_concat_count;
     }
     if (strcmp(name, "ggml_backend_cuda_head_screen_count") == 0) {
         return (void *)ggml_backend_cuda_head_screen_count;

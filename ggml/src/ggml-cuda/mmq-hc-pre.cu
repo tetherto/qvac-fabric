@@ -1,6 +1,7 @@
 #include "mmq-hc-pre.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include "mmq-few.cuh"
 #include "quantize.cuh"
 #include "quantize-mmq-q8_1.cuh"
 
@@ -60,7 +61,7 @@ static __global__ void mul_mat_q_hc_pre(
 
         float gates[n_sums] = {0.0f};
         mul_mat_q_accumulate<type, HC_J, false, HC_PREC, false>(
-            gates, w, nullptr, row0*stride_row_w, y_tile, stride_row_w, n_tokens, HC_I - 1, 0, blocks_per_row);
+            gates, w, nullptr, row0*stride_row_w, y_tile, stride_row_w, n_tokens, HC_I - 1, 0, blocks_per_row, /*prefetch_x =*/ token0 == 0);
 
         mul_mat_q_for_each_output<type, HC_J, HC_PREC>([&](const int c, const int i, const int j) {
             const int token = token0 + j;
@@ -105,6 +106,9 @@ bool ggml_cuda_hc_up_pre_supported(const ggml_tensor * up, const ggml_tensor * p
     const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
     if (!turing_mma_available(device.cc) || w->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(w) || !ggml_is_contiguous(w) ||
         ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (norm == nullptr && ggml_cuda_should_use_mmq_few(w, lo, nullptr, device.cc)) { // faster as two kernels
         return false;
     }
     for (const ggml_tensor * t : { lo, x, (const ggml_tensor *) pre }) {

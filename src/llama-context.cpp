@@ -3022,7 +3022,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ubatch_on_embd_stream = stream != nullptr;
 
     // a small ubatch of the main scheduler: the graph of its shape in the graph cache
-    graph_cache_entry * gce = stream ? nullptr : graph_cache_get(ubatch);
+    graph_cache_entry * gce = stream ? nullptr : graph_cache_get(ubatch, mctx);
     sched_cache_ub = gce ? gce->sched.get() : nullptr;
 
     ggml_backend_sched_t sched_ub = get_sched_ubatch();
@@ -4739,7 +4739,7 @@ void llama_context::graph_res_prev_reset() {
     graph_cache_reset();
 }
 
-llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ubatch & ubatch) {
+llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) {
     if (graph_cache_tokens == 0 || !sched || cparams.pipeline_parallel || cparams.training || graph_reuse_disable) {
         return nullptr;
     }
@@ -4762,6 +4762,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
     key.ragged     = ubatch.is_ragged();
     key.token      = ubatch.token != nullptr;
     key.embd       = ubatch.embd != nullptr || ubatch.embd_row != nullptr;
+    key.layout     = mctx ? mctx->get_graph_layout() : 0;
 
     ++graph_cache_tick;
 
@@ -4809,7 +4810,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
             return nullptr;
         }
         graph_cache_n = (uint32_t) graph_cache.size();
-        return graph_cache_get(ubatch);
+        return graph_cache_get(ubatch, mctx);
     }
     ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(e.sched.get(), sched_graph_realloc, this);

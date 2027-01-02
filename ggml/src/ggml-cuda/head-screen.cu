@@ -1,6 +1,7 @@
 #include "head-screen.cuh"
 
 #include "convert.cuh"
+#include "mma.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
@@ -19,7 +20,10 @@ static constexpr float SCREEN_INPUT_ERR = 0.02f; // share of an input's length t
 
 static constexpr int SCREEN_MIN_ROWS       = 1 << 15;
 static constexpr int SCREEN_MAX_INPUTS     = 64;
-static constexpr int SCREEN_WARP_INPUTS    = 8; // inputs of one warp of the first pass
+static constexpr int SCREEN_TILE_ROWS      = 16; // rows and inputs of one matrix product of the first pass
+static constexpr int SCREEN_TILE_INPUTS    = 8;
+static constexpr int SCREEN_STRIDES        = WARP_SIZE / 4; // uint4 of a row of codes per thread of the first pass
+static constexpr int SCREEN_PASS_ROWS      = 64; // rows that a warp of the first pass computes at once
 static constexpr int SCREEN_ROWS_PER_BLOCK = 256;
 static constexpr int SCREEN_ROWS_PER_CHUNK = 1024; // rows of one block of the second pass
 static constexpr int SCREEN_PACK_ROWS      = 4096; // rows dequantized at once
@@ -44,7 +48,7 @@ struct head_screen_args {
     int64_t       n_rows;
     int           n_inputs;
 
-    int *                x8;     // [n_inputs][SCREEN_INPUT_WORDS]
+    int4 *               x8;     // the rotated inputs, see head_screen_store_input
     head_screen_input *  inputs; // [n_inputs]
     unsigned long long * best;   // [n_inputs] score and row, see head_screen_key
     float *              scores; // [n_inputs][n_rows]
@@ -173,6 +177,19 @@ static __global__ void head_screen_pack(const float * rows, uint32_t * codes, fl
 }
 
 // one input per block, rotated like the rows and rounded to int8
+// Word w of an input has the values that the word w / 4 of a row's codes has at every fourth place from w % 4 on. The words lie in
+// the order in which the threads of the first pass read them.
+static __device__ __forceinline__ void head_screen_store_input(const head_screen_args & args, const int input, const int w, const uint32_t word) {
+    const int column = w / 16; // the uint4 of the codes
+    const int lane   = input % SCREEN_TILE_INPUTS * 4 + column % 4;
+    const int load   = (input / SCREEN_TILE_INPUTS * SCREEN_STRIDES + column / 4) * 4 + w / 4 % 4;
+    ((uint32_t *) &args.x8[load * WARP_SIZE + lane])[w % 4] = word;
+}
+
+static __device__ __forceinline__ uint32_t head_screen_component(const uint4 & v, const int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
 static __global__ void head_screen_rotate_inputs(const float * x, const head_screen_args args) {
     __shared__ float  v[SCREEN_K];
     __shared__ float3 tmp[SCREEN_ROTATE_THREADS];
@@ -207,7 +224,7 @@ static __global__ void head_screen_rotate_inputs(const float * x, const head_scr
             part.y += lost * lost;
             word |= (uint32_t) ((int) q & 0xFF) << (8 * b);
         }
-        args.x8[input * SCREEN_INPUT_WORDS + w] = word;
+        head_screen_store_input(args, input, w, word);
     }
     const float3 sums = head_screen_reduce(part, tmp);
 
@@ -219,35 +236,6 @@ static __global__ void head_screen_rotate_inputs(const float * x, const head_scr
     }
 }
 
-// Sums part[i] over the lanes of a warp, for lane i. While there are several sums, half of the lanes keep each half of them.
-static __device__ __forceinline__ int head_screen_sum_lanes(int * part) {
-    const int lane = threadIdx.x;
-#pragma unroll
-    for (int bit = 1; bit < WARP_SIZE; bit <<= 1) {
-        const bool odd = lane & bit;
-#pragma unroll
-        for (int i = 0; i < WARP_SIZE / (2 * bit); ++i) {
-            const int a = part[2 * i];
-            const int b = part[2 * i + 1];
-            part[i] = (odd ? b : a) + __shfl_xor_sync(0xFFFFFFFF, odd ? a : b, bit);
-        }
-    }
-    return part[0];
-}
-
-static __device__ __forceinline__ int head_screen_dot(const uint4 codes, const int * x) {
-    const uint32_t words[4] = { codes.x, codes.y, codes.z, codes.w };
-    int sum = 0;
-#pragma unroll
-    for (int w = 0; w < 4; ++w) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            sum = ggml_cuda_dp4a((words[w] >> (2 * i)) & 0x03030303, x[4 * w + i], sum);
-        }
-    }
-    return sum;
-}
-
 static __device__ __forceinline__ unsigned long long head_screen_warp_best(unsigned long long best, const int first_offset) {
     for (int offset = first_offset; offset < WARP_SIZE; offset <<= 1) {
         best = max(best, __shfl_xor_sync(0xFFFFFFFF, best, offset));
@@ -255,57 +243,98 @@ static __device__ __forceinline__ unsigned long long head_screen_warp_best(unsig
     return best;
 }
 
-// The first pass: the estimated scores and the best row of each input. Each warp takes n of the inputs and batches of 32/n rows, so
-// that each of its lanes ends with one sum.
-template <int n>
+// The first pass: the estimated scores and the best row of each input. A warp computes n_row_tiles x n_groups tiles of 16 rows and
+// 8 inputs, with the sums in registers: the inputs, as large as the L1 cache, are then read once for all of these rows.
+// Thread t holds the rows t/4 and t/4 + 8 and the input t/4 of a tile, and of each of them the uint4 t%4, t%4 + 4, ...
+template <int n_groups>
 static __global__ void head_screen_estimate(const head_screen_args args) {
-    constexpr int n_batch = WARP_SIZE / n;
+#ifdef TURING_MMA_AVAILABLE
+    using namespace ggml_cuda_mma;
+    typedef tile<SCREEN_TILE_ROWS, 8, int>                  tile_rows;
+    typedef tile<SCREEN_TILE_INPUTS, 8, int>                tile_inputs;
+    typedef tile<SCREEN_TILE_ROWS, SCREEN_TILE_INPUTS, int> tile_sums;
+    constexpr int n_row_tiles = SCREEN_PASS_ROWS / SCREEN_TILE_ROWS;
 
-    const int lane      = threadIdx.x;
-    const int first     = threadIdx.y * n;
-    const int input     = first + lane % n;
-    const int batch_row = lane / n;
+    __shared__ unsigned long long best[n_groups][2][WARP_SIZE];
 
-    int x[n][16];
+    const int lane = threadIdx.x;
 #pragma unroll
-    for (int c = 0; c < n; ++c) {
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            x[c][i] = first + c < args.n_inputs ? args.x8[(first + c) * SCREEN_INPUT_WORDS + 16 * lane + i] : 0;
-        }
+    for (int i = 0; i < n_groups * 2; ++i) {
+        best[i / 2][i % 2][lane] = 0;
     }
-    const head_screen_input info = input < args.n_inputs ? args.inputs[input] : head_screen_input{};
 
     const int64_t row_begin = (int64_t) blockIdx.x * SCREEN_ROWS_PER_BLOCK;
-    unsigned long long best = 0;
-    for (int64_t row0 = row_begin; row0 < min(row_begin + SCREEN_ROWS_PER_BLOCK, args.n_rows); row0 += n_batch) {
-        uint4 codes[n_batch];
-#pragma unroll
-        for (int r = 0; r < n_batch; ++r) {
-            codes[r] = args.codes[(row0 + r) * WARP_SIZE + lane];
-        }
-        const float scale = args.scales[row0 + batch_row];
+    for (int64_t row0 = row_begin; row0 < min(row_begin + SCREEN_ROWS_PER_BLOCK, args.n_rows); row0 += SCREEN_PASS_ROWS) {
+        tile_sums sums[n_row_tiles][n_groups];
 
-        int part[WARP_SIZE];
+        for (int stride = 0; stride < SCREEN_STRIDES; ++stride) {
+            uint4 codes[n_row_tiles][2];
 #pragma unroll
-        for (int r = 0; r < n_batch; ++r) {
+            for (int i = 0; i < n_row_tiles * 2; ++i) {
+                const int64_t row = min(row0 + i * (SCREEN_TILE_ROWS / 2) + lane / 4, args.n_rows - 1);
+                codes[i / 2][i % 2] = args.codes[row * WARP_SIZE + 4 * stride + lane % 4];
+            }
 #pragma unroll
-            for (int c = 0; c < n; ++c) {
-                part[r * n + c] = head_screen_dot(codes[r], x[c]);
+            for (int i = 0; i < 4; ++i) {
+                int4 x[n_groups];
+#pragma unroll
+                for (int group = 0; group < n_groups; ++group) {
+                    x[group] = args.x8[((group * SCREEN_STRIDES + stride) * 4 + i) * WARP_SIZE + lane];
+                }
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+#pragma unroll
+                    for (int t = 0; t < n_row_tiles; ++t) {
+                        const uint32_t words[2] = { head_screen_component(codes[t][0], i), head_screen_component(codes[t][1], i) };
+                        tile_rows rows;
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            rows.x[l] = (words[l % 2] >> (4 * k + 2 * (l / 2))) & 0x03030303;
+                        }
+#pragma unroll
+                        for (int group = 0; group < n_groups; ++group) {
+                            tile_inputs inputs;
+                            inputs.x[0] = k == 0 ? x[group].x : x[group].z;
+                            inputs.x[1] = k == 0 ? x[group].y : x[group].w;
+                            mma(sums[t][group], rows, inputs);
+                        }
+                    }
+                }
             }
         }
-        const float   score = scale * (info.scale * head_screen_sum_lanes(part) + info.offset);
-        const int64_t row   = row0 + batch_row;
-        if (input < args.n_inputs && row < args.n_rows) {
-            args.scores[input * args.n_rows + row] = score;
-            best = max(best, head_screen_key(score, row));
+
+#pragma unroll
+        for (int i = 0; i < n_groups * 2; ++i) {
+            const int input = i / 2 * SCREEN_TILE_INPUTS + tile_sums::get_j(i % 2);
+            if (input < args.n_inputs) {
+                const head_screen_input info  = args.inputs[input];
+                unsigned long long      found = best[i / 2][i % 2][lane];
+#pragma unroll
+                for (int t = 0; t < n_row_tiles * 2; ++t) {
+                    const int64_t row = row0 + t * (SCREEN_TILE_ROWS / 2) + lane / 4;
+                    if (row < args.n_rows) {
+                        const float score = args.scales[row] * (info.scale * sums[t / 2][i / 2].x[t % 2 * 2 + i % 2] + info.offset);
+                        args.scores[input * args.n_rows + row] = score;
+                        found = max(found, head_screen_key(score, row));
+                    }
+                }
+                best[i / 2][i % 2][lane] = found;
+            }
         }
     }
 
-    best = head_screen_warp_best(best, n);
-    if (lane < n && input < args.n_inputs) {
-        atomicMax(&args.best[input], best);
+#pragma unroll
+    for (int i = 0; i < n_groups * 2; ++i) {
+        const int                input = i / 2 * SCREEN_TILE_INPUTS + tile_sums::get_j(i % 2);
+        const unsigned long long found = head_screen_warp_best(best[i / 2][i % 2][lane], 4);
+        if (lane < 4 && input < args.n_inputs) {
+            atomicMax(&args.best[input], found);
+        }
     }
+#else
+    GGML_UNUSED(args);
+    NO_DEVICE_CODE;
+#endif // TURING_MMA_AVAILABLE
 }
 
 template <ggml_type type> struct head_screen_dot_traits;
@@ -430,8 +459,8 @@ static head_screen_layout head_screen_get_layout(const int64_t n_rows) {
     return { n_rows_padded, nbytes_codes, nbytes_codes + nbytes_floats, nbytes_codes + 2 * nbytes_floats };
 }
 
-bool ggml_cuda_head_screen_available() {
-    return true;
+bool ggml_cuda_head_screen_available(const int device) {
+    return ggml_cuda_info().devices[device].cc >= GGML_CUDA_CC_TURING; // the first pass needs matrix units
 }
 
 struct ggml_cuda_head_copy {
@@ -581,15 +610,14 @@ bool ggml_cuda_head_screen_is_stale(const ggml_backend_cuda_context & ctx) {
 
 static void head_screen_launch_estimate(const head_screen_args & args, cudaStream_t stream) {
     const dim3 grid((args.n_rows + SCREEN_ROWS_PER_BLOCK - 1) / SCREEN_ROWS_PER_BLOCK);
-    const dim3 block(WARP_SIZE, (args.n_inputs + SCREEN_WARP_INPUTS - 1) / SCREEN_WARP_INPUTS);
-    if (args.n_inputs == 1) {
-        head_screen_estimate<1><<<grid, block, 0, stream>>>(args);
-    } else if (args.n_inputs == 2) {
-        head_screen_estimate<2><<<grid, block, 0, stream>>>(args);
-    } else if (args.n_inputs <= 4) {
-        head_screen_estimate<4><<<grid, block, 0, stream>>>(args);
+    if (args.n_inputs <= 1 * SCREEN_TILE_INPUTS) {
+        head_screen_estimate<1><<<grid, WARP_SIZE, 0, stream>>>(args);
+    } else if (args.n_inputs <= 2 * SCREEN_TILE_INPUTS) {
+        head_screen_estimate<2><<<grid, WARP_SIZE, 0, stream>>>(args);
+    } else if (args.n_inputs <= 4 * SCREEN_TILE_INPUTS) {
+        head_screen_estimate<4><<<grid, WARP_SIZE, 0, stream>>>(args);
     } else {
-        head_screen_estimate<SCREEN_WARP_INPUTS><<<grid, block, 0, stream>>>(args);
+        head_screen_estimate<8><<<grid, WARP_SIZE, 0, stream>>>(args);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -604,13 +632,13 @@ static void head_screen_launch_exact(const void * head, const block_q8_1 * y, co
 
 // the workspace of one launch and the first pass, which leaves the estimates in logits
 struct head_screen_launch {
-    ggml_cuda_pool_alloc<int>                x8;
+    ggml_cuda_pool_alloc<int4>               x8;
     ggml_cuda_pool_alloc<head_screen_input>  inputs;
     ggml_cuda_pool_alloc<unsigned long long> best;
     head_screen_args                         args;
 
     head_screen_launch(ggml_backend_cuda_context & ctx, ggml_tensor * logits) :
-        x8(ctx.pool(), logits->ne[1] * SCREEN_INPUT_WORDS), inputs(ctx.pool(), logits->ne[1]), best(ctx.pool(), logits->ne[1]),
+        x8(ctx.pool(), SCREEN_MAX_INPUTS * SCREEN_INPUT_WORDS / 4), inputs(ctx.pool(), logits->ne[1]), best(ctx.pool(), logits->ne[1]),
         args(head_screen_args_of(*ctx.head_screen.copy, logits->src[0])) {
         args.n_inputs = logits->ne[1];
         args.x8       = x8.get();
@@ -649,7 +677,8 @@ void ggml_cuda_op_head_screen(ggml_backend_cuda_context & ctx, ggml_tensor * log
 
 struct ggml_cuda_head_copy {};
 
-bool ggml_cuda_head_screen_available() {
+bool ggml_cuda_head_screen_available(const int device) {
+    GGML_UNUSED(device);
     return false;
 }
 

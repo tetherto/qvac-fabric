@@ -24,3 +24,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 bool ggml_cuda_hc_post_norm_supported(const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul);
 void ggml_cuda_op_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul,
         ggml_type weight_type, void * q8_1, float * scales, bool x_bf16 = false, bool residual_bf16 = false, bool post_bf16 = false);
+
+// The same with the normalized streams stored in mul. sigmoid, scale: null, or the nodes SIGMOID -> SCALE that compute the
+// weights of the HC_POST, which the kernel then computes itself.
+void ggml_cuda_op_hc_post_norm_f32(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul,
+        const ggml_tensor * sigmoid, const ggml_tensor * scale);

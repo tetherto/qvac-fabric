@@ -2263,6 +2263,24 @@ void llama_memory_recurrent_context::set_input_snapshot_rows(uint32_t n_seqs, in
     }
 }
 
+uint64_t llama_memory_recurrent_context::get_graph_layout() const {
+    const uint32_t n_seqs = get_ubatch().n_seqs;
+
+    // only the graphs of the deferred commit depend on the range
+    uint32_t i0 = 0;
+    uint32_t i1 = 0;
+    if (mem->gdn_deferred) {
+        get_moved_range(n_seqs, i0, i1);
+    }
+
+    uint64_t layout = 0;
+    for (uint64_t value : { (uint64_t) get_head(), (uint64_t) get_n_rs(), (uint64_t) (get_rs_z() + 1), (uint64_t) i0, (uint64_t) i1,
+                            (uint64_t) get_n_snapshot_rows(n_seqs) }) {
+        layout = (layout ^ value) * 0x100000001b3ull; // FNV-1a
+    }
+    return layout;
+}
+
 void llama_memory_recurrent_context::get_moved_range(uint32_t n_seqs, uint32_t & i0, uint32_t & i1) const {
     i0 = 0;
     i1 = 0;

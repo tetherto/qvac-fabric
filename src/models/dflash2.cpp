@@ -359,6 +359,9 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     build_logits(cur);
 
     build_dflash2_selector(*this, model, inp_tokens, draft_ids ? logits_draft : res->t_logits, draft_ids);
+    if (n_outputs == 0) {
+        res->t_logits = nullptr; // only the selector reads the head, and it may need less than the full logits
+    }
 
     // the tree of ctx_other's next verify from the lattice, on the device (llama_set_spec_tree): rooted at the block's
     // anchor, the target's next token, so the verify can be queued behind this batch without a host step

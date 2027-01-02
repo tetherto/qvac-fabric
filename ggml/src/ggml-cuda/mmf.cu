@@ -134,6 +134,15 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     }
 }
 
+bool ggml_cuda_cublas_beats_mmf(const ggml_tensor * src0, const ggml_tensor * src1, const int device) {
+    constexpr int64_t min_k             = 1024;
+    constexpr int64_t min_sms_per_block = 3; // MMF with fewer blocks of rows leaves too many SMs idle
+    const auto &      info              = ggml_cuda_info().devices[device];
+    return GGML_CUDA_CC_IS_NVIDIA(info.cc) && info.cc >= GGML_CUDA_CC_BLACKWELL && src0->type == GGML_TYPE_F32 && // tuned on RTX 5090 and DGX Spark
+        ggml_is_matrix(src0) && ggml_is_matrix(src1) && src0->ne[0] >= min_k &&
+        src0->ne[1] * min_sms_per_block <= (int64_t) info.nsm * MMF_ROWS_PER_BLOCK;
+}
+
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * src0_ne,
         const size_t * src0_nb, const int src1_ncols, bool mul_mat_id) {
     if (ggml_is_quantized(type)) {
