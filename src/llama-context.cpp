@@ -57,10 +57,24 @@ static bool llama_dev_is_strix_halo(ggml_backend_dev_t dev) {
     return is_radv_gfx1151 != nullptr && is_radv_gfx1151(dev);
 }
 
-// the devices that the graph cache and the second stream of the drafts were measured on
-static bool llama_dev_is_metal_or_strix_halo(ggml_backend_dev_t dev) {
+static bool llama_dev_is_of(ggml_backend_dev_t dev, const char * reg_name) {
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    return (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) || llama_dev_is_strix_halo(dev);
+    return reg != nullptr && strcmp(ggml_backend_reg_name(reg), reg_name) == 0;
+}
+
+// the devices that the second stream of the drafts was measured on
+static bool llama_dev_is_metal_or_strix_halo(ggml_backend_dev_t dev) {
+    return llama_dev_is_of(dev, "MTL") || llama_dev_is_strix_halo(dev);
+}
+
+// CUDA replays a captured graph only while its shape repeats, so a rebuilt graph also launches every kernel one by one
+static bool llama_dev_is_cuda_or_strix_halo(ggml_backend_dev_t dev) {
+    return llama_dev_is_of(dev, "CUDA") || llama_dev_is_strix_halo(dev);
+}
+
+// the devices that the graph cache was measured on
+static bool llama_dev_caches_graphs(ggml_backend_dev_t dev) {
+    return llama_dev_is_metal_or_strix_halo(dev) || llama_dev_is_cuda_or_strix_halo(dev);
 }
 
 static bool llama_has_layer_on(const llama_model & model, bool (*is_dev)(ggml_backend_dev_t)) {
@@ -89,11 +103,11 @@ uint32_t llama_graph_cache_tokens(const llama_model & model) {
     // to step, and each change rebuilt the graph
     // not on mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's node budget, which
     // there can exhaust the memory of the process
-    return !llama_mobile_target() && llama_has_layer_on(model, llama_dev_is_metal_or_strix_halo) ? LLAMA_GRAPH_CACHE_TOKENS_DEFAULT : 0;
+    return !llama_mobile_target() && llama_has_layer_on(model, llama_dev_caches_graphs) ? LLAMA_GRAPH_CACHE_TOKENS_DEFAULT : 0;
 }
 
 uint32_t llama_wide_kv_pad_tokens(const llama_model & model) {
-    const bool wide = getenv("LLAMA_GRAPH_CACHE_TOKENS") != nullptr || llama_has_layer_on(model, llama_dev_is_strix_halo);
+    const bool wide = getenv("LLAMA_GRAPH_CACHE_TOKENS") != nullptr || llama_has_layer_on(model, llama_dev_is_cuda_or_strix_halo);
     return wide ? llama_graph_cache_tokens(model) : 0;
 }
 

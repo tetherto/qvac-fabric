@@ -67,7 +67,7 @@ static constexpr uint32_t LLAMA_GRAPH_CACHE_TOKENS_DEFAULT = 64;
 uint32_t llama_graph_cache_tokens(const llama_model & model);
 
 // ubatches of up to this many tokens attend to a window that grows in wider steps, which rebuilds fewer cached graphs:
-// those of the graph cache on Strix Halo, where the wider window was measured, or with LLAMA_GRAPH_CACHE_TOKENS set
+// those of the graph cache on CUDA and Strix Halo, where the wider window was measured, or with LLAMA_GRAPH_CACHE_TOKENS set
 uint32_t llama_wide_kv_pad_tokens(const llama_model & model);
 
 struct llama_context {
@@ -685,7 +685,7 @@ private:
     // which shares the compute buffers of the main one (one graph of the context runs at a time), so ubatches of
     // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
     // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
-    // Metal or Strix Halo layers on desktops, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    // Metal, CUDA or Strix Halo layers on desktops, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
     // the shape that selects an entry; its graph is reused only if res->can_reuse() agrees
     struct graph_cache_key {
         uint32_t n_tokens   = 0;

@@ -603,6 +603,18 @@ bool ggml_cuda_mmq_stream_k_col_outer(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && !disabled;
 }
 
+// DGX Spark: kernels on 18 MB run at the speed of the L2 cache. Bands of 2 to 8 MB are equally fast, 12 MB are slower.
+static constexpr int64_t MMQ_BAND_BYTES_DGX_SPARK = 4 * 1024 * 1024;
+
+int ggml_cuda_mmq_get_band(const int cc, const int64_t nbytes_tile, const int ntj, const int max_bands) {
+    if (cc != GGML_CUDA_CC_DGX_SPARK) {
+        return ntj;
+    }
+    const int64_t band_max = std::max<int64_t>(MMQ_BAND_BYTES_DGX_SPARK / nbytes_tile, 1);
+    const int64_t nbands   = std::min<int64_t>((ntj + band_max - 1) / band_max, max_bands);
+    return (ntj + nbands - 1) / nbands;
+}
+
 bool ggml_cuda_mmq_fusion_is_efficient(
         const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const int device) {
     const int    cc    = ggml_cuda_info().devices[device].cc;

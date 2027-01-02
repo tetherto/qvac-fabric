@@ -1054,20 +1054,23 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-static constexpr bool mmq_col_outer_compiled = false;
+static constexpr bool mmq_bands_compiled = false;
 #else
-static constexpr bool mmq_col_outer_compiled = true;
+static constexpr bool mmq_bands_compiled = true;
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 
-// Output tile t -> (jt, zt, wt, it). ntiles_per_col.z != 0 makes the column tile jt the slowest index (NVIDIA builds only).
+// Output tile t -> (jt, zt, wt, it). ntiles_per_col.z != 0 splits the column tiles into bands of band tiles and finishes
+// one band before the next (NVIDIA builds only), so band == 1 makes the column tile jt the slowest index.
 static __device__ __forceinline__ void mmq_get_tile_coords(
-        const int t, const uint3 ntj, const uint3 nchannels_y, const uint3 nsamples_y, const uint3 ntiles_per_col,
+        const int t, const uint3 ntj, const uint3 nchannels_y, const uint3 nsamples_y, const uint3 ntiles_per_col, const int band,
         int & jt, int & zt, int & wt, int & it) {
     uint2 tmp2;
-    if (mmq_col_outer_compiled && ntiles_per_col.z != 0) {
-        tmp2 = fast_div_modulo(t, ntiles_per_col);
-        jt   = tmp2.x;
-        tmp2 = fast_div_modulo(tmp2.y, nchannels_y);
+    if (mmq_bands_compiled && ntiles_per_col.z != 0) {
+        const int band_low   = int(fastdiv(t, ntiles_per_col)) / band * band;
+        const int band_width = min(band, int(ntj.z) - band_low);
+        const int t_band     = t - band_low * int(ntiles_per_col.z);
+        jt   = band_low + t_band % band_width;
+        tmp2 = fast_div_modulo(t_band / band_width, nchannels_y);
     } else {
         tmp2 = fast_div_modulo(t, ntj);
         jt   = tmp2.y;
@@ -1089,7 +1092,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntj, const uint3 ntiles_per_col) {
+        const uint3 ntj, const uint3 ntiles_per_col, const int band) {
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -1137,11 +1140,17 @@ static __global__ void mul_mat_q(
         // The fused kernel writes the GLU of I/2 up rows and I/2 gate rows per tile.
         constexpr int I_dst = has_fusion ? I/2 : I;
 
-        const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
+        // The grid is (column tiles of a band, row tiles, channels * samples * bands).
+        const int ntzw = nchannels_y.z * nsamples_y.z;
+        const int jt   = blockIdx.z / ntzw * gridDim.x + blockIdx.x;
+        const int it   = blockIdx.y;
+        if (jt >= int(ntj.z)) {
+            return;
+        }
+
+        const uint2 tmp2 = fast_div_modulo(blockIdx.z % ntzw, nchannels_y);
         const int wt = tmp2.x;
         int       zt = tmp2.y;
-        const int jt = blockIdx.x;
-        const int it = blockIdx.y;
 
         // Defaults for regular matrix multiplication:
         int col_low        = jt*J;
@@ -1215,7 +1224,7 @@ static __global__ void mul_mat_q(
     int kb0_stop  = min(blocks_per_ne00.z, uint32_t(kb0_start + kbc_stop - kbc));
     while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
         int jt, zt, wt, it;
-        mmq_get_tile_coords(fastdiv(kbc, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntiles_per_col, jt, zt, wt, it);
+        mmq_get_tile_coords(fastdiv(kbc, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntiles_per_col, band, jt, zt, wt, it);
 
         // Defaults for regular matrix multiplication:
         int col_low        = jt*J;
@@ -1288,7 +1297,7 @@ static __global__ void mul_mat_q(
     }
 
     int jt, zt, wt, it;
-    mmq_get_tile_coords(fastdiv(kbc, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntiles_per_col, jt, zt, wt, it);
+    mmq_get_tile_coords(fastdiv(kbc, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntiles_per_col, band, jt, zt, wt, it);
 
     // Defaults for regular matrix multiplication:
     int col_low        = jt*J;
@@ -1351,7 +1360,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
         const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst,
         float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
         const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
-        const int stride_sample_dst, const uint3 ntj, const uint3 ntiles_per_col) {
+        const int stride_sample_dst, const uint3 ntj, const uint3 ntiles_per_col, const int band) {
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps          = (ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / 2) / warp_size;
     constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
@@ -1419,7 +1428,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 
     int jt, zt, wt, it;
-    mmq_get_tile_coords(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntiles_per_col, jt, zt, wt, it);
+    mmq_get_tile_coords(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntiles_per_col, band, jt, zt, wt, it);
 
     if (!ids_dst) {
         const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
@@ -1501,6 +1510,12 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
 // Whether the dense stream-k split walks column tiles outermost (all NVIDIA GPUs unless GGML_CUDA_DISABLE_MMQ_COL_OUTER is set).
 bool ggml_cuda_mmq_stream_k_col_outer(int cc);
 
+// Column tiles per band: all row tiles go over one band before the next one, so they read its nbytes_tile per tile of y
+// from the L2 cache. ntj if all column tiles fit into the cache or its size is not known.
+int ggml_cuda_mmq_get_band(int cc, int64_t nbytes_tile, int ntj, int max_bands);
+
+static constexpr int MMQ_MAX_GRID_YZ = 65535; // CUDA limit of gridDim.y and gridDim.z
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -1523,8 +1538,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
     const int ntzw  = args.nchannels_y * args.nsamples_y;
+    constexpr int ne_block = prec_src1 == GGML_PREC_Q4 ? QK_FP4_MMQ : QK8_1_MMQ;
+    const int64_t nbytes_tile_y = args.ncols_x * J / ne_block * sizeof(block_q8_1_mmq);
+    const int     band          = ggml_cuda_mmq_get_band(cc, nbytes_tile_y, args.ntj, std::max(MMQ_MAX_GRID_YZ / ntzw, 1));
+    const int     nbands        = (args.ntj + band - 1) / band;
     // Column tiles innermost so that the concurrently running blocks share the same tile of x and read it from L2.
-    const dim3 block_nums_xy_tiling(args.ntj, nti, ntzw);
+    const dim3 block_nums_xy_tiling(band, nti, ntzw*nbands);
 
     GGML_ASSERT(args.ids_dst || args.nchannels_y % args.nchannels_x == 0);
     GGML_ASSERT(                args.nsamples_y  % args.nsamples_x  == 0);
@@ -1539,14 +1558,14 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
 
     if (has_fusion || !config.stream_k) {
-        GGML_ASSERT(nti <= 65535); // gridDim.y limit
+        GGML_ASSERT(nti <= MMQ_MAX_GRID_YZ);
         mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0));
+             ntj_fd, make_uint3(0, 0, 0), 1);
         return;
     }
 
@@ -1563,7 +1582,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_nums_stream_k(one_block_per_tile ? ntiles_dst : std::min(nsm, nwork), 1, 1);
     // The column tiles of a band of x rows run at the same time when jt is the slowest index, so they share x in L2.
     const bool col_outer = !one_block_per_tile && args.ids_dst == nullptr && ggml_cuda_mmq_stream_k_col_outer(cc);
-    const uint3 ntiles_per_col_fd = col_outer ? init_fastdiv_values(nti*ntzw) : make_uint3(0, 0, 0);
+    const bool use_bands = col_outer || (one_block_per_tile && nbands > 1);
+    const uint3 ntiles_per_col_fd = use_bands ? init_fastdiv_values(nti*ntzw) : make_uint3(0, 0, 0);
+    const int band_stream_k = col_outer ? 1 : band;
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 
@@ -1582,7 +1603,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntj_fd, ntiles_per_col_fd);
+         ntj_fd, ntiles_per_col_fd, band_stream_k);
 
     if (!fixup_needed) {
         return;
@@ -1592,7 +1613,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
         (args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
          args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
-         ntj_fd, ntiles_per_col_fd);
+         ntj_fd, ntiles_per_col_fd, band_stream_k);
 }
 
 template <ggml_type type, bool fallback, ggml_prec prec_src1, bool has_fusion>

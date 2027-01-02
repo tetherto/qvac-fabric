@@ -245,7 +245,19 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             return eager.to(torch.float32).contiguous().numpy()
         return load
 
+    # one FP8 scale covers all shards of the table, so the generic FP8 paths find no weight for it
+    def _dequant_ple_shards(self):
+        for scale_name in [name for name in self.model_tensors if name.endswith(".ngram_embedding.weight_scale")]:
+            scale = self.model_tensors.pop(scale_name)
+            shard_prefix = scale_name.removesuffix("weight_scale") + "shard_"
+            for name in [name for name in self.model_tensors if name.startswith(shard_prefix)]:
+                shard = self.model_tensors[name]
+                self.model_tensors[name] = lambda shard=shard, scale=scale: shard().float() * scale().float()
+                if self._fp8_as_q8:
+                    self._fp8_dequantized.add(name)
+
     def prepare_tensors(self):
+        self._dequant_ple_shards()
         super().prepare_tensors()
         if self._mtp_fc:
             raise ValueError(f"MTP projection missing its other half: {sorted(self._mtp_fc)}")
