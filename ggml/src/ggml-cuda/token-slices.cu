@@ -289,6 +289,111 @@ bool ggml_cuda_token_chain_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda
     return true;
 }
 
+static bool is_gated_hc_pre(const ggml_tensor * node) {
+    return node->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(node, 1) != 0;
+}
+
+static int count_reads_of_root(const ggml_tensor * node, const ggml_tensor * root) {
+    return (int) std::count_if(node->src, node->src + GGML_MAX_SRC, [&](const ggml_tensor * src) {
+        return src != nullptr && root_of(src) == root;
+    });
+}
+
+// adds the reader at node i of the MUL or of its views to the match, false if it needs the values of the MUL in memory
+static bool add_norm_reader(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_norm_match & match) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    const ggml_tensor * mul  = cgraph->nodes[match.mul];
+    if (is_view(node)) {
+        return (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_nelements(node) == ggml_nelements(mul);
+    }
+    if (count_reads_of_root(node, mul) != 1) {
+        return false;
+    }
+    if (node->op == GGML_OP_MUL_MAT && root_of(node->src[1]) == mul) {
+        match.matmuls.push_back(node);
+        return true;
+    }
+    if (is_gated_hc_pre(node) && ggml_are_same_shape(node->src[0], mul) && root_of(node->src[0]) == mul && match.pre < 0) {
+        match.pre = i;
+        return true;
+    }
+    return false;
+}
+
+static bool find_norm_readers(const ggml_cgraph * cgraph, ggml_cuda_hc_norm_match & match) {
+    const ggml_tensor * mul = cgraph->nodes[match.mul];
+    if (mul->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    int n_pending = ggml_node_get_use_count(cgraph, match.mul);
+    for (int i = match.mul + 1; i < cgraph->n_nodes && n_pending > 0; ++i) {
+        const int n_reads = count_reads_of_root(cgraph->nodes[i], mul);
+        if (n_reads == 0) {
+            continue;
+        }
+        if (!add_norm_reader(cgraph, i, match)) {
+            return false;
+        }
+        n_pending += (is_view(cgraph->nodes[i]) ? ggml_node_get_use_count(cgraph, i) : 0) - n_reads;
+    }
+    return n_pending == 0 && match.pre >= 0 && !match.matmuls.empty();
+}
+
+static int skip_views(const ggml_cgraph * cgraph, int i, int last) {
+    while (i <= last && is_view(cgraph->nodes[i])) {
+        ++i;
+    }
+    return i;
+}
+
+bool ggml_cuda_match_hc_norm(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, ggml_cuda_hc_norm_match & match) {
+    match      = {};
+    match.post = chain.first;
+    match.norm = skip_views(cgraph, chain.first + 1, chain.last);
+    match.mul  = match.norm + 1;
+    return cgraph->nodes[match.post]->op == GGML_OP_DSV4_HC_POST && is_fused_norm(cgraph, match.norm, chain) &&
+        skip_views(cgraph, match.mul + 1, chain.last) > chain.last &&
+        ggml_cuda_hc_post_norm_supported(cgraph->nodes[match.post], cgraph->nodes[match.norm], cgraph->nodes[match.mul]) &&
+        find_norm_readers(cgraph, match);
+}
+
+bool ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain, int & up, int & pre) {
+    up  = chain.first;
+    pre = skip_views(cgraph, up + 1, chain.last);
+    return pre == chain.last && cgraph->nodes[up]->op == GGML_OP_MUL_MAT && is_gated_hc_pre(cgraph->nodes[pre]) &&
+        chain.is_temporary(cgraph->nodes[up]) && count_reads_of_root(cgraph->nodes[pre], cgraph->nodes[up]) == 1 &&
+        root_of(cgraph->nodes[pre]->src[1]) == cgraph->nodes[up];
+}
+
+bool ggml_cuda_hc_norm_memory_ok(const ggml_cgraph * cgraph, const ggml_cuda_hc_norm_match & match) {
+    const ggml_tensor * post = cgraph->nodes[match.post];
+    return std::none_of(cgraph->nodes + match.mul + 1, cgraph->nodes + match.pre + 1, [&](const ggml_tensor * node) {
+        return !is_view(node) && overlap(node, post);
+    });
+}
+
+bool ggml_cuda_only_matmuls_read(const ggml_cgraph * cgraph, const int i, const std::vector<ggml_tensor *> & matmuls) {
+    const ggml_tensor * t = cgraph->nodes[i];
+    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    int n_pending = ggml_node_get_use_count(cgraph, i);
+    for (int j = i + 1; j < cgraph->n_nodes && n_pending > 0; ++j) {
+        const ggml_tensor * node    = cgraph->nodes[j];
+        const int           n_reads = count_reads_of_root(node, t);
+        if (n_reads == 0) {
+            continue;
+        }
+        const bool is_matmul = n_reads == 1 && node->op == GGML_OP_MUL_MAT && root_of(node->src[1]) == t &&
+            std::find(matmuls.begin(), matmuls.end(), node) != matmuls.end();
+        if (!is_matmul && (!is_view(node) || (node->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            return false;
+        }
+        n_pending += (is_view(node) ? ggml_node_get_use_count(cgraph, j) : 0) - n_reads;
+    }
+    return n_pending == 0;
+}
+
 struct sliced_node {
     ggml_tensor                           node;
     std::array<ggml_tensor, GGML_MAX_SRC> src;
@@ -316,7 +421,7 @@ static void slice_node(const ggml_cuda_token_chain & chain, const ggml_tensor * 
 }
 
 static bool run_slice(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain,
-                      int64_t begin, int64_t count, ggml_cuda_compute_node_t compute) {
+                      int64_t begin, int64_t count, const ggml_cuda_hc_norm * hc_norm, ggml_cuda_compute_node_t compute) {
     for (int i = chain.first; i <= chain.last; ++i) {
         if (is_view(cgraph->nodes[i])) {
             continue;
@@ -328,6 +433,8 @@ static bool run_slice(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
             slice_node(chain, cgraph->nodes[++i], begin, count, mul);
             mul.node.src[0] = &cur.node;
             ggml_cuda_op_rms_norm_fused(ctx, &cur.node, &mul.node);
+        } else if (cur.node.op == GGML_OP_DSV4_HC_PRE && hc_norm != nullptr) {
+            ggml_cuda_op_dsv4_hc_pre(ctx, &cur.node, hc_norm, begin);
         } else if (!compute(ctx, &cur.node)) {
             return false;
         }
@@ -336,9 +443,10 @@ static bool run_slice(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
 }
 
 bool ggml_cuda_run_token_chain(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_token_chain & chain,
-                               ggml_cuda_compute_node_t compute) {
+                               const ggml_cuda_hc_norm * hc_norm, ggml_cuda_compute_node_t compute) {
     for (int64_t begin = 0; begin < chain.n_tokens; begin += chain.slice) {
-        if (!run_slice(ctx, cgraph, chain, begin, std::min(chain.slice, chain.n_tokens - begin), compute)) {
+        const int64_t count = std::min(chain.slice, chain.n_tokens - begin);
+        if (!run_slice(ctx, cgraph, chain, begin, count, hc_norm, compute)) {
             return false;
         }
     }
