@@ -38526,6 +38526,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F32));
+    // blocks that walk over several groups of keys, the keys and the tokens end inside a group
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 4098, 1347, 1, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 4098, 16395, 1347, 1, GGML_TYPE_F16));
     // a row list that starts a single element into its tensor: Vulkan declines it, the CPU result is the reference
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 100, 1000, 9, 3, GGML_TYPE_F16, 1));
     for (bool strided : {true, false}) {
